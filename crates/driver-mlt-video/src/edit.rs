@@ -233,7 +233,7 @@ impl ChangePlan {
             ),
             ("before_frames", self.before_frames.into()),
             ("after_frames", self.after_frames.into()),
-            ("support", self.support.name().into()),
+            ("support", adapters::support_name(self.support).into()),
             (
                 "warnings",
                 array(self.warnings.iter().cloned().map(Into::into)),
@@ -280,6 +280,12 @@ pub fn plan(
             "Native metadata-risk mutation requires explicit acknowledgement; no GUI guarantee",
         ));
     }
+
+    // The portable video domain is an executable semantic specification.
+    // Backend-specific mutation below must remain observationally equivalent.
+    let portable_before = crate::domain::project(project);
+    let portable_edit = crate::domain::edit(&edit);
+
     let mut result = project.clone();
     let mut created = vec![];
     let mut affected = vec![];
@@ -832,6 +838,18 @@ pub fn plan(
         }
     }
     result.validate()?;
+
+    let projected_result = crate::domain::project(&result);
+    semwright_video_domain::conformance::verify_backend_mutation(
+        &portable_before,
+        portable_edit,
+        seed,
+        &actual,
+        &projected_result,
+        &affected,
+        &created,
+    )?;
+
     let serialized = adapters::save(&result)?;
     let reloaded = adapters::load(serialized.as_bytes())?;
     if reloaded.semantic_json() != result.semantic_json() {
