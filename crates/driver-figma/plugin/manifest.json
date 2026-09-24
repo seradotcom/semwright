@@ -6,6 +6,6 @@
   "ui": "dist/ui.html",
   "editorType": ["figma", "figjam", "slides", "buzz"],
   "documentAccess": "dynamic-page",
-  "permissions": ["teamlibrary", "currentuser", "activeusers", "fileusers"],
+  "permissions": ["teamlibrary"],
   "networkAccess": {"allowedDomains":["none"],"devAllowedDomains":["ws://127.0.0.1:38471"]}
 }
