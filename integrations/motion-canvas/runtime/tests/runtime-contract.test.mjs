@@ -123,7 +123,8 @@ test('native observation never forces layout geometry before the native draw', (
 });
 
 test('terminal authored shots stay visible through the final half-open frame', () => {
-  assert.ok(nativeAuthoring.includes("if(Math.abs(sec(shot.end)-end)>1e-9)root.opacity(0)"));
+  assert.match(nativeAuthoring, /if\(begin>lastTick\+1e-9\)return;/);
+  assert.match(nativeAuthoring, /if\(finish<=lastTick\+1e-9\)\{\s*yield\* atNativeFrame\(finish\);\s*root\.opacity\(0\);/);
   assert.ok(nativeAuthoring.includes("time<sec(r.data.end)-1e-9"));
 });
 
