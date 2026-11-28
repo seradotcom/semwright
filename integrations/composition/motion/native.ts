@@ -779,13 +779,11 @@ async function probeScene(reg:ReturnType<typeof registration>,canvas:HTMLCanvasE
 }
 /**
  * Motion Canvas 3.17.2 waitFor intentionally resumes generators as much as
- * one frame ahead of the fixed animation clock. Authored subtitle opacity,
- * unlike tween precomputation, MUST NOT change before the true cue boundary.
- * Use the engine's own fixed frame time to gate the actual paint mutation.
- * There is no fabricated observation or parallel timeline.
+ * one frame ahead of the fixed animation clock. Gate discrete shot and
+ * subtitle visibility on that clock so neither changes before its boundary.
  */
-function* captionAtNativeFrame(absoluteTime:number):ThreadGenerator{
- const thread=useThread();const at=finite(absoluteTime,'native caption cue frame');
+function* atNativeFrame(absoluteTime:number):ThreadGenerator{
+ const thread=useThread();const at=finite(absoluteTime,'native visibility frame');
  if(at>thread.time())yield* waitFor(at-thread.time());
  // Sub-nanosecond tolerance only absorbs IEEE-754 frame accumulation error.
  // The authoritative native frame is still required to reach the cue time.
@@ -808,15 +806,28 @@ export function createAuthoringScene(data:NativeSceneData,urls:AssetUrls){
   const start=sec(data.start),end=sec(data.end);const sceneThreadBase=useTime();const tasks:ThreadGenerator[]=[];
   for(const shot of data.shots){
    const root=nodes.get(`sw-shot-${shot.id}`)!;
-   tasks.push(delay(sec(shot.start)-start,(function*(){root.opacity(1);for(const s of shot.subjects){const n=nodes.get(s.id);if(n instanceof Video)n.play();else n?.findAll(x=>x instanceof Video).forEach(x=>(x as Video).play());}yield* waitFor(sec(shot.end)-sec(shot.start));if(Math.abs(sec(shot.end)-end)>1e-9)root.opacity(0);for(const s of shot.subjects){const n=nodes.get(s.id);if(n instanceof Video)n.pause();else n?.findAll(x=>x instanceof Video).forEach(x=>(x as Video).pause());}})()));
+   tasks.push((function*(){
+    const begin=sceneThreadBase+sec(shot.start)-start;
+    const finish=sceneThreadBase+sec(shot.end)-start;
+    // Visibility beyond the last rendered tick must not extend the scene.
+    const lastTick=sceneThreadBase+end-start-usePlayback().framesToSeconds(1);
+    if(begin>lastTick+1e-9)return;
+    yield* atNativeFrame(begin);
+    root.opacity(1);
+    if(finish<=lastTick+1e-9){
+     yield* atNativeFrame(finish);
+     root.opacity(0);
+    }
+   })());
+   tasks.push(delay(sec(shot.start)-start,(function*(){for(const s of shot.subjects){const n=nodes.get(s.id);if(n instanceof Video)n.play();else n?.findAll(x=>x instanceof Video).forEach(x=>(x as Video).play());}yield* waitFor(sec(shot.end)-sec(shot.start));for(const s of shot.subjects){const n=nodes.get(s.id);if(n instanceof Video)n.pause();else n?.findAll(x=>x instanceof Video).forEach(x=>(x as Video).pause());}})()));
    for(const caption of shot.captions){const cue=data.cues[caption.cue_id];const node=nodes.get(caption.subject);requireValue(node instanceof Txt,'caption requires native Txt');node.opacity(0);
     if(cue?.status==='resolved')tasks.push((function*(){
      const begin=sceneThreadBase+sec(cue.start)-start;
      const finish=sceneThreadBase+sec(cue.end)-start;
      requireValue(finish>begin,'invalid native caption span');
-     yield* captionAtNativeFrame(begin);
+     yield* atNativeFrame(begin);
      node.text(caption.text);node.opacity(1);reg.captionActive.set(caption.id,true);
-     yield* captionAtNativeFrame(finish);
+     yield* atNativeFrame(finish);
      node.opacity(0);reg.captionActive.set(caption.id,false);
     })());
    }
