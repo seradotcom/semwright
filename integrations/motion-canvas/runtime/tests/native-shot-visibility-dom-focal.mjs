@@ -1,5 +1,5 @@
 // Run explicitly with the installed runtime dependencies and Playwright Firefox.
-// The optional Chrome channel is for a local development machine.
+// The optional Chrome channel selects a separately installed browser.
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild'; // Pinned by Vite in the runtime lockfile.

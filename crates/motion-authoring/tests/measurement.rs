@@ -85,6 +85,7 @@ fn frame(index: u64) -> FrameObservation {
         transitions: vec![],
         captions: vec![],
         unresolved_cues: vec![],
+        point_cue_events: vec![],
     }
 }
 
@@ -97,6 +98,93 @@ fn measured(film: &Film, frames: Vec<FrameObservation>) -> MotionMeasurement {
         frames.into_iter().map(Ok),
     )
     .unwrap()
+}
+
+#[test]
+fn point_cue_measurement_uses_only_occurrences_from_observed_frames() {
+    use semwright_media_time::{Anchor, Cue};
+
+    let mut film = film();
+    for (id, duration) in [("point", 0), ("unobserved", 0), ("interval", 1)] {
+        film.cues.cues.push(Cue {
+            id: id.into(),
+            anchor: Anchor::Absolute {
+                time: Q::new(1, 1).unwrap(),
+            },
+            duration: Q::new(duration, 1).unwrap(),
+            source: c::Digest::of_bytes(b"audio"),
+            method: "alignment".into(),
+            version: 1,
+            confidence: None,
+        });
+    }
+    let mut observed = frame(2);
+    observed.point_cue_events.push(PointCueEvent {
+        cue_id: "point".into(),
+        frame: 2,
+    });
+    let complete = measured(&film, vec![frame(0), frame(1), observed.clone()]);
+    assert_eq!(complete.point_cue_events, observed.point_cue_events);
+    assert_eq!(
+        complete.coverage.observation_digest,
+        coverage().observation_digest
+    );
+    assert_eq!(
+        complete.coverage.artifact_digest,
+        coverage().artifact_digest
+    );
+    assert_eq!(complete.intent_digest, c::canonical_digest(&film).unwrap());
+
+    let mut repeated = frame(1);
+    repeated.point_cue_events.push(PointCueEvent {
+        cue_id: "point".into(),
+        frame: 1,
+    });
+    let validate = |frames: Vec<FrameObservation>| {
+        measure(
+            &film,
+            c::Digest::of_bytes(b"plan"),
+            base(),
+            coverage(),
+            frames.into_iter().map(Ok),
+        )
+    };
+    assert!(validate(vec![frame(0), repeated, observed.clone()]).is_err());
+    for (cue_id, native_frame) in [("foreign", 2), ("interval", 2), ("point", 1)] {
+        let mut wrong = observed.clone();
+        wrong.point_cue_events[0] = PointCueEvent {
+            cue_id: cue_id.into(),
+            frame: native_frame,
+        };
+        assert!(validate(vec![frame(0), frame(1), wrong]).is_err());
+    }
+    observed
+        .point_cue_events
+        .push(observed.point_cue_events[0].clone());
+    assert!(observed.validate().is_err());
+}
+
+#[test]
+fn point_cue_wire_retains_closed_legacy_observations() {
+    let legacy = serde_json::to_value(frame(1)).unwrap();
+    assert!(legacy.get("point_cue_events").is_none());
+    let restored: FrameObservation = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(restored.point_cue_events.is_empty());
+    let mut invalid = legacy.clone();
+    invalid["point_cue_events"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<FrameObservation>(invalid).is_err());
+    let mut invalid = legacy;
+    invalid["point_cue_events"] = serde_json::json!([{"cue_id":"point","frame":1,"extra":true}]);
+    assert!(serde_json::from_value::<FrameObservation>(invalid).is_err());
+    let legacy =
+        serde_json::to_value(measured(&film(), vec![frame(0), frame(1), frame(2)])).unwrap();
+    assert!(legacy.get("point_cue_events").is_none());
+    assert!(
+        serde_json::from_value::<MotionMeasurement>(legacy)
+            .unwrap()
+            .point_cue_events
+            .is_empty()
+    );
 }
 
 #[test]
