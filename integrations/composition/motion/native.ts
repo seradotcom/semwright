@@ -3,7 +3,7 @@
  * semwright-motion-authoring before it enters this module; runtime guards remain.
  */
 import {Node,Layout,Rect,Circle,Line,Txt,Code,Img,Video,Camera,makeScene2D,lines,LezerHighlighter} from '@motion-canvas/2d';
-import {Vector2,all,delay,waitFor,tween,linear,easeInCubic,easeOutCubic,easeInOutCubic,easeOutBack,easeOutExpo,easeInOutSine,easeOutElastic,useTime,useThread,usePlayback} from '@motion-canvas/core';
+import {Vector2,all,delay,waitFor,tween,linear,easeInCubic,easeOutCubic,easeInOutCubic,easeOutBack,easeOutExpo,easeInOutSine,easeOutElastic,useTime,useThread,usePlayback,useScene} from '@motion-canvas/core';
 import type {ThreadGenerator,TimingFunction} from '@motion-canvas/core';
 import {parser as jsParser} from '@lezer/javascript';
 import {parser as pythonParser} from '@lezer/python';
@@ -43,7 +43,8 @@ export type AssetUrls=Readonly<Record<string,string>>;
 export type FontEvidence={family:string;sha256:string;weights:number[];codepoints:number[][];face_loaded:boolean};
 export type FrameBinding={render_input_digest:string;native_stage_version:'3.17.2';font_evidence:FontEvidence[];
  text_pixel_observation_frames?:number[];text_pixel_background?:string|null};
-export type NativeProbe={frame:number;subjects:unknown[];transitions:unknown[];captions:unknown[];unresolved_cues:string[]};
+type PointCueEvent={cue_id:string;frame:number};
+export type NativeProbe={frame:number;subjects:unknown[];transitions:unknown[];captions:unknown[];unresolved_cues:string[];point_cue_events?:PointCueEvent[]};
 declare global {
  var __SEMWRIGHT_NATIVE_PROBE__: undefined|((canvas:HTMLCanvasElement,frame:number,binding:FrameBinding)=>Promise<NativeProbe>);
  var __SEMWRIGHT_NATIVE_FRAME_CLOCK__: undefined|{frame:number;fps_num:number;fps_den:number};
@@ -724,6 +725,7 @@ function instrument(n:Node,id:string,reg:ReturnType<typeof registration>){
 }
 function registration(data:NativeSceneData,nodes:Map<string,Node>){return {data,nodes,draws:new Map<string,DrawRecord>(),rendered:new Set<string>(),canvas:null as HTMLCanvasElement|null,drawSerial:0,finished:new Set<string>(),captionActive:new Map<string,boolean>(),
  nativeView:null as Node|null,semanticIds:new WeakMap<Node,string>(),renderStack:[] as Node[],nativeClips:new Map<Node,NativeClipRecord>(),
+ pointCueInputDigest:undefined as string|undefined,pendingPointCues:[] as PointCueEvent[],drawnPointCues:[] as PointCueEvent[],
  textPixels:undefined as TextPixelFrame|undefined,cameraOrigins:new WeakMap<Camera,Node>(),cameraDraws:new Map<Camera,{count:number;draw?:NativeSceneDraw}>()};}
 function transformed(box:DrawRecord['bounds'],m:DOMMatrix){const p=[[box.x,box.y],[box.x+box.width,box.y],[box.x,box.y+box.height],[box.x+box.width,box.y+box.height]].map(([x,y])=>m.transformPoint({x,y}));const x=Math.min(...p.map(x=>x.x)),y=Math.min(...p.map(x=>x.y));return{x,y,width:Math.max(...p.map(x=>x.x))-x,height:Math.max(...p.map(x=>x.y))-y};}
 async function textHash(text:string){const digest=globalThis.__SEMWRIGHT_TEXT_DIGEST__;requireValue(typeof digest==='function','native text digest binding unavailable');const hash=await digest(text);requireValue(/^[0-9a-f]{64}$/.test(hash),'native text digest binding returned invalid hash');return hash;}
@@ -789,6 +791,38 @@ function* atNativeFrame(absoluteTime:number):ThreadGenerator{
  // The authoritative native frame is still required to reach the cue time.
  while(thread.fixed+1e-9<at)yield;
 }
+function pointCueSchedule(data:NativeSceneData,fpsNum:number,fpsDen:number):PointCueEvent[]{
+ requireValue(Number.isSafeInteger(fpsNum)&&fpsNum>0&&Number.isSafeInteger(fpsDen)&&fpsDen>0,'invalid point cue frame rate');
+ const rateNum=BigInt(fpsNum),rateDen=BigInt(fpsDen);
+ const startNum=BigInt(data.start.num),startDen=BigInt(data.start.den);
+ const endNum=BigInt(data.end.num),endDen=BigInt(data.end.den);
+ const last=(endNum*rateNum+endDen*rateDen-1n)/(endDen*rateDen)-1n;
+ const cues=Object.entries(data.cues);
+ requireValue(cues.length<=512,'point cue collection budget');
+ const schedule:PointCueEvent[]=[];
+ for(const [cue_id,cue] of cues){
+  if(cue.status!=='resolved')continue;
+  const n=BigInt(cue.start.num),d=BigInt(cue.start.den);
+  if(n*BigInt(cue.end.den)!==BigInt(cue.end.num)*d||n*startDen<startNum*d||n*endDen>=endNum*d)continue;
+  // NearestAway for nonnegative Film time, capped by the half-open scene end.
+  const nearest=(2n*n*rateNum+d*rateDen)/(2n*d*rateDen);
+  const frame=Number(nearest>last?last:nearest);
+  requireValue(Number.isSafeInteger(frame)&&frame>=0,'invalid point cue frame');
+  schedule.push({cue_id,frame});
+ }
+ return schedule.sort((a,b)=>a.frame-b.frame||(a.cue_id<b.cue_id?-1:a.cue_id>b.cue_id?1:0));
+}
+
+function* observePointCues(reg:ReturnType<typeof registration>,schedule:PointCueEvent[]):ThreadGenerator{
+ const playback=usePlayback();
+ for(const target of schedule){
+  while(playback.frame<target.frame)yield;
+  if(playback.frame!==target.frame)continue;
+  if(reg.pendingPointCues[0]?.frame!==playback.frame)reg.pendingPointCues=[];
+  reg.pendingPointCues.push({cue_id:target.cue_id,frame:playback.frame});
+ }
+}
+
 export function createAuthoringScene(data:NativeSceneData,urls:AssetUrls){
  requireValue((data.version===1||data.version===2)&&data.shots.length<=128&&data.instructions.length<=8192,'native scene bounds');
  for(const shot of data.shots)for(const subject of shot.subjects)blendOperation(subject,data);
@@ -798,7 +832,16 @@ export function createAuthoringScene(data:NativeSceneData,urls:AssetUrls){
   // instrument each subject inside createShot before parent.add/view.add can
   // prime Motion Canvas caches.
   reg.nativeView=view;const originalRender=view.render.bind(view);
-  view.render=(ctx:CanvasRenderingContext2D)=>{reg.canvas=ctx.canvas;reg.draws.clear();reg.rendered.clear();reg.drawSerial=0;reg.nativeClips.clear();reg.cameraDraws.clear();reg.renderStack.length=0;return withTextPixelFrame(reg,ctx,()=>originalRender(ctx));};
+  const playback=usePlayback();
+  view.render=(ctx:CanvasRenderingContext2D)=>{
+   reg.canvas=ctx.canvas;reg.draws.clear();reg.rendered.clear();reg.drawSerial=0;reg.nativeClips.clear();reg.cameraDraws.clear();reg.renderStack.length=0;
+   const result=withTextPixelFrame(reg,ctx,()=>originalRender(ctx));
+   const frame=playback.frame;
+   reg.drawnPointCues=reg.drawnPointCues.filter(event=>event.frame===frame);
+   reg.drawnPointCues.push(...reg.pendingPointCues.filter(event=>event.frame===frame));
+   reg.pendingPointCues=[];
+   return result;
+  };
   for(const shot of data.shots)view.add(createShot(shot,data,urls,nodes,reg));
   // Native dependency resolution participates in renderer startup; fonts and
   // media are awaited by native promises, never set ready from the desired model.
@@ -845,10 +888,27 @@ export function createAuthoringScene(data:NativeSceneData,urls:AssetUrls){
    const at=globalThis.__SEMWRIGHT_NATIVE_FRAME_CLOCK__;
    requireValue(at&&at.frame===frame,'native frame clock not supplied by exporter');
    const time=frame*at.fps_den/at.fps_num;
-   const active=[...sceneRegistrations.values()].filter(r=>time>=sec(r.data.start)-1e-9&&time<sec(r.data.end)-1e-9);
+   const registrations=[...sceneRegistrations.values()];
+   const active=registrations.filter(r=>time>=sec(r.data.start)-1e-9&&time<sec(r.data.end)-1e-9);
+   const point_cue_events=registrations.flatMap(r=>{
+    const drawn=r.drawnPointCues;
+    r.drawnPointCues=[];
+    return r.pointCueInputDigest===binding.render_input_digest?drawn.filter(event=>event.frame===frame):[];
+   });
    const probes=await Promise.all(active.map(r=>probeScene(r,canvas,frame,binding)));
-   return {frame,subjects:probes.flatMap(p=>p.subjects),transitions:probes.flatMap(p=>p.transitions),captions:probes.flatMap(p=>p.captions),unresolved_cues:[...new Set(probes.flatMap(p=>p.unresolved_cues))]};
+   return {frame,subjects:probes.flatMap(p=>p.subjects),transitions:probes.flatMap(p=>p.transitions),captions:probes.flatMap(p=>p.captions),unresolved_cues:[...new Set(probes.flatMap(p=>p.unresolved_cues))],...(point_cue_events.length?{point_cue_events}:{})};
   };
+  const config=globalThis.__SEMWRIGHT_NATIVE_CONFIG__;
+  // Recalculation also uses a Rendering playback state, but it runs the
+  // generator before timing is cached. The live reset gets a fresh registration.
+  if(config&&useScene().isCached()){
+   const schedule=pointCueSchedule(data,config.fps_num,config.fps_den);
+   if(schedule.length){
+    reg.pointCueInputDigest=config.render_input_digest;
+    // The parent does not join this thread. Observing a point cannot extend the scene.
+    yield observePointCues(reg,schedule);
+   }
+  }
   yield* all(waitFor(end-start),...tasks);
  });
 }

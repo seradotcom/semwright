@@ -748,6 +748,14 @@ pub struct CaptionObservation {
     pub cue_start: Known<Q>,
     pub cue_end: Known<Q>,
 }
+/// An executed point cue in absolute Film frame coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointCueEvent {
+    pub cue_id: String,
+    pub frame: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameObservation {
@@ -756,6 +764,8 @@ pub struct FrameObservation {
     pub transitions: Vec<TransitionObservation>,
     pub captions: Vec<CaptionObservation>,
     pub unresolved_cues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_cue_events: Vec<PointCueEvent>,
 }
 impl FrameObservation {
     pub fn validate(&self) -> Result<()> {
@@ -763,7 +773,8 @@ impl FrameObservation {
             self.subjects.len() <= 1024
                 && self.transitions.len() <= 1024
                 && self.captions.len() <= 512
-                && self.unresolved_cues.len() <= 512,
+                && self.unresolved_cues.len() <= 512
+                && self.point_cue_events.len() <= 512,
             "native observation collection budget",
         )?;
         self.validate_native_text_pixels()?;
@@ -807,6 +818,14 @@ impl FrameObservation {
             {
                 q.validate()?;
             }
+        }
+        let mut seen = BTreeSet::new();
+        for event in &self.point_cue_events {
+            crate::validate::id(&event.cue_id)?;
+            ensure(
+                event.frame == self.frame && seen.insert(&event.cue_id),
+                "duplicate point cue or event outside its observed frame",
+            )?;
         }
         Ok(())
     }
@@ -859,6 +878,8 @@ pub struct MotionMeasurement {
     pub metrics: Vec<MetricSummary>,
     pub findings: Vec<MotionFinding>,
     pub validation: c::ValidationReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_cue_events: Vec<PointCueEvent>,
 }
 struct Metric {
     summary: MetricSummary,
@@ -995,6 +1016,8 @@ where
     let mut transition_failure = false;
     let mut transition_unknown = false;
     let cues = film.cues.resolve()?;
+    let mut point_cue_events = Vec::new();
+    let mut observed_point_cues = BTreeSet::new();
     for result in frames {
         let frame = result?;
         frame.validate()?;
@@ -1004,6 +1027,20 @@ where
         )?;
         if let Some(prev) = previous {
             ensure(frame.frame > prev, "duplicate/unordered native frame")?;
+        }
+        for event in &frame.point_cue_events {
+            ensure(
+                matches!(
+                    cues.get(&event.cue_id),
+                    Some(semwright_media_time::ResolvedCue::Resolved { start, end }) if start == end
+                ),
+                "observed point cue does not identify a resolved Film point",
+            )?;
+            ensure(
+                observed_point_cues.len() < 512 && observed_point_cues.insert(event.cue_id.clone()),
+                "duplicate point cue event or measurement collection budget",
+            )?;
+            point_cue_events.push(event.clone());
         }
         previous = Some(frame.frame);
         observed += 1;
@@ -1407,5 +1444,6 @@ where
         metrics: metrics.into_values().map(|m| m.summary).collect(),
         findings,
         validation,
+        point_cue_events,
     })
 }
