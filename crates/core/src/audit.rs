@@ -24,6 +24,10 @@ const MLT_PROVIDER: &str = "driver:mlt-video";
 struct NativeMuxCompletion {
     args_sha256: String,
     result_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_sha256: Option<String>,
 }
 
 fn mux_digest(value: &serde_json::Value) -> Option<String> {
@@ -231,6 +235,45 @@ impl Audit {
             .cloned()
             .collect())
     }
+    pub(super) fn verified_native_mux(
+        &self,
+        session: &str,
+        request_id: &str,
+        args_sha256: &str,
+        result_sha256: &str,
+        artifact_sha256: &str,
+    ) -> Result<bool> {
+        if request_id.len() != 32 || !request_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Audit lock poisoned"))?;
+        let session_digest = hex::encode(Sha256::digest(session.as_bytes()));
+        let session_tag = &session_digest[..16];
+        let mut records = state
+            .tail
+            .iter()
+            .filter(|row| row.session_tag == session_tag && row.request_id == request_id);
+        let (Some(start), Some(finish), None) = (records.next(), records.next(), records.next())
+        else {
+            return Ok(false);
+        };
+        Ok(start.command == NATIVE_MUX
+            && start.phase == "start"
+            && finish.command == NATIVE_MUX
+            && finish.phase == "finish"
+            && finish.backend == MLT_PROVIDER
+            && finish.outcome_known
+            && finish.ok == Some(true)
+            && finish.native_mux_completion.as_ref().is_some_and(|proof| {
+                proof.args_sha256 == args_sha256
+                    && proof.result_sha256 == result_sha256
+                    && proof.artifact_sha256.as_deref() == Some(artifact_sha256)
+                    && proof.session_sha256.as_deref() == Some(session_digest.as_str())
+            }))
+    }
     pub fn begin(self: &Arc<Self>, command: &str, id: &str, session: &str) -> Result<Scope> {
         self.begin_with_provenance(command, id, session, None)
     }
@@ -275,6 +318,8 @@ impl Audit {
             audit: self.clone(),
             record,
             start: Instant::now(),
+            native_mux_session: (command == NATIVE_MUX)
+                .then(|| hex::encode(Sha256::digest(session.as_bytes()))),
             finished: false,
         })
     }
@@ -290,6 +335,7 @@ pub struct Scope {
     audit: Arc<Audit>,
     record: Record,
     start: Instant,
+    native_mux_session: Option<String>,
     finished: bool,
 }
 impl Scope {
@@ -335,12 +381,24 @@ impl Scope {
                     && source.provider_generation.is_some()
             })
             && let Ok(output) = result
-            && let (Some(args_sha256), Some(result_sha256)) =
-                (mux_digest(&request.args), mux_digest(output))
+            && let Some(session_sha256) = self.native_mux_session.take()
+            && let (Some(args_sha256), Some(result_sha256), Some(artifact_sha256)) = (
+                mux_digest(&request.args),
+                mux_digest(output),
+                output
+                    .pointer("/artifact/sha256")
+                    .and_then(serde_json::Value::as_str),
+            )
+            && artifact_sha256.len() == 64
+            && artifact_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             self.record.native_mux_completion = Some(NativeMuxCompletion {
                 args_sha256,
                 result_sha256,
+                artifact_sha256: Some(artifact_sha256.into()),
+                session_sha256: Some(session_sha256),
             });
         }
         self.finish(result)
@@ -418,6 +476,7 @@ mod tests {
             provider_generation: None,
         };
         let original = unique_id();
+        let unknown = unique_id();
         {
             let audit = Audit::open(&directory, 65536, 2).unwrap();
             let start = |id: &str, backend: &str| {
@@ -432,7 +491,7 @@ mod tests {
             start(&original, PROVIDER)
                 .finish_dispatch(&request, &Ok(output.clone()))
                 .unwrap();
-            start(&unique_id(), PROVIDER)
+            start(&unknown, PROVIDER)
                 .finish_dispatch(
                     &request,
                     &Err(Error::unavailable("Lost native result").uncertain()),
@@ -471,10 +530,68 @@ mod tests {
             }))
             .unwrap()
         );
+        let matches = |session: &str, request: &str, args: &str, result: &str, artifact: &str| {
+            audit
+                .verified_native_mux(session, request, args, result, artifact)
+                .unwrap()
+        };
+        let artifact = "a".repeat(64);
+        let wrong = "f".repeat(64);
+        assert!(matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "other-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &unknown,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &wrong,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &wrong,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &wrong
+        ));
         let bytes = std::fs::read_to_string(directory.join("audit.jsonl")).unwrap();
         assert!(
             !bytes.contains("private-mux-selector.mp4") && !bytes.contains("private-output.mp4")
         );
+        // A later abandoned dispatch cannot be settled by the earlier completion.
+        drop(audit.begin(COMMAND, &original, "owner-session").unwrap());
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
     }
 
     #[test]
