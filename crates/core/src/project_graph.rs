@@ -322,11 +322,35 @@ impl ProjectGraphs {
             .stores
             .get_mut(&id)
             .ok_or_else(|| Error::new(ErrorCode::Internal, "Project store unavailable"))?;
-        let scoped = store
-            .graph()
-            .map_err(graph_error)?
-            .file_scope(&full, root_name)
-            .map_err(graph_error)?;
+        let graph = store.graph().map_err(graph_error)?;
+        let scoped = if command == "project.asset.provenance" {
+            // Read-only owner mappings are explicit; a native locator never
+            // inherits visibility from a file path or an identically named ID.
+            let config = policy.config();
+            let native_resources = config
+                .native_resource_reads
+                .iter()
+                .filter(|_| {
+                    !config
+                        .deny
+                        .contains(semwright_types::NATIVE_RESOURCE_READ_REQUIREMENT)
+                })
+                .flat_map(|provider| {
+                    provider.resources.iter().filter_map(|mapping| {
+                        (mapping.root == root_name && mapping.project == id.as_str()).then(|| {
+                            c::ResourceKey {
+                                provider: provider.provider.clone(),
+                                resource: mapping.resource.clone(),
+                            }
+                        })
+                    })
+                })
+                .collect();
+            graph.provenance_scope(&full, root_name, &native_resources)
+        } else {
+            graph.file_scope(&full, root_name)
+        }
+        .map_err(graph_error)?;
         let result = match command {
             "project.asset.register" => {
                 let asset = g::Asset {
