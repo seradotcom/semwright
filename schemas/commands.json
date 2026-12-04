@@ -20601,6 +20601,10 @@
             },
             "name": {
               "const": "voice-alignment"
+            },
+            "require_execution": {
+              "type": "boolean",
+              "description": "Require the original Host to admit execution before returning an analysis-input reference."
             }
           },
           "required": [
@@ -20726,6 +20730,45 @@
         "admission_ttl_ms": {
           "type": "integer",
           "minimum": 0
+        },
+        "voice_execution": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "capsule_sha256",
+            "descriptor_sha256",
+            "provider_version",
+            "capability_version",
+            "catalog_revision"
+          ],
+          "properties": {
+            "command": {
+              "const": "driver.audio-analysis.voice.align"
+            },
+            "capsule_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "descriptor_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "provider_version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "capability_version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "catalog_revision": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         },
         "profile": {
           "type": "object",
@@ -20972,6 +21015,22 @@
         "mount",
         "admission_ttl_ms"
       ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "profile",
+              "voice_execution"
+            ]
+          },
+          {
+            "required": [
+              "pair",
+              "voice_execution"
+            ]
+          }
+        ]
+      },
       "additionalProperties": false
     },
     "requires": [
