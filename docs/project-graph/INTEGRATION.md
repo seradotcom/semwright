@@ -27,6 +27,12 @@ producer inputs from the same Graph snapshot. A native locator registered as
 the scoped result exposes an admitted producer and the asset has an observed
 byte fingerprint. Registration and observation admission remain Host operations.
 
+The Broker's existing audit chain can bind the arguments and result of a
+successful live MLT mux to its original provider invocation using two canonical
+JSON SHA-256 digests. Only the digests are retained, alongside the existing
+invocation provenance. A missing or rotated audit record supplies no proof.
+The commitment carries no authorization, project association or Graph revision.
+
 The daemon configures the private graph service under its protected state directory using `platform-services::current_user_principal()`. That principal is derived from the OS user only (`uid` on Unix, user SID on Windows), excludes Broker/logon session identity and is never accepted from request JSON. Session IDs remain ephemeral and bind cursors/request evidence, not durable ownership. The project root boundary fingerprints the resolved root path so symlink retargeting invalidates access.
 
 There is intentionally no `project.receipt.admit` or `project.rebuild.execute` capability. Receipt admission remains a registered trusted-host API. Typed rebuild proposal/reservation remains C/A library functionality; the trusted capability-to-preparation mapping and Broker handoff are now host APIs rather than client capabilities. Native owners/integrators register only relationships they own, then use A's vault/controller lifecycle around the Broker preparation call.
