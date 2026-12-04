@@ -1419,6 +1419,55 @@ async fn unsupported_profile_observation_allocates_no_reference() {
 }
 
 #[tokio::test]
+async fn ready_voice_mount_refuses_unobserved_or_foreign_provider_before_allocation() {
+    let f = Fixture::with_driver_action(
+        |_| {},
+        Arc::new(NoApprover),
+        "audio-analysis",
+        "voice.align",
+        "analysis-input",
+    )
+    .await;
+    *f.broker.references.lock().unwrap() = RefStore::new(Duration::from_secs(30), 1);
+    for (provider, root, code) in [
+        (
+            "driver:motion-canvas",
+            "analysis-input",
+            ErrorCode::PolicyDenied,
+        ),
+        ("driver:audio-analysis", "output", ErrorCode::PolicyDenied),
+        (
+            "driver:audio-analysis",
+            "analysis-input",
+            ErrorCode::Unsupported,
+        ),
+    ] {
+        let response = f
+            .execute(
+                "s",
+                "providers.mount.observe",
+                json!({
+                    "provider":provider,"root":root,
+                    "profile":{"version":1,"name":"voice-alignment","require_execution":true}
+                }),
+                false,
+            )
+            .await;
+        assert_eq!(response.error.unwrap().code, code);
+        assert!(response.data.is_none());
+        assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+    }
+    let ordinary = f.issue().await;
+    let references = f.broker.references.lock().unwrap();
+    assert!(
+        references
+            .get_provider_mount(&ordinary, "s")
+            .unwrap()
+            .profile_requirement
+            .is_none()
+    );
+}
+#[tokio::test]
 async fn profile_selector_rejects_caller_authority_before_allocation() {
     let f = Fixture::new(|_| {}, Arc::new(NoApprover)).await;
     for profile in [
