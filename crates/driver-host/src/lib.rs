@@ -9,6 +9,8 @@ mod runtime_stderr;
 mod startup_stderr;
 mod stdin_custody;
 mod voice_alignment;
+#[cfg(any(target_os = "linux", test))]
+mod voice_profile_scripts;
 pub use profile_observation::HostProfileObservation;
 pub use startup_stderr::{DriverStartupStderrCustody, DriverStartupStderrSnapshot};
 
@@ -985,6 +987,7 @@ struct LinuxHostToolBroker {
     template: SandboxSpec,
     operation_cpu_seconds: u64,
     nvidia_gpu: bool,
+    voice_profile_scripts: voice_profile_scripts::VoiceProfileMount,
 }
 
 #[cfg(target_os = "linux")]
@@ -996,6 +999,7 @@ impl LinuxHostToolBroker {
         system_config: &[SystemConfigMount],
         operation_cpu_seconds: u64,
         nvidia_gpu: bool,
+        voice_profile_scripts: voice_profile_scripts::VoiceProfileMount,
     ) -> Result<Self> {
         let mut by_name = BTreeMap::new();
         for tool in tools {
@@ -1054,6 +1058,7 @@ impl LinuxHostToolBroker {
             template,
             operation_cpu_seconds,
             nvidia_gpu,
+            voice_profile_scripts,
         })
     }
 }
@@ -1151,16 +1156,23 @@ impl HostToolExecutor for LinuxHostToolBroker {
         spec.args = prepared_args;
         spec.nvidia_gpu = self.nvidia_gpu && contract.nvidia_gpu;
         apply_linux_gpu_tool_resources(&mut spec, contract)?;
+        let voice_profile = self.voice_profile_scripts.for_tool(name)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
             .map(|mount| {
-                self.workspace_mounts.get(mount).cloned().ok_or_else(|| {
+                let mut selected = self.workspace_mounts.get(mount).cloned().ok_or_else(|| {
                     Error::new(
                         ErrorCode::PolicyDenied,
                         "Linux Host-tool mount authority disappeared",
                     )
-                })
+                })?;
+                if let Some(profile) =
+                    voice_profile.filter(|_| mount == voice_profile_scripts::ROOT_NAME)
+                {
+                    selected.source = profile.to_owned();
+                }
+                Ok(selected)
             })
             .collect::<Result<Vec<_>>>()?;
         selected_mounts.extend(
@@ -4052,6 +4064,7 @@ impl DriverProvider {
                         &identity,
                         &bytes,
                         &sealed_tools,
+                        None,
                     )
                 })
                 .transpose()?;
@@ -4387,6 +4400,17 @@ impl DriverProvider {
                     seal_verified_tool(&grant.path, &tool.sha256, &tool.name)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            #[cfg(target_os = "linux")]
+            let voice_profile_scripts = voice_profile_scripts::VoiceProfileMount::prepare(
+                &manifest,
+                roots,
+                state,
+                retained_manifest.is_some(),
+            );
+            #[cfg(target_os = "linux")]
+            let profile_scripts_sha256 = voice_profile_scripts.sha256();
+            #[cfg(not(target_os = "linux"))]
+            let profile_scripts_sha256 = None;
             let prepared_profile = retained_manifest
                 .map(|input| {
                     profile_observation::prepare_profile_observation(
@@ -4395,6 +4419,7 @@ impl DriverProvider {
                         &identity,
                         &bytes,
                         &sealed_tools,
+                        profile_scripts_sha256,
                     )
                 })
                 .transpose()?;
@@ -4460,6 +4485,7 @@ impl DriverProvider {
                         &manifest.system_config,
                         manifest.resources.operation_cpu_seconds,
                         manifest.nvidia_gpu && allow_nvidia_gpu,
+                        voice_profile_scripts,
                     )?))
                 } else {
                     None
