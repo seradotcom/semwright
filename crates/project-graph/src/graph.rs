@@ -298,6 +298,28 @@ impl ProjectGraph {
         self.root_scope(access, root, native_resources, false)
     }
 
+    /// Resolve a retained native locator under an already scoped read grant.
+    /// Ambiguous locator bindings require explicit reconciliation.
+    pub fn native_provenance_asset(
+        &self,
+        access: &ProjectAccess,
+        resource: &composition::ResourceKey,
+        stable_id: &str,
+    ) -> Result<LogicalAssetId> {
+        self.access(access, false)?;
+        let mut matches = self.assets.iter().filter(|(id, state)| {
+            access.sees(id)
+                && matches!(&state.asset.locator,
+                    Some(DurableLocator::Native { resource: bound, stable_id: native_id, .. })
+                        if bound == resource && native_id == stable_id)
+        });
+        let (id, _) = matches.next().ok_or(GraphError::Denied)?;
+        if matches.next().is_some() {
+            return Err(GraphError::Conflict);
+        }
+        Ok(id.clone())
+    }
+
     fn root_scope(
         &self,
         access: &ProjectAccess,

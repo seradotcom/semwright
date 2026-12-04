@@ -588,6 +588,9 @@ async fn project_provenance_reopens_only_owner_mapped_native_resources() {
         }]
     };
     let args = json!({"root":"workspace","project":id,"asset":asset.id});
+    let lookup = json!({"root":"workspace","native":{
+        "provider":resource.provider, "resource":resource.resource, "stable_id":"recorded-result"
+    }});
     let mapped = broker_with_native_policy(
         &root,
         &state,
@@ -608,6 +611,25 @@ async fn project_provenance_reopens_only_owner_mapped_native_resources() {
     assert_eq!(view["asset"]["asset"]["id"], asset.id.as_str());
     assert!(view["producer"].is_null());
     assert_eq!(view["unknown_frontier"], true);
+    let by_native = call(
+        &mapped,
+        &unique_id(),
+        "project.asset.provenance",
+        lookup.clone(),
+    )
+    .await;
+    assert!(by_native.ok, "{by_native:?}");
+    assert_eq!(by_native.data.unwrap()["result"], view);
+    let mut wrong_subject = lookup.clone();
+    wrong_subject["native"]["stable_id"] = json!("wrong-native-result");
+    let denied = call(
+        &mapped,
+        &unique_id(),
+        "project.asset.provenance",
+        wrong_subject,
+    )
+    .await;
+    assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
     let inspection = call(&mapped, &unique_id(), "project.asset.inspect", args.clone()).await;
     assert_eq!(inspection.error.unwrap().code, ErrorCode::PolicyDenied);
     drop(mapped);
@@ -636,6 +658,14 @@ async fn project_provenance_reopens_only_owner_mapped_native_resources() {
             &unique_id(),
             "project.asset.provenance",
             args.clone(),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+        let denied = call(
+            &host,
+            &unique_id(),
+            "project.asset.provenance",
+            lookup.clone(),
         )
         .await;
         assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);

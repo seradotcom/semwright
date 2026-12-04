@@ -19979,12 +19979,56 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 256
+        },
+        "native": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "resource": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "stable_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "provider",
+            "resource",
+            "stable_id"
+          ]
         }
       },
       "required": [
-        "root",
-        "project",
-        "asset"
+        "root"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "project",
+            "asset"
+          ],
+          "properties": {
+            "native": false
+          }
+        },
+        {
+          "required": [
+            "native"
+          ],
+          "properties": {
+            "project": false,
+            "asset": false
+          }
+        }
       ]
     },
     "output_schema": {
