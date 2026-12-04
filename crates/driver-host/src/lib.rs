@@ -8,6 +8,7 @@ mod profile_observation;
 mod runtime_stderr;
 mod startup_stderr;
 mod stdin_custody;
+mod voice_alignment;
 pub use profile_observation::HostProfileObservation;
 pub use startup_stderr::{DriverStartupStderrCustody, DriverStartupStderrSnapshot};
 
@@ -335,6 +336,7 @@ struct HostToolJobEntry {
     cancellation: CancellationToken,
     status: Arc<Mutex<RuntimeToolJobStatus>>,
     native_mux: Option<Arc<native_mux::Observation>>,
+    voice_alignment: Option<Arc<voice_alignment::Observation>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1969,6 +1971,7 @@ struct PendingResponse {
     cancellation: CancellationToken,
     charged_tool_cpu_seconds: Arc<Mutex<u64>>,
     native_mux: Option<Arc<native_mux::Observation>>,
+    voice_alignment: Option<Arc<voice_alignment::Observation>>,
 }
 
 struct V2Io {
@@ -1993,7 +1996,8 @@ impl V2Io {
         id: &str,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     ) -> Result<oneshot::Receiver<Response>> {
-        self.begin_observed(request, id, owner_scope, None).await
+        self.begin_observed(request, id, owner_scope, None, None)
+            .await
     }
 
     async fn begin_observed(
@@ -2002,6 +2006,7 @@ impl V2Io {
         id: &str,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
         native_mux: Option<Arc<native_mux::Observation>>,
+        voice_alignment: Option<Arc<voice_alignment::Observation>>,
     ) -> Result<oneshot::Receiver<Response>> {
         if owner_scope.is_some()
             && !matches!(request, Request::Execute { id: request_id, .. } if request_id == id)
@@ -2045,6 +2050,7 @@ impl V2Io {
                     cancellation,
                     charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
                     native_mux,
+                    voice_alignment,
                 },
             );
         }
@@ -2223,6 +2229,20 @@ fn host_tool_parent(
     })
 }
 
+fn ordinary_host_tool_parent(
+    pending: &BTreeMap<String, PendingResponse>,
+    tool_id: &str,
+    parent: &str,
+) -> Option<(CancellationToken, Arc<Mutex<u64>>, Option<String>)> {
+    if pending
+        .get(parent)
+        .is_some_and(|entry| entry.voice_alignment.is_some())
+    {
+        return None;
+    }
+    host_tool_parent(pending, tool_id, parent)
+}
+
 fn register_host_tool_call(
     calls: &mut BTreeSet<String>,
     parents: &mut BTreeSet<String>,
@@ -2381,7 +2401,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= if cwd.is_some() { 5 } else { 4 }
                         && interfaces.host_tools
@@ -2507,7 +2527,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 7
                         && interfaces.host_tools
@@ -2634,7 +2654,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let parent_session = parent_state
                         .as_ref()
@@ -2700,6 +2720,7 @@ fn spawn_v2_reader(
                                                 cancellation: cancellation.clone(),
                                                 status: status.clone(),
                                                 native_mux: None,
+                                                voice_alignment: None,
                                             },
                                         )
                                         .is_none()
@@ -2787,9 +2808,16 @@ fn spawn_v2_reader(
                     timeout_ms,
                     cwd,
                 } => {
-                    let parent_state = {
+                    let (parent_state, native_mux, voice_alignment) = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        let entry = pending.get(&parent);
+                        (
+                            host_tool_parent(&pending, &id, &parent),
+                            entry
+                                .filter(|entry| !entry.cancellation.is_cancelled())
+                                .and_then(|entry| entry.native_mux.clone()),
+                            entry.and_then(|entry| entry.voice_alignment.clone()),
+                        )
                     };
                     let parent_session = parent_state
                         .as_ref()
@@ -2821,13 +2849,20 @@ fn spawn_v2_reader(
 
                     let owner_session =
                         parent_session.expect("validated typed runtime-tool job parent session");
-                    let native_mux = pending
-                        .lock()
-                        .await
-                        .get(&parent)
-                        .filter(|entry| !entry.cancellation.is_cancelled())
-                        .and_then(|entry| entry.native_mux.clone())
-                        .filter(|mux| mux.start(&name, &args, &stdin, cwd.as_ref()));
+                    let voice_alignment_parent = voice_alignment.as_ref().and_then(|_| {
+                        parent_state
+                            .as_ref()
+                            .map(|(cancellation, _, _)| cancellation.clone())
+                    });
+                    if voice_alignment.as_ref().is_some_and(|trace| {
+                        !trace.start(&name, &args, &stdin, timeout_ms, cwd.as_ref())
+                    }) {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                    let native_mux =
+                        native_mux.filter(|mux| mux.start(&name, &args, &stdin, cwd.as_ref()));
                     let input = input.clone();
                     let pending = pending.clone();
                     let broker = tool_broker.clone();
@@ -2850,7 +2885,12 @@ fn spawn_v2_reader(
                                 let job = RuntimeToolJob {
                                     id: format!("tool-job-{}", unique_id()),
                                 };
-                                let cancellation = CancellationToken::new();
+                                // Alignment is proved only inside its original Execute.
+                                // Ordinary detached jobs keep their existing lifetime.
+                                let cancellation = voice_alignment_parent
+                                    .as_ref()
+                                    .map(CancellationToken::child_token)
+                                    .unwrap_or_default();
                                 let status = Arc::new(Mutex::new(RuntimeToolJobStatus::Running));
                                 let inserted = {
                                     let mut jobs = host_tool_jobs.lock().await;
@@ -2864,11 +2904,15 @@ fn spawn_v2_reader(
                                                 cancellation: cancellation.clone(),
                                                 status: status.clone(),
                                                 native_mux,
+                                                voice_alignment: voice_alignment.clone(),
                                             },
                                         )
                                         .is_none()
                                     }
                                 };
+                                if inserted && let Some(trace) = &voice_alignment {
+                                    trace.bind_job(&job.id);
+                                }
                                 if !inserted {
                                     Request::ToolJobFailure {
                                         id: id.clone(),
@@ -2982,11 +3026,26 @@ fn spawn_v2_reader(
 
                     let caller_session =
                         caller_session.expect("validated runtime-tool job caller session");
+                    let alignment_owner = pending
+                        .lock()
+                        .await
+                        .get(&parent)
+                        .filter(|entry| !entry.cancellation.is_cancelled())
+                        .and_then(|entry| entry.voice_alignment.clone());
                     let entry = host_tool_jobs.lock().await.get(&job.id).cloned();
                     let request = match entry {
-                        Some(entry) if entry.owner_session == caller_session => {
+                        Some(entry)
+                            if entry.owner_session == caller_session
+                                && voice_alignment::same_operation(
+                                    entry.voice_alignment.as_ref(),
+                                    alignment_owner.as_ref(),
+                                ) =>
+                        {
                             let status = entry.status.lock().await.clone();
                             let terminal = status.terminal();
+                            if terminal && let Some(trace) = &entry.voice_alignment {
+                                trace.collect(&job.id, &status);
+                            }
                             if terminal && let Some(mux) = &entry.native_mux {
                                 let owner = pending
                                     .lock()
@@ -3068,9 +3127,24 @@ fn spawn_v2_reader(
 
                     let caller_session =
                         caller_session.expect("validated runtime-tool job caller session");
+                    let alignment_owner = pending
+                        .lock()
+                        .await
+                        .get(&parent)
+                        .filter(|entry| !entry.cancellation.is_cancelled())
+                        .and_then(|entry| entry.voice_alignment.clone());
                     let entry = host_tool_jobs.lock().await.get(&job.id).cloned();
                     let request = match entry {
-                        Some(entry) if entry.owner_session == caller_session => {
+                        Some(entry)
+                            if entry.owner_session == caller_session
+                                && voice_alignment::same_operation(
+                                    entry.voice_alignment.as_ref(),
+                                    alignment_owner.as_ref(),
+                                ) =>
+                        {
+                            if let Some(trace) = &entry.voice_alignment {
+                                trace.reject();
+                            }
                             let mut status = entry.status.lock().await;
                             if matches!(*status, RuntimeToolJobStatus::Running) {
                                 *status = RuntimeToolJobStatus::Cancelling;
@@ -3132,7 +3206,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3307,7 +3381,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3424,7 +3498,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -4889,6 +4963,35 @@ impl DriverProvider {
                 "Owner operation scope requires the admitted native target",
             ));
         }
+        let voice_alignment = if descriptor.name == voice_alignment::COMMAND {
+            if self.identity.id != "driver:audio-analysis"
+                || !cfg!(target_os = "linux")
+                || self.manifest.protocol < 7
+                || !self.interfaces.host_tools
+                || context.session.is_empty()
+            {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Voice alignment requires the admitted Linux Host runtime",
+                ));
+            }
+            self.profile_observation
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unsupported,
+                        "Voice alignment requires a retained runtime profile",
+                    )
+                })?
+                .require_execution_readiness()?;
+            Some(Arc::new(
+                voice_alignment::Observation::new(&child_args).ok_or_else(|| {
+                    Error::invalid("Voice alignment request cannot be bound to its Host tool")
+                })?,
+            ))
+        } else {
+            None
+        };
         let request_context = (self.manifest.protocol >= 3).then(|| DriverRequestContext {
             session: context.session.clone(),
             native_target,
@@ -4919,7 +5022,13 @@ impl DriverProvider {
                 }
                 ProtocolIo::V2(io) => {
                     let receiver = io
-                        .begin_observed(&execute, &id, owner_scope, native_mux)
+                        .begin_observed(
+                            &execute,
+                            &id,
+                            owner_scope,
+                            native_mux,
+                            voice_alignment.clone(),
+                        )
                         .await?;
                     let response_future = async {
                         match tokio::time::timeout(timeout, receiver).await {
@@ -5023,7 +5132,20 @@ impl DriverProvider {
         };
 
         match response {
-            Ok(response) => Self::execution_result(response, &id),
+            Ok(response) => {
+                let value = Self::execution_result(response, &id)?;
+                if voice_alignment
+                    .as_ref()
+                    .is_some_and(|trace| !trace.matches_result(&value))
+                {
+                    return Err(Error::new(
+                        ErrorCode::BackendFailed,
+                        "Voice alignment result does not match its original Host child",
+                    )
+                    .uncertain());
+                }
+                Ok(value)
+            }
             Err(error) => {
                 self.terminate.cancel();
                 Err(error.uncertain())
@@ -5516,6 +5638,7 @@ mod host_tool_protocol_tests {
             cancellation: CancellationToken::new(),
             charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
             native_mux: None,
+            voice_alignment: None,
         }
     }
 
