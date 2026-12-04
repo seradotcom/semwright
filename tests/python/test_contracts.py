@@ -16,7 +16,7 @@ class ContractTests(unittest.TestCase):
     def test_all_command_schemas_valid(self):
         # Original acc0 catalog contains 161 unique commands. The explicit,
         # separately policy-scoped providers.release_bound adds exactly one.
-        self.assertEqual(len(COMMANDS), 162)
+        self.assertEqual(len(COMMANDS), 163)
         for command in COMMANDS:
             for key in ("input_schema", "output_schema"):
                 with self.subTest(command=command["name"], kind=key):
@@ -59,6 +59,15 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(set(provenance), set(REGISTRY))
         self.assertEqual(provenance[export["name"]]["provider"], "blender-native")
         self.assertIn("artifact-out:model/3d", provenance[export["name"]]["tags"])
+
+    def test_native_graph_reconciliation_requires_an_owner_binding_and_exact_version(self):
+        command = REGISTRY["project.asset.reconcile_native"]
+        self.assertEqual(command["risk"], "mutating")
+        self.assertEqual(set(command["requires"]), {"filesystem.read:root", "project.manage"})
+        self.assertEqual(command["backends"], ["core"])
+        schema = command["input_schema"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), {"root", "binding_ref", "resource", "generation", "revision"})
 
     def test_unique_command_names(self):
         self.assertEqual(len(COMMANDS), len(REGISTRY))
