@@ -27,6 +27,8 @@ struct NativeProvenanceSelection {
     provider: String,
     resource: String,
     stable_id: String,
+    #[serde(default)]
+    dependency_causes: bool,
 }
 
 pub(super) struct ProjectGraphs {
@@ -426,6 +428,9 @@ impl ProjectGraphs {
             "project.asset.provenance" => {
                 let graph = store.graph().map_err(graph_error)?;
                 let native = native_selection.is_some();
+                let with_causes = native_selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dependency_causes);
                 let asset = match native_selection {
                     Some(selection) => graph
                         .native_provenance_asset(
@@ -491,6 +496,18 @@ impl ProjectGraphs {
                     });
                     if let Some(digest) = master_digest {
                         response["subject_sha256"] = json!(digest);
+                    }
+                    if with_causes
+                        && provenance
+                            .reasons
+                            .iter()
+                            .any(|reason| matches!(reason, g::ProvenanceReason::InputStale { .. }))
+                    {
+                        response["dependency_causes"] = serde_json::to_value(
+                            graph
+                                .stale_dependency_causes(&scoped, &asset)
+                                .map_err(graph_error)?,
+                        )?;
                     }
                     response
                 } else {

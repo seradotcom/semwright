@@ -49,7 +49,8 @@ try:
         report["outcome"] = "LOCKFILE_RESOLVED_NOT_TESTED"
     elif suite == "native-master":
         report["scope"] = "native-master-provenance-contracts-no-media-execution"
-        run("native-master-format", ["cargo", "fmt", "-p", "semwright-core", "-p", "semwright-driver-host", "--", "--check"])
+        run("native-master-format", ["cargo", "fmt", "-p", "semwright-core", "-p", "semwright-driver-host",
+                                     "-p", "semwright-project-graph", "--", "--check"])
         roster = [
             ("host-mux-identity", "semwright-driver-host",
              "native_mux::tests::only_the_original_successful_typed_mux_child_can_corroborate_a_result"),
@@ -61,10 +62,13 @@ try:
              "project_graph::native_source::tests::master_observation_is_closed_and_keeps_the_original_revision"),
             ("broker-master-reopen", "semwright-core",
              "project_graph::native_source::native_master::tests::records_the_two_consumed_media_revisions_once_and_reopens_the_master"),
+            ("graph-cause-path", "semwright-project-graph",
+             "stale_provenance_follows_the_exact_visible_pins_to_the_changed_revision"),
         ]
         report["requested_tests"] = len(roster)
         for label, package, test in roster:
-            output = run(label, ["cargo", "test", "--locked", "-p", package, "--lib", test, "--", "--exact"])
+            target = ["--test", "graph"] if package == "semwright-project-graph" else ["--lib"]
+            output = run(label, ["cargo", "test", "--locked", "-p", package, *target, test, "--", "--exact"])
             matched = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
             if matched != [("1", "0", "0")]:
                 raise RuntimeError(label + " did not execute exactly one passing test")
