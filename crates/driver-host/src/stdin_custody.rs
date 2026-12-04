@@ -5,6 +5,8 @@
 //! environment variable. The owner must keep its receiver and any persisted
 //! bytes private. Nothing in this module writes a file or reads process stdin.
 
+#[cfg(any(target_os = "linux", test))]
+use semwright_driver_sdk::ToolExecutionOutput;
 use semwright_driver_sdk::{Manifest, RuntimeToolJob, validate_runtime_tool_job_start};
 use semwright_types::{Error, ProviderIdentity, Result};
 use sha2::{Digest, Sha256};
@@ -84,6 +86,34 @@ pub struct HostStdinCapture {
     original_stdin: Vec<u8>,
     sha256: String,
     terminal: oneshot::Receiver<HostStdinWriteTerminal>,
+    child_completion: oneshot::Receiver<HostChildCompletion>,
+}
+
+/// Final output metadata from the same Linux Host tool child as the stdin record.
+/// The digest covers the exact stdout bytes obtained before delivery to the driver.
+pub struct HostChildCompletion {
+    exit_code: i32,
+    stdout_bytes: usize,
+    stdout_sha256: String,
+    stderr_bytes: usize,
+}
+
+impl HostChildCompletion {
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    pub fn stdout_bytes(&self) -> usize {
+        self.stdout_bytes
+    }
+
+    pub fn stdout_sha256(&self) -> &str {
+        &self.stdout_sha256
+    }
+
+    pub fn stderr_bytes(&self) -> usize {
+        self.stderr_bytes
+    }
 }
 
 /// Only the pipe-write boundary is observed. None of these variants proves that
@@ -187,6 +217,24 @@ impl HostStdinCustodyReceiver {
 }
 
 impl HostStdinCapture {
+    /// Consumes the record to join the original pipe-write and child-completion
+    /// observations. A failed, interrupted or unsupported path cannot yield a
+    /// completion. A returned exit code still needs to be checked by the caller.
+    pub async fn completed_child(
+        self,
+    ) -> std::result::Result<HostChildCompletion, HostStdinTerminalUnavailable> {
+        match self.terminal.await {
+            Ok(
+                HostStdinWriteTerminal::WriteAllCompleted
+                | HostStdinWriteTerminal::EmptyInputNoWrite,
+            ) => self
+                .child_completion
+                .await
+                .map_err(|_| HostStdinTerminalUnavailable),
+            _ => Err(HostStdinTerminalUnavailable),
+        }
+    }
+
     pub fn provider(&self) -> &ProviderIdentity {
         &self.provider
     }
@@ -264,6 +312,7 @@ impl BoundHostStdinCustody {
             }
         };
         let (sender, terminal) = oneshot::channel();
+        let (completion_sender, child_completion) = oneshot::channel();
         permit.send(HostStdinCapture {
             provider: self.provider.clone(),
             provider_process_id: self.provider_process_id,
@@ -275,9 +324,11 @@ impl BoundHostStdinCustody {
             original_stdin: original_stdin.to_vec(),
             sha256: hex::encode(Sha256::digest(original_stdin)),
             terminal,
+            child_completion,
         });
         Some(StdinWriteTicket {
             sender: Some(sender),
+            _child_completion: Some(completion_sender),
             fallback: HostStdinWriteTerminal::NotObserved,
             losses: self.sink.losses.clone(),
         })
@@ -286,6 +337,7 @@ impl BoundHostStdinCustody {
 
 pub(super) struct StdinWriteTicket {
     sender: Option<oneshot::Sender<HostStdinWriteTerminal>>,
+    _child_completion: Option<oneshot::Sender<HostChildCompletion>>,
     fallback: HostStdinWriteTerminal,
     losses: Arc<LossCounters>,
 }
@@ -294,6 +346,14 @@ impl StdinWriteTicket {
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn linux_broker_entered(&mut self) {
         self.fallback = HostStdinWriteTerminal::NotAttempted;
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn take_child_completion(&mut self) -> Option<ChildCompletionTicket> {
+        if self.fallback != HostStdinWriteTerminal::NotAttempted {
+            return None;
+        }
+        self._child_completion.take().map(ChildCompletionTicket)
     }
 
     fn finish(&mut self, terminal: HostStdinWriteTerminal) {
@@ -308,6 +368,23 @@ impl StdinWriteTicket {
 impl Drop for StdinWriteTicket {
     fn drop(&mut self) {
         self.finish(self.fallback);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct ChildCompletionTicket(oneshot::Sender<HostChildCompletion>);
+
+#[cfg(any(target_os = "linux", test))]
+impl ChildCompletionTicket {
+    pub(super) fn finish(self, output: &ToolExecutionOutput) {
+        if !self.0.is_closed() {
+            let _ = self.0.send(HostChildCompletion {
+                exit_code: output.exit_code,
+                stdout_bytes: output.stdout.len(),
+                stdout_sha256: hex::encode(Sha256::digest(&output.stdout)),
+                stderr_bytes: output.stderr.len(),
+            });
+        }
     }
 }
 
@@ -489,6 +566,58 @@ mod tests {
             HostStdinWriteTerminal::WriteAllCompleted
         );
         assert_eq!(sink.losses(), HostStdinCustodyLosses::default());
+    }
+
+    #[tokio::test]
+    async fn only_the_original_child_completion_can_join_the_stdin_record() {
+        let (_, mut receiver, bound) = sink(1);
+        let original = b"source request";
+        let mut ticket = capture(&bound, original);
+        ticket.linux_broker_entered();
+        let completion = ticket.take_child_completion().unwrap();
+        assert!(ticket.take_child_completion().is_none());
+        let record = receiver.recv().await.unwrap();
+        let mut writer = Writer::default();
+        write_all_observed(&mut writer, original, Some(ticket))
+            .await
+            .unwrap();
+        completion.finish(&ToolExecutionOutput {
+            exit_code: 0,
+            stdout: b"abc".to_vec(),
+            stderr: Vec::new(),
+        });
+        let observed = record.completed_child().await.unwrap();
+        assert_eq!(observed.exit_code(), 0);
+        assert_eq!(observed.stdout_bytes(), 3);
+        assert_eq!(
+            observed.stdout_sha256(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(observed.stderr_bytes(), 0);
+        assert_eq!(writer.delivered, original);
+
+        let mut ticket = capture(&bound, original);
+        ticket.linux_broker_entered();
+        let completion = ticket.take_child_completion().unwrap();
+        let record = receiver.recv().await.unwrap();
+        write_all_observed(&mut writer, original, Some(ticket))
+            .await
+            .unwrap();
+        drop(completion);
+        assert!(record.completed_child().await.is_err());
+
+        let mut ticket = capture(&bound, original);
+        assert!(ticket.take_child_completion().is_none());
+        drop(ticket);
+        assert!(
+            receiver
+                .recv()
+                .await
+                .unwrap()
+                .completed_child()
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
