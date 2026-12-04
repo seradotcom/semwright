@@ -776,7 +776,7 @@ fn provenance_native_scope_only_admits_owner_selected_resources_and_cannot_write
         Err(GraphError::Denied)
     ));
 
-    let allowed = [resource].into();
+    let allowed = [resource.clone()].into();
     let scoped = graph
         .provenance_scope(&access, "workspace", &allowed)
         .unwrap();
@@ -811,6 +811,19 @@ fn provenance_native_scope_only_admits_owner_selected_resources_and_cannot_write
     assert!(matches!(
         graph.provenance(&still_restricted, &approved.id, 4),
         Err(GraphError::Denied)
+    ));
+
+    let alias = Asset {
+        id: LogicalAssetId::new(),
+        ..approved.clone()
+    };
+    graph.register(&access, alias).unwrap();
+    let scope = graph
+        .provenance_scope(&access, "workspace", &allowed)
+        .unwrap();
+    assert!(matches!(
+        graph.native_provenance_asset(&scope, &resource, "approved"),
+        Err(GraphError::Conflict)
     ));
 }
 
