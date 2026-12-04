@@ -15,9 +15,15 @@ os.chdir(root)
 selection = json.loads(Path("scripts/project-graph/lane.json").read_text())
 if set(selection) != {"suite"} or selection["suite"] not in {"contracts", "store", "lockfile", "fuzz-lock", "full"}:
     raise SystemExit("unknown Project Graph suite")
-if len(sys.argv) != 2 or sys.argv[1] not in {"auto", selection["suite"]}:
+if len(sys.argv) != 2:
+    raise SystemExit("expected one bounded suite selector")
+requested = sys.argv[1]
+if requested == "native-master" and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    suite = requested
+elif requested in {"auto", selection["suite"]}:
+    suite = selection["suite"]
+else:
     raise SystemExit("suite request does not match committed selector")
-suite = selection["suite"]
 out = root / "verification/project-graph"
 out.mkdir(parents=True, exist_ok=True)
 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -41,6 +47,29 @@ try:
     if suite == "fuzz-lock":
         run("fuzz-lock", [sys.executable, "scripts/project-graph/fuzz-lane.py", "resolve"])
         report["outcome"] = "LOCKFILE_RESOLVED_NOT_TESTED"
+    elif suite == "native-master":
+        report["scope"] = "native-master-provenance-contracts-no-media-execution"
+        run("native-master-format", ["cargo", "fmt", "-p", "semwright-core", "-p", "semwright-driver-host", "--", "--check"])
+        roster = [
+            ("host-mux-identity", "semwright-driver-host",
+             "native_mux::tests::only_the_original_successful_typed_mux_child_can_corroborate_a_result"),
+            ("broker-mux-audit", "semwright-core",
+             "audit::tests::completed_mlts_bind_arguments_and_result_across_audit_reopen"),
+            ("broker-source-mount", "semwright-core",
+             "project_graph::native_source::tests::observation_cannot_substitute_a_project_version_or_locator"),
+            ("broker-master-source", "semwright-core",
+             "project_graph::native_source::tests::master_observation_is_closed_and_keeps_the_original_revision"),
+            ("broker-master-reopen", "semwright-core",
+             "project_graph::native_source::native_master::tests::records_the_two_consumed_media_revisions_once_and_reopens_the_master"),
+        ]
+        report["requested_tests"] = len(roster)
+        for label, package, test in roster:
+            output = run(label, ["cargo", "test", "--locked", "-p", package, "--lib", test, "--", "--exact"])
+            matched = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
+            if matched != [("1", "0", "0")]:
+                raise RuntimeError(label + " did not execute exactly one passing test")
+            report["executed_tests"] += 1
+        report["outcome"] = "PASS"
     elif suite == "lockfile":
         run("resolve-lock", ["cargo", "metadata", "--format-version", "1"], False)
         (out / "Cargo.lock").write_bytes(Path("Cargo.lock").read_bytes())

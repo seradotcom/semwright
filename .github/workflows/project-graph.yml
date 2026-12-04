@@ -7,7 +7,11 @@ on:
       - 'crates/core/Cargo.toml'
       - 'crates/core/src/lib.rs'
       - 'crates/core/src/project_graph.rs'
+      - 'crates/core/src/project_graph/**'
+      - 'crates/core/src/audit.rs'
+      - 'crates/core/src/providers.rs'
       - 'crates/core/tests/project_graph.rs'
+      - 'crates/driver-host/src/**'
       - 'crates/daemon/src/semwrightd.rs'
       - 'crates/platform-services/src/lib.rs'
       - 'scripts/project-graph/**'
@@ -22,6 +26,11 @@ on:
       - 'crates/platform-linux-sys/src/filesystem.rs'
   workflow_dispatch:
     inputs:
+      verification_scope:
+        description: Run the configured Graph suite or the exact saved-master regressions
+        type: choice
+        options: [configured, native-master]
+        default: configured
       expected_sha:
         description: Exact immutable checkout SHA
         required: true
@@ -38,7 +47,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  RUSTUP_TOOLCHAIN: 1.88.0
+  RUSTUP_TOOLCHAIN: ${{ inputs.verification_scope == 'native-master' && '1.98.1' || '1.88.0' }}
 jobs:
   project-graph:
     runs-on: ubuntu-24.04
@@ -53,20 +62,25 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
-          toolchain: 1.88.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
       - name: Read bounded suite selector
         id: suite
+        env:
+          GRAPH_SCOPE: ${{ inputs.verification_scope || 'configured' }}
         run: |
           python3 - <<'PYSELECT'
           import json, os
           value = json.load(open('scripts/project-graph/lane.json'))
           assert set(value) == {'suite'} and value['suite'] in {'contracts','store','lockfile','fuzz-lock','full'}
+          requested = os.environ['GRAPH_SCOPE']
+          assert requested == 'configured' or (requested == 'native-master' and os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              out.write('suite=' + value['suite'] + '\n')
+              out.write('suite=' + (value['suite'] if requested == 'configured' else requested) + '\n')
+              out.write('selector=' + ('auto' if requested == 'configured' else requested) + '\n')
           PYSELECT
       - name: Install Linux media development libraries
-        if: steps.suite.outputs.suite == 'full'
+        if: steps.suite.outputs.suite == 'full' || steps.suite.outputs.suite == 'native-master'
         run: |
           sudo apt-get update
           sudo apt-get install -y libpipewire-0.3-dev
@@ -79,7 +93,8 @@ jobs:
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
           RUSTDOCFLAGS: -D warnings
-        run: python3 scripts/project-graph/run-suite.py auto
+          GRAPH_SELECTOR: ${{ steps.suite.outputs.selector }}
+        run: python3 scripts/project-graph/run-suite.py "$GRAPH_SELECTOR"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
