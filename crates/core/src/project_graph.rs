@@ -462,6 +462,7 @@ impl ProjectGraphs {
                         .collect::<Result<Vec<_>>>()?;
                     json!({
                         "schema": "semwright.native-graph-provenance/1",
+                        "subject_generation": graph.native_observed_generation(&scoped, &asset).map_err(graph_error)?,
                         "view": provenance,
                         "inputs": inputs
                     })
