@@ -16,7 +16,7 @@ class ContractTests(unittest.TestCase):
     def test_all_command_schemas_valid(self):
         # Original acc0 catalog contains 161 unique commands. The explicit,
         # separately policy-scoped providers.release_bound adds exactly one.
-        self.assertEqual(len(COMMANDS), 163)
+        self.assertEqual(len(COMMANDS), 164)
         for command in COMMANDS:
             for key in ("input_schema", "output_schema"):
                 with self.subTest(command=command["name"], kind=key):
@@ -68,6 +68,26 @@ class ContractTests(unittest.TestCase):
         schema = command["input_schema"]
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(set(schema["required"]), {"root", "binding_ref", "resource", "generation", "revision"})
+
+    def test_native_origin_is_a_closed_owner_read_without_client_receipt_admission(self):
+        command = REGISTRY["project.asset.native_origin"]
+        self.assertEqual(command["risk"], "read_only")
+        self.assertEqual(command["requires"], ["filesystem.read:root"])
+        self.assertEqual(command["backends"], ["core"])
+        schema = command["input_schema"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(
+            set(schema["required"]),
+            {"root", "binding_ref", "resource", "generation", "revision", "receipt_id"},
+        )
+        output = command["output_schema"]
+        self.assertFalse(output["additionalProperties"])
+        self.assertEqual(set(output["required"]), {"project", "graph_schema", "result"})
+        variants = output["properties"]["result"]["oneOf"]
+        self.assertEqual([v["properties"]["state"]["const"] for v in variants],
+                         ["unknown", "mux_verified"])
+        self.assertEqual(variants[0]["required"], ["state"])
+        self.assertTrue(all(not v["additionalProperties"] for v in variants))
 
     def test_unique_command_names(self):
         self.assertEqual(len(COMMANDS), len(REGISTRY))

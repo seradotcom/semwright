@@ -969,8 +969,10 @@ impl Broker {
         command: String,
         args: Value,
     ) -> Result<Value> {
-        if command == native_source::RECONCILE {
-            return self.reconcile_native_source(context, args).await;
+        match command.as_str() {
+            native_source::RECONCILE => return self.reconcile_native_source(context, args).await,
+            native_source::NATIVE_ORIGIN => return self.native_origin(context, args).await,
+            _ => {}
         }
         let broker = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
