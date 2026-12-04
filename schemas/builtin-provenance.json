@@ -1963,6 +1963,23 @@
       "reconcile"
     ]
   },
+  "project.asset.reconcile_native": {
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.0.0",
+    "app": null,
+    "aliases": [],
+    "object_types": [
+      "project",
+      "asset"
+    ],
+    "untrusted_metadata": false,
+    "tags": [
+      "project",
+      "graph",
+      "reconcile"
+    ]
+  },
   "project.asset.rebind": {
     "provider": "semwright-core",
     "source": "builtin",
