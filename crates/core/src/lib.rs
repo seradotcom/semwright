@@ -800,6 +800,12 @@ impl Broker {
         } = invocation?;
         let descriptor = &capability.descriptor;
         capability.validate_input(&request.args)?;
+        if let Err(error) =
+            provider_mounts::require_command_mount_profile(&descriptor.name, bound.as_ref())
+        {
+            audit.decision("deny");
+            return Err(error);
+        }
         if let Some(bound) = &bound {
             self.check_bound_provider(session, bound, dynamic_provider.as_ref())?;
         }

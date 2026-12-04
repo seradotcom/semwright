@@ -34,6 +34,34 @@ fn requested_voice_profile(args: &Value) -> Result<bool> {
     }
     Ok(true)
 }
+pub(super) fn require_command_mount_profile(
+    command: &str,
+    bound: Option<&BoundProvider>,
+) -> Result<()> {
+    if command != "driver.audio-analysis.voice.align" {
+        return Ok(());
+    }
+    // The caller may omit the observation profile when requesting an ordinary mount.
+    // Voice alignment can use only the authenticated profile of its original input mount.
+    if !bound.is_some_and(|bound| {
+        bound.admission.backend == "driver:audio-analysis"
+            && bound.admission.mount == "analysis-input"
+            && bound
+                .admission
+                .profile_requirement
+                .as_ref()
+                .is_some_and(|profile| {
+                    profile.contract_id() == "voice-alignment" && profile.version() == 1
+                })
+    }) {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Voice alignment requires an admitted profile on the analysis input mount",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PairObservationRequest {
