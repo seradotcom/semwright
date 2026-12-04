@@ -92,10 +92,13 @@ try:
              "project_graph::native_source::native_master::tests::records_the_two_consumed_media_revisions_once_and_reopens_the_master"),
             ("graph-cause-path", "semwright-project-graph",
              "stale_provenance_follows_the_exact_visible_pins_to_the_changed_revision"),
+            ("broker-owner-provenance", "semwright-core",
+             "project_provenance_reopens_only_owner_mapped_native_resources", "--test", "project_graph"),
         ]
         report["requested_tests"] = len(roster)
-        for label, package, test in roster:
-            target = ["--test", "graph"] if package == "semwright-project-graph" else ["--lib"]
+        for label, package, test, *target in roster:
+            if not target:
+                target = ["--test", "graph"] if package == "semwright-project-graph" else ["--lib"]
             output = run(label, ["cargo", "test", "--locked", "-p", package, *target, test, "--", "--exact"])
             matched = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
             if matched != [("1", "0", "0")]:
