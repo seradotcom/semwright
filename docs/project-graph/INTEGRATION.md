@@ -22,8 +22,10 @@ With an owner-configured native resource association, callers of
 `stable_id`) in place of `root`, `project` and `asset`. Core resolves the
 canonical project and the retained locator within that owner's grants. The
 native response includes the revisions used and last observed for visible
-producer inputs from the same Graph snapshot. Registration and observation
-admission remain Host operations.
+producer inputs from the same Graph snapshot. A native locator registered as
+`motionwright-saved-master` version 1 can also report `subject_sha256` when
+the scoped result exposes an admitted producer and the asset has an observed
+byte fingerprint. Registration and observation admission remain Host operations.
 
 The daemon configures the private graph service under its protected state directory using `platform-services::current_user_principal()`. That principal is derived from the OS user only (`uid` on Unix, user SID on Windows), excludes Broker/logon session identity and is never accepted from request JSON. Session IDs remain ephemeral and bind cursors/request evidence, not durable ownership. The project root boundary fingerprints the resolved root path so symlink retargeting invalidates access.
 
