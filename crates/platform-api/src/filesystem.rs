@@ -4,6 +4,9 @@ use std::path::{Component, Path};
 /// Bounded binary handoff budget. Text filesystem commands remain schema-limited to 1 MiB.
 pub const MAX_SCOPED_BINARY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Streaming budget for owner-held staging. This does not raise buffered read limits.
+pub const MAX_SCOPED_COPY_BYTES: u64 = 1024 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confinement {
     LinuxOpenat2NoSymlinksNoMounts,
@@ -98,6 +101,19 @@ pub trait ScopedRoot: Send + Sync {
     }
     fn confinement(&self) -> Confinement;
     fn read(&self, path: &Path, limit: usize) -> Result<Vec<u8>>;
+    /// Copy a caller-selected file within the retained readable root. Pass a
+    /// disposable destination because an error may follow a partial copy.
+    fn copy_file_exact_to(
+        &self,
+        _path: &Path,
+        _bytes: u64,
+        _destination: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "Confined streaming reads are unavailable",
+        ))
+    }
     fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     /// Publish a new file atomically without replacing any existing destination.
     /// Unsupported backends must refuse; replacement is never a fallback.

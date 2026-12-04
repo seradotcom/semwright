@@ -42,8 +42,14 @@ struct ProfileFacts {
     driver_sha256: String,
     driver_bytes: u64,
     launcher: Option<LauncherFacts>,
-    profile_scripts_sha256: Option<String>,
+    voice_resources: Option<VoiceProfileResources>,
 }
+pub(crate) struct VoiceProfileResources {
+    pub(crate) scripts_sha256: String,
+    pub(crate) checkpoint_sha256: String,
+    pub(crate) checkpoint_bytes: u64,
+}
+
 struct LauncherFacts {
     sha256: String,
     mounts: Vec<String>,
@@ -88,7 +94,7 @@ pub(crate) fn prepare_profile_observation(
     identity: &ProviderIdentity,
     driver_bytes: &[u8],
     sealed_tools: &[SealedTool],
-    profile_scripts_sha256: Option<&str>,
+    voice_resources: Option<VoiceProfileResources>,
 ) -> Result<PreparedHostProfileObservation> {
     if manifest_value(manifest)? != input.semantic_value || &manifest.identity()? != identity {
         return Err(Error::invalid(
@@ -125,7 +131,7 @@ pub(crate) fn prepare_profile_observation(
         driver_sha256,
         driver_bytes: driver_bytes.len() as u64,
         launcher,
-        profile_scripts_sha256: profile_scripts_sha256.map(str::to_owned),
+        voice_resources,
     };
     let requirement = ProviderMountProfileRequirement::voice_alignment_v1_from_host(
         capsule_digest(identity, &facts)?,
@@ -174,8 +180,12 @@ fn capsule_digest_from_identity_value(identity: Value, facts: &ProfileFacts) -> 
         "execution_state": "not-observed", "execution_admission": "blocked",
         "unavailable": ["runtime-resources", "model-resources", "tool-child-linkage"],
     });
-    if let Some(profile_scripts_sha256) = &facts.profile_scripts_sha256 {
-        material["profile_scripts_sha256"] = Value::String(profile_scripts_sha256.clone());
+    if let Some(resources) = &facts.voice_resources {
+        material["profile_scripts_sha256"] = Value::String(resources.scripts_sha256.clone());
+        material["checkpoint"] = json!({
+            "sha256": resources.checkpoint_sha256,
+            "bytes": resources.checkpoint_bytes,
+        });
     }
     let encoded = serde_json::to_vec(&material)
         .map_err(|_| Error::invalid("Provider profile cannot be represented"))?;
@@ -269,7 +279,7 @@ mod tests {
             manifest_original: original,
             driver_sha256: sha256_bytes(b"observed-driver-input"),
             driver_bytes: 21,
-            profile_scripts_sha256: None,
+            voice_resources: None,
             launcher: has_launcher.then(|| LauncherFacts {
                 sha256: sha256_bytes(b"observed-launcher-input"),
                 mounts: mounts.iter().map(|v| (*v).to_owned()).collect(),
@@ -305,12 +315,19 @@ mod tests {
         let mut value = facts(&["workspace"], true);
         let id = json!({"id":"synthetic-provider"});
         let initial = capsule_digest_from_identity_value(id.clone(), &value).unwrap();
-        value.profile_scripts_sha256 = Some("a".repeat(64));
+        value.voice_resources = Some(VoiceProfileResources {
+            scripts_sha256: "a".repeat(64),
+            checkpoint_sha256: "b".repeat(64),
+            checkpoint_bytes: 4,
+        });
+        let with_resources = capsule_digest_from_identity_value(id.clone(), &value).unwrap();
+        assert_ne!(initial, with_resources);
+        value.voice_resources.as_mut().unwrap().checkpoint_sha256 = "c".repeat(64);
         assert_ne!(
-            initial,
+            with_resources,
             capsule_digest_from_identity_value(id.clone(), &value).unwrap()
         );
-        value.profile_scripts_sha256 = None;
+        value.voice_resources = None;
         value.capture_id.push('x');
         assert_ne!(
             initial,
