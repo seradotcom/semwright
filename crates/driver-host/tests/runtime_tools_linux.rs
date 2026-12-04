@@ -1,7 +1,7 @@
 #![cfg(all(target_os = "linux", feature = "test-tools"))]
 
 use semwright_backend_api::{Context, Provider};
-use semwright_driver_host::DriverProvider;
+use semwright_driver_host::{DriverProvider, HostStdinCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
     SystemConfigMount, Transport,
@@ -911,6 +911,10 @@ struct StderrHostFixture {
 
 impl StderrHostFixture {
     async fn connect() -> Self {
+        Self::connect_with_custody(None).await
+    }
+
+    async fn connect_with_custody(custody: Option<HostStdinCustody>) -> Self {
         assert!(Path::new("/usr/bin/bwrap").is_file());
         let binary_dir = tempfile::tempdir().unwrap();
         let driver = binary_dir.path().join("driver");
@@ -943,12 +947,14 @@ impl StderrHostFixture {
         ];
         let state = tempfile::tempdir().unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let provider = DriverProvider::connect(
+        let provider = DriverProvider::connect_with_gpu_and_stdin_custody(
             manifest(driver, digest(&tool), 7),
             state.path(),
             &sandbox_helper(),
             &roots,
             false,
+            false,
+            custody,
         )
         .await
         .expect("real Linux Host for stderr regression");
@@ -1034,7 +1040,8 @@ impl StderrHostFixture {
 #[tokio::test]
 #[ignore = "requires real Bubblewrap + Landlock support"]
 async fn linux_runtime_tool_stderr_exit2_is_real_separate_and_collected_once() {
-    let fixture = StderrHostFixture::connect().await;
+    let (custody, mut captured) = HostStdinCustody::channel_for_tool("probe", 1).unwrap();
+    let fixture = StderrHostFixture::connect_with_custody(Some(custody)).await;
     for typed in [false, true] {
         let job = fixture.start("exit2", typed).await;
         let terminal = fixture.terminal(&job).await;
@@ -1043,6 +1050,27 @@ async fn linux_runtime_tool_stderr_exit2_is_real_separate_and_collected_once() {
         assert_eq!(terminal["exit_code"], 2);
         assert_eq!(terminal["stdout"], "fixture-stdout");
         assert_eq!(terminal["stderr"], "fixture diagnostic\0stderr\n");
+        if typed {
+            let record = tokio::time::timeout(std::time::Duration::from_secs(5), captured.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.job_id(), job);
+            assert_eq!(record.session_id(), "stderr-regression");
+            assert_eq!(record.original_stdin(), b"semwright-custody-v7\0payload\n");
+            let child =
+                tokio::time::timeout(std::time::Duration::from_secs(5), record.completed_child())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(child.exit_code(), 2);
+            assert_eq!(child.stdout_bytes(), b"fixture-stdout".len());
+            assert_eq!(
+                child.stdout_sha256(),
+                hex::encode(Sha256::digest(b"fixture-stdout"))
+            );
+            assert_eq!(child.stderr_bytes(), b"fixture diagnostic\0stderr\n".len());
+        }
         let collected = fixture
             .run(serde_json::json!({"action":"status","job":job}))
             .await
