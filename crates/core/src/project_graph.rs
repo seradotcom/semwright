@@ -972,6 +972,7 @@ impl Broker {
         match command.as_str() {
             native_source::RECONCILE => return self.reconcile_native_source(context, args).await,
             native_source::NATIVE_ORIGIN => return self.native_origin(context, args).await,
+            native_source::RECORD_MASTER => return self.record_native_master(context, args).await,
             _ => {}
         }
         let broker = Arc::clone(self);
