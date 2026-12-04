@@ -5,6 +5,9 @@ use semwright_platform_api::launch::{MountClass, WorkspaceMountBinding};
 use semwright_types::{ProviderMountPairRequirement, ProviderMountRequirements};
 
 pub(super) type MountBindings = Vec<Arc<dyn WorkspaceMountBinding>>;
+const VOICE_PROVIDER: &str = "driver:audio-analysis";
+const VOICE_COMMAND: &str = "driver.audio-analysis.voice.align";
+const VOICE_INPUT: &str = "analysis-input";
 #[derive(Clone)]
 pub(super) struct BoundProvider {
     pub(super) reference_id: String,
@@ -23,29 +26,31 @@ struct BoundRequest {
 struct ProfileObservationRequest {
     version: u32,
     name: String,
+    #[serde(default)]
+    require_execution: bool,
 }
-fn requested_voice_profile(args: &Value) -> Result<bool> {
+fn requested_voice_profile(args: &Value) -> Result<Option<ProfileObservationRequest>> {
     let Some(value) = args.get("profile") else {
-        return Ok(false);
+        return Ok(None);
     };
     let profile: ProfileObservationRequest = serde_json::from_value(value.clone())?;
     if profile.version != 1 || profile.name != "voice-alignment" {
         return Err(Error::invalid("Unsupported provider observation profile"));
     }
-    Ok(true)
+    Ok(Some(profile))
 }
 pub(super) fn require_command_mount_profile(
     command: &str,
     bound: Option<&BoundProvider>,
 ) -> Result<()> {
-    if command != "driver.audio-analysis.voice.align" {
+    if command != VOICE_COMMAND {
         return Ok(());
     }
     // The caller may omit the observation profile when requesting an ordinary mount.
     // Voice alignment can use only the authenticated profile of its original input mount.
     if !bound.is_some_and(|bound| {
-        bound.admission.backend == "driver:audio-analysis"
-            && bound.admission.mount == "analysis-input"
+        bound.admission.backend == VOICE_PROVIDER
+            && bound.admission.mount == VOICE_INPUT
             && bound
                 .admission
                 .profile_requirement
@@ -280,6 +285,15 @@ impl Broker {
             return self.provider_mount_observation(session, &bound);
         }
         let requested_profile = requested_voice_profile(args)?;
+        let require_execution = requested_profile
+            .as_ref()
+            .is_some_and(|profile| profile.require_execution);
+        if require_execution && (route != VOICE_PROVIDER || root != VOICE_INPUT) {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Voice alignment execution requires the original analysis input mount",
+            ));
+        }
         let requested_pair = requested_mount_pair(args)?;
         if requested_pair && root != "media" {
             return Err(Error::invalid("Workspace pair primary root must be media"));
@@ -287,9 +301,9 @@ impl Broker {
         let lease = self.provider(route).ok_or_else(|| {
             Error::new(ErrorCode::NotFound, "Requested provider is not connected")
         })?;
-        self.mount_binding(&lease, root)?;
+        let mount = self.mount_binding(&lease, root)?;
         // Resolve facts before allocating the ordinary bounded reference slot.
-        let profile_requirement = if requested_profile {
+        let profile_requirement = if requested_profile.is_some() {
             let capture = lease.profile_observation.as_ref().ok_or_else(|| {
                 Error::new(
                     ErrorCode::Unsupported,
@@ -297,7 +311,28 @@ impl Broker {
                 )
             })?;
             capture.observe_voice_alignment(&lease.identity, root)?;
+            if require_execution {
+                let mount = mount.mount();
+                if !mount.read_only || mount.execute {
+                    return Err(Error::new(
+                        ErrorCode::PolicyDenied,
+                        "The alignment input mount must be read-only and non-executable",
+                    ));
+                }
+                if !lease.operation_gate.accepting_admissions()? {
+                    return Err(Error::new(
+                        ErrorCode::StaleReference,
+                        "The original alignment provider is closing",
+                    ));
+                }
+                capture.require_execution_readiness()?;
+            }
             Some(capture.requirement())
+        } else {
+            None
+        };
+        let voice_registration = if require_execution {
+            Some(self.voice_execution_registration(&lease)?)
         } else {
             None
         };
@@ -328,9 +363,61 @@ impl Broker {
                 },
             )?;
         let bound = self.resolve_bound_provider(session, &reference_id)?;
-        self.check_bound_provider_observation(session, &bound, Some(&lease))?;
-        self.provider_mount_observation(session, &bound)
+        if require_execution {
+            self.check_bound_provider(session, &bound, Some(&lease))?;
+        } else {
+            self.check_bound_provider_observation(session, &bound, Some(&lease))?;
+        }
+        let mut observed = self.provider_mount_observation(session, &bound)?;
+        if let Some(registration) = voice_registration {
+            if registration != self.voice_execution_registration(&lease)? {
+                return Err(Error::new(
+                    ErrorCode::StaleReference,
+                    "The voice alignment registration changed before the binding was returned",
+                ));
+            }
+            let result = observed
+                .as_object_mut()
+                .ok_or_else(|| Error::invalid("Voice mount observation is malformed"))?;
+            result.remove("profile");
+            result.insert("voice_execution".into(), registration);
+        }
+        Ok(observed)
     }
+
+    fn voice_execution_registration(&self, lease: &Arc<ProviderLease>) -> Result<Value> {
+        let invocation = self.invocation(VOICE_COMMAND)?;
+        let capability = invocation.capability;
+        let capture = lease.profile_observation.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::StaleReference,
+                "Voice alignment has no retained Host capture",
+            )
+        })?;
+        if !lease.active()
+            || !lease.supports(VOICE_COMMAND)
+            || !invocation
+                .dynamic_provider
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, lease))
+            || capability.metadata.provider != VOICE_PROVIDER
+            || capability.metadata.source != SourceKind::Driver
+        {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Voice alignment registration changed",
+            ));
+        }
+        Ok(json!({
+            "command": VOICE_COMMAND,
+            "capsule_sha256": hex::encode(capture.requirement().capsule_sha256()),
+            "descriptor_sha256": capability.metadata.descriptor_sha256,
+            "provider_version": capability.metadata.source_version,
+            "capability_version": capability.descriptor.version,
+            "catalog_revision": capability.revision,
+        }))
+    }
+
     /// The caller must hold a real session-scoped mount reference AND an
     /// explicit providers.release_bound policy grant. No provider name/path
     /// alone authorizes shutdown, and the exact lease identity survives the
