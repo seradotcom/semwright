@@ -231,6 +231,24 @@ impl Observation {
     }
 }
 
+pub(super) fn authorize_tool_job(
+    observation: Option<&Observation>,
+    name: &str,
+    args: &[RuntimeToolArg],
+    stdin: &[u8],
+    timeout_ms: u64,
+    cwd: Option<&RuntimeToolCwd>,
+) -> bool {
+    match observation {
+        Some(trace) => trace.start(name, args, stdin, timeout_ms, cwd),
+        None => is_ordinary_tool(name),
+    }
+}
+
+pub(super) fn is_ordinary_tool(name: &str) -> bool {
+    name != TOOL
+}
+
 pub(super) fn same_operation(
     original: Option<&Arc<Observation>>,
     caller: Option<&Arc<Observation>>,
@@ -288,6 +306,42 @@ mod tests {
                 stderr: vec![],
             },
         }
+    }
+
+    #[test]
+    fn alignment_launcher_requires_the_original_typed_work() {
+        let (args, argv, stdin, ..) = fixture();
+        assert!(!authorize_tool_job(
+            None, TOOL, &argv, &stdin, 180_000, None
+        ));
+        assert!(authorize_tool_job(None, "audio-meter", &[], &[], 1, None));
+        let original = Observation::new(&args).unwrap();
+        assert!(authorize_tool_job(
+            Some(&original),
+            TOOL,
+            &argv,
+            &stdin,
+            180_000,
+            None
+        ));
+        assert!(!authorize_tool_job(
+            Some(&original),
+            TOOL,
+            &argv,
+            &stdin,
+            180_000,
+            None
+        ));
+
+        let other_tool = Observation::new(&args).unwrap();
+        assert!(!authorize_tool_job(
+            Some(&other_tool),
+            "audio-meter",
+            &argv,
+            &stdin,
+            180_000,
+            None
+        ));
     }
 
     #[test]

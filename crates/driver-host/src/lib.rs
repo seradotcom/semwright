@@ -283,7 +283,9 @@ fn prepare_host_tool_args(
                         })?);
                     }
                     RuntimeToolArg::ToolPath { tool } => {
-                        if !contract.dependencies.contains(&tool) {
+                        if !voice_alignment::is_ordinary_tool(&tool)
+                            || !contract.dependencies.contains(&tool)
+                        {
                             return Err(Error::new(
                                 ErrorCode::PolicyDenied,
                                 "Runtime-tool dependency argument exceeds the tool dependency allowlist",
@@ -2417,6 +2419,7 @@ fn spawn_v2_reader(
                     };
                     let valid = protocol >= if cwd.is_some() { 5 } else { 4 }
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_execute_request(
                             &name,
                             &args,
@@ -2543,6 +2546,7 @@ fn spawn_v2_reader(
                     };
                     let valid = protocol >= 7
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_args(&args).is_ok()
                         && validate_runtime_tool_execute_request(
                             &name,
@@ -2673,6 +2677,7 @@ fn spawn_v2_reader(
                         .and_then(|(_, _, session)| session.clone());
                     let valid = protocol >= 6
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_job_start(
                             &name,
                             &args,
@@ -2866,9 +2871,14 @@ fn spawn_v2_reader(
                             .as_ref()
                             .map(|(cancellation, _, _)| cancellation.clone())
                     });
-                    if voice_alignment.as_ref().is_some_and(|trace| {
-                        !trace.start(&name, &args, &stdin, timeout_ms, cwd.as_ref())
-                    }) {
+                    if !voice_alignment::authorize_tool_job(
+                        voice_alignment.as_deref(),
+                        &name,
+                        &args,
+                        &stdin,
+                        timeout_ms,
+                        cwd.as_ref(),
+                    ) {
                         terminate.cancel();
                         closed.cancel();
                         break;
@@ -3222,6 +3232,7 @@ fn spawn_v2_reader(
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_args(&args).is_ok()
                         && cwd.as_ref().is_none_or(|cwd| cwd.validate().is_ok())
                         && (1..=MAX_HOST_TOOL_SESSION_LIFETIME_MS).contains(&lifetime_ms)

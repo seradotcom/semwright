@@ -54,6 +54,8 @@ try:
         roster = [
             ("host-mux-identity", "semwright-driver-host",
              "native_mux::tests::only_the_original_successful_typed_mux_child_can_corroborate_a_result"),
+            ("host-voice-launch-authority", "semwright-driver-host",
+             "voice_alignment::tests::alignment_launcher_requires_the_original_typed_work"),
             ("host-voice-owner-operation", "semwright-driver-host",
              "voice_alignment::tests::one_execute_cannot_collect_or_cancel_another_executes_alignment_job"),
             ("host-voice-script-roster", "semwright-driver-host",
