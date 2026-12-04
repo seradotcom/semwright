@@ -469,13 +469,30 @@ impl ProjectGraphs {
                         c::Revision::Counter(revision) => Some(revision.to_string()),
                         _ => None,
                     });
-                    json!({
+                    // The mount maps the source into the owner's Graph. Only
+                    // a produced master with an observed byte fingerprint can
+                    // identify the output independently of the selected UUID.
+                    let master_digest = if provenance.producer.is_some()
+                        && matches!(
+                            &provenance.asset.asset.locator,
+                            Some(g::DurableLocator::Native { resolver, resolver_version: 1, .. })
+                                if resolver == "motionwright-saved-master"
+                        ) {
+                        observed.and_then(|(_, _, fingerprint)| fingerprint.bytes.as_ref())
+                    } else {
+                        None
+                    };
+                    let mut response = json!({
                         "schema": "semwright.native-graph-provenance/1",
                         "subject_generation": observed.map(|(generation, _, _)| generation),
                         "subject_revision": revision,
                         "view": provenance,
                         "inputs": inputs
-                    })
+                    });
+                    if let Some(digest) = master_digest {
+                        response["subject_sha256"] = json!(digest);
+                    }
+                    response
                 } else {
                     serde_json::to_value(provenance)?
                 }
