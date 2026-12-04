@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-162 built-in descriptors. A descriptor is not proof of live backend support.
+163 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -159,6 +159,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `project.asset.inspect` | `filesystem.read:root` | read_only | 10000 ms | core |
 | `project.asset.rename` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
 | `project.asset.reconcile` | `filesystem.read:root`, `project.manage` | mutating | 20000 ms | core |
+| `project.asset.reconcile_native` | `filesystem.read:root`, `project.manage` | mutating | 45000 ms | core |
 | `project.asset.rebind` | `filesystem.read:root`, `project.manage` | mutating | 20000 ms | core |
 | `project.asset.tombstone` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
 | `project.query` | `filesystem.read:root` | read_only | 10000 ms | core |
@@ -4378,6 +4379,51 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 }
 ```
 
+## `project.asset.reconcile_native`
+
+Observe and retain the selected saved Motionwright revision under an owner-authorized provider binding.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "resource": {
+      "type": "string",
+      "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "root",
+    "binding_ref",
+    "resource",
+    "generation",
+    "revision"
+  ]
+}
+```
+
 ## `project.asset.rebind`
 
 Explicitly bind an existing logical asset to a replacement scoped file generation and reconcile it.
@@ -4864,12 +4910,56 @@ Idempotency: `read_only`. Dry run: `true`.
       "type": "integer",
       "minimum": 1,
       "maximum": 256
+    },
+    "native": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "stable_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "provider",
+        "resource",
+        "stable_id"
+      ]
     }
   },
   "required": [
-    "root",
-    "project",
-    "asset"
+    "root"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "project",
+        "asset"
+      ],
+      "properties": {
+        "native": false
+      }
+    },
+    {
+      "required": [
+        "native"
+      ],
+      "properties": {
+        "project": false,
+        "asset": false
+      }
+    }
   ]
 }
 ```

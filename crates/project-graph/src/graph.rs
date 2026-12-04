@@ -328,6 +328,18 @@ impl ProjectGraph {
         access: &ProjectAccess,
         id: &LogicalAssetId,
     ) -> Result<Option<&str>> {
+        Ok(self
+            .native_observed_state(access, id)?
+            .map(|(generation, _, _)| generation))
+    }
+
+    /// Return the last retained application version and content identity for a
+    /// native locator without disclosing its provider session.
+    pub fn native_observed_state(
+        &self,
+        access: &ProjectAccess,
+        id: &LogicalAssetId,
+    ) -> Result<Option<(&str, &composition::Revision, &Fingerprint)>> {
         let state = self.visible(access, id)?;
         let Some(DurableLocator::Native { resource, .. }) = &state.asset.locator else {
             return Ok(None);
@@ -345,16 +357,21 @@ impl ProjectGraph {
                         .iter()
                         .any(|address| &address.resource == resource)
             });
-        Ok(observed
-            .and_then(|record| {
-                record
-                    .observation
-                    .base
-                    .0
-                    .iter()
-                    .find(|base| &base.key == resource)
-            })
-            .map(|base| base.generation.as_str()))
+        Ok(observed.and_then(|record| {
+            record
+                .observation
+                .base
+                .0
+                .iter()
+                .find(|base| &base.key == resource)
+                .map(|base| {
+                    (
+                        base.generation.as_str(),
+                        &base.revision,
+                        &record.pin.fingerprint,
+                    )
+                })
+        }))
     }
 
     fn root_scope(

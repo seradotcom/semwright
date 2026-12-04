@@ -19269,6 +19269,80 @@
     ]
   },
   {
+    "name": "project.asset.reconcile_native",
+    "version": "1.0",
+    "description": "Observe and retain the selected saved Motionwright revision under an owner-authorized provider binding.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "root",
+        "binding_ref",
+        "resource",
+        "generation",
+        "revision"
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "graph_schema",
+        "result"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "pattern": "^prj_[0-9a-f]{32}$"
+        },
+        "graph_schema": {
+          "const": 1
+        },
+        "result": {
+          "type": "object"
+        }
+      }
+    },
+    "requires": [
+      "filesystem.read:root",
+      "project.manage"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 45000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "name": "project.asset.rebind",
     "version": "1.0",
     "description": "Explicitly bind an existing logical asset to a replacement scoped file generation and reconcile it.",

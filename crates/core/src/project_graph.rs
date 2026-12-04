@@ -2,6 +2,8 @@
 //! There is no client receipt admission route and no alternate execution scheduler.
 //! Durable owner identity is supplied once by the trusted host from the OS user principal;
 //! request sessions remain ephemeral and are never persisted as ownership.
+mod native_source;
+
 use super::*;
 use g::composition::{self as c, Digest, Owner, PrincipalBinding};
 use semwright_platform_api::filesystem::ScopedFilesystem;
@@ -460,9 +462,17 @@ impl ProjectGraphs {
                             }))
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let observed = graph
+                        .native_observed_state(&scoped, &asset)
+                        .map_err(graph_error)?;
+                    let revision = observed.and_then(|(_, revision, _)| match revision {
+                        c::Revision::Counter(revision) => Some(revision.to_string()),
+                        _ => None,
+                    });
                     json!({
                         "schema": "semwright.native-graph-provenance/1",
-                        "subject_generation": graph.native_observed_generation(&scoped, &asset).map_err(graph_error)?,
+                        "subject_generation": observed.map(|(generation, _, _)| generation),
+                        "subject_revision": revision,
                         "view": provenance,
                         "inputs": inputs
                     })
@@ -942,6 +952,9 @@ impl Broker {
         command: String,
         args: Value,
     ) -> Result<Value> {
+        if command == native_source::RECONCILE {
+            return self.reconcile_native_source(context, args).await;
+        }
         let broker = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             context.check_cancelled()?;

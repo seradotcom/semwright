@@ -444,7 +444,11 @@ impl Broker {
         }
         Ok(())
     }
-    fn resolve_bound_provider(&self, session: &str, reference_id: &str) -> Result<BoundProvider> {
+    pub(super) fn resolve_bound_provider(
+        &self,
+        session: &str,
+        reference_id: &str,
+    ) -> Result<BoundProvider> {
         // Drop the store lock before consulting the catalog or validating native root identity.
         let reference = self
             .references
