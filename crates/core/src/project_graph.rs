@@ -423,6 +423,7 @@ impl ProjectGraphs {
             )?,
             "project.asset.provenance" => {
                 let graph = store.graph().map_err(graph_error)?;
+                let native = native_selection.is_some();
                 let asset = match native_selection {
                     Some(selection) => graph
                         .native_provenance_asset(
@@ -436,15 +437,37 @@ impl ProjectGraphs {
                         .map_err(graph_error)?,
                     None => asset_id(args)?,
                 };
-                serde_json::to_value(
-                    graph
-                        .provenance(
-                            &scoped,
-                            &asset,
-                            args["limit"].as_u64().unwrap_or(64) as usize,
-                        )
-                        .map_err(graph_error)?,
-                )?
+                let provenance = graph
+                    .provenance(
+                        &scoped,
+                        &asset,
+                        args["limit"].as_u64().unwrap_or(64) as usize,
+                    )
+                    .map_err(graph_error)?;
+                if native {
+                    let inputs = provenance
+                        .producer
+                        .iter()
+                        .flat_map(|producer| &producer.inputs)
+                        .map(|pin| {
+                            let source = graph.inspect(&scoped, &pin.asset).map_err(graph_error)?;
+                            Ok(json!({
+                                "asset": pin.asset,
+                                "label": source.asset.label,
+                                "used_revision": pin.revision,
+                                "observed_revision": source.latest_revision,
+                                "requires_reconcile": source.knowledge.requires_reconcile
+                            }))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    json!({
+                        "schema": "semwright.native-graph-provenance/1",
+                        "view": provenance,
+                        "inputs": inputs
+                    })
+                } else {
+                    serde_json::to_value(provenance)?
+                }
             }
             "project.asset.rename" => {
                 let asset = asset_id(args)?;
