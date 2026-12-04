@@ -48,12 +48,22 @@ try:
         run("fuzz-lock", [sys.executable, "scripts/project-graph/fuzz-lane.py", "resolve"])
         report["outcome"] = "LOCKFILE_RESOLVED_NOT_TESTED"
     elif suite == "native-master":
-        report["scope"] = "native-master-provenance-contracts-no-media-execution"
+        report["scope"] = "native-provenance-and-voice-admission-contracts-no-media-execution"
         run("native-master-format", ["cargo", "fmt", "-p", "semwright-core", "-p", "semwright-driver-host",
                                      "-p", "semwright-project-graph", "--", "--check"])
         roster = [
             ("host-mux-identity", "semwright-driver-host",
              "native_mux::tests::only_the_original_successful_typed_mux_child_can_corroborate_a_result"),
+            ("host-voice-owner-operation", "semwright-driver-host",
+             "voice_alignment::tests::one_execute_cannot_collect_or_cancel_another_executes_alignment_job"),
+            ("host-voice-result", "semwright-driver-host",
+             "voice_alignment::tests::matches_only_the_host_child_and_its_original_stdout"),
+            ("host-voice-launch-inputs", "semwright-driver-host",
+             "voice_alignment::tests::rejects_swapped_args_stdin_timeout_and_duplicate_launcher"),
+            ("host-voice-terminal", "semwright-driver-host",
+             "voice_alignment::tests::failure_and_a_terminal_without_the_original_job_cannot_be_substituted"),
+            ("broker-voice-admission", "semwright-core",
+             "provider_mounts::tests::ready_voice_mount_refuses_unobserved_or_foreign_provider_before_allocation"),
             ("broker-mux-audit", "semwright-core",
              "audit::tests::completed_mlts_bind_arguments_and_result_across_audit_reopen"),
             ("broker-source-mount", "semwright-core",
