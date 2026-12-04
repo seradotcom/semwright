@@ -619,7 +619,10 @@ async fn project_provenance_reopens_only_owner_mapped_native_resources() {
     )
     .await;
     assert!(by_native.ok, "{by_native:?}");
-    assert_eq!(by_native.data.unwrap()["result"], view);
+    let native_view = by_native.data.unwrap()["result"].clone();
+    assert_eq!(native_view["schema"], "semwright.native-graph-provenance/1");
+    assert_eq!(native_view["view"], view);
+    assert_eq!(native_view["inputs"], json!([]));
     let mut wrong_subject = lookup.clone();
     wrong_subject["native"]["stable_id"] = json!("wrong-native-result");
     let denied = call(
