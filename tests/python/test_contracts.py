@@ -88,6 +88,14 @@ class ContractTests(unittest.TestCase):
                          ["unknown", "mux_verified"])
         self.assertEqual(variants[0]["required"], ["state"])
         self.assertTrue(all(not v["additionalProperties"] for v in variants))
+        verified = variants[1]
+        properties = verified["properties"]
+        self.assertNotIn("sealed_tools_sha256", verified["required"])
+        self.assertEqual(properties["sealed_tools_sha256"]["pattern"], "^[0-9a-f]{64}$")
+        media = properties["media_inputs"]
+        self.assertFalse(media["additionalProperties"])
+        self.assertEqual(set(media["required"]), {"video_sha256", "audio_sha256"})
+        self.assertNotIn("media_inputs", variants[0]["properties"])
 
     def test_unique_command_names(self):
         self.assertEqual(len(COMMANDS), len(REGISTRY))
