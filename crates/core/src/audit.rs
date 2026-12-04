@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-const NATIVE_MUX: &str = "driver.mlt-video.av.mux";
+pub(super) const NATIVE_MUX: &str = "driver.mlt-video.av.mux";
 const MLT_PROVIDER: &str = "driver:mlt-video";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,8 +37,8 @@ struct NativeMuxCompletion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NativeMuxInputs {
-    video_sha256: String,
-    audio_sha256: String,
+    pub video_sha256: String,
+    pub audio_sha256: String,
 }
 
 fn matched_mux_input(
@@ -56,6 +56,8 @@ fn matched_mux_input(
 }
 
 pub(super) struct VerifiedNativeMux {
+    pub descriptor_sha256: String,
+    pub completed_unix_ms: u64,
     pub sealed_tools_sha256: Option<String>,
     pub media_inputs: Option<NativeMuxInputs>,
 }
@@ -303,9 +305,14 @@ impl Audit {
                 && proof.artifact_sha256.as_deref() == Some(artifact_sha256)
                 && proof.session_sha256.as_deref() == Some(session_digest.as_str())
         });
-        Ok(proof.map(|proof| VerifiedNativeMux {
-            sealed_tools_sha256: proof.sealed_tools_sha256.clone(),
-            media_inputs: proof.media_inputs.clone(),
+        Ok(proof.and_then(|proof| {
+            let provenance = finish.provenance.as_ref()?;
+            Some(VerifiedNativeMux {
+                descriptor_sha256: provenance.descriptor_sha256.clone(),
+                completed_unix_ms: finish.unix_ms,
+                sealed_tools_sha256: proof.sealed_tools_sha256.clone(),
+                media_inputs: proof.media_inputs.clone(),
+            })
         }))
     }
     pub fn begin(self: &Arc<Self>, command: &str, id: &str, session: &str) -> Result<Scope> {

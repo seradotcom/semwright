@@ -1997,6 +1997,23 @@
       "reconcile"
     ]
   },
+  "project.asset.record_native_master": {
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.0.0",
+    "app": null,
+    "aliases": [],
+    "object_types": [
+      "project",
+      "asset"
+    ],
+    "untrusted_metadata": false,
+    "tags": [
+      "project",
+      "graph",
+      "origin"
+    ]
+  },
   "project.asset.rebind": {
     "provider": "semwright-core",
     "source": "builtin",
