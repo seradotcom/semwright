@@ -1,6 +1,9 @@
 use semwright_backends::fake::FakeDesktop;
 use semwright_core::{Broker, NoApprover, audit::Audit};
-use semwright_policy::{FilesystemGrant, Policy, PolicyConfig};
+use semwright_policy::{
+    FilesystemGrant, NativeProviderReadPolicy, NativeResourceReadPolicy, Policy, PolicyConfig,
+};
+use semwright_project_graph as graph;
 use semwright_types::{Envelope, ErrorCode, ExecuteRequest, unique_id};
 use serde_json::{Value, json};
 use std::{
@@ -10,7 +13,18 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 fn broker(root: &Path, state: &Path, audit_name: &str, principal: &str) -> Arc<Broker> {
-    let config = PolicyConfig {
+    broker_with_native_policy(root, state, audit_name, principal, Vec::new(), false)
+}
+
+fn broker_with_native_policy(
+    root: &Path,
+    state: &Path,
+    audit_name: &str,
+    principal: &str,
+    native_resource_reads: Vec<NativeProviderReadPolicy>,
+    deny_native_reads: bool,
+) -> Arc<Broker> {
+    let mut config = PolicyConfig {
         allow: ["project.manage", "workflow.record"]
             .into_iter()
             .map(String::from)
@@ -21,8 +35,14 @@ fn broker(root: &Path, state: &Path, audit_name: &str, principal: &str) -> Arc<B
             read: true,
             write: false,
         }],
+        native_resource_reads,
         ..Default::default()
     };
+    if deny_native_reads {
+        config
+            .deny
+            .insert(semwright_types::NATIVE_RESOURCE_READ_REQUIREMENT.into());
+    }
     let audit = Audit::open(&state.parent().unwrap().join(audit_name), 65_536, 2).unwrap();
     let broker = Broker::new(
         Policy::new(config).unwrap(),
@@ -494,6 +514,132 @@ async fn project_provenance_route_explains_registered_asset_without_inventing_pr
     assert_eq!(result["asset"]["asset"]["id"], asset);
     assert!(result["producer"].is_null());
     assert!(result["known_derivatives"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn project_provenance_reopens_only_owner_mapped_native_resources() {
+    use graph::composition::{Digest, Owner, PrincipalBinding, ResourceKey};
+
+    let (_temp, root, state) = fixture();
+    let principal = "os-user-v1:fixture:native-provenance";
+    let host = broker(&root, &state, "audit-native-create", principal);
+    let session = unique_id();
+    let created = call(
+        &host,
+        &session,
+        "project.create",
+        json!({"root":"workspace"}),
+    )
+    .await;
+    assert!(created.ok, "{created:?}");
+    let id = graph::ProjectId::parse(
+        created.data.unwrap()["project"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
+    .unwrap();
+    drop(host);
+
+    // Retain a locator through the trusted store fixture, never a client write.
+    let owner_binding = PrincipalBinding::Named(principal.into());
+    let access = graph::ProjectAccess::authorized(
+        Owner {
+            session: session.clone(),
+            principal: owner_binding.clone(),
+        },
+        id.clone(),
+        None,
+        true,
+        Digest::of_bytes(b"native-provenance-host-fixture"),
+    )
+    .unwrap();
+    let resource = ResourceKey {
+        provider: "driver:motion-canvas".into(),
+        resource: "project:recorded-native-source".into(),
+    };
+    let asset = graph::Asset {
+        id: graph::LogicalAssetId::new(),
+        label: "Native original".into(),
+        resource_type: "native-render".into(),
+        locator: Some(graph::DurableLocator::Native {
+            resource: resource.clone(),
+            stable_id: "recorded-result".into(),
+            resolver: "fixture-resolver".into(),
+            resolver_version: 1,
+        }),
+    };
+    let mut store =
+        graph::GraphStore::open(&state.join(id.as_str()), id.clone(), owner_binding, false)
+            .unwrap();
+    store
+        .transact(&access, |state| state.register(&access, asset.clone()))
+        .unwrap();
+    drop(store);
+
+    let policy = |provider: &str, root: &str, project: &graph::ProjectId| {
+        vec![NativeProviderReadPolicy {
+            provider: provider.into(),
+            resources: vec![NativeResourceReadPolicy {
+                resource: resource.resource.clone(),
+                root: root.into(),
+                project: project.as_str().into(),
+            }],
+        }]
+    };
+    let args = json!({"root":"workspace","project":id,"asset":asset.id});
+    let mapped = broker_with_native_policy(
+        &root,
+        &state,
+        "audit-native-mapped",
+        principal,
+        policy(&resource.provider, "workspace", &id),
+        false,
+    );
+    let result = call(
+        &mapped,
+        &unique_id(),
+        "project.asset.provenance",
+        args.clone(),
+    )
+    .await;
+    assert!(result.ok, "{result:?}");
+    let view = result.data.unwrap()["result"].clone();
+    assert_eq!(view["asset"]["asset"]["id"], asset.id.as_str());
+    assert!(view["producer"].is_null());
+    assert_eq!(view["unknown_frontier"], true);
+    let inspection = call(&mapped, &unique_id(), "project.asset.inspect", args.clone()).await;
+    assert_eq!(inspection.error.unwrap().code, ErrorCode::PolicyDenied);
+    drop(mapped);
+
+    let other_project = graph::ProjectId::new();
+    for (index, mappings, deny) in [
+        (0, Vec::new(), false),
+        (1, policy("driver:other", "workspace", &id), false),
+        (
+            2,
+            policy(&resource.provider, "workspace", &other_project),
+            false,
+        ),
+        (3, policy(&resource.provider, "workspace", &id), true),
+    ] {
+        let host = broker_with_native_policy(
+            &root,
+            &state,
+            &format!("audit-native-denied-{index}"),
+            principal,
+            mappings,
+            deny,
+        );
+        let denied = call(
+            &host,
+            &unique_id(),
+            "project.asset.provenance",
+            args.clone(),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+    }
 }
 
 #[cfg(target_os = "windows")]
