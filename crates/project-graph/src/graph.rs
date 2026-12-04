@@ -320,6 +320,43 @@ impl ProjectGraph {
         Ok(id.clone())
     }
 
+    /// Report only the application generation observed for this exact native
+    /// locator. A locator or a provider session alone cannot identify a
+    /// restored native document that has reused the same stable ID.
+    pub fn native_observed_generation(
+        &self,
+        access: &ProjectAccess,
+        id: &LogicalAssetId,
+    ) -> Result<Option<&str>> {
+        let state = self.visible(access, id)?;
+        let Some(DurableLocator::Native { resource, .. }) = &state.asset.locator else {
+            return Ok(None);
+        };
+        let observed = state
+            .latest
+            .as_ref()
+            .and_then(|revision| self.revisions.get(revision))
+            .filter(|record| {
+                record.binding_generation == state.binding_generation
+                    && record.observation.source == composition::EvidenceSource::NativeApi
+                    && record
+                        .observation
+                        .scope
+                        .iter()
+                        .any(|address| &address.resource == resource)
+            });
+        Ok(observed
+            .and_then(|record| {
+                record
+                    .observation
+                    .base
+                    .0
+                    .iter()
+                    .find(|base| &base.key == resource)
+            })
+            .map(|base| base.generation.as_str()))
+    }
+
     fn root_scope(
         &self,
         access: &ProjectAccess,
