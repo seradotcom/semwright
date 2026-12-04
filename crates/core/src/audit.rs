@@ -28,6 +28,36 @@ struct NativeMuxCompletion {
     artifact_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_tools_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_inputs: Option<NativeMuxInputs>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NativeMuxInputs {
+    video_sha256: String,
+    audio_sha256: String,
+}
+
+fn matched_mux_input(
+    request: &serde_json::Value,
+    result: &serde_json::Value,
+    key: &str,
+) -> Option<String> {
+    let original = request.get(key)?.as_str()?;
+    (original.len() == 64
+        && original
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && result.get(key)?.as_str()? == original)
+        .then(|| original.to_owned())
+}
+
+pub(super) struct VerifiedNativeMux {
+    pub sealed_tools_sha256: Option<String>,
+    pub media_inputs: Option<NativeMuxInputs>,
 }
 
 fn mux_digest(value: &serde_json::Value) -> Option<String> {
@@ -242,9 +272,9 @@ impl Audit {
         args_sha256: &str,
         result_sha256: &str,
         artifact_sha256: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<VerifiedNativeMux>> {
         if request_id.len() != 32 || !request_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Ok(false);
+            return Ok(None);
         }
         let state = self
             .state
@@ -258,21 +288,25 @@ impl Audit {
             .filter(|row| row.session_tag == session_tag && row.request_id == request_id);
         let (Some(start), Some(finish), None) = (records.next(), records.next(), records.next())
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(start.command == NATIVE_MUX
-            && start.phase == "start"
-            && finish.command == NATIVE_MUX
-            && finish.phase == "finish"
-            && finish.backend == MLT_PROVIDER
-            && finish.outcome_known
-            && finish.ok == Some(true)
-            && finish.native_mux_completion.as_ref().is_some_and(|proof| {
-                proof.args_sha256 == args_sha256
-                    && proof.result_sha256 == result_sha256
-                    && proof.artifact_sha256.as_deref() == Some(artifact_sha256)
-                    && proof.session_sha256.as_deref() == Some(session_digest.as_str())
-            }))
+        let proof = finish.native_mux_completion.as_ref().filter(|proof| {
+            start.command == NATIVE_MUX
+                && start.phase == "start"
+                && finish.command == NATIVE_MUX
+                && finish.phase == "finish"
+                && finish.backend == MLT_PROVIDER
+                && finish.outcome_known
+                && finish.ok == Some(true)
+                && proof.args_sha256 == args_sha256
+                && proof.result_sha256 == result_sha256
+                && proof.artifact_sha256.as_deref() == Some(artifact_sha256)
+                && proof.session_sha256.as_deref() == Some(session_digest.as_str())
+        });
+        Ok(proof.map(|proof| VerifiedNativeMux {
+            sealed_tools_sha256: proof.sealed_tools_sha256.clone(),
+            media_inputs: proof.media_inputs.clone(),
+        }))
     }
     pub fn begin(self: &Arc<Self>, command: &str, id: &str, session: &str) -> Result<Scope> {
         self.begin_with_provenance(command, id, session, None)
@@ -320,6 +354,7 @@ impl Audit {
             start: Instant::now(),
             native_mux_session: (command == NATIVE_MUX)
                 .then(|| hex::encode(Sha256::digest(session.as_bytes()))),
+            native_mux_tools: None,
             finished: false,
         })
     }
@@ -336,6 +371,7 @@ pub struct Scope {
     record: Record,
     start: Instant,
     native_mux_session: Option<String>,
+    native_mux_tools: Option<String>,
     finished: bool,
 }
 impl Scope {
@@ -357,6 +393,10 @@ impl Scope {
     pub fn policy_decision(&self) -> &str {
         &self.record.decision
     }
+    pub(super) fn observe_native_mux_tools(&mut self, digest: String) {
+        self.native_mux_tools = Some(digest);
+    }
+
     pub(super) fn finish_dispatch(
         &mut self,
         request: &ExecuteRequest,
@@ -394,11 +434,23 @@ impl Scope {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
+            let media_inputs = match (
+                matched_mux_input(&request.args, output, "video_sha256"),
+                matched_mux_input(&request.args, output, "audio_sha256"),
+            ) {
+                (Some(video_sha256), Some(audio_sha256)) => Some(NativeMuxInputs {
+                    video_sha256,
+                    audio_sha256,
+                }),
+                _ => None,
+            };
             self.record.native_mux_completion = Some(NativeMuxCompletion {
                 args_sha256,
                 result_sha256,
                 artifact_sha256: Some(artifact_sha256.into()),
                 session_sha256: Some(session_sha256),
+                sealed_tools_sha256: self.native_mux_tools.take(),
+                media_inputs,
             });
         }
         self.finish(result)
@@ -458,12 +510,23 @@ mod tests {
         let directory = temp.path().join("audit");
         let request = ExecuteRequest {
             command: COMMAND.into(),
-            args: serde_json::json!({"output_path":"private-mux-selector.mp4"}),
+            args: serde_json::json!({
+                "output_path":"private-mux-selector.mp4",
+                "video_sha256":"1".repeat(64),
+                "audio_sha256":"2".repeat(64)
+            }),
             dry_run: false,
             backend: Some(PROVIDER.into()),
         };
-        let output =
-            serde_json::json!({"artifact":{"path":"private-output.mp4","sha256":"a".repeat(64)}});
+        let output = serde_json::json!({
+            "artifact":{"path":"private-output.mp4","sha256":"a".repeat(64)},
+            "video_sha256":"1".repeat(64),
+            "audio_sha256":"2".repeat(64)
+        });
+        assert!(matched_mux_input(&request.args, &output, "video_sha256").is_some());
+        let mut swapped = output.clone();
+        swapped["video_sha256"] = serde_json::json!("2".repeat(64));
+        assert!(matched_mux_input(&request.args, &swapped, "video_sha256").is_none());
         let provenance = InvocationProvenance {
             provider: PROVIDER.into(),
             source: SourceKind::Driver,
@@ -488,7 +551,9 @@ mod tests {
                 scope.decision("allow");
                 scope
             };
-            start(&original, PROVIDER)
+            let mut completed = start(&original, PROVIDER);
+            completed.observe_native_mux_tools("e".repeat(64));
+            completed
                 .finish_dispatch(&request, &Ok(output.clone()))
                 .unwrap();
             start(&unknown, PROVIDER)
@@ -534,8 +599,23 @@ mod tests {
             audit
                 .verified_native_mux(session, request, args, result, artifact)
                 .unwrap()
+                .is_some()
         };
         let artifact = "a".repeat(64);
+        let verified = audit
+            .verified_native_mux(
+                "owner-session",
+                &original,
+                &proof.args_sha256,
+                &proof.result_sha256,
+                &artifact,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.sealed_tools_sha256, Some("e".repeat(64)));
+        let media = verified.media_inputs.unwrap();
+        assert_eq!(media.video_sha256, "1".repeat(64));
+        assert_eq!(media.audio_sha256, "2".repeat(64));
         let wrong = "f".repeat(64);
         assert!(matches(
             "owner-session",

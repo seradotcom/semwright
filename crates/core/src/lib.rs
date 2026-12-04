@@ -1170,6 +1170,7 @@ impl Broker {
             bound.as_ref(),
         )?;
         let effect_started = std::sync::atomic::AtomicBool::new(false);
+        let mux_tools = std::sync::OnceLock::new();
         let action = async {
             context.check_cancelled()?;
             if let Some(read) = &native_read {
@@ -1199,11 +1200,24 @@ impl Broker {
                     )
                     .await?
             } else {
-                selected_provider
+                let provider = selected_provider
                     .as_ref()
-                    .ok_or_else(|| Error::unavailable("Selected provider missing"))?
-                    .execute_with_owner_scope(&context, descriptor, &args, owner_scope)
-                    .await?
+                    .ok_or_else(|| Error::unavailable("Selected provider missing"))?;
+                if request.command == "driver.mlt-video.av.mux"
+                    && let Some(driver) = &provider.host_driver
+                {
+                    let (result, tools) = driver
+                        .execute_observed_native_mux(&context, descriptor, &args, owner_scope)
+                        .await?;
+                    if let Some(tools) = tools {
+                        let _ = mux_tools.set(tools);
+                    }
+                    result
+                } else {
+                    provider
+                        .execute_with_owner_scope(&context, descriptor, &args, owner_scope)
+                        .await?
+                }
             };
             if let Some(read) = &native_read {
                 #[cfg(all(test, target_os = "linux"))]
@@ -1310,6 +1324,11 @@ impl Broker {
                 "Bound result is historical; provider or mount admission changed",
             )
             .uncertain());
+        }
+        if result.is_ok()
+            && let Some(digest) = mux_tools.get()
+        {
+            audit.observe_native_mux_tools(digest.clone());
         }
         if descriptor.risk.mutates() {
             *self.features.write().await = None;

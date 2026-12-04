@@ -19373,6 +19373,26 @@
                 "artifact_sha256": {
                   "type": "string",
                   "pattern": "^[0-9a-f]{64}$"
+                },
+                "sealed_tools_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "description": "Driver and tool executable identities observed by Host for this mux."
+                },
+                "media_inputs": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["video_sha256", "audio_sha256"],
+                  "properties": {
+                    "video_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "audio_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    }
+                  }
                 }
               }
             }
