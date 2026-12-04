@@ -20,8 +20,10 @@ The candidate registers bounded `project.*` built-ins through the existing core 
 With an owner-configured native resource association, callers of
 `project.asset.provenance` may provide `root` and `native` (`provider`, `resource`,
 `stable_id`) in place of `root`, `project` and `asset`. Core resolves the
-canonical project and only an existing locator within that owner's grants.
-This query does not register an asset or admit an observation.
+canonical project and the retained locator within that owner's grants. The
+native response includes the revisions used and last observed for visible
+producer inputs from the same Graph snapshot. Registration and observation
+admission remain Host operations.
 
 The daemon configures the private graph service under its protected state directory using `platform-services::current_user_principal()`. That principal is derived from the OS user only (`uid` on Unix, user SID on Windows), excludes Broker/logon session identity and is never accepted from request JSON. Session IDs remain ephemeral and bind cursors/request evidence, not durable ownership. The project root boundary fingerprints the resolved root path so symlink retargeting invalidates access.
 
