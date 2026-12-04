@@ -19,6 +19,14 @@ struct ProjectBoundary {
     root: String,
     root_binding: Digest,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeProvenanceSelection {
+    provider: String,
+    resource: String,
+    stable_id: String,
+}
+
 pub(super) struct ProjectGraphs {
     home: PathBuf,
     principal: PrincipalBinding,
@@ -293,7 +301,33 @@ impl ProjectGraphs {
                 json!({"project":id,"graph_schema":1,"result":{"created":true,"snapshot":0}}),
             );
         }
-        let id = project_id(args)?;
+        let native_selection = if command == "project.asset.provenance" {
+            args.get("native")
+                .map(decode::<NativeProvenanceSelection>)
+                .transpose()?
+        } else {
+            None
+        };
+        let id = if let Some(selection) = &native_selection {
+            if args.get("project").is_some() || args.get("asset").is_some() {
+                return Err(Error::invalid(
+                    "Choose one Project Graph provenance selector",
+                ));
+            }
+            let mapping = policy
+                .native_read_mapping(&selection.provider, &selection.resource)
+                .filter(|mapping| {
+                    mapping.root == root_name
+                        && !policy
+                            .config()
+                            .deny
+                            .contains(semwright_types::NATIVE_RESOURCE_READ_REQUIREMENT)
+                })
+                .ok_or_else(|| Error::new(ErrorCode::PolicyDenied, "Project access denied"))?;
+            g::ProjectId::parse(mapping.project.clone()).map_err(graph_error)?
+        } else {
+            project_id(args)?
+        };
         self.open_existing(&id, root)?;
         let owner = Owner {
             session: context.session.clone(),
@@ -387,17 +421,31 @@ impl ProjectGraphs {
                     .inspect(&scoped, &asset_id(args)?)
                     .map_err(graph_error)?,
             )?,
-            "project.asset.provenance" => serde_json::to_value(
-                store
-                    .graph()
-                    .map_err(graph_error)?
-                    .provenance(
-                        &scoped,
-                        &asset_id(args)?,
-                        args["limit"].as_u64().unwrap_or(64) as usize,
-                    )
-                    .map_err(graph_error)?,
-            )?,
+            "project.asset.provenance" => {
+                let graph = store.graph().map_err(graph_error)?;
+                let asset = match native_selection {
+                    Some(selection) => graph
+                        .native_provenance_asset(
+                            &scoped,
+                            &c::ResourceKey {
+                                provider: selection.provider,
+                                resource: selection.resource,
+                            },
+                            &selection.stable_id,
+                        )
+                        .map_err(graph_error)?,
+                    None => asset_id(args)?,
+                };
+                serde_json::to_value(
+                    graph
+                        .provenance(
+                            &scoped,
+                            &asset,
+                            args["limit"].as_u64().unwrap_or(64) as usize,
+                        )
+                        .map_err(graph_error)?,
+                )?
+            }
             "project.asset.rename" => {
                 let asset = asset_id(args)?;
                 let label = arg_str(args, "label")?.to_owned();
