@@ -19269,6 +19269,130 @@
     ]
   },
   {
+    "name": "project.asset.native_origin",
+    "version": "1.0",
+    "description": "Corroborate the selected saved Motionwright master against its original Broker mux in the same authenticated session. Returns unknown when the bounded audit lacks proof.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "receipt_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "root",
+        "binding_ref",
+        "resource",
+        "generation",
+        "revision",
+        "receipt_id"
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "graph_schema",
+        "result"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "pattern": "^prj_[0-9a-f]{32}$"
+        },
+        "graph_schema": {
+          "const": 1
+        },
+        "result": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "const": "unknown"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state",
+                "receipt_id",
+                "source_revision",
+                "source_projection_sha256",
+                "artifact_sha256"
+              ],
+              "properties": {
+                "state": {
+                  "const": "mux_verified"
+                },
+                "receipt_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "source_revision": {
+                  "type": "string",
+                  "maxLength": 16,
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "source_projection_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "artifact_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "requires": [
+      "filesystem.read:root"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 45000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "name": "project.asset.reconcile_native",
     "version": "1.0",
     "description": "Observe and retain the selected saved Motionwright revision under an owner-authorized provider binding.",

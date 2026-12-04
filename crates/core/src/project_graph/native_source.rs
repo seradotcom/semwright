@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) const RECONCILE: &str = "project.asset.reconcile_native";
+pub(super) const NATIVE_ORIGIN: &str = "project.asset.native_origin";
 const PROVIDER: &str = "driver:motionwright";
 const OBSERVE: &str = "driver.motionwright.observe";
 const SCOPE: &str = "graph-source";
@@ -20,10 +21,21 @@ struct Reconciliation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SourcePage {
+struct MasterOriginRequest {
+    root: String,
+    binding_ref: String,
+    resource: String,
+    generation: uuid::Uuid,
+    revision: u64,
+    receipt_id: uuid::Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourcePage<T> {
     version: SourceVersion,
     scope: String,
-    items: Vec<SourceFingerprint>,
+    items: Vec<T>,
     next: Option<Value>,
     complete: bool,
 }
@@ -44,6 +56,19 @@ struct SourceFingerprint {
     projection_sha256: Digest,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MasterOrigin {
+    schema: String,
+    stable_id: String,
+    source_revision: String,
+    source_projection_sha256: Digest,
+    mux_request_id: String,
+    mux_args_sha256: Digest,
+    mux_result_sha256: Digest,
+    artifact_sha256: Digest,
+}
+
 fn forbidden() -> Error {
     Error::new(
         ErrorCode::PolicyDenied,
@@ -52,15 +77,15 @@ fn forbidden() -> Error {
 }
 
 impl Reconciliation {
-    fn observe_args(&self) -> Value {
-        json!({"resource":self.resource,"scope":SCOPE,"limit":1})
-    }
-
-    fn observed_source(&self, result: &Value) -> Result<SourceFingerprint> {
+    fn observed_item<T: serde::de::DeserializeOwned>(
+        &self,
+        result: &Value,
+        scope: &str,
+    ) -> Result<T> {
         let data = result
             .get("page")
             .ok_or_else(|| Error::invalid("Native source page is missing"))?;
-        let page: SourcePage = decode(data)?;
+        let page: SourcePage<T> = decode(data)?;
         if page.version.resource != self.resource
             || page.version.generation != self.generation
             || page.version.revision != self.revision.to_string()
@@ -70,14 +95,21 @@ impl Reconciliation {
                 "Native source revision changed",
             ));
         }
-        let [source] = page
+        if page.scope != scope || !page.complete || page.next.is_some() {
+            return Err(Error::invalid(
+                "Native observation scope or pagination changed",
+            ));
+        }
+        let [item] = page
             .items
             .try_into()
             .map_err(|_| Error::invalid("Expected one native source observation"))?;
-        if page.scope != SCOPE
-            || !page.complete
-            || page.next.is_some()
-            || source.schema != SCHEMA
+        Ok(item)
+    }
+
+    fn observed_source(&self, result: &Value) -> Result<SourceFingerprint> {
+        let source: SourceFingerprint = self.observed_item(result, SCOPE)?;
+        if source.schema != SCHEMA
             || source.stable_id.is_nil()
             || self.resource != format!("project:{}", source.stable_id)
         {
@@ -87,15 +119,41 @@ impl Reconciliation {
         }
         Ok(source)
     }
+
+    fn observed_master(
+        &self,
+        result: &Value,
+        scope: &str,
+        receipt_id: uuid::Uuid,
+    ) -> Result<MasterOrigin> {
+        let origin: MasterOrigin = self.observed_item(result, scope)?;
+        let revision = origin.source_revision.parse::<u64>().ok();
+        if origin.schema != "motionwright.graph-master-origin/1"
+            || origin.stable_id != receipt_id.to_string()
+            || !revision.is_some_and(|revision| {
+                revision <= self.revision && revision.to_string() == origin.source_revision
+            })
+            || origin.mux_request_id.len() != 32
+            || !origin
+                .mux_request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(Error::invalid(
+                "Native master observation does not match the selected original",
+            ));
+        }
+        Ok(origin)
+    }
 }
 
 impl Broker {
-    pub(super) async fn reconcile_native_source(
+    async fn observe_bound_project(
         self: &Arc<Self>,
-        context: Context,
-        args: Value,
-    ) -> Result<Value> {
-        let request: Reconciliation = decode(&args)?;
+        context: &Context,
+        request: &Reconciliation,
+        scope: &str,
+    ) -> Result<(Value, crate::native_reads::NativeReadAdmission, String)> {
         let requested_id = request
             .resource
             .strip_prefix("project:")
@@ -110,8 +168,7 @@ impl Broker {
             .policy
             .native_read_mapping(PROVIDER, &request.resource)
             .filter(|mapping| mapping.root == request.root)
-            .ok_or_else(forbidden)?
-            .clone();
+            .ok_or_else(forbidden)?;
         let bound = self.resolve_bound_provider(&context.session, &request.binding_ref)?;
         if bound.admission.mount != mapping.root || bound.lease.identity.id != PROVIDER {
             return Err(forbidden());
@@ -126,10 +183,10 @@ impl Broker {
         {
             return Err(forbidden());
         }
-        let observe_args = request.observe_args();
+        let observe_args = json!({"resource":request.resource,"scope":scope,"limit":1});
         let read = crate::native_reads::NativeReadAdmission::admit(
             self,
-            &context,
+            context,
             descriptor,
             &observe_args,
             Some(lease),
@@ -137,8 +194,8 @@ impl Broker {
             (None, None),
         )?
         .ok_or_else(forbidden)?;
-        // Retain the original admission through storage while the existing
-        // bound transport enforces its own route, consent and completion checks.
+        // Retain the original admission for the caller's final authority check.
+        // The bound transport enforces its own route, consent and completion checks.
         let envelope = Arc::clone(self)
             .execute(
                 context.session.clone(),
@@ -180,31 +237,94 @@ impl Broker {
                 .error
                 .unwrap_or_else(|| Error::unavailable("Native source observation failed")));
         }
-        if result.execution.backend != PROVIDER
+        if result.command != OBSERVE
+            || result.execution.backend != PROVIDER
             || result.execution.dry_run
             || !result.execution.fallbacks_attempted.is_empty()
         {
             return Err(forbidden());
         }
-        let source = request.observed_source(
-            result
-                .data
-                .as_ref()
-                .ok_or_else(|| Error::invalid("Native source result is missing"))?,
-        )?;
+        let data = result
+            .data
+            .ok_or_else(|| Error::invalid("Native source result is missing"))?;
+        Ok((data, read, bound.lease.connection.clone()))
+    }
 
-        let provider_session = bound.lease.connection.clone();
+    pub(super) async fn native_origin(
+        self: &Arc<Self>,
+        context: Context,
+        args: Value,
+    ) -> Result<Value> {
+        let MasterOriginRequest {
+            root,
+            binding_ref,
+            resource,
+            generation,
+            revision,
+            receipt_id,
+        } = decode(&args)?;
+        if receipt_id.is_nil() {
+            return Err(Error::invalid(
+                "Expected a retained native master receipt identity",
+            ));
+        }
+        let request = Reconciliation {
+            root,
+            binding_ref,
+            resource,
+            generation,
+            revision,
+        };
+        let scope = format!("graph-master-origin:{receipt_id}");
+        let (data, read, _) = self
+            .observe_bound_project(&context, &request, &scope)
+            .await?;
+        let origin = request.observed_master(&data, &scope, receipt_id)?;
+        let verified = self.audit.verified_native_mux(
+            &context.session,
+            &origin.mux_request_id,
+            origin.mux_args_sha256.as_str(),
+            origin.mux_result_sha256.as_str(),
+            origin.artifact_sha256.as_str(),
+        )?;
+        read.check(self, &context, true)?;
+        let project = &read.origin().project;
+        let result = if verified {
+            json!({
+                "state":"mux_verified",
+                "receipt_id":receipt_id,
+                "source_revision":origin.source_revision,
+                "source_projection_sha256":origin.source_projection_sha256,
+                "artifact_sha256":origin.artifact_sha256
+            })
+        } else {
+            json!({"state":"unknown"})
+        };
+        Ok(json!({"project":project,"graph_schema":g::SCHEMA_VERSION,"result":result}))
+    }
+
+    pub(super) async fn reconcile_native_source(
+        self: &Arc<Self>,
+        context: Context,
+        args: Value,
+    ) -> Result<Value> {
+        let request: Reconciliation = decode(&args)?;
+        let (data, read, provider_session) = self
+            .observe_bound_project(&context, &request, SCOPE)
+            .await?;
+        let source = request.observed_source(&data)?;
         let broker = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             // Recheck the original read admission after observing and before
             // opening a write transaction. It remains held through commit.
             read.check(&broker, &context, true)?;
+            let origin = read.origin();
             let root = broker
                 .policy
                 .config()
                 .filesystem
                 .iter()
-                .find(|root| root.name == mapping.root && root.read)
+                .find(|root| root.name == origin.root && root.read)
                 .ok_or_else(forbidden)?;
             let mut state = broker
                 .project_graphs
@@ -213,7 +333,7 @@ impl Broker {
             let graphs = state.as_mut().ok_or_else(|| {
                 Error::unavailable("Private Project Graph service is not configured by this host")
             })?;
-            let project = g::ProjectId::parse(mapping.project).map_err(graph_error)?;
+            let project = g::ProjectId::parse(origin.project.clone()).map_err(graph_error)?;
             graphs.open_existing(&project, root)?;
             let owner = Owner {
                 session: context.session.clone(),
@@ -428,6 +548,62 @@ mod tests {
         wrong = data;
         wrong["page"]["items"][0]["private_source"] = json!("the source contract must be closed");
         assert!(request.observed_source(&wrong).is_err());
+    }
+
+    #[test]
+    fn master_observation_is_closed_and_keeps_the_original_revision() {
+        let (request, _) = request(12);
+        let receipt = uuid::Uuid::new_v4();
+        let scope = format!("graph-master-origin:{receipt}");
+        let valid = json!({"page":{
+            "version":{"resource":request.resource,"generation":request.generation,"revision":"12"},
+            "scope":scope,"items":[{
+                "schema":"motionwright.graph-master-origin/1",
+                "stable_id":receipt,
+                "source_revision":"3",
+                "source_projection_sha256":Digest::of_bytes(b"saved project revision 3"),
+                "mux_request_id":"a".repeat(32),
+                "mux_args_sha256":Digest::of_bytes(b"original request"),
+                "mux_result_sha256":Digest::of_bytes(b"original result"),
+                "artifact_sha256":Digest::of_bytes(b"original artifact")
+            }],
+            "complete":true,"next":null
+        }});
+        assert_eq!(
+            request
+                .observed_master(&valid, &scope, receipt)
+                .unwrap()
+                .source_revision,
+            "3"
+        );
+        for (pointer, replacement) in [
+            ("/page/version/revision", json!("11")),
+            ("/page/version/generation", json!(uuid::Uuid::new_v4())),
+            (
+                "/page/version/resource",
+                json!(format!("project:{}", uuid::Uuid::new_v4())),
+            ),
+            ("/page/next", json!("more")),
+            ("/page/scope", json!(SCOPE)),
+            ("/page/items/0/stable_id", json!(uuid::Uuid::new_v4())),
+            ("/page/items/0/source_revision", json!("13")),
+            ("/page/items/0/source_revision", json!("03")),
+            (
+                "/page/items/0/mux_request_id",
+                json!("not-a-broker-request"),
+            ),
+            ("/page/items/0/artifact_sha256", json!("not-a-digest")),
+        ] {
+            let mut wrong = valid.clone();
+            *wrong.pointer_mut(pointer).unwrap() = replacement;
+            assert!(
+                request.observed_master(&wrong, &scope, receipt).is_err(),
+                "{pointer}"
+            );
+        }
+        let mut wrong = valid;
+        wrong["page"]["items"][0]["producer"] = json!("client supplied");
+        assert!(request.observed_master(&wrong, &scope, receipt).is_err());
     }
 
     #[test]
