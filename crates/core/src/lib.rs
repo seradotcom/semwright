@@ -734,7 +734,7 @@ impl Broker {
                 &mut audit,
             )
             .await;
-        let result = match audit.finish(&result) {
+        let result = match audit.finish_dispatch(&request, &result) {
             Ok(()) => result,
             Err(_) => Err(Error::new(
                 ErrorCode::Internal,
