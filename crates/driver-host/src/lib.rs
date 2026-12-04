@@ -11,8 +11,8 @@ pub use profile_observation::HostProfileObservation;
 pub use startup_stderr::{DriverStartupStderrCustody, DriverStartupStderrSnapshot};
 
 pub use stdin_custody::{
-    HostStdinCapture, HostStdinCustody, HostStdinCustodyLosses, HostStdinCustodyReceiver,
-    HostStdinTerminalUnavailable, HostStdinWriteTerminal,
+    HostChildCompletion, HostStdinCapture, HostStdinCustody, HostStdinCustodyLosses,
+    HostStdinCustodyReceiver, HostStdinTerminalUnavailable, HostStdinWriteTerminal,
 };
 #[cfg(any(unix, windows))]
 mod owner_workspace_mounts;
@@ -1248,6 +1248,9 @@ impl HostToolExecutor for LinuxHostToolBroker {
             Some(stderr.clone()),
         )
         .await?;
+        let child_completion = stdin_custody
+            .as_mut()
+            .and_then(stdin_custody::StdinWriteTicket::take_child_completion);
         let execution = async {
             // Every failure after a child has been returned crosses the same
             // uncertain-outcome boundary, including missing pipe handles.
@@ -1296,7 +1299,12 @@ impl HostToolExecutor for LinuxHostToolBroker {
             result = execution => ToolCompletion::Finished(result),
         };
         match completion {
-            ToolCompletion::Finished(Ok(output)) => Ok(output),
+            ToolCompletion::Finished(Ok(output)) => {
+                if let Some(ticket) = child_completion {
+                    ticket.finish(&output);
+                }
+                Ok(output)
+            }
             ToolCompletion::Finished(Err(error)) => {
                 let _ = child.kill().await;
                 // Output/read/wait failure cannot roll back effects of a tool
