@@ -16,6 +16,22 @@ use std::{
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+const NATIVE_MUX: &str = "driver.mlt-video.av.mux";
+const MLT_PROVIDER: &str = "driver:mlt-video";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeMuxCompletion {
+    args_sha256: String,
+    result_sha256: String,
+}
+
+fn mux_digest(value: &serde_json::Value) -> Option<String> {
+    semwright_project_graph::composition::canonical_digest(value)
+        .ok()
+        .map(|digest| digest.as_str().to_owned())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -30,6 +46,8 @@ pub struct Record {
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<InvocationProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_mux_completion: Option<NativeMuxCompletion>,
     pub decision: String,
     pub ok: Option<bool>,
     pub error_code: Option<ErrorCode>,
@@ -243,6 +261,7 @@ impl Audit {
             session_tag: tag(session),
             backend: "unselected".into(),
             provenance,
+            native_mux_completion: None,
             decision: "not_evaluated".into(),
             ok: None,
             error_code: None,
@@ -292,6 +311,41 @@ impl Scope {
     pub fn policy_decision(&self) -> &str {
         &self.record.decision
     }
+    pub(super) fn finish_dispatch(
+        &mut self,
+        request: &ExecuteRequest,
+        result: &Result<serde_json::Value>,
+    ) -> Result<()> {
+        // Qualify only the provider result returned after the Broker's normal
+        // policy and output checks. A record of success alone cannot attest
+        // which bytes were delivered in that invocation.
+        if request.command == NATIVE_MUX
+            && self.record.command == NATIVE_MUX
+            && !request.dry_run
+            && self.record.backend == MLT_PROVIDER
+            && self.record.request_id != "invalid-id"
+            && matches!(
+                self.record.decision.as_str(),
+                "allow" | "allow_after_confirmation"
+            )
+            && self.record.provenance.as_ref().is_some_and(|source| {
+                source.source == SourceKind::Driver
+                    && source.provider == MLT_PROVIDER
+                    && source.execution_provider.as_deref() == Some(MLT_PROVIDER)
+                    && source.provider_generation.is_some()
+            })
+            && let Ok(output) = result
+            && let (Some(args_sha256), Some(result_sha256)) =
+                (mux_digest(&request.args), mux_digest(output))
+        {
+            self.record.native_mux_completion = Some(NativeMuxCompletion {
+                args_sha256,
+                result_sha256,
+            });
+        }
+        self.finish(result)
+    }
+
     pub fn finish(&mut self, result: &Result<serde_json::Value>) -> Result<()> {
         self.record.phase = "finish".into();
         self.record.unix_ms = now();
@@ -313,6 +367,7 @@ impl Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         if !self.finished {
+            self.record.native_mux_completion = None;
             self.record.phase = "abandoned".into();
             self.record.ok = Some(false);
             self.record.error_code = Some(ErrorCode::Cancelled);
@@ -337,6 +392,91 @@ mod tests {
         assert!(!text.contains("SECRET-TEST"));
         assert_eq!(a.tail(9).unwrap().len(), 2);
     }
+    #[test]
+    fn completed_mlts_bind_arguments_and_result_across_audit_reopen() {
+        const COMMAND: &str = "driver.mlt-video.av.mux";
+        const PROVIDER: &str = "driver:mlt-video";
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("audit");
+        let request = ExecuteRequest {
+            command: COMMAND.into(),
+            args: serde_json::json!({"output_path":"private-mux-selector.mp4"}),
+            dry_run: false,
+            backend: Some(PROVIDER.into()),
+        };
+        let output =
+            serde_json::json!({"artifact":{"path":"private-output.mp4","sha256":"a".repeat(64)}});
+        let provenance = InvocationProvenance {
+            provider: PROVIDER.into(),
+            source: SourceKind::Driver,
+            provider_version: "1".into(),
+            capability_version: "1".into(),
+            descriptor_sha256: "b".repeat(64),
+            untrusted_metadata: true,
+            catalog_revision: 1,
+            execution_provider: None,
+            provider_generation: None,
+        };
+        let original = unique_id();
+        {
+            let audit = Audit::open(&directory, 65536, 2).unwrap();
+            let start = |id: &str, backend: &str| {
+                let mut scope = audit
+                    .begin_with_provenance(COMMAND, id, "owner-session", Some(provenance.clone()))
+                    .unwrap();
+                scope.backend(backend);
+                scope.executed_provider(backend, Some(1));
+                scope.decision("allow");
+                scope
+            };
+            start(&original, PROVIDER)
+                .finish_dispatch(&request, &Ok(output.clone()))
+                .unwrap();
+            start(&unique_id(), PROVIDER)
+                .finish_dispatch(
+                    &request,
+                    &Err(Error::unavailable("Lost native result").uncertain()),
+                )
+                .unwrap();
+            start(&unique_id(), "driver:other")
+                .finish_dispatch(&request, &Ok(output.clone()))
+                .unwrap();
+            start(&unique_id(), PROVIDER)
+                .finish_dispatch(
+                    &ExecuteRequest {
+                        dry_run: true,
+                        ..request.clone()
+                    },
+                    &Ok(output.clone()),
+                )
+                .unwrap();
+        }
+        let audit = Audit::open(&directory, 65536, 2).unwrap();
+        let rows = audit.tail(16).unwrap();
+        let bound = rows
+            .iter()
+            .filter_map(|row| row.native_mux_completion.as_ref().map(|proof| (row, proof)))
+            .collect::<Vec<_>>();
+        assert_eq!(bound.len(), 1);
+        let (row, proof) = bound[0];
+        assert_eq!(row.request_id, original);
+        assert_eq!(row.phase, "finish");
+        assert!(row.outcome_known);
+        assert_eq!(proof.args_sha256, mux_digest(&request.args).unwrap());
+        assert_eq!(proof.result_sha256, mux_digest(&output).unwrap());
+        assert_ne!(
+            proof.result_sha256,
+            mux_digest(&serde_json::json!({
+                "artifact":{"path":"private-output.mp4","sha256":"c".repeat(64)}
+            }))
+            .unwrap()
+        );
+        let bytes = std::fs::read_to_string(directory.join("audit.jsonl")).unwrap();
+        assert!(
+            !bytes.contains("private-mux-selector.mp4") && !bytes.contains("private-output.mp4")
+        );
+    }
+
     #[test]
     fn restart_verifies_chain() {
         let d = tempfile::tempdir().unwrap();
