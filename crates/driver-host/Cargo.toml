@@ -10,6 +10,7 @@ default = []
 test-tools = []
 
 [dependencies]
+base64.workspace = true
 hex.workspace = true
 semwright-platform-api.workspace = true
 semwright-platform-services.workspace = true
