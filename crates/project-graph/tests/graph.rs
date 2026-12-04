@@ -734,6 +734,60 @@ fn provenance_explains_active_dependencies_derivatives_and_stale_reason() {
 }
 
 #[test]
+fn stale_provenance_follows_the_exact_visible_pins_to_the_changed_revision() {
+    let (mut graph, access, records) = chain();
+    let source = &records[0].pin.asset;
+    let middle = &records[1].pin.asset;
+    let end = &records[2].pin.asset;
+    let changed = observe(&mut graph, &access, source, "replacement", 20);
+
+    let causes = graph.stale_dependency_causes(&access, end).unwrap();
+    assert!(!causes.incomplete);
+    assert_eq!(causes.paths.len(), 1);
+    let path = &causes.paths[0];
+    assert_eq!(
+        path.reason,
+        ProvenanceReason::InputChanged {
+            asset: source.clone()
+        }
+    );
+    assert_eq!(path.inputs.len(), 2);
+    assert_eq!(&path.inputs[0].asset, middle);
+    assert_eq!(path.inputs[0].used_revision, records[1].pin.revision);
+    assert_eq!(
+        path.inputs[0].observed_revision.as_ref(),
+        Some(&records[1].pin.revision)
+    );
+    assert_eq!(&path.inputs[1].asset, source);
+    assert_eq!(path.inputs[1].used_revision, records[0].pin.revision);
+    assert_eq!(
+        path.inputs[1].observed_revision.as_ref(),
+        Some(&changed.pin.revision)
+    );
+
+    let visible = ProjectAccess::authorized(
+        owner(),
+        graph.project_id().clone(),
+        Some([middle.clone(), end.clone()].into()),
+        false,
+        composition::Digest::of_bytes(b"partial-provenance"),
+    )
+    .unwrap();
+    let partial = graph.stale_dependency_causes(&visible, end).unwrap();
+    assert!(partial.paths.is_empty());
+    assert!(partial.incomplete);
+
+    observe(&mut graph, &access, source, "x", 21);
+    assert!(
+        graph
+            .stale_dependency_causes(&access, end)
+            .unwrap()
+            .paths
+            .is_empty()
+    );
+}
+
+#[test]
 fn provenance_native_scope_only_admits_owner_selected_resources_and_cannot_write() {
     let (mut graph, access) = setup();
     let resource = composition::ResourceKey {
