@@ -118,10 +118,20 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(configure: impl FnOnce(&mut PolicyConfig), approver: Arc<dyn Approver>) -> Self {
+        Self::with_driver_action(configure, approver, "mount-test", "apply", "manim-runtime").await
+    }
+
+    async fn with_driver_action(
+        configure: impl FnOnce(&mut PolicyConfig),
+        approver: Arc<dyn Approver>,
+        driver: &str,
+        action: &str,
+        mount: &str,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let identity = ProviderIdentity::external(SourceKind::Driver, "mount-test", "1").unwrap();
+        let identity = ProviderIdentity::external(SourceKind::Driver, driver, "1").unwrap();
         let descriptor = CommandDescriptor {
-            name: format!("{}apply", identity.namespace),
+            name: format!("{}{action}", identity.namespace),
             version: "1".into(),
             description: "Test effect".into(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
@@ -147,7 +157,7 @@ impl Fixture {
             mount: Mount {
                 source: dir.path().to_path_buf(),
                 class: MountClass::Workspace,
-                logical_name: "manim-runtime".into(),
+                logical_name: mount.into(),
                 read_only: true,
                 execute: false,
             },
@@ -160,7 +170,7 @@ impl Fixture {
             ]
             .into(),
             filesystem: vec![FilesystemGrant {
-                name: "manim-runtime".into(),
+                name: mount.into(),
                 path: dir.path().into(),
                 read: true,
                 write: false,
@@ -213,7 +223,7 @@ impl Fixture {
                 "s",
                 "providers.mount.observe",
                 json!({
-                    "provider":self.provider.identity.id,"root":"manim-runtime",
+                    "provider":self.provider.identity.id,"root":self.root.mount.logical_name,
                 }),
                 false,
             )
@@ -243,6 +253,30 @@ impl Fixture {
             .await
     }
 }
+#[tokio::test]
+async fn voice_alignment_cannot_dispatch_with_a_direct_or_unprofiled_mount_request() {
+    let f = Fixture::with_driver_action(
+        |_| {},
+        Arc::new(NoApprover),
+        "audio-analysis",
+        "voice.align",
+        "analysis-input",
+    )
+    .await;
+    let command = &f.provider.descriptor.name;
+    let direct = f.execute("s", command, json!({}), false).await;
+    let ordinary_binding = f.issue().await;
+    let wrapped = f.call("s", f.bound(&ordinary_binding, false)).await;
+    for result in [direct, wrapped] {
+        assert!(
+            !result.ok,
+            "unprofiled request reached the alignment provider"
+        );
+        assert_eq!(result.error.unwrap().code, ErrorCode::PolicyDenied);
+    }
+    assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn live_binding_preserves_original_provenance_and_canonical_audit_parent() {
     let f = Fixture::new(|_| {}, Arc::new(NoApprover)).await;
