@@ -284,6 +284,27 @@ impl ProjectGraph {
         Ok(view)
     }
     pub fn file_scope(&self, access: &ProjectAccess, root: &str) -> Result<ProjectAccess> {
+        self.root_scope(access, root, &BTreeSet::new(), access.writable)
+    }
+
+    /// Restrict provenance to the granted root and native resources explicitly
+    /// associated with this canonical project by the trusted owner.
+    pub fn provenance_scope(
+        &self,
+        access: &ProjectAccess,
+        root: &str,
+        native_resources: &BTreeSet<composition::ResourceKey>,
+    ) -> Result<ProjectAccess> {
+        self.root_scope(access, root, native_resources, false)
+    }
+
+    fn root_scope(
+        &self,
+        access: &ProjectAccess,
+        root: &str,
+        native_resources: &BTreeSet<composition::ResourceKey>,
+        writable: bool,
+    ) -> Result<ProjectAccess> {
         self.access(access, false)?;
         let visible = self
             .assets
@@ -293,7 +314,9 @@ impl ProjectGraph {
                     && match &s.asset.locator {
                         None => true,
                         Some(DurableLocator::ScopedFile { root: r, .. }) => r == root,
-                        Some(DurableLocator::Native { .. }) => false,
+                        Some(DurableLocator::Native { resource, .. }) => {
+                            native_resources.contains(resource)
+                        }
                     }
             })
             .map(|(id, _)| id.clone())
@@ -302,7 +325,7 @@ impl ProjectGraph {
             access.owner.clone(),
             access.project.clone(),
             Some(visible),
-            access.writable,
+            writable,
             access.grants.clone(),
         )
     }
