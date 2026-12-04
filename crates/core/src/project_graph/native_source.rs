@@ -1,8 +1,11 @@
 //! Reconcile an owner-mapped source from a live, protected provider observation.
 use super::*;
 
+mod native_master;
+
 pub(super) const RECONCILE: &str = "project.asset.reconcile_native";
 pub(super) const NATIVE_ORIGIN: &str = "project.asset.native_origin";
+pub(super) const RECORD_MASTER: &str = "project.asset.record_native_master";
 const PROVIDER: &str = "driver:motionwright";
 const OBSERVE: &str = "driver.motionwright.observe";
 const SCOPE: &str = "graph-source";
@@ -67,6 +70,14 @@ struct MasterOrigin {
     mux_args_sha256: Digest,
     mux_result_sha256: Digest,
     artifact_sha256: Digest,
+}
+
+struct MasterLookup {
+    request: Reconciliation,
+    origin: MasterOrigin,
+    proof: Option<crate::audit::VerifiedNativeMux>,
+    read: crate::native_reads::NativeReadAdmission,
+    provider_session: String,
 }
 
 fn forbidden() -> Error {
@@ -250,11 +261,11 @@ impl Broker {
         Ok((data, read, bound.lease.connection.clone()))
     }
 
-    pub(super) async fn native_origin(
+    async fn lookup_native_master(
         self: &Arc<Self>,
-        context: Context,
+        context: &Context,
         args: Value,
-    ) -> Result<Value> {
+    ) -> Result<MasterLookup> {
         let MasterOriginRequest {
             root,
             binding_ref,
@@ -276,23 +287,43 @@ impl Broker {
             revision,
         };
         let scope = format!("graph-master-origin:{receipt_id}");
-        let (data, read, _) = self
-            .observe_bound_project(&context, &request, &scope)
+        let (data, read, provider_session) = self
+            .observe_bound_project(context, &request, &scope)
             .await?;
         let origin = request.observed_master(&data, &scope, receipt_id)?;
-        let verified = self.audit.verified_native_mux(
+        let proof = self.audit.verified_native_mux(
             &context.session,
             &origin.mux_request_id,
             origin.mux_args_sha256.as_str(),
             origin.mux_result_sha256.as_str(),
             origin.artifact_sha256.as_str(),
         )?;
-        read.check(self, &context, true)?;
+        read.check(self, context, true)?;
+        Ok(MasterLookup {
+            request,
+            origin,
+            proof,
+            read,
+            provider_session,
+        })
+    }
+
+    pub(super) async fn native_origin(
+        self: &Arc<Self>,
+        context: Context,
+        args: Value,
+    ) -> Result<Value> {
+        let MasterLookup {
+            origin,
+            proof,
+            read,
+            ..
+        } = self.lookup_native_master(&context, args).await?;
         let project = &read.origin().project;
-        let result = if let Some(verified) = verified {
+        let result = if let Some(verified) = proof {
             let mut result = json!({
                 "state":"mux_verified",
-                "receipt_id":receipt_id,
+                "receipt_id":origin.stable_id,
                 "source_revision":origin.source_revision,
                 "source_projection_sha256":origin.source_projection_sha256,
                 "artifact_sha256":origin.artifact_sha256
@@ -310,6 +341,28 @@ impl Broker {
         Ok(json!({"project":project,"graph_schema":g::SCHEMA_VERSION,"result":result}))
     }
 
+    pub(super) async fn record_native_master(
+        self: &Arc<Self>,
+        context: Context,
+        args: Value,
+    ) -> Result<Value> {
+        let MasterLookup {
+            request,
+            origin,
+            proof,
+            read,
+            provider_session,
+        } = self.lookup_native_master(&context, args).await?;
+        let proof = proof.ok_or_else(|| {
+            Error::unavailable("The original mux has no verified Broker completion")
+        })?;
+        let mux = native_master::BoundMux::from_verified(request, origin, proof, provider_session)?;
+        self.write_native_project(context, read, move |graph, access, owner| {
+            mux.record(graph, access, owner)
+        })
+        .await
+    }
+
     pub(super) async fn reconcile_native_source(
         self: &Arc<Self>,
         context: Context,
@@ -320,6 +373,33 @@ impl Broker {
             .observe_bound_project(&context, &request, SCOPE)
             .await?;
         let source = request.observed_source(&data)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            .ok_or_else(|| Error::invalid("Observation clock is unavailable"))?;
+        self.write_native_project(context, read, move |graph, access, owner| {
+            record_source(
+                graph,
+                access,
+                owner,
+                &request,
+                source,
+                &provider_session,
+                now,
+            )
+        })
+        .await
+    }
+
+    async fn write_native_project(
+        self: &Arc<Self>,
+        context: Context,
+        read: crate::native_reads::NativeReadAdmission,
+        record: impl FnOnce(&mut g::ProjectGraph, &g::ProjectAccess, &Owner) -> g::Result<g::AssetView>
+        + Send
+        + 'static,
+    ) -> Result<Value> {
         let broker = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             // Recheck the original read admission after observing and before
@@ -356,24 +436,9 @@ impl Broker {
             )
             .map_err(graph_error)?;
             let store = graphs.stores.get_mut(&project).ok_or_else(forbidden)?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-                .ok_or_else(|| Error::invalid("Observation clock is unavailable"))?;
             context.check_cancelled()?;
             let view = store
-                .transact(&access, |graph| {
-                    record_source(
-                        graph,
-                        &access,
-                        &owner,
-                        &request,
-                        source,
-                        &provider_session,
-                        now,
-                    )
-                })
+                .transact(&access, |graph| record(graph, &access, &owner))
                 .map_err(|error| {
                     let uncertain = matches!(&error, g::GraphError::Storage | g::GraphError::Io(_));
                     let error = graph_error(error);

@@ -16,7 +16,7 @@ class ContractTests(unittest.TestCase):
     def test_all_command_schemas_valid(self):
         # Original acc0 catalog contains 161 unique commands. The explicit,
         # separately policy-scoped providers.release_bound adds exactly one.
-        self.assertEqual(len(COMMANDS), 164)
+        self.assertEqual(len(COMMANDS), 165)
         for command in COMMANDS:
             for key in ("input_schema", "output_schema"):
                 with self.subTest(command=command["name"], kind=key):
@@ -96,6 +96,16 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(media["additionalProperties"])
         self.assertEqual(set(media["required"]), {"video_sha256", "audio_sha256"})
         self.assertNotIn("media_inputs", variants[0]["properties"])
+
+    def test_native_master_recording_reuses_the_closed_owner_selector(self):
+        read = REGISTRY["project.asset.native_origin"]
+        write = REGISTRY["project.asset.record_native_master"]
+        self.assertEqual(write["input_schema"], read["input_schema"])
+        self.assertEqual(set(write["requires"]), {"filesystem.read:root", "project.manage"})
+        self.assertEqual(write["backends"], ["core"])
+        self.assertEqual(write["risk"], "mutating")
+        self.assertEqual(write["idempotency"], "non_idempotent")
+        self.assertFalse(write["dry_run"])
 
     def test_unique_command_names(self):
         self.assertEqual(len(COMMANDS), len(REGISTRY))
