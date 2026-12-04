@@ -1,6 +1,6 @@
 //! Linux openat2 confinement. No canonicalize-then-open race for relative operations.
 //! Kernel < 5.6 / blocked openat2 fails closed. No fallback to unsafe string paths.
-use semwright_platform_api::filesystem::MAX_SCOPED_BINARY_BYTES;
+use semwright_platform_api::filesystem::{MAX_SCOPED_BINARY_BYTES, MAX_SCOPED_COPY_BYTES};
 use semwright_types::{Error, ErrorCode, Result};
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -107,6 +107,32 @@ pub(crate) fn retained_directory_identity(fd: BorrowedFd<'_>) -> Result<String> 
     ))
 }
 
+fn file_stamp(
+    m: &std::fs::Metadata,
+) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<std::time::SystemTime>,
+) {
+    (
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.nlink(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.created().ok(),
+    )
+}
+
 pub struct Root {
     fd: OwnedFd,
     pub readable: bool,
@@ -178,6 +204,54 @@ impl Root {
         }
         Ok(bytes)
     }
+    fn copy_file_exact_to(
+        &self,
+        path: &Path,
+        expected_bytes: u64,
+        destination: &mut dyn Write,
+    ) -> Result<()> {
+        if !self.readable {
+            return Err(Error::new(ErrorCode::PolicyDenied, "Root is not readable"));
+        }
+        if !(1..=MAX_SCOPED_COPY_BYTES).contains(&expected_bytes) {
+            return Err(Error::invalid(
+                "Copy size exceeds the scoped streaming budget",
+            ));
+        }
+        let open =
+            || open_beneath(&self.fd, path, libc::O_RDONLY | libc::O_NONBLOCK, 0).map(File::from);
+        let mut file = open()?;
+        let before = file.metadata()?;
+        if !before.is_file() || before.nlink() != 1 {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Only regular single-link files may be copied",
+            ));
+        }
+        if before.len() != expected_bytes {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "File length differs from the copy request",
+            ));
+        }
+        let copied = std::io::copy(
+            &mut Read::by_ref(&mut file).take(expected_bytes),
+            destination,
+        )?;
+        let after = file.metadata()?;
+        let current = open()?.metadata()?;
+        if copied != expected_bytes
+            || file_stamp(&before) != file_stamp(&after)
+            || file_stamp(&after) != file_stamp(&current)
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "File changed during the confined copy",
+            ));
+        }
+        Ok(())
+    }
+
     /// openat2-confined instance observation. Revalidation is best effort, not CAS.
     pub fn observe_file(
         &self,
@@ -233,21 +307,8 @@ impl Root {
             0,
         )?)
         .metadata()?;
-        let stamp = |m: &std::fs::Metadata| {
-            (
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.nlink(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-                m.created().ok(),
-            )
-        };
-        if stamp(&before) != stamp(&after)
-            || stamp(&after) != stamp(&current)
+        if file_stamp(&before) != file_stamp(&after)
+            || file_stamp(&after) != file_stamp(&current)
             || bytes.len() as u64 != after.len()
         {
             return Err(Error::new(
@@ -440,6 +501,14 @@ impl semwright_platform_api::filesystem::ScopedRoot for Root {
     fn read(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         Root::read(self, path, limit)
     }
+    fn copy_file_exact_to(
+        &self,
+        path: &Path,
+        bytes: u64,
+        destination: &mut dyn Write,
+    ) -> Result<()> {
+        Root::copy_file_exact_to(self, path, bytes, destination)
+    }
     fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         Root::write_atomic(self, path, bytes)
     }
@@ -551,6 +620,77 @@ mod tests {
         let r = Root::open(b.path(), true, false).unwrap();
         assert!(r.read(Path::new("link"), 10).is_err());
     }
+    #[test]
+    fn confined_exact_copy_checks_source_scope_and_length() {
+        use semwright_platform_api::filesystem::ScopedRoot;
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path(), true, false).unwrap();
+        let root: &dyn ScopedRoot = &root;
+        std::fs::write(dir.path().join("checkpoint"), b"original").unwrap();
+        std::os::unix::fs::symlink("checkpoint", dir.path().join("alias")).unwrap();
+        let mut copied = Vec::new();
+        for (name, size) in [
+            ("checkpoint", 0),
+            ("checkpoint", 7),
+            ("checkpoint", 9),
+            ("alias", 8),
+            ("../checkpoint", 8),
+        ] {
+            assert!(
+                root.copy_file_exact_to(Path::new(name), size, &mut copied)
+                    .is_err()
+            );
+            assert!(copied.is_empty());
+        }
+        let write_only = Root::open(dir.path(), false, true).unwrap();
+        assert!(
+            write_only
+                .copy_file_exact_to(Path::new("checkpoint"), 8, &mut copied)
+                .is_err()
+        );
+        assert!(copied.is_empty());
+        root.copy_file_exact_to(Path::new("checkpoint"), 8, &mut copied)
+            .unwrap();
+        assert_eq!(copied, b"original");
+    }
+
+    #[test]
+    fn confined_exact_copy_rejects_path_replacement_during_copy() {
+        struct ReplaceDuringCopy<'a>(&'a Path);
+
+        impl Write for ReplaceDuringCopy<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::fs::rename(self.0.join("checkpoint"), self.0.join("retained-original"))?;
+                std::fs::write(self.0.join("checkpoint"), b"replaced")?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("checkpoint"), b"original").unwrap();
+        let root = Root::open(dir.path(), true, false).unwrap();
+        let error = root
+            .copy_file_exact_to(
+                Path::new("checkpoint"),
+                8,
+                &mut ReplaceDuringCopy(dir.path()),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            std::fs::read(dir.path().join("retained-original")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("checkpoint")).unwrap(),
+            b"replaced"
+        );
+    }
+
     fn no_temporary_files(path: &Path) {
         assert!(std::fs::read_dir(path).unwrap().all(|e| {
             !e.unwrap()

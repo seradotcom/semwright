@@ -1167,10 +1167,10 @@ impl HostToolExecutor for LinuxHostToolBroker {
                         "Linux Host-tool mount authority disappeared",
                     )
                 })?;
-                if let Some(profile) =
-                    voice_profile.filter(|_| mount == voice_profile_scripts::ROOT_NAME)
+                if let Some(source) =
+                    voice_profile.and_then(|profile| profile.source_for_mount(mount))
                 {
-                    selected.source = profile.to_owned();
+                    selected.source = source.to_owned();
                 }
                 Ok(selected)
             })
@@ -4406,11 +4406,12 @@ impl DriverProvider {
                 roots,
                 state,
                 retained_manifest.is_some(),
-            );
+            )
+            .await?;
             #[cfg(target_os = "linux")]
-            let profile_scripts_sha256 = voice_profile_scripts.sha256();
+            let voice_resources = voice_profile_scripts.identity();
             #[cfg(not(target_os = "linux"))]
-            let profile_scripts_sha256 = None;
+            let voice_resources = None;
             let prepared_profile = retained_manifest
                 .map(|input| {
                     profile_observation::prepare_profile_observation(
@@ -4419,7 +4420,7 @@ impl DriverProvider {
                         &identity,
                         &bytes,
                         &sealed_tools,
-                        profile_scripts_sha256,
+                        voice_resources,
                     )
                 })
                 .transpose()?;
