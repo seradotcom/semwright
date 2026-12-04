@@ -137,21 +137,44 @@ impl Broker {
             (None, None),
         )?
         .ok_or_else(forbidden)?;
-        let mut child_bound = bound.clone();
-        child_bound.parent_request_id = Some(context.request_id.clone());
-        let result = Box::pin(self.clone().execute_inner(
-            context.session.clone(),
-            unique_id(),
-            ExecuteRequest {
-                command: OBSERVE.into(),
-                args: observe_args,
-                dry_run: false,
-                backend: Some(PROVIDER.into()),
-            },
-            context.cancellation.child_token(),
-            Some(child_bound),
-        ))
-        .await;
+        // Retain the original admission through storage while the existing
+        // bound transport enforces its own route, consent and completion checks.
+        let envelope = Arc::clone(self)
+            .execute(
+                context.session.clone(),
+                unique_id(),
+                ExecuteRequest {
+                    command: "providers.execute_bound".into(),
+                    args: json!({
+                        "binding_ref": request.binding_ref,
+                        "request": ExecuteRequest {
+                            command: OBSERVE.into(),
+                            args: observe_args,
+                            dry_run: false,
+                            backend: Some(PROVIDER.into()),
+                        },
+                    }),
+                    dry_run: false,
+                    backend: Some("core".into()),
+                },
+                context.cancellation.child_token(),
+            )
+            .await;
+        if !envelope.ok {
+            return Err(envelope
+                .error
+                .unwrap_or_else(|| Error::unavailable("Bound native source observation failed")));
+        }
+        let wrapped = envelope
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::invalid("Bound native observation result is missing"))?;
+        if wrapped["binding_ref"].as_str() != Some(request.binding_ref.as_str())
+            || wrapped["admission_current"].as_bool() != Some(true)
+        {
+            return Err(forbidden());
+        }
+        let result: Envelope = decode(&wrapped["result"])?;
         if !result.ok {
             return Err(result
                 .error
