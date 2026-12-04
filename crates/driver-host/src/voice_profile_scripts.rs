@@ -1,12 +1,22 @@
-//! Host-side staging for the fixed Python sources used by voice alignment.
-use crate::profile_observation::{VOICE_LAUNCHER_NAME, sha256_bytes};
+//! Host-side staging for the fixed Python sources and model used by voice alignment.
+use crate::profile_observation::{VOICE_LAUNCHER_NAME, VoiceProfileResources, sha256_bytes};
 use semwright_types::{Error, ErrorCode, Result};
-use std::{fs::OpenOptions, io::Write, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Write},
+    path::Path,
+};
 use tempfile::{Builder, TempDir};
 
-#[cfg(target_os = "linux")]
-pub(crate) const ROOT_NAME: &str = "alignment-profile";
+const PROFILE_ROOT: &str = "alignment-profile";
+const CHECKPOINT_ROOT: &str = "alignment-checkpoint";
+const CHECKPOINT_FILE: &str = "checkpoint.pt";
 const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const CHECKPOINT_BYTES: u64 = 377_664_473;
+#[cfg(target_os = "linux")]
+const CHECKPOINT_SHA256: &str = "488fd4f16de84438ffc945334278c1b9fb9b7159a806c1080b16111a958c945d";
 
 #[cfg(target_os = "linux")]
 const PROFILE_FILES: [(&str, &str); 4] = [
@@ -58,14 +68,7 @@ fn stage<'a>(
                 "A voice alignment script differs from its pinned original",
             ));
         }
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o400);
-        }
-        let mut output = options.open(directory.path().join(name))?;
+        let mut output = new_readonly_stage_file(&directory, name)?;
         output.write_all(&bytes)?;
         output.sync_all()?;
         identity.extend_from_slice(name.as_bytes());
@@ -79,52 +82,161 @@ fn stage<'a>(
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) enum VoiceProfileMount {
-    OtherTool,
-    Unavailable,
-    Staged(VoiceProfileScripts),
+fn new_readonly_stage_file(directory: &TempDir, name: &str) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o400);
+    }
+    Ok(options.open(directory.path().join(name))?)
 }
 
-#[cfg(any(target_os = "linux", test))]
-impl VoiceProfileMount {
-    #[cfg(target_os = "linux")]
-    /// A rejected profile must leave ordinary audio diagnostics available.
-    pub(crate) fn prepare(
-        manifest: &semwright_driver_sdk::Manifest,
-        roots: &[semwright_policy::FilesystemGrant],
-        state: &Path,
-        retained_manifest: bool,
-    ) -> Self {
-        if manifest.id != "audio-analysis"
-            || manifest.protocol < 7
-            || !manifest.interfaces.host_tools
-        {
-            return Self::OtherTool;
+struct CheckpointWriter {
+    file: File,
+    digest: Sha256,
+    remaining: u64,
+}
+
+impl Write for CheckpointWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Checkpoint size exceeded",
+            ));
         }
-        if !retained_manifest {
-            return Self::Unavailable;
-        }
-        stage_selected(manifest, roots, state)
-            .map(Self::Staged)
-            .unwrap_or(Self::Unavailable)
+        let written = self.file.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        self.remaining -= written as u64;
+        Ok(written)
     }
 
-    pub(crate) fn sha256(&self) -> Option<&str> {
-        match self {
-            Self::Staged(scripts) => Some(scripts.sha256()),
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+struct VoiceCheckpoint {
+    directory: TempDir,
+    sha256: String,
+    bytes: u64,
+}
+
+impl VoiceCheckpoint {
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+fn stage_checkpoint(
+    state: &Path,
+    bytes: u64,
+    expected_sha256: &str,
+    copy: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<VoiceCheckpoint> {
+    if bytes == 0 {
+        return Err(Error::invalid("Voice checkpoint must not be empty"));
+    }
+    let directory = Builder::new()
+        .prefix("voice-checkpoint-")
+        .tempdir_in(state)?;
+    let mut writer = CheckpointWriter {
+        file: new_readonly_stage_file(&directory, CHECKPOINT_FILE)?,
+        digest: Sha256::new(),
+        remaining: bytes,
+    };
+    copy(&mut writer)?;
+    let sha256 = hex::encode(writer.digest.finalize());
+    if writer.remaining != 0 || sha256 != expected_sha256 {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Voice checkpoint differs from its pinned original",
+        ));
+    }
+    writer.file.sync_all()?;
+    drop(writer.file);
+    Ok(VoiceCheckpoint {
+        directory,
+        sha256,
+        bytes,
+    })
+}
+
+pub(crate) struct VoiceProfileRoots {
+    scripts: VoiceProfileScripts,
+    checkpoint: VoiceCheckpoint,
+}
+
+impl VoiceProfileRoots {
+    pub(crate) fn source_for_mount(&self, root: &str) -> Option<&Path> {
+        match root {
+            PROFILE_ROOT => Some(self.scripts.path()),
+            CHECKPOINT_ROOT => Some(self.checkpoint.path()),
             _ => None,
         }
     }
 
-    pub(crate) fn for_tool(&self, name: &str) -> Result<Option<&Path>> {
+    fn identity(&self) -> VoiceProfileResources {
+        VoiceProfileResources {
+            scripts_sha256: self.scripts.sha256().to_owned(),
+            checkpoint_sha256: self.checkpoint.sha256.clone(),
+            checkpoint_bytes: self.checkpoint.bytes,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) enum VoiceProfileMount {
+    OtherTool,
+    Unavailable,
+    Staged(VoiceProfileRoots),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl VoiceProfileMount {
+    /// A rejected profile must leave ordinary audio diagnostics available.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn prepare(
+        manifest: &semwright_driver_sdk::Manifest,
+        roots: &[semwright_policy::FilesystemGrant],
+        state: &Path,
+        retained_manifest: bool,
+    ) -> Result<Self> {
+        if manifest.id != "audio-analysis"
+            || manifest.protocol < 7
+            || !manifest.interfaces.host_tools
+        {
+            return Ok(Self::OtherTool);
+        }
+        if !retained_manifest {
+            return Ok(Self::Unavailable);
+        }
+        let manifest = manifest.clone();
+        let roots = roots.to_vec();
+        let state = state.to_owned();
+        let staged = tokio::task::spawn_blocking(move || stage_selected(&manifest, &roots, &state))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Voice profile staging did not finish"))?;
+        Ok(staged.map(Self::Staged).unwrap_or(Self::Unavailable))
+    }
+
+    pub(crate) fn identity(&self) -> Option<VoiceProfileResources> {
+        match self {
+            Self::Staged(roots) => Some(roots.identity()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn for_tool(&self, name: &str) -> Result<Option<&VoiceProfileRoots>> {
         match self {
             _ if name != VOICE_LAUNCHER_NAME => Ok(None),
             Self::OtherTool => Ok(None),
-            Self::Staged(scripts) => Ok(Some(scripts.path())),
+            Self::Staged(roots) => Ok(Some(roots)),
             Self::Unavailable => Err(Error::new(
                 ErrorCode::Unsupported,
-                "Voice alignment requires the Host-staged launcher sources",
+                "Voice alignment requires the Host-staged launcher sources and checkpoint",
             )),
         }
     }
@@ -135,27 +247,41 @@ fn stage_selected(
     manifest: &semwright_driver_sdk::Manifest,
     roots: &[semwright_policy::FilesystemGrant],
     state: &Path,
-) -> Option<VoiceProfileScripts> {
+) -> Option<VoiceProfileRoots> {
     use semwright_platform_api::filesystem::ScopedFilesystem;
-    if !manifest.tools.iter().any(|tool| {
-        tool.name == VOICE_LAUNCHER_NAME && tool.mounts.iter().any(|root| root == ROOT_NAME)
-    }) || !manifest
-        .mounts
+    let launcher = manifest
+        .tools
         .iter()
-        .any(|mount| mount.root == ROOT_NAME && mount.read_only && !mount.execute)
-    {
-        return None;
-    }
-    let grant = roots
-        .iter()
-        .find(|grant| grant.name == ROOT_NAME && grant.read)?;
-    let root = semwright_platform_services::filesystem()
-        .open_root(&grant.path, true, false)
-        .ok()?;
-    stage(state, PROFILE_FILES, |name| {
-        root.read(Path::new(name), MAX_SCRIPT_BYTES)
+        .find(|tool| tool.name == VOICE_LAUNCHER_NAME)?;
+    let filesystem = semwright_platform_services::filesystem();
+    let open = |name: &str| {
+        if !launcher.mounts.iter().any(|root| root == name)
+            || !manifest
+                .mounts
+                .iter()
+                .any(|mount| mount.root == name && mount.read_only && !mount.execute)
+        {
+            return None;
+        }
+        let grant = roots
+            .iter()
+            .find(|grant| grant.name == name && grant.read)?;
+        filesystem.open_root(&grant.path, true, false).ok()
+    };
+    let script_grant = open(PROFILE_ROOT)?;
+    let checkpoint_grant = open(CHECKPOINT_ROOT)?;
+    let scripts = stage(state, PROFILE_FILES, |name| {
+        script_grant.read(Path::new(name), MAX_SCRIPT_BYTES)
     })
-    .ok()
+    .ok()?;
+    let checkpoint = stage_checkpoint(state, CHECKPOINT_BYTES, CHECKPOINT_SHA256, |writer| {
+        checkpoint_grant.copy_file_exact_to(Path::new(CHECKPOINT_FILE), CHECKPOINT_BYTES, writer)
+    })
+    .ok()?;
+    Some(VoiceProfileRoots {
+        scripts,
+        checkpoint,
+    })
 }
 
 #[cfg(test)]
@@ -184,13 +310,34 @@ mod tests {
         )
         .unwrap();
         let target = staged.path().to_path_buf();
-        let staged = VoiceProfileMount::Staged(staged);
+        let bytes = b"fixture model";
+        let checkpoint = stage_checkpoint(
+            temp.path(),
+            bytes.len() as u64,
+            &sha256_bytes(bytes),
+            |output| {
+                output.write_all(bytes)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let checkpoint_dir = checkpoint.path().to_owned();
+        let staged = VoiceProfileMount::Staged(VoiceProfileRoots {
+            scripts: staged,
+            checkpoint,
+        });
+        let roots = staged.for_tool(VOICE_LAUNCHER_NAME).unwrap().unwrap();
+        assert_eq!(roots.source_for_mount(PROFILE_ROOT), Some(target.as_path()));
         assert_eq!(
-            staged.for_tool(VOICE_LAUNCHER_NAME).unwrap(),
-            Some(target.as_path())
+            roots.source_for_mount(CHECKPOINT_ROOT),
+            Some(checkpoint_dir.as_path())
         );
-        assert_eq!(staged.for_tool("audio-meter").unwrap(), None);
-        assert_eq!(staged.sha256().unwrap().len(), 64);
+        assert!(roots.source_for_mount("analysis-input").is_none());
+        assert!(staged.for_tool("audio-meter").unwrap().is_none());
+        let identity = staged.identity().unwrap();
+        assert_eq!(identity.scripts_sha256.len(), 64);
+        assert_eq!(identity.checkpoint_sha256, sha256_bytes(bytes));
+        assert_eq!(identity.checkpoint_bytes, bytes.len() as u64);
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), FILES.len());
         std::fs::write(source.join(FILES[0].0), b"changed after verification").unwrap();
         assert_eq!(std::fs::read(target.join(FILES[0].0)).unwrap(), FILES[0].1);
@@ -201,17 +348,61 @@ mod tests {
     }
 
     #[test]
+    fn host_voice_checkpoint_retains_only_the_exact_verified_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = b"bounded checkpoint fixture";
+        let source = temp.path().join("original.bin");
+        std::fs::write(&source, original).unwrap();
+        let checkpoint = stage_checkpoint(
+            temp.path(),
+            original.len() as u64,
+            &sha256_bytes(original),
+            |writer| {
+                let mut input = std::fs::File::open(&source)?;
+                std::io::copy(&mut input, writer)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let staged = checkpoint.path().join(CHECKPOINT_FILE);
+        std::fs::write(&source, b"replaced after verification").unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), original);
+        assert_eq!(std::fs::read_dir(checkpoint.path()).unwrap().count(), 1);
+        drop(checkpoint);
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn host_voice_checkpoint_discards_partial_or_unpinned_copies() {
+        let temp = tempfile::tempdir().unwrap();
+        let correct = b"123456";
+        let digest = sha256_bytes(correct);
+        for bytes in [
+            b"12".as_slice(),
+            b"12345x".as_slice(),
+            b"1234567".as_slice(),
+        ] {
+            let result = stage_checkpoint(temp.path(), correct.len() as u64, &digest, |writer| {
+                writer.write_all(bytes)?;
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn missing_host_voice_scripts_only_block_the_selected_launcher() {
         let unavailable = VoiceProfileMount::Unavailable;
         assert!(unavailable.for_tool(VOICE_LAUNCHER_NAME).is_err());
-        assert_eq!(unavailable.for_tool("audio-meter").unwrap(), None);
-        assert_eq!(
+        assert!(unavailable.for_tool("audio-meter").unwrap().is_none());
+        assert!(
             VoiceProfileMount::OtherTool
                 .for_tool(VOICE_LAUNCHER_NAME)
-                .unwrap(),
-            None
+                .unwrap()
+                .is_none()
         );
-        assert!(unavailable.sha256().is_none());
+        assert!(unavailable.identity().is_none());
     }
 
     #[test]
