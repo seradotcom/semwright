@@ -518,7 +518,10 @@ async fn project_provenance_route_explains_registered_asset_without_inventing_pr
 
 #[tokio::test]
 async fn project_provenance_reopens_only_owner_mapped_native_resources() {
-    use graph::composition::{Digest, Owner, PrincipalBinding, ResourceKey};
+    use graph::composition::{
+        Address, BaseState, BaseStateSet, Concurrency, Digest, EvidenceSource, ObservationRef,
+        Owner, PrincipalBinding, ResourceKey, Revision,
+    };
 
     let (_temp, root, state) = fixture();
     let principal = "os-user-v1:fixture:native-provenance";
@@ -543,11 +546,12 @@ async fn project_provenance_reopens_only_owner_mapped_native_resources() {
 
     // Retain a locator through the trusted store fixture, never a client write.
     let owner_binding = PrincipalBinding::Named(principal.into());
+    let owner = Owner {
+        session: session.clone(),
+        principal: owner_binding.clone(),
+    };
     let access = graph::ProjectAccess::authorized(
-        Owner {
-            session: session.clone(),
-            principal: owner_binding.clone(),
-        },
+        owner.clone(),
         id.clone(),
         None,
         true,
@@ -572,8 +576,54 @@ async fn project_provenance_reopens_only_owner_mapped_native_resources() {
     let mut store =
         graph::GraphStore::open(&state.join(id.as_str()), id.clone(), owner_binding, false)
             .unwrap();
+    let digest = Digest::of_bytes(b"native-project-revision");
+    let generation = "retained-generation";
+    let candidate = graph::RevisionCandidate {
+        version: graph::SCHEMA_VERSION,
+        asset: asset.id.clone(),
+        fingerprint: graph::Fingerprint {
+            bytes: Some(digest.clone()),
+            projection: None,
+        },
+        equivalence: graph::Equivalence::ExactBytes,
+        observed_unix_ms: 1,
+        binding_generation: 1,
+        observation: ObservationRef {
+            id: "native-source-observation".into(),
+            base: BaseStateSet(vec![BaseState {
+                key: resource.clone(),
+                document_id: id.as_str().into(),
+                provider_session: "native-source-session".into(),
+                generation: generation.into(),
+                revision: Revision::Fingerprint(digest.clone()),
+                concurrency: Concurrency::CompareAndSwap,
+            }]),
+            source: EvidenceSource::NativeApi,
+            method: "test-native-observation".into(),
+            method_version: 1,
+            scope: vec![Address {
+                resource: resource.clone(),
+                logical_id: "recorded-result".into(),
+                property: "content".into(),
+            }],
+            artifact: Some(digest),
+            exhaustive: true,
+        },
+        coverage: graph::Coverage::complete(),
+    };
+    let adapter = graph::RevisionAdapter::registered(
+        resource.clone(),
+        EvidenceSource::NativeApi,
+        candidate.observation.method.clone(),
+        1,
+    )
+    .unwrap();
+    let revision = adapter.admit(&owner, &id, &asset.id, 1, candidate).unwrap();
     store
-        .transact(&access, |state| state.register(&access, asset.clone()))
+        .transact(&access, |state| {
+            state.register(&access, asset.clone())?;
+            state.accept_revision(&access, revision)
+        })
         .unwrap();
     drop(store);
 
@@ -623,6 +673,9 @@ async fn project_provenance_reopens_only_owner_mapped_native_resources() {
     assert_eq!(native_view["schema"], "semwright.native-graph-provenance/1");
     assert_eq!(native_view["view"], view);
     assert_eq!(native_view["inputs"], json!([]));
+    assert_eq!(native_view["subject_generation"], generation);
+    assert!(!native_view["view"]["asset"]["latest_revision"].is_null());
+    assert!(native_view.get("provider_session").is_none());
     let mut wrong_subject = lookup.clone();
     wrong_subject["native"]["stable_id"] = json!("wrong-native-result");
     let denied = call(
