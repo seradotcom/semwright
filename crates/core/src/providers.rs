@@ -23,6 +23,7 @@ impl DerefMut for ProviderCatalog {
 }
 pub(super) struct ProviderLease {
     pub provider: Arc<dyn Provider>,
+    pub host_driver: Option<Arc<semwright_driver_host::DriverProvider>>,
     pub identity: ProviderIdentity,
     pub generation: u64,
     pub connection: String,
@@ -100,6 +101,7 @@ impl ProviderCatalog {
                 name,
                 Arc::new(ProviderLease {
                     provider,
+                    host_driver: None,
                     identity,
                     generation: 0,
                     connection: unique_id(),
@@ -238,15 +240,20 @@ impl Broker {
     ) -> Result<u64> {
         let bindings = provider.workspace_mount_bindings();
         let profile = provider.profile_observation();
-        self.mount_provider_with_workspace_and_profile(provider, bindings, profile)
-            .await
+        self.mount_provider_with_workspace_and_profile(
+            provider.clone(),
+            bindings,
+            profile,
+            Some(provider),
+        )
+        .await
     }
     pub(super) async fn mount_provider_with_workspace(
         self: &Arc<Self>,
         provider: Arc<dyn Provider>,
         workspace_mounts: Result<MountBindings>,
     ) -> Result<u64> {
-        self.mount_provider_with_workspace_and_profile(provider, workspace_mounts, None)
+        self.mount_provider_with_workspace_and_profile(provider, workspace_mounts, None, None)
             .await
     }
     async fn mount_provider_with_workspace_and_profile(
@@ -254,6 +261,7 @@ impl Broker {
         provider: Arc<dyn Provider>,
         workspace_mounts: Result<MountBindings>,
         profile_observation: Option<Arc<semwright_driver_host::HostProfileObservation>>,
+        host_driver: Option<Arc<semwright_driver_host::DriverProvider>>,
     ) -> Result<u64> {
         let workspace_mounts = workspace_mounts.and_then(|bindings| {
             self.validate_owner_workspace_bindings(&bindings)
@@ -315,6 +323,7 @@ impl Broker {
         let epoch = lifetime.child_token();
         let lease = Arc::new(ProviderLease {
             provider,
+            host_driver,
             identity: identity.clone(),
             generation: candidate.revision(),
             connection: unique_id(),
@@ -512,6 +521,7 @@ impl Broker {
         let epoch = lease.lifetime.child_token();
         let updated = Arc::new(ProviderLease {
             provider: lease.provider.clone(),
+            host_driver: lease.host_driver.clone(),
             identity: lease.identity.clone(),
             generation: candidate.revision(),
             connection: lease.connection.clone(),
@@ -731,6 +741,7 @@ impl Broker {
             let epoch = previous.lifetime.child_token();
             let updated = Arc::new(ProviderLease {
                 provider: previous.provider.clone(),
+                host_driver: previous.host_driver.clone(),
                 identity: previous.identity.clone(),
                 generation: revision,
                 connection: previous.connection.clone(),

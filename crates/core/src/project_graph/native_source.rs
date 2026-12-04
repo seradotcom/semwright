@@ -289,14 +289,21 @@ impl Broker {
         )?;
         read.check(self, &context, true)?;
         let project = &read.origin().project;
-        let result = if verified {
-            json!({
+        let result = if let Some(verified) = verified {
+            let mut result = json!({
                 "state":"mux_verified",
                 "receipt_id":receipt_id,
                 "source_revision":origin.source_revision,
                 "source_projection_sha256":origin.source_projection_sha256,
                 "artifact_sha256":origin.artifact_sha256
-            })
+            });
+            if let Some(digest) = verified.sealed_tools_sha256 {
+                result["sealed_tools_sha256"] = json!(digest);
+            }
+            if let Some(inputs) = verified.media_inputs {
+                result["media_inputs"] = json!(inputs);
+            }
+            result
         } else {
             json!({"state":"unknown"})
         };

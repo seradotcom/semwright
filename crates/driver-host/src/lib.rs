@@ -1,6 +1,7 @@
 //! Sandboxed persistent application-driver host. Drivers are mounted into the broker as Providers.
 #[cfg(any(unix, windows))]
 mod loopback;
+mod native_mux;
 mod operation_permits;
 mod profile_observation;
 #[cfg(target_os = "linux")]
@@ -333,6 +334,7 @@ struct HostToolJobEntry {
     owner_session: String,
     cancellation: CancellationToken,
     status: Arc<Mutex<RuntimeToolJobStatus>>,
+    native_mux: Option<Arc<native_mux::Observation>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1966,6 +1968,7 @@ struct PendingResponse {
     session: Option<String>,
     cancellation: CancellationToken,
     charged_tool_cpu_seconds: Arc<Mutex<u64>>,
+    native_mux: Option<Arc<native_mux::Observation>>,
 }
 
 struct V2Io {
@@ -1989,6 +1992,16 @@ impl V2Io {
         request: &Request,
         id: &str,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+    ) -> Result<oneshot::Receiver<Response>> {
+        self.begin_observed(request, id, owner_scope, None).await
+    }
+
+    async fn begin_observed(
+        &self,
+        request: &Request,
+        id: &str,
+        owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+        native_mux: Option<Arc<native_mux::Observation>>,
     ) -> Result<oneshot::Receiver<Response>> {
         if owner_scope.is_some()
             && !matches!(request, Request::Execute { id: request_id, .. } if request_id == id)
@@ -2031,6 +2044,7 @@ impl V2Io {
                     session,
                     cancellation,
                     charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
+                    native_mux,
                 },
             );
         }
@@ -2685,6 +2699,7 @@ fn spawn_v2_reader(
                                                 owner_session: owner_session.clone(),
                                                 cancellation: cancellation.clone(),
                                                 status: status.clone(),
+                                                native_mux: None,
                                             },
                                         )
                                         .is_none()
@@ -2806,6 +2821,13 @@ fn spawn_v2_reader(
 
                     let owner_session =
                         parent_session.expect("validated typed runtime-tool job parent session");
+                    let native_mux = pending
+                        .lock()
+                        .await
+                        .get(&parent)
+                        .filter(|entry| !entry.cancellation.is_cancelled())
+                        .and_then(|entry| entry.native_mux.clone())
+                        .filter(|mux| mux.start(&name, &args, &stdin, cwd.as_ref()));
                     let input = input.clone();
                     let pending = pending.clone();
                     let broker = tool_broker.clone();
@@ -2841,6 +2863,7 @@ fn spawn_v2_reader(
                                                 owner_session: owner_session.clone(),
                                                 cancellation: cancellation.clone(),
                                                 status: status.clone(),
+                                                native_mux,
                                             },
                                         )
                                         .is_none()
@@ -2964,6 +2987,17 @@ fn spawn_v2_reader(
                         Some(entry) if entry.owner_session == caller_session => {
                             let status = entry.status.lock().await.clone();
                             let terminal = status.terminal();
+                            if terminal && let Some(mux) = &entry.native_mux {
+                                let owner = pending
+                                    .lock()
+                                    .await
+                                    .get(&parent)
+                                    .filter(|entry| !entry.cancellation.is_cancelled())
+                                    .and_then(|entry| entry.native_mux.clone());
+                                if owner.is_some_and(|owner| Arc::ptr_eq(&owner, mux)) {
+                                    mux.collect(&status);
+                                }
+                            }
                             let request = Request::ToolJobState {
                                 id: id.clone(),
                                 job: job.clone(),
@@ -4736,12 +4770,55 @@ impl DriverProvider {
         Ok(provided)
     }
 
+    /// Asserts only the Host-sealed executable set and its matching mux child.
+    /// The digest does not attest transitive libraries or the complete runtime mount.
+    pub async fn execute_observed_native_mux(
+        &self,
+        context: &Context,
+        descriptor: &CommandDescriptor,
+        args: &Value,
+        owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+    ) -> Result<(Value, Option<String>)> {
+        let observation = (self.identity.id == "driver:mlt-video"
+            && descriptor.name == native_mux::COMMAND)
+            .then(|| descriptor_digest(descriptor))
+            .transpose()?
+            .map(|digest| Arc::new(native_mux::Observation::new(&digest, args)));
+        let output = self
+            .execute_owned(context, descriptor, args, owner_scope, observation.clone())
+            .await?;
+        let digest = observation
+            .filter(|observation| observation.matches_result(&output))
+            .and_then(|_| self.native_mux_tool_digest());
+        Ok((output, digest))
+    }
+
+    fn native_mux_tool_digest(&self) -> Option<String> {
+        #[cfg(any(unix, target_os = "windows"))]
+        {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            digest.update(b"semwright.host-mlt-sealed-tools/1\0");
+            digest.update(hex::decode(&self.manifest.sha256).ok()?);
+            for name in native_mux::TOOLS {
+                let tool = self._tools.iter().find(|tool| tool.name == name)?;
+                digest.update(name.as_bytes());
+                digest.update(b"\0");
+                digest.update(hex::decode(&tool.sha256).ok()?);
+            }
+            Some(hex::encode(digest.finalize()))
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        None
+    }
+
     async fn execute_owned(
         &self,
         context: &Context,
         descriptor: &CommandDescriptor,
         args: &Value,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+        native_mux: Option<Arc<native_mux::Observation>>,
     ) -> Result<Value> {
         if owner_scope.is_some()
             && (self.manifest.protocol < 9
@@ -4842,7 +4919,7 @@ impl DriverProvider {
                 }
                 ProtocolIo::V2(io) => {
                     let receiver = io
-                        .begin_with_owner_scope(&execute, &id, owner_scope)
+                        .begin_observed(&execute, &id, owner_scope, native_mux)
                         .await?;
                     let response_future = async {
                         match tokio::time::timeout(timeout, receiver).await {
@@ -5053,7 +5130,8 @@ impl Provider for DriverProvider {
         descriptor: &CommandDescriptor,
         args: &Value,
     ) -> Result<Value> {
-        self.execute_owned(context, descriptor, args, None).await
+        self.execute_owned(context, descriptor, args, None, None)
+            .await
     }
     async fn execute_with_owner_scope(
         &self,
@@ -5062,7 +5140,7 @@ impl Provider for DriverProvider {
         args: &Value,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     ) -> Result<Value> {
-        self.execute_owned(context, descriptor, args, owner_scope)
+        self.execute_owned(context, descriptor, args, owner_scope, None)
             .await
     }
     fn emits_native_refs(&self) -> bool {
@@ -5437,6 +5515,7 @@ mod host_tool_protocol_tests {
             session: allows_host_tools.then(|| "session-a".into()),
             cancellation: CancellationToken::new(),
             charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
+            native_mux: None,
         }
     }
 
