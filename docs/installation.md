@@ -148,9 +148,11 @@ children. This setting does not relocate Windows AppContainer profile TEMP or es
 persistent-session or peer-attestation guarantees.
 
 Windows broker connections require a live process handle supplied to the client by a trusted
-launcher. A PID or a handle value copied from another process is not sufficient, and a
-general-purpose launcher for this handoff is not yet included. Until the handoff is provided,
-Windows clients fail closed rather than sending a handshake to an unverified server.
+launcher. A PID or a handle value copied from another process is not sufficient. The optional
+`scripts/windows/launch-mcp-with-broker.py` helper forwards an already-provided broker handle to
+`semwright-mcp` without consuming MCP stdio or starting a broker. It requires Python on Windows
+and an upstream trusted supervisor that owns and passes the actual process handle; it does not
+establish executable provenance or provide that supervisor. Clients without the handoff fail closed.
 
 The daemon rejects filesystem grants that overlap the selected data root, including its ancestors
 and descendants, using canonical path comparisons. Keep project grants in a separate directory;
