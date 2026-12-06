@@ -1607,6 +1607,45 @@ mod setup_tests {
         assert!(!root.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn setup_data_root_real_process_dry_run_is_nonwriting() {
+        const PROBE: &str = "SEMWRIGHT_TEST_SETUP_DATA_ROOT";
+        if let Some(root) = std::env::var_os(PROBE) {
+            let root = PathBuf::from(root);
+            let cli = Cli::try_parse_from(["semwright", "--dry-run", "--json", "setup"]).unwrap();
+            let result = setup_result(&cli).unwrap();
+            assert_eq!(result["setup"], "dry-run");
+            assert_eq!(
+                result["config"]["path"],
+                json!(root.join("config/daemon.toml"))
+            );
+            assert!(!root.join("config").exists());
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        semwright_platform_services::private_data_directory(&root).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "setup_tests::setup_data_root_real_process_dry_run_is_nonwriting",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("SEMWRIGHT_DATA_DIR", &root)
+            .env(PROBE, &root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated setup dry run failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!root.join("config").exists());
+    }
+
     fn selected_setup_cli(path: &Path, dry_run: bool) -> Cli {
         let mut args = vec![std::ffi::OsString::from("semwright")];
         if dry_run {
