@@ -2,7 +2,7 @@
 
 use semwright_protocol::{Client, ClientMessage, ServerMessage, read_frame, write_frame};
 use semwright_types::{ErrorCode, PROTOCOL_VERSION};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::windows::named_pipe::NamedPipeClient,
@@ -25,6 +25,90 @@ const HANDLE_TEST: &str = "duplicated_broker_handle_reaches_client_and_rejects_f
 const HANDLE_OK: &str = "HANDOFF_PROCESS_HANDLE_VALID";
 const CLIENT_ACCEPTED: &str = "HANDOFF_CLIENT_ACCEPTED";
 const CLIENT_DENIED: &str = "HANDOFF_CLIENT_DENIED";
+
+#[tokio::test]
+async fn endpoint_reservation_releases_on_drop() {
+    let pipe = format!(
+        r"\\.\pipe\semwright-test-reservation-{}",
+        uuid::Uuid::new_v4()
+    );
+    let reservation = semwright_daemon::server::reserve_windows_endpoint(Path::new(&pipe)).unwrap();
+    assert!(semwright_daemon::server::reserve_windows_endpoint(Path::new(&pipe)).is_err());
+    drop(reservation);
+    let replacement = semwright_daemon::server::reserve_windows_endpoint(Path::new(&pipe)).unwrap();
+    drop(replacement);
+}
+
+#[tokio::test]
+async fn endpoint_reservation_survives_early_client_disconnect() {
+    let temp = tempfile::tempdir().unwrap();
+    let pipe = format!(
+        r"\\.\pipe\semwright-test-reservation-{}",
+        uuid::Uuid::new_v4()
+    );
+    let reservation = semwright_daemon::server::reserve_windows_endpoint(Path::new(&pipe)).unwrap();
+    let early = semwright_platform_services::windows_pipe_client(Path::new(&pipe))
+        .expect("reserved endpoint must expose the early connection case");
+    drop(early);
+
+    let broker = semwright_core::Broker::new(
+        semwright_policy::Policy::new(semwright_policy::PolicyConfig::default()).unwrap(),
+        Vec::new(),
+        semwright_core::audit::Audit::open(&temp.path().join("audit"), 65536, 2).unwrap(),
+        Arc::new(semwright_core::NoApprover),
+        None,
+        serde_json::json!({"test": "early-disconnect"}),
+        true,
+    )
+    .unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _cancel = stop.clone().drop_guard();
+    let task = tokio::spawn(semwright_daemon::server::serve_reserved_windows_endpoint(
+        reservation,
+        broker,
+        stop.clone(),
+    ));
+    let mut client = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match semwright_platform_services::windows_pipe_client(Path::new(&pipe)) {
+                Ok(client) => break client,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("broker did not accept a client after early disconnect");
+    write_frame(
+        &mut client,
+        &ClientMessage::Hello {
+            version: PROTOCOL_VERSION,
+            session: None,
+        },
+    )
+    .await
+    .expect("normal client hello failed");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(8),
+        read_frame::<_, ServerMessage>(&mut client),
+    )
+    .await
+    .expect("normal client welcome timed out")
+    .expect("normal client welcome failed");
+    assert!(matches!(
+        reply,
+        ServerMessage::Welcome {
+            version: PROTOCOL_VERSION,
+            ..
+        }
+    ));
+    drop(client);
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("server did not stop")
+        .unwrap()
+        .expect("server failed after the early disconnect");
+}
 
 // Diagnostic only: the caller is the process that directly created and retained
 // the trusted broker. This does not establish trust in an arbitrary PID or image.
