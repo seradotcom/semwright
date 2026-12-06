@@ -45,6 +45,11 @@ pub fn retain_private_setup_directory(
     semwright_platform_windows_sys::launch::retain_private_setup_directory(path)
 }
 #[cfg(target_os = "windows")]
+/// Initialize validated private children under an owner-selected Windows data root.
+pub fn initialize_selected_data_paths(root: &Path) -> Result<PlatformPaths> {
+    semwright_platform_windows_sys::paths::selected_data_paths(root)
+}
+#[cfg(target_os = "windows")]
 pub fn windows_pipe_path(kind: &str) -> Result<PathBuf> {
     semwright_platform_windows_sys::pipe::pipe_path(kind)
 }
