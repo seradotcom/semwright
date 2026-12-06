@@ -4,6 +4,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import time
@@ -61,6 +62,10 @@ class BrokerSupervisor(unittest.TestCase):
         kernel.GetNamedPipeServerProcessId.restype = wintypes.BOOL
         kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.TerminateProcess.restype = wintypes.BOOL
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel.CloseHandle.restype = wintypes.BOOL
         deadline = time.monotonic() + 15
@@ -75,11 +80,19 @@ class BrokerSupervisor(unittest.TestCase):
         try:
             pid = wintypes.ULONG()
             self.assertTrue(kernel.GetNamedPipeServerProcessId(connected, ctypes.byref(pid)))
-            process = kernel.OpenProcess(0x00100000 | 0x1000, False, pid.value)
+            process = kernel.OpenProcess(0x00100000 | 0x1000 | 1, False, pid.value)
             self.assertTrue(process, "broker process handle unavailable")
         finally:
             kernel.CloseHandle(connected)
-        self.addCleanup(kernel.CloseHandle, process)
+        def cleanup_owned_fixture():
+            try:
+                if kernel.WaitForSingleObject(process, 0) == 258:
+                    kernel.TerminateProcess(process, 1)
+                    kernel.WaitForSingleObject(process, 5000)
+            finally:
+                kernel.CloseHandle(process)
+
+        self.addCleanup(cleanup_owned_fixture)
         return kernel, process, pid.value
 
     def test_supervisor_forwards_real_mcp_and_stops_only_its_broker(self):
@@ -137,6 +150,29 @@ class BrokerSupervisor(unittest.TestCase):
         self.assertNotEqual(process.returncode, 0)
         self.assertEqual(stdout, b"")
         self.assertIn(b"semwright_data_dir", stderr.lower())
+
+    def test_abrupt_supervisor_exit_stops_its_broker_and_mcp(self):
+        pipe = rf"\\.\pipe\semwright-test-supervisor-{uuid.uuid4()}"
+        process = self.supervisor(pipe, self.private_root("abrupt"))
+        lines = self.initialize(process)
+        result = self.rpc(process, lines, 2, "tools/call", {"name": "semwright_doctor", "arguments": {}})
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        kernel, broker_handle, _ = self.broker_process_handle(pipe)
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        process.kill()
+        process.wait(timeout=10)
+        self.assertEqual(kernel.WaitForSingleObject(broker_handle, 5000), 0,
+                         "the owned broker survived supervisor termination")
+        for _ in range(20):
+            try:
+                line = lines.get(timeout=5)
+            except queue.Empty:
+                self.fail("an MCP descendant still holds stdout after supervisor termination")
+            if not line:
+                break
+        else:
+            self.fail("MCP stdout did not close after supervisor termination")
 
 
 if __name__ == "__main__":
