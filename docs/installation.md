@@ -117,6 +117,10 @@ non-authorizing onboarding:
 The command is intentionally idempotent and **never overwrites** existing config/snippet files. Use
 `semwright --dry-run --json setup` to inspect the proposed paths without writing anything.
 
+Normal setup requires the daemon, MCP server, inspector and sandbox executables beside the CLI. If
+any are missing, it identifies them and stops before writing configuration. Dry-run still reports
+the missing components without creating files. This presence check does not verify binary identity.
+
 It does not edit PATH, install/start a service, modify Claude/ChatGPT/Codex/other MCP clients, grant
 broker policy, change TCC/portal settings, or approve sensitive operations. Those boundaries remain
 explicit owner/OS actions. This keeps one simple setup command without turning onboarding into an
