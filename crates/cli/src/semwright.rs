@@ -1460,6 +1460,46 @@ mod setup_tests {
     use tempfile::tempdir;
 
     #[test]
+    fn setup_dry_run_reports_an_explicit_configuration_directory_without_writing() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("owner-config");
+        let args = vec![
+            std::ffi::OsString::from("semwright"),
+            std::ffi::OsString::from("--dry-run"),
+            std::ffi::OsString::from("--json"),
+            std::ffi::OsString::from("setup"),
+            std::ffi::OsString::from("--config-dir"),
+            chosen.as_os_str().to_owned(),
+        ];
+        let cli =
+            Cli::try_parse_from(args).expect("setup must accept an explicit config directory");
+        let result = setup_result(&cli).unwrap();
+        assert_eq!(result["setup"], "dry-run");
+        assert_eq!(result["config"]["path"], json!(chosen.join("daemon.toml")));
+        assert_eq!(
+            result["mcp_client_snippet"]["path"],
+            json!(chosen.join("mcp-client.json"))
+        );
+        assert!(!chosen.exists());
+    }
+
+    #[test]
+    fn setup_rejects_a_relative_configuration_directory_before_writing() {
+        let chosen = format!("semwright-relative-{}", uuid::Uuid::new_v4());
+        let cli = Cli::try_parse_from([
+            "semwright",
+            "--json",
+            "setup",
+            "--config-dir",
+            chosen.as_str(),
+        ])
+        .expect("setup must accept the option before validating its path");
+        let error = setup_result(&cli).expect_err("a relative configuration path is unsafe");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(!Path::new(&chosen).exists());
+    }
+
+    #[test]
     fn setup_refuses_missing_companions_before_writing_configuration() {
         let temp = tempdir().unwrap();
         let bin_dir = temp.path().join("incomplete-bin");
