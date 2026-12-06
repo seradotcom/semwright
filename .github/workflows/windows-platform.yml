@@ -80,20 +80,21 @@ jobs:
       - name: Run setup contracts
         run: >-
           cargo test --locked -p semwright-cli --bin semwright setup_tests:: -- --nocapture
-      - name: Run affected Windows scoped-path regressions
+      - name: Run affected Windows scope and ACL regressions
         if: runner.os == 'Windows'
         shell: python
         run: |
           import re, subprocess
           tests = [
-              "rejects_windows_ambiguous_components",
-              "rejects_superscript_device_aliases_without_rejecting_other_names",
-              "root_open_rejects_a_reparse_ancestor_not_only_the_leaf",
-              "junction_escape_is_rejected_for_nested_read_and_write",
+              "filesystem::tests::rejects_windows_ambiguous_components",
+              "filesystem::tests::rejects_superscript_device_aliases_without_rejecting_other_names",
+              "filesystem::tests::root_open_rejects_a_reparse_ancestor_not_only_the_leaf",
+              "filesystem::tests::junction_escape_is_rejected_for_nested_read_and_write",
+              "launch::verifier_tests::read_only_ancestor_rights_do_not_grant_mutation",
           ]
           for test in tests:
               command = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys",
-                         "--lib", "filesystem::tests::" + test, "--", "--exact"]
+                         "--lib", test, "--", "--exact"]
               result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       text=True, encoding="utf-8", errors="replace")
               print(result.stdout, flush=True)
