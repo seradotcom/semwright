@@ -262,6 +262,8 @@ jobs:
                                          "--", "--ignored", "--exact", "--nocapture"]),
               ("daemon grant boundary", 3, ["cargo", "test", "--locked", "-p", "semwright-daemon",
                                             "--bin", "semwrightd", "data_root_grant_tests::", "--", "--nocapture"]),
+              ("workspace preflight", 2, ["cargo", "test", "--locked", "-p", "semwright-daemon",
+                                          "--lib", "config::tests::windows_workspace_", "--", "--nocapture"]),
           ]
           failures = []
           for name, count, command in suites:
