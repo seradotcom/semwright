@@ -559,6 +559,60 @@ pub async fn connect_persistent(socket: &Path, ticket: &Path) -> Result<Client> 
     Ok(client)
 }
 
+#[cfg(all(test, unix))]
+mod unix_endpoint_tests {
+    use super::*;
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    #[tokio::test]
+    async fn missing_broker_endpoint_reports_actionable_unavailability() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("private-socket-name");
+        let error = Client::connect(&socket, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+        assert!(error.message.to_ascii_lowercase().contains("broker"));
+        assert!(error.message.to_ascii_lowercase().contains("config"));
+        assert!(!error.message.contains(socket.to_str().unwrap()));
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn stale_broker_socket_reports_actionable_unavailability() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("stale.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(listener);
+        let error = Client::connect(&socket, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+        assert!(error.message.to_ascii_lowercase().contains("broker"));
+        assert!(!error.message.contains(socket.to_str().unwrap()));
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn invalid_broker_endpoint_still_denies_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("not-a-socket");
+        std::fs::write(&path, b"not a broker").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = Client::connect(&path, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn broker_socket_with_unsafe_permissions_still_denies_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("unsafe.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = Client::connect(&socket, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+        assert!(error.outcome_known);
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod windows_ticket_tests {
     use super::*;
