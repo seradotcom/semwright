@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,13 @@ class McpHandleHandoff(unittest.TestCase):
 
     def stop_processes(self):
         for process in reversed(self.processes):
+            if process.stdin is not None and not process.stdin.closed:
+                process.stdin.close()
+            if process.stdin is not None and process.poll() is None:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             if process.poll() is None:
                 process.kill()
             try:
@@ -44,7 +52,7 @@ class McpHandleHandoff(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 pass
             for stream in (process.stdin, process.stdout, process.stderr):
-                if stream is not None:
+                if stream is not None and not stream.closed:
                     stream.close()
 
     def broker(self, name):
@@ -167,6 +175,31 @@ class McpHandleHandoff(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"trusted broker process handle", result.stderr.lower())
+
+    def test_malformed_authority_fails_without_writing_mcp_stdout(self):
+        for value in ("not-hex", "0", "f" * (2 * struct.calcsize("P"))):
+            with self.subTest(value=value):
+                env = os.environ.copy()
+                env["SEMWRIGHT_BROKER_PROCESS_HANDLE"] = value
+                result = subprocess.run(
+                    [sys.executable, str(self.launcher), "--mcp", str(self.mcp),
+                     "--socket", r"\\.\pipe\semwright-test-invalid-authority"],
+                    input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=env, timeout=15, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"trusted broker process handle", result.stderr.lower())
+
+    def test_terminated_broker_handle_is_refused_before_mcp_stdio(self):
+        daemon, pipe = self.broker("terminated")
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        process = self.wrapper(daemon, pipe)
+        stdout, stderr = process.communicate(input=b"", timeout=15)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"no longer live", stderr.lower())
 
 
 if __name__ == "__main__":
