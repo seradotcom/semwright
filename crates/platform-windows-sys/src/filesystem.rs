@@ -1152,6 +1152,23 @@ mod tests {
     }
 
     #[test]
+    fn rejects_superscript_device_aliases_without_rejecting_other_names() {
+        for value in [
+            "COM¹",
+            "com².txt",
+            "COM³.log",
+            "nested/LPT¹.txt",
+            "lpt²",
+            "LPT³.bin",
+        ] {
+            assert!(validated_components(Path::new(value)).is_err(), "{value}");
+        }
+        for value in ["COM10", "COM¹report.txt", "LPT²-data", "report.txt"] {
+            assert!(validated_components(Path::new(value)).is_ok(), "{value}");
+        }
+    }
+
+    #[test]
     fn nested_read_and_atomic_write_roundtrip() {
         let root_dir = tempfile::tempdir().unwrap();
         let nested = root_dir.path().join("one").join("two");
