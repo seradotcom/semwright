@@ -33,6 +33,9 @@ observation. The graph's recorded existence, verification and divergence are
 also historical evidence, not an assertion about today's file or approval.
 An observation can identify bytes without proving a workflow or application
 accepted them; `verification: UNKNOWN` is not an approval.
+When a new observation creates a different revision, a previous receipt's
+`PASS` or `FAIL` does not transfer to that revision, even for identical bytes.
+The original verdict remains available in its historical receipt.
 
 `project.revisions` returns pages in revision-ID order. Its `after` cursor is a
 revision ID, not a timestamp; it is not chronological. Retrieve the necessary

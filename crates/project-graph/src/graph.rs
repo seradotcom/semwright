@@ -1131,7 +1131,18 @@ impl ProjectGraph {
             Freshness::Unknown
         };
         if let Some(receipt) = s.producer.as_ref().and_then(|r| self.receipts.get(r)) {
-            k.verification = receipt.verification.verdict()?;
+            let expected_output = receipt
+                .outputs
+                .iter()
+                .find(|p| p.asset == *id)
+                .ok_or(GraphError::Corrupt)?;
+            // The receipt's verdict describes its pinned output, not a later
+            // observation, even if the bytes happen to compare equal.
+            k.verification = if expected_output.revision == observed.pin.revision {
+                receipt.verification.verdict()?
+            } else {
+                composition::Verdict::Unknown
+            };
             if k.verification == composition::Verdict::Pass
                 && !report_covers_output(receipt, observed)
             {
@@ -1141,11 +1152,6 @@ impl ProjectGraph {
             k.coverage
                 .unknown_frontier
                 .extend(receipt.coverage.unknown_frontier.iter());
-            let expected_output = receipt
-                .outputs
-                .iter()
-                .find(|p| p.asset == *id)
-                .ok_or(GraphError::Corrupt)?;
             k.divergence = match expected_output
                 .fingerprint
                 .equivalent(&observed.pin.fingerprint, expected_output.equivalence)
