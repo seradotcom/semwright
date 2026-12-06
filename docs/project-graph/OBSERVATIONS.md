@@ -65,6 +65,8 @@ For an existing version-1 store, the first keyed registration requires explicit
 key record and registration are committed together. Keys are retained for the
 life of the journal, including after garbage collection, up to 20,000 per
 project. When full, new keys are rejected instead of evicting old keys.
+The store's write transaction includes the bounded file read. Its byte limit is
+not a wall-clock bound: a blocked filesystem can delay other project writers.
 If the journal is lost or restored from an older backup, it may not contain
 later keys: reconcile outstanding operations before retrying; this contract
 does not provide exactly-once behavior across rollback or independent copies.

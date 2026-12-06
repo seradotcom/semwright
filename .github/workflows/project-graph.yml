@@ -96,6 +96,30 @@ jobs:
       - name: Project Graph durable store contracts
         if: ${{ !cancelled() && inputs.verification_scope == 'broker-observation' }}
         run: cargo test --locked -p semwright-project-graph --features store --lib -- --nocapture
+      - name: Released reader rejects upgraded store
+        if: ${{ !cancelled() && inputs.verification_scope == 'broker-observation' }}
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d "$RUNNER_TEMP/graph-format-XXXXXX")"
+          cargo run --locked -p semwright-project-graph --features store --example keyed_store_fixture -- "$fixture"
+          baseline="$RUNNER_TEMP/graph-v1-source"
+          mkdir -p "$baseline"
+          git fetch --no-tags --depth=1 origin refs/tags/v1.0.0
+          test "$(git rev-parse FETCH_HEAD)" = 8fa191250ae68274182570c65f067f7a60f85625
+          git archive FETCH_HEAD | tar -xf - -C "$baseline"
+          cp crates/project-graph/examples/legacy_store_reader.rs "$baseline/crates/project-graph/examples/legacy_store_reader.rs"
+          (
+            cd "$baseline"
+            cargo run --locked -p semwright-project-graph --features store --example legacy_store_reader -- "$fixture/v1" open-v1
+          )
+          before="$(sha256sum "$fixture/v2/project.sqlite3" | cut -d ' ' -f 1)"
+          (
+            cd "$baseline"
+            cargo run --locked -p semwright-project-graph --features store --example legacy_store_reader -- "$fixture/v2" reject-v2
+          )
+          after="$(sha256sum "$fixture/v2/project.sqlite3" | cut -d ' ' -f 1)"
+          test "$before" = "$after"
+          echo 'Released v1 reader rejected v2 without changing the database bytes'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always() && inputs.verification_scope != 'broker-observation' && inputs.verification_scope != 'graph-verification'
         with:
