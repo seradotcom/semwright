@@ -686,7 +686,17 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         // The volume anchor is retained against deletion/rename; its owner and
         // DACL belong to the system rather than to the selected setup folder.
         if index != 0 {
-            verify_trusted_file_acl(&file, "setup directory", index + 1 == count, true)?;
+            verify_trusted_file_acl(&file, "setup directory", index + 1 == count, true).map_err(
+                |mut error| {
+                    error.message = format!(
+                        "{} (setup path component {} of {})",
+                        error.message,
+                        index,
+                        count - 1
+                    );
+                    error
+                },
+            )?;
         }
         retained.push(file);
     }

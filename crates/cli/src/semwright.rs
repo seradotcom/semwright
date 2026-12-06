@@ -1597,6 +1597,17 @@ mod setup_tests {
         let temp = tempdir().unwrap();
         let chosen = temp.path().join("owner-config");
         semwright_platform_services::private_data_directory(&chosen).unwrap();
+        #[cfg(windows)]
+        if std::env::var_os("SEMWRIGHT_TEST_SETUP_ACL_DIAGNOSTICS").is_some() {
+            for path in [temp.path(), chosen.as_path()] {
+                let output = std::process::Command::new("icacls")
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                println!("{}", String::from_utf8_lossy(&output.stdout));
+            }
+        }
         let bin_dir = temp.path().join("bin");
         complete_fixture_bundle(&bin_dir);
         let cli = selected_setup_cli(&chosen, false);
