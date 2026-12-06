@@ -131,7 +131,7 @@ fn validate_client_peer(stream: &UnixStream) -> Result<()> {
 }
 #[cfg(target_os = "windows")]
 fn validate_client_peer(stream: &NamedPipeClient) -> Result<()> {
-    semwright_platform_services::validate_windows_client_peer(stream).map(|_| ())
+    semwright_platform_services::validate_windows_broker_peer(stream)
 }
 
 pub struct Client {
