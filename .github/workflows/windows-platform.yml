@@ -327,17 +327,23 @@ jobs:
           toolchain: 1.98.1
       - name: Install Linux media development libraries
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev
-      - name: Run Unix workspace preflight regression
+      - name: Run Unix workspace and daemon regressions
         shell: python
         run: |
           import re, subprocess
-          command = ["cargo", "test", "--locked", "-p", "semwright-daemon", "--lib",
-                     "config::tests::unix_workspace_canonical_preflight_keeps_link_denial",
-                     "--", "--exact", "--nocapture"]
-          result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-          print(result.stdout, flush=True)
-          if result.returncode or len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
-              raise SystemExit("Expected exactly one passing Unix workspace regression")
+          tests = [
+              ("--lib", "config::tests::unix_workspace_canonical_preflight_keeps_link_denial"),
+              ("--bin", "stdin_custody_cli_tests::ordinary_cli_does_not_enable_custody"),
+          ]
+          for target, test in tests:
+              command = ["cargo", "test", "--locked", "-p", "semwright-daemon", target]
+              if target == "--bin":
+                  command.append("semwrightd")
+              command.extend([test, "--", "--exact", "--nocapture"])
+              result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              print(result.stdout, flush=True)
+              if result.returncode or len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
+                  raise SystemExit("Expected exactly one passing Unix regression: " + test)
 
   windows-share-access-probe:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_share_probe_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only && !inputs.windows_data_root_only }}
