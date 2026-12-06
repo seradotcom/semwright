@@ -201,6 +201,31 @@ class McpHandleHandoff(unittest.TestCase):
         self.assertEqual(stdout, b"")
         self.assertIn(b"no longer live", stderr.lower())
 
+    def test_broker_exit_stops_mcp_even_while_host_keeps_stdin_open(self):
+        daemon, pipe = self.broker("broker-exit")
+        process = self.wrapper(daemon, pipe)
+        lines = self.initialize(process)
+        result = self.rpc(process, lines, 2, "tools/call", {
+            "name": "semwright_doctor", "arguments": {},
+        })
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        try:
+            code = process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            self.fail("MCP launcher did not stop after its broker exited")
+        self.assertNotEqual(code, 0)
+        for _ in range(20):
+            try:
+                line = lines.get(timeout=5)
+            except queue.Empty:
+                self.fail("an MCP descendant still holds stdout open")
+            if not line:
+                break
+        else:
+            self.fail("MCP stdout did not close after broker exit")
+
 
 if __name__ == "__main__":
     unittest.main()

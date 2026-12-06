@@ -395,8 +395,8 @@ jobs:
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace")
           print(result.stdout, flush=True)
-          if result.returncode or len(re.findall(r"^Ran 5 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
-              raise SystemExit("Expected five passing MCP stdio handle-handoff contracts")
+          if result.returncode or len(re.findall(r"^Ran 6 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
+              raise SystemExit("Expected six passing MCP stdio handle-handoff contracts")
       - name: Run Windows broker supervisor contracts
         shell: python
         run: |
