@@ -1,4 +1,4 @@
-//! Bounded length-prefixed JSON protocol over peer-authenticated local IPC. TCP is deliberately absent.
+//! Bounded length-prefixed JSON over local IPC with platform peer checks. TCP is deliberately absent.
 use semwright_types::{
     Envelope, Error, ErrorCode, EventEnvelope, ExecuteRequest, MAX_FRAME, PROTOCOL_VERSION, Result,
 };

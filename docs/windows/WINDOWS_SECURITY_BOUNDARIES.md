@@ -9,6 +9,8 @@ The host identity is the current access-token `TokenUser` SID plus logon session
 ## IPC
 Named Pipes use a protected DACL for LocalSystem + the exact current-user SID, `PIPE_REJECT_REMOTE_CLIENTS`, kernel-reported PID/session validation and scoped impersonation. `TokenUser` is compared while impersonating and a drop guard always calls `RevertToSelf`. Client-provided identity strings are not authority.
 
+The Windows client checks the server process's user SID and session, but does not attest that it is the intended broker. A separate process running as the same user in the same session can satisfy those checks when serving an accepted pipe name. Do not treat the checks as protection against a same-user fake broker: the client can send its handshake before verifying the server's executable or provenance. Windows on-disk session tickets are disabled; an MCP process can still hold and send a session in memory on reconnect. A named-pipe DACL, SID match or process ID alone is not broker attestation.
+
 ## Filesystem and mounts
 The generic Windows scoped-filesystem primitive remains conservative and does not claim Linux `openat2` equivalence. Sandbox workspace grants use a separate bounded model: absolute DOS paths, volume-root/UNC/device rejection, reparse and hardlink defenses, stable object identity, per-child AppContainer SID ACLs, read-only/read-write masks, transactional rollback and revocation on exit/kill/drop.
 
