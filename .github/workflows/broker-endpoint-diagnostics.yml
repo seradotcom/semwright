@@ -1,0 +1,49 @@
+name: Broker endpoint diagnostics
+on:
+  push:
+    branches: [main, fix/broker-endpoint-diagnostics]
+    paths:
+      - 'crates/protocol/**'
+      - 'crates/cli/tests/startup_diagnostics.rs'
+      - '.github/workflows/broker-endpoint-diagnostics.yml'
+  pull_request:
+    paths:
+      - 'crates/protocol/**'
+      - 'crates/cli/tests/startup_diagnostics.rs'
+      - '.github/workflows/broker-endpoint-diagnostics.yml'
+permissions:
+  contents: read
+concurrency:
+  group: broker-endpoint-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+jobs:
+  linux-endpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Exact checkout
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - name: Install Linux media development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev
+      - name: Protocol and CLI endpoint contracts
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked -p semwright-protocol --lib unix_endpoint_tests -- --nocapture
+          protocol=$?
+          cargo test --locked -p semwright-cli --test startup_diagnostics -- --nocapture
+          cli=$?
+          echo "protocol_exit=$protocol cli_exit=$cli"
+          test "$protocol" -eq 0 && test "$cli" -eq 0
