@@ -289,17 +289,69 @@ impl ProjectGraphs {
             .map_err(graph_error)?;
         let result = match command {
             "project.asset.register" => {
-                let asset = g::Asset {
-                    id: g::LogicalAssetId::new(),
-                    label: arg_str(args, "label")?.into(),
-                    resource_type: arg_str(args, "resource_type")?.into(),
-                    locator: Some(g::DurableLocator::ScopedFile {
-                        root: root_name.into(),
-                        relative_path: arg_str(args, "path")?.into(),
-                    }),
-                };
-                let (view, observation) = store
-                    .transact(&full, |graph| {
+                let label = arg_str(args, "label")?.to_owned();
+                let resource_type = arg_str(args, "resource_type")?.to_owned();
+                let path = arg_str(args, "path")?.to_owned();
+                if args.get("allow_store_upgrade").is_some()
+                    && args.get("idempotency_key").is_none()
+                {
+                    return Err(Error::invalid("Store upgrade requires an idempotency key"));
+                }
+                if let Some(key) = args["idempotency_key"].as_str() {
+                    let key_digest = c::canonical_digest(&(
+                        "semwright-registration-key-v1",
+                        &owner.principal,
+                        &id,
+                        key,
+                    ))
+                    .map_err(|_| Error::invalid("Registration key cannot be fingerprinted"))?;
+                    let request_digest = c::canonical_digest(&(
+                        "semwright-registration-request-v1",
+                        root_name,
+                        &id,
+                        &label,
+                        &resource_type,
+                        &path,
+                        byte_limit(args) as u64,
+                    ))
+                    .map_err(|_| Error::invalid("Registration request cannot be fingerprinted"))?;
+                    let allow_upgrade = args["allow_store_upgrade"].as_bool().unwrap_or(false);
+                    let transaction = store.transact_keyed(&full, allow_upgrade, |graph| {
+                        let current_scope = graph.file_scope(&full, root_name)?;
+                        if let Some(record) = graph.registration_key(&current_scope, &key_digest)? {
+                            if record.request_digest != request_digest {
+                                return Err(g::GraphError::Conflict);
+                            }
+                            let mut view = graph.inspect(&current_scope, &record.asset)?;
+                            if view.knowledge.freshness == g::Freshness::Current {
+                                view.knowledge.freshness = g::Freshness::Unknown;
+                            }
+                            view.knowledge.requires_reconcile = true;
+                            let limit = match &record.observation {
+                                g::RegistrationObservation::Observed { limit_bytes, .. }
+                                | g::RegistrationObservation::NotObserved { limit_bytes, .. } => {
+                                    *limit_bytes
+                                }
+                            };
+                            let observation = json!({
+                                "status":"not_observed",
+                                "reason":"idempotent_replay",
+                                "limit_bytes":limit,
+                                "next_action":"reconcile_if_needed"
+                            });
+                            return Ok((view, observation, record, "already_applied"));
+                        }
+
+                        graph.ensure_registration_key_capacity(&full)?;
+                        let asset = g::Asset {
+                            id: g::LogicalAssetId::new(),
+                            label: label.clone(),
+                            resource_type: resource_type.clone(),
+                            locator: Some(g::DurableLocator::ScopedFile {
+                                root: root_name.into(),
+                                relative_path: path.clone(),
+                            }),
+                        };
                         graph.register(&full, asset.clone())?;
                         let observation = reconcile(
                             graph,
@@ -311,10 +363,78 @@ impl ProjectGraphs {
                             byte_limit(args),
                             true,
                         )?;
-                        Ok((graph.inspect(&full, &asset.id)?, observation))
-                    })
-                    .map_err(graph_error)?;
-                observation_view(view, observation)?
+                        let view = graph.inspect(&full, &asset.id)?;
+                        let record = g::RegistrationKeyRecord {
+                            version: 1,
+                            key_digest: key_digest.clone(),
+                            request_digest: request_digest.clone(),
+                            asset: asset.id,
+                            binding_generation: view.binding_generation,
+                            observation: registration_observation(
+                                &view,
+                                &observation,
+                                byte_limit(args) as u32,
+                            )?,
+                        };
+                        graph.record_registration_key(&full, record.clone())?;
+                        Ok((view, observation, record, "created"))
+                    });
+                    let (view, observation, record, status) = match transaction {
+                        Ok(value) => value,
+                        Err(g::KeyedTransactionError::UpgradeRequired) => {
+                            return Err(Error::new(
+                                ErrorCode::Unsupported,
+                                "Keyed registration requires explicit project store upgrade",
+                            ));
+                        }
+                        Err(g::KeyedTransactionError::StaleSnapshot) => {
+                            self.stores.remove(&id);
+                            return Err(Error::new(
+                                ErrorCode::Conflict,
+                                "Project store changed; retry with the same registration key",
+                            ));
+                        }
+                        Err(g::KeyedTransactionError::CommitUncertain) => {
+                            self.stores.remove(&id);
+                            return Err(Error::new(
+                                ErrorCode::BackendFailed,
+                                "Registration commit outcome is uncertain; reconcile with the same key",
+                            )
+                            .uncertain());
+                        }
+                        Err(g::KeyedTransactionError::Graph(error)) => {
+                            return Err(graph_error(error));
+                        }
+                    };
+                    keyed_registration_view(view, observation, &record, status)?
+                } else {
+                    let asset = g::Asset {
+                        id: g::LogicalAssetId::new(),
+                        label,
+                        resource_type,
+                        locator: Some(g::DurableLocator::ScopedFile {
+                            root: root_name.into(),
+                            relative_path: path,
+                        }),
+                    };
+                    let (view, observation) = store
+                        .transact(&full, |graph| {
+                            graph.register(&full, asset.clone())?;
+                            let observation = reconcile(
+                                graph,
+                                &full,
+                                context,
+                                &owner,
+                                root,
+                                &asset.id,
+                                byte_limit(args),
+                                true,
+                            )?;
+                            Ok((graph.inspect(&full, &asset.id)?, observation))
+                        })
+                        .map_err(graph_error)?;
+                    observation_view(view, observation)?
+                }
             }
             "project.asset.inspect" => {
                 let mut view = store
@@ -538,6 +658,52 @@ fn byte_limit(args: &Value) -> usize {
 fn observation_view(view: g::AssetView, observation: Value) -> Result<Value> {
     let mut result = serde_json::to_value(view)?;
     result["observation"] = observation;
+    Ok(result)
+}
+fn registration_observation(
+    view: &g::AssetView,
+    observation: &Value,
+    limit: u32,
+) -> g::Result<g::RegistrationObservation> {
+    match observation["status"].as_str() {
+        Some("observed") => Ok(g::RegistrationObservation::Observed {
+            revision: view.latest_revision.clone().ok_or(g::GraphError::Corrupt)?,
+            limit_bytes: limit,
+        }),
+        Some("not_observed") => Ok(g::RegistrationObservation::NotObserved {
+            reason: observation["reason"]
+                .as_str()
+                .ok_or(g::GraphError::Corrupt)?
+                .to_owned(),
+            limit_bytes: limit,
+        }),
+        _ => Err(g::GraphError::Corrupt),
+    }
+}
+fn keyed_registration_view(
+    view: g::AssetView,
+    observation: Value,
+    record: &g::RegistrationKeyRecord,
+    status: &str,
+) -> Result<Value> {
+    let original = match &record.observation {
+        g::RegistrationObservation::Observed {
+            revision,
+            limit_bytes,
+        } => json!({
+            "status":"observed", "reason":null, "revision":revision,
+            "limit_bytes":limit_bytes, "binding_generation":record.binding_generation
+        }),
+        g::RegistrationObservation::NotObserved {
+            reason,
+            limit_bytes,
+        } => json!({
+            "status":"not_observed", "reason":reason, "revision":null,
+            "limit_bytes":limit_bytes, "binding_generation":record.binding_generation
+        }),
+    };
+    let mut result = observation_view(view, observation)?;
+    result["registration"] = json!({"status":status, "original_observation":original});
     Ok(result)
 }
 fn unobserved(

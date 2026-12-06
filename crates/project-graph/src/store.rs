@@ -8,6 +8,22 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 const MAX_DB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LOG_ROWS: usize = 100_000;
+const STORE_FORMAT_V1: u32 = 1;
+const STORE_FORMAT_V2: u32 = 2;
+
+/// Keyed registration distinguishes a safe stale snapshot from an ambiguous commit.
+#[derive(Debug)]
+pub enum KeyedTransactionError {
+    Graph(GraphError),
+    UpgradeRequired,
+    StaleSnapshot,
+    CommitUncertain,
+}
+impl From<GraphError> for KeyedTransactionError {
+    fn from(error: GraphError) -> Self {
+        Self::Graph(error)
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -35,6 +51,7 @@ pub struct GraphStore {
     graph: ProjectGraph,
     directory: PathBuf,
     poisoned: bool,
+    store_version: u32,
     report: RecoveryReport,
 }
 fn storage_error(error: rusqlite::Error) -> GraphError {
@@ -171,7 +188,7 @@ impl GraphStore {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .map_err(storage_error)?;
         ensure(mode == "delete", "bounded rollback journal required")?;
-        let version: u32 = connection
+        let mut version: u32 = connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(storage_error)?;
         if version == 0 {
@@ -196,9 +213,10 @@ impl GraphStore {
             )
             .map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
+            version = STORE_FORMAT_V1;
         } else {
             ensure(
-                version == SCHEMA_VERSION,
+                matches!(version, STORE_FORMAT_V1 | STORE_FORMAT_V2),
                 "unsupported store version; no destructive migration",
             )?;
         }
@@ -212,6 +230,7 @@ impl GraphStore {
             graph,
             directory: directory.to_owned(),
             poisoned: false,
+            store_version: version,
             report,
         })
     }
@@ -222,6 +241,13 @@ impl GraphStore {
         repair: bool,
     ) -> Result<(ProjectGraph, RecoveryReport)> {
         let tx = connection.transaction().map_err(storage_error)?;
+        let store_version: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(storage_error)?;
+        ensure(
+            matches!(store_version, STORE_FORMAT_V1 | STORE_FORMAT_V2),
+            "unsupported store version; no destructive migration",
+        )?;
         let integrity: String = tx
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(storage_error)?;
@@ -286,6 +312,11 @@ impl GraphStore {
                 let expected = chain(&previous, sequence, &bytes)?;
                 ensure(digest == expected.as_str(), "journal payload checksum")?;
                 let event: GraphEvent = strict_decode(&bytes)?;
+                ensure(
+                    store_version == STORE_FORMAT_V2
+                        || !matches!(&event, GraphEvent::RegistrationKey(_)),
+                    "registration key event requires store format 2",
+                )?;
                 graph.apply(event, false)?;
                 ensure(
                     graph.sequence == sequence,
@@ -379,15 +410,12 @@ impl GraphStore {
         if candidate.pending.is_empty() {
             return Ok(output);
         }
-        let payloads = candidate
-            .pending
-            .iter()
-            .map(canonical_bytes)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         ensure(
-            payloads.len() <= 4096
-                && payloads.iter().map(Vec::len).sum::<usize>() <= 16 * 1024 * 1024,
-            "transaction event/byte budget",
+            !candidate
+                .pending
+                .iter()
+                .any(|event| matches!(event, GraphEvent::RegistrationKey(_))),
+            "registration key requires a serialized transaction",
         )?;
         let tx = self
             .connection
@@ -401,6 +429,138 @@ impl GraphStore {
         if head < 0 || head as u64 != self.graph.sequence {
             return Err(GraphError::Conflict);
         }
+        let version: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(storage_error)?;
+        if version != self.store_version {
+            return Err(GraphError::Conflict);
+        }
+        Self::append_pending(&tx, &candidate, head, fault)?;
+        if let Err(error) = tx.commit() {
+            self.poisoned = true;
+            return Err(storage_error(error));
+        }
+        if fault == Some(Boundary::AfterCommit) {
+            self.poisoned = true;
+            return Err(GraphError::Conflict);
+        }
+        candidate.pending.clear();
+        self.graph = candidate;
+        Ok(output)
+    }
+
+    /// Serialize a keyed registration against the durable head before observing.
+    pub fn transact_keyed<T>(
+        &mut self,
+        access: &ProjectAccess,
+        allow_upgrade: bool,
+        operation: impl FnOnce(&mut ProjectGraph) -> Result<T>,
+    ) -> std::result::Result<T, KeyedTransactionError> {
+        self.transact_keyed_inner(access, allow_upgrade, operation, None)
+    }
+
+    fn transact_keyed_inner<T>(
+        &mut self,
+        access: &ProjectAccess,
+        allow_upgrade: bool,
+        operation: impl FnOnce(&mut ProjectGraph) -> Result<T>,
+        fault: Option<Boundary>,
+    ) -> std::result::Result<T, KeyedTransactionError> {
+        self.graph()?.access(access, true)?;
+        let mut candidate = self.graph.clone();
+        candidate.pending.clear();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let head: i64 = tx
+            .query_row("SELECT coalesce(max(sequence),0) FROM journal", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_error)?;
+        let version: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(storage_error)?;
+        if head < 0 || head as u64 != candidate.sequence || version != self.store_version {
+            return Err(KeyedTransactionError::StaleSnapshot);
+        }
+        if version == STORE_FORMAT_V1 && !allow_upgrade {
+            return Err(KeyedTransactionError::UpgradeRequired);
+        }
+        if !matches!(version, STORE_FORMAT_V1 | STORE_FORMAT_V2) {
+            return Err(GraphError::Invalid("unsupported store version").into());
+        }
+
+        let output = operation(&mut candidate)?;
+        if !candidate.pending.is_empty() {
+            Self::validate_keyed_events(&candidate)?;
+            if version == STORE_FORMAT_V1 {
+                tx.pragma_update(None, "user_version", STORE_FORMAT_V2)
+                    .map_err(storage_error)?;
+                let updated: u32 = tx
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(storage_error)?;
+                ensure(updated == STORE_FORMAT_V2, "store format update")?;
+            }
+            Self::append_pending(&tx, &candidate, head, fault)?;
+        }
+        if tx.commit().is_err() {
+            self.poisoned = true;
+            return Err(KeyedTransactionError::CommitUncertain);
+        }
+        if fault == Some(Boundary::AfterCommit) {
+            self.poisoned = true;
+            return Err(KeyedTransactionError::CommitUncertain);
+        }
+        if !candidate.pending.is_empty() {
+            self.store_version = STORE_FORMAT_V2;
+            candidate.pending.clear();
+            self.graph = candidate;
+        }
+        Ok(output)
+    }
+
+    fn validate_keyed_events(candidate: &ProjectGraph) -> Result<()> {
+        let valid = match candidate.pending.as_slice() {
+            [
+                GraphEvent::Register(asset),
+                GraphEvent::BindInstance { id, .. },
+                GraphEvent::Observe(revision),
+                GraphEvent::RegistrationKey(record),
+            ] => asset.id == *id && asset.id == revision.pin.asset && asset.id == record.asset,
+            [
+                GraphEvent::Register(asset),
+                GraphEvent::Probe { id, .. },
+                GraphEvent::RegistrationKey(record),
+            ] => asset.id == *id && asset.id == record.asset,
+            _ => false,
+        };
+        ensure(
+            valid,
+            "keyed registration must be committed with its outcome",
+        )
+    }
+
+    fn append_pending(
+        tx: &rusqlite::Transaction<'_>,
+        candidate: &ProjectGraph,
+        head: i64,
+        fault: Option<Boundary>,
+    ) -> Result<()> {
+        ensure(
+            candidate.sequence <= MAX_LOG_ROWS as u64,
+            "journal history capacity",
+        )?;
+        let payloads = candidate
+            .pending
+            .iter()
+            .map(canonical_bytes)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ensure(
+            payloads.len() <= 4096
+                && payloads.iter().map(Vec::len).sum::<usize>() <= 16 * 1024 * 1024,
+            "transaction event/byte budget",
+        )?;
         if fault == Some(Boundary::BeforeJournal) {
             return Err(GraphError::Conflict);
         }
@@ -436,21 +596,11 @@ impl GraphStore {
         if fault == Some(Boundary::AfterJournal) {
             return Err(GraphError::Conflict);
         }
-        Self::update_indexes(&tx, &candidate)?;
+        Self::update_indexes(tx, candidate)?;
         if fault == Some(Boundary::AfterIndexes) || fault == Some(Boundary::BeforeCommit) {
             return Err(GraphError::Conflict);
         }
-        if let Err(error) = tx.commit() {
-            self.poisoned = true;
-            return Err(storage_error(error));
-        }
-        if fault == Some(Boundary::AfterCommit) {
-            self.poisoned = true;
-            return Err(GraphError::Conflict);
-        }
-        candidate.pending.clear();
-        self.graph = candidate;
-        Ok(output)
+        Ok(())
     }
     fn update_indexes(tx: &rusqlite::Transaction<'_>, graph: &ProjectGraph) -> Result<()> {
         let mut ids = std::collections::BTreeSet::new();

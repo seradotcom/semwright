@@ -32,6 +32,264 @@ fn item(label: &str) -> Asset {
 fn open(path: &Path, project: &ProjectId, access: &ProjectAccess) -> GraphStore {
     GraphStore::open(path, project.clone(), access.owner.principal.clone(), false).unwrap()
 }
+
+fn key_record(asset: &Asset, key: &[u8]) -> RegistrationKeyRecord {
+    RegistrationKeyRecord {
+        version: 1,
+        key_digest: Digest::of_bytes(key),
+        request_digest: Digest::of_bytes(b"request"),
+        asset: asset.id.clone(),
+        binding_generation: 1,
+        observation: RegistrationObservation::NotObserved {
+            reason: "not_found".into(),
+            limit_bytes: 4_194_304,
+        },
+    }
+}
+
+fn register_keyed_fixture(
+    graph: &mut ProjectGraph,
+    access: &ProjectAccess,
+    asset: &Asset,
+    record: &RegistrationKeyRecord,
+) -> Result<()> {
+    graph.register(access, asset.clone())?;
+    graph.record_probe(access, &asset.id, ProbeOutcome::ConclusiveNotFound)?;
+    graph.record_registration_key(access, record.clone())
+}
+
+#[test]
+fn keyed_registration_and_store_upgrade_are_atomic_at_fault_boundaries() {
+    for boundary in [
+        Boundary::BeforeJournal,
+        Boundary::AfterJournal,
+        Boundary::AfterIndexes,
+        Boundary::BeforeCommit,
+        Boundary::AfterCommit,
+    ] {
+        let (_tmp, path, project, access) = fixture();
+        let mut store = open(&path, &project, &access);
+        let asset = item("keyed");
+        let record = key_record(&asset, b"operation");
+        let header: Vec<u8> = store
+            .connection
+            .query_row("SELECT payload FROM header WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let result = store.transact_keyed_inner(
+            &access,
+            true,
+            |graph| register_keyed_fixture(graph, &access, &asset, &record),
+            Some(boundary),
+        );
+        assert!(result.is_err(), "fault boundary must fail");
+        if boundary == Boundary::AfterCommit {
+            assert!(matches!(
+                result,
+                Err(KeyedTransactionError::CommitUncertain)
+            ));
+        }
+        drop(store);
+        let reopened = open(&path, &project, &access);
+        let current_header: Vec<u8> = reopened
+            .connection
+            .query_row("SELECT payload FROM header WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(current_header, header);
+        let committed = boundary == Boundary::AfterCommit;
+        let version: u32 = reopened
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            version,
+            if committed {
+                STORE_FORMAT_V2
+            } else {
+                STORE_FORMAT_V1
+            }
+        );
+        assert_eq!(
+            reopened.graph().unwrap().assets.contains_key(&asset.id),
+            committed
+        );
+        assert_eq!(
+            reopened
+                .graph()
+                .unwrap()
+                .registration_key(&access, &record.key_digest)
+                .unwrap()
+                .is_some(),
+            committed
+        );
+    }
+}
+
+#[test]
+fn keyed_replay_checks_durable_head_before_executing_closure() {
+    let (_tmp, path, project, access) = fixture();
+    let mut first = open(&path, &project, &access);
+    let mut stale = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    first
+        .transact_keyed(&access, true, |graph| {
+            register_keyed_fixture(graph, &access, &asset, &record)
+        })
+        .unwrap();
+    let entered = std::cell::Cell::new(false);
+    let result = stale.transact_keyed(&access, true, |_| {
+        entered.set(true);
+        Ok(())
+    });
+    assert!(matches!(result, Err(KeyedTransactionError::StaleSnapshot)));
+    assert!(
+        !entered.get(),
+        "stale view must not reach lookup or observation"
+    );
+}
+
+#[test]
+fn concurrent_keyed_writers_enter_only_one_registration_closure() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (_temp, path, project, access) = fixture();
+    let first = open(&path, &project, &access);
+    let second = open(&path, &project, &access);
+    let first_asset = item("first");
+    let second_asset = item("second");
+    let first_record = key_record(&first_asset, b"same-operation");
+    let second_record = key_record(&second_asset, b"same-operation");
+    let barrier = Arc::new(Barrier::new(3));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let spawn = |mut store: GraphStore, asset: Asset, record: RegistrationKeyRecord| {
+        let barrier = barrier.clone();
+        let entered = entered.clone();
+        let access = access.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            store.transact_keyed(&access, true, |graph| {
+                entered.fetch_add(1, Ordering::SeqCst);
+                register_keyed_fixture(graph, &access, &asset, &record)
+            })
+        })
+    };
+    let one = spawn(first, first_asset, first_record.clone());
+    let two = spawn(second, second_asset, second_record);
+    barrier.wait();
+    let outcomes = [one.join().unwrap(), two.join().unwrap()];
+    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+    assert!(outcomes.iter().any(|result| matches!(
+        result,
+        Err(KeyedTransactionError::StaleSnapshot)
+            | Err(KeyedTransactionError::Graph(GraphError::Conflict))
+    )));
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    let reopened = open(&path, &project, &access);
+    assert_eq!(reopened.graph().unwrap().assets.len(), 1);
+    assert!(
+        reopened
+            .graph()
+            .unwrap()
+            .registration_key(&access, &first_record.key_digest)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn keyed_records_survive_backup_and_restore() {
+    let (temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    store
+        .transact_keyed(&access, true, |graph| {
+            register_keyed_fixture(graph, &access, &asset, &record)
+        })
+        .unwrap();
+    let backup = store.backup(&access).unwrap();
+    let destination = std::fs::canonicalize(temp.path())
+        .unwrap()
+        .join("keyed-restore");
+    let restored =
+        GraphStore::restore(&path, &destination, access.owner.principal.clone(), &backup).unwrap();
+    let found = restored
+        .graph()
+        .unwrap()
+        .registration_key(&access, &record.key_digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found, record);
+}
+
+#[test]
+fn ordinary_transaction_cannot_persist_a_registration_key() {
+    let (_temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    let result = store.transact(&access, |graph| {
+        register_keyed_fixture(graph, &access, &asset, &record)
+    });
+    assert!(matches!(result, Err(GraphError::Invalid(_))));
+    drop(store);
+    let reopened = open(&path, &project, &access);
+    assert!(!reopened.graph().unwrap().assets.contains_key(&asset.id));
+    assert!(
+        reopened
+            .graph()
+            .unwrap()
+            .registration_key(&access, &record.key_digest)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn keyed_registration_rejects_reason_that_disagrees_with_probe() {
+    let (_temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    let result = store.transact_keyed(&access, true, |graph| {
+        graph.register(&access, asset.clone())?;
+        graph.record_probe(&access, &asset.id, ProbeOutcome::Denied)?;
+        graph.record_registration_key(&access, record)
+    });
+    assert!(matches!(
+        result,
+        Err(KeyedTransactionError::Graph(GraphError::Conflict))
+    ));
+    drop(store);
+    let reopened = open(&path, &project, &access);
+    assert!(!reopened.graph().unwrap().assets.contains_key(&asset.id));
+}
+
+#[test]
+fn v1_store_rejects_a_version_2_registration_key_event() {
+    let (_temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    store
+        .transact_keyed(&access, true, |graph| {
+            register_keyed_fixture(graph, &access, &asset, &record)
+        })
+        .unwrap();
+    store
+        .connection
+        .pragma_update(None, "user_version", STORE_FORMAT_V1)
+        .unwrap();
+    drop(store);
+    assert!(GraphStore::open(&path, project, access.owner.principal.clone(), false).is_err());
+}
 #[test]
 fn reopen_preserves_history_and_does_not_reuse_observation_epoch() {
     let (_tmp, path, project, access) = fixture();

@@ -4216,7 +4216,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.register`
 
-Register a logical file identity and attempt a bounded byte observation. Inspect result.observation for success, failure reason and the next action; successful registration alone does not prove a revision was observed or approved.
+Register a logical file identity and attempt a bounded observation. An optional client-held idempotency key permits durable replay within one intact project journal; upgrading a v1 store requires explicit allow_store_upgrade. Without a key, registration remains non-idempotent.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -4253,7 +4253,21 @@ Idempotency: `non_idempotent`. Dry run: `false`.
       "type": "integer",
       "minimum": 1,
       "maximum": 4194304
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "allow_store_upgrade": {
+      "type": "boolean"
     }
+  },
+  "dependentRequired": {
+    "allow_store_upgrade": [
+      "idempotency_key"
+    ]
   },
   "required": [
     "root",
