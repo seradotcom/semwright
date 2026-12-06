@@ -360,7 +360,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
-      - name: Probe share access semantics
+      - name: Probe share access and broker identity
         shell: python
         run: |
           import re, subprocess
@@ -368,6 +368,8 @@ jobs:
           suites = [
               ("OS access", 4, [*base, "share_mode_probe", "--", "--nocapture"]),
               ("grant access", 5, [*base, "grant_retention", "--", "--nocapture"]),
+              ("broker identity", 1, ["cargo", "test", "--locked", "-p", "semwright-protocol",
+                                      "--test", "windows_server_attestation", "--", "--nocapture"]),
           ]
           failures = []
           for name, count, command in suites:
