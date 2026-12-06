@@ -192,6 +192,11 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
     semwright_platform_windows_sys::launch::verify_private_data_file(path, max_bytes)
 }
 
+#[cfg(target_os = "windows")]
+pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    semwright_platform_windows_sys::launch::read_owner_private_data_file(path, max_bytes)
+}
+
 pub fn sandbox_command(
     s: &semwright_platform_api::launch::SandboxSpec,
 ) -> Result<tokio::process::Command> {

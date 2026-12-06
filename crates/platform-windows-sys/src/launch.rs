@@ -571,7 +571,15 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
 }
 
 pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
-    if max_bytes == 0 || max_bytes > 16 * 1024 * 1024 {
+    read_verified_private_data_file(path, max_bytes, false).map(|_| ())
+}
+
+fn read_verified_private_data_file(
+    path: &Path,
+    max_bytes: u64,
+    allow_empty: bool,
+) -> Result<Vec<u8>> {
+    if (max_bytes == 0 && !allow_empty) || max_bytes > 16 * 1024 * 1024 {
         return Err(Error::invalid(
             "Windows private-file verification budget is invalid",
         ));
@@ -625,7 +633,7 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
         || before.nNumberOfLinks != 1
-        || size == 0
+        || (size == 0 && !allow_empty)
         || size > max_bytes
     {
         return Err(Error::new(
@@ -636,7 +644,7 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
 
     let mut bytes = Vec::with_capacity(size as usize);
     file.by_ref().take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+    if (bytes.is_empty() && !allow_empty) || bytes.len() as u64 > max_bytes {
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
             "Windows private data file exceeds verification budget",
@@ -653,7 +661,22 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
             "Windows private data file changed while it was being verified",
         ));
     }
-    Ok(())
+    Ok(bytes)
+}
+
+/// Read owner-controlled data from the same handle whose identity and ACL were verified.
+/// The selected parent and its ancestors remain retained for the duration of the read.
+pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::invalid("Owner data file requires a parent directory"))?;
+    let _guard = retain_private_setup_directory(parent)?;
+    read_verified_private_data_file(&path, max_bytes, true)
 }
 
 /// Retain the selected setup directory and its ancestors while setup writes.
