@@ -452,6 +452,7 @@ async fn inspect_does_not_confirm_content_changed_with_same_size_and_mtime() {
     .await;
     assert!(inspected.ok, "{inspected:?}");
     let result = &inspected.data.unwrap()["result"];
+    println!("inspect same-metadata.bin: {result}");
     assert_eq!(result["latest_revision"], initial_revision);
     assert_eq!(
         result["content_observation"]["status"], "not_revalidated",
