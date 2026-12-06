@@ -333,6 +333,8 @@ fn sid_matches(sid: PSID, expected: &[u8]) -> bool {
 }
 
 fn untrusted_acl_restricted_mask(private_data: bool, directory: bool) -> u32 {
+    // FILE_GENERIC_WRITE also contains READ_CONTROL and SYNCHRONIZE, which
+    // occur in ordinary read-only ACEs. Check its write-specific bits instead.
     let mutation = FILE_WRITE_DATA.0
         | FILE_APPEND_DATA.0
         | FILE_WRITE_EA.0
@@ -340,7 +342,6 @@ fn untrusted_acl_restricted_mask(private_data: bool, directory: bool) -> u32 {
         | DELETE.0
         | WRITE_DAC.0
         | WRITE_OWNER.0
-        | FILE_GENERIC_WRITE.0
         | GENERIC_WRITE.0
         | GENERIC_ALL.0;
     let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
