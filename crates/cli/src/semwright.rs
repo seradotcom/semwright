@@ -67,7 +67,9 @@ fn validate_selected_setup_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn setup_config_directory(explicit: Option<&Path>, _data_root: Option<&Path>) -> Result<PathBuf> {
+fn setup_config_directory(explicit: Option<&Path>, data_root: Option<&Path>) -> Result<PathBuf> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = data_root;
     if let Some(path) = explicit {
         validate_selected_setup_path(path)?;
         return Ok(path.to_path_buf());
@@ -94,6 +96,10 @@ fn setup_config_directory(explicit: Option<&Path>, _data_root: Option<&Path>) ->
     }
     #[cfg(target_os = "windows")]
     {
+        if let Some(root) = data_root {
+            validate_selected_setup_path(root)?;
+            return Ok(root.join("config"));
+        }
         let roaming = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| Error::unavailable("APPDATA is required for setup"))?;
@@ -161,16 +167,20 @@ fn setup_file(path: &Path, content: &str, dry_run: bool) -> Result<&'static str>
     Ok("created")
 }
 
-fn setup_mcp_document(mcp: &Path, _data_root: Option<&Path>) -> Result<String> {
-    serde_json::to_string_pretty(&json!({
+fn setup_mcp_document(mcp: &Path, data_root: Option<&Path>) -> Result<String> {
+    let mut document = json!({
         "mcpServers": {
             "semwright": {
                 "command": mcp
             }
         }
-    }))
-    .map(|text| text + "\n")
-    .map_err(Into::into)
+    });
+    if let Some(root) = data_root {
+        document["mcpServers"]["semwright"]["env"] = json!({"SEMWRIGHT_DATA_DIR": root});
+    }
+    serde_json::to_string_pretty(&document)
+        .map(|text| text + "\n")
+        .map_err(Into::into)
 }
 
 fn setup_result(cli: &Cli) -> Result<Value> {
@@ -221,9 +231,29 @@ fn setup_result_with_data_root(
     cli: &Cli,
     config_dir: &Path,
     bin_dir: &Path,
-    _data_root: Option<&Path>,
+    data_root: Option<&Path>,
 ) -> Result<Value> {
     require_setup_companions(bin_dir, cli.dry_run)?;
+    #[cfg(target_os = "windows")]
+    let _data_root_guards = if let Some(root) = data_root {
+        let mut guards = vec![semwright_platform_services::retain_private_setup_directory(
+            root,
+        )?];
+        for name in ["runtime", "state", "config", "cache"] {
+            let path = root.join(name);
+            semwright_platform_services::validate_private_data_directory(&path)?;
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => guards.push(semwright_platform_services::retain_private_setup_directory(
+                    &path,
+                )?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        guards
+    } else {
+        Vec::new()
+    };
     let selected = match &cli.command {
         Command::Setup {
             config_dir: Some(path),
@@ -236,7 +266,11 @@ fn setup_result_with_data_root(
         }
         _ => false,
     };
-    let selected_exists = selected && config_dir.exists();
+    #[cfg(target_os = "windows")]
+    let data_config = data_root.is_some_and(|root| config_dir == root.join("config").as_path());
+    #[cfg(not(target_os = "windows"))]
+    let data_config = false;
+    let selected_exists = (selected || data_config) && config_dir.exists();
     if selected && !cli.dry_run && !selected_exists {
         return Err(Error::unavailable(
             "Explicit setup directory must already exist and be owner-private",
@@ -266,13 +300,28 @@ fn setup_result_with_data_root(
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Some(root) = data_root
+        && !cli.dry_run
+    {
+        semwright_platform_services::initialize_selected_data_paths(root)?;
+    }
+    #[cfg(target_os = "windows")]
+    let _data_config_guard = if data_config && !cli.dry_run {
+        Some(semwright_platform_services::retain_private_setup_directory(
+            config_dir,
+        )?)
+    } else {
+        None
+    };
     if !selected
+        && !data_config
         && let Some(parent) = config_dir.parent()
         && !cli.dry_run
     {
         std::fs::create_dir_all(parent)?;
     }
-    if !selected && !cli.dry_run {
+    if !selected && !data_config && !cli.dry_run {
         semwright_platform_services::private_directory(&config_dir)?;
     }
 
@@ -285,7 +334,7 @@ fn setup_result_with_data_root(
     let mcp_document_path = config_dir.join("mcp-client.json");
 
     let config_status = setup_file(&config, OBSERVE_CONFIG, cli.dry_run)?;
-    let mcp_document = setup_mcp_document(&mcp, None)?;
+    let mcp_document = setup_mcp_document(&mcp, data_root)?;
     let mcp_status = setup_file(&mcp_document_path, &mcp_document, cli.dry_run)?;
     let config_profile = (config_status != "kept-existing").then_some("observe");
 
