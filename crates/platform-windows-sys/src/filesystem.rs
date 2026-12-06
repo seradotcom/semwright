@@ -483,6 +483,10 @@ pub fn retain_grant_path(path: &Path, _read: bool, _write: bool) -> Result<Retai
         } else {
             FILE_DIRECTORY_FILE
         };
+        #[cfg(test)]
+        if final_component {
+            run_grant_final_open_hook();
+        }
         let opened = nt_open_relative(
             ancestors.last().expect("drive anchor is retained"),
             &name,
@@ -1189,6 +1193,15 @@ thread_local! {
     static STAGE_FAULT: std::cell::Cell<Option<StageFault>> = const { std::cell::Cell::new(None) };
     static OBSERVATION_OPEN_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static GRANT_FINAL_OPEN_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn run_grant_final_open_hook() {
+    let hook = GRANT_FINAL_OPEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 #[cfg(test)]
 fn run_observation_open_hook() {
@@ -1261,6 +1274,20 @@ mod tests {
             .status()
             .expect("run mklink /J");
         assert!(status.success(), "junction fixture creation must succeed");
+    }
+
+    struct GrantFinalHookGuard;
+    impl GrantFinalHookGuard {
+        fn set(hook: impl FnOnce() + 'static) -> Self {
+            GRANT_FINAL_OPEN_HOOK
+                .with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
+            Self
+        }
+    }
+    impl Drop for GrantFinalHookGuard {
+        fn drop(&mut self) {
+            GRANT_FINAL_OPEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 
     #[test]
@@ -1339,6 +1366,60 @@ mod tests {
             .expect("hardlinked file grant must be refused");
         assert_eq!(error.code, ErrorCode::PolicyDenied);
         assert_eq!(std::fs::read(alias).unwrap(), b"owner bytes");
+    }
+
+    #[test]
+    fn grant_guard_rejects_final_file_swap_before_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("selected.txt");
+        let original = temp.path().join("original.txt");
+        let replacement = temp.path().join("replacement.txt");
+        std::fs::write(&file, b"original bytes").unwrap();
+        std::fs::write(&replacement, b"replacement bytes").unwrap();
+        let selected_for_hook = file.clone();
+        let original_for_hook = original.clone();
+        let replacement_for_hook = replacement.clone();
+        let _hook = GrantFinalHookGuard::set(move || {
+            std::fs::rename(&selected_for_hook, &original_for_hook).unwrap();
+            std::fs::rename(&replacement_for_hook, &selected_for_hook).unwrap();
+        });
+        let error = retain_grant_path(&file, true, false)
+            .err()
+            .expect("replaced final file must not be retained");
+        assert_eq!(error.code, ErrorCode::StaleReference);
+        assert_eq!(std::fs::read(&file).unwrap(), b"replacement bytes");
+        assert_eq!(std::fs::read(original).unwrap(), b"original bytes");
+    }
+
+    #[test]
+    fn grant_guard_rejects_final_directory_swap_before_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("workspace");
+        let original = temp.path().join("original");
+        let replacement = temp.path().join("replacement");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(directory.join("keep.txt"), b"original bytes").unwrap();
+        std::fs::write(replacement.join("keep.txt"), b"replacement bytes").unwrap();
+        let selected_for_hook = directory.clone();
+        let original_for_hook = original.clone();
+        let replacement_for_hook = replacement.clone();
+        let _hook = GrantFinalHookGuard::set(move || {
+            std::fs::rename(&selected_for_hook, &original_for_hook).unwrap();
+            std::fs::rename(&replacement_for_hook, &selected_for_hook).unwrap();
+        });
+        let error = retain_grant_path(&directory, true, true)
+            .err()
+            .expect("replaced final directory must not be retained");
+        assert_eq!(error.code, ErrorCode::StaleReference);
+        assert_eq!(
+            std::fs::read(directory.join("keep.txt")).unwrap(),
+            b"replacement bytes"
+        );
+        assert_eq!(
+            std::fs::read(original.join("keep.txt")).unwrap(),
+            b"original bytes"
+        );
     }
 
     #[test]
