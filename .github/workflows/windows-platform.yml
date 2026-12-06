@@ -41,6 +41,10 @@ on:
         description: Diagnose selected setup directory admission on Windows
         type: boolean
         default: false
+      windows_owner_config_only:
+        description: Run the focused Windows daemon owner-config contract
+        type: boolean
+        default: false
       expected_sha:
         description: Exact source SHA for a focused Windows diagnostic
         type: string
@@ -60,7 +64,7 @@ env:
 
 jobs:
   setup-contracts:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -102,7 +106,7 @@ jobs:
                   raise SystemExit("Expected exactly one passing Windows path test: " + test)
 
   windows-scope-contracts:
-    if: ${{ github.event_name == 'workflow_dispatch' && ((inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only) || (inputs.windows_acl_mask_only && !inputs.windows_scope_contracts_only)) && !inputs.setup_contracts_only && !inputs.windows_setup_diagnostic_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && ((inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only) || (inputs.windows_acl_mask_only && !inputs.windows_scope_contracts_only)) && !inputs.setup_contracts_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -140,7 +144,7 @@ jobs:
               raise SystemExit("Expected exactly one passing Windows path test")
 
   windows-setup-diagnostic:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_setup_diagnostic_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_setup_diagnostic_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_owner_config_only }}
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -178,8 +182,42 @@ jobs:
           cargo test --locked -p semwright-cli --bin semwright
           setup_tests::setup_selected_private_directory_preserves_existing_files -- --exact --nocapture
 
+  windows-owner-config:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_owner_config_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify exact source
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        shell: python
+        run: |
+          import os, re, subprocess
+          expected = os.environ["EXPECTED_SHA"]
+          actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
+              raise SystemExit("Expected source SHA does not match checkout")
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - name: Run owner-config ACL contract
+        shell: python
+        run: |
+          import re, subprocess
+          command = ["cargo", "test", "--locked", "-p", "semwright-daemon", "--lib",
+                     "config::tests::owner_configuration_rejects_untrusted_file_write_acl",
+                     "--", "--exact", "--nocapture"]
+          result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, encoding="utf-8", errors="replace")
+          print(result.stdout, flush=True)
+          if result.returncode or len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
+              raise SystemExit("Expected exactly one passing owner-config ACL test")
+
   windows-native:
-    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     name: windows-${{ matrix.arch }} native noninteractive
     strategy:
       fail-fast: false
@@ -342,7 +380,7 @@ jobs:
           retention-days: 14
 
   sealed-tool-compat:
-    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     name: sealed-tool compat ${{ matrix.name }}
     strategy:
       fail-fast: false

@@ -228,6 +228,28 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_rejects_untrusted_file_write_acl() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        let path = directory.join("daemon.toml");
+        let bytes = b"[policy]\nprofile = \"observe\"\n";
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(owner_text(&path, 4096).unwrap().as_bytes(), bytes);
+        let status = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(W)"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL modification failed");
+        let error = owner_text(&path, 4096)
+            .expect_err("owner configuration must reject untrusted file write access");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
     #[test]
     fn unknown_config_key_rejected() {
         assert!(toml::from_str::<Config>("enable_everything = true").is_err());
