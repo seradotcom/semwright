@@ -213,6 +213,98 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_workspace_drive_path_passes_preflight_and_confined_read_write() {
+        use semwright_backend_api::{Backend, Context};
+        use semwright_platform_common::filesystem::Filesystem;
+        use tokio_util::sync::CancellationToken;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let private = temp.path().join("private");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(workspace.join("note.txt"), b"before").unwrap();
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: workspace.clone(),
+                read: true,
+                write: true,
+            });
+        confine_grants(&config, &[private]).expect("valid drive path must pass preflight");
+        let backend = Filesystem::new(&config.policy.filesystem)
+            .unwrap_or_else(|error| panic!("valid drive path must open confined root: {error}"));
+        let context = Context {
+            session: "workspace-test".into(),
+            request_id: "workspace-request".into(),
+            cancellation: CancellationToken::new(),
+        };
+        let read = backend
+            .execute(
+                &context,
+                "filesystem.read",
+                &serde_json::json!({"root":"workspace","path":"note.txt"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["text"], "before");
+        backend
+            .execute(
+                &context,
+                "filesystem.write",
+                &serde_json::json!({"root":"workspace","path":"note.txt","text":"after"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(workspace.join("note.txt")).unwrap(), b"after");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_junction_is_rejected_by_preflight_and_confined_open() {
+        use semwright_platform_common::filesystem::Filesystem;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        let private = temp.path().join("private");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let note = outside.join("keep.txt");
+        std::fs::write(&note, b"unchanged").unwrap();
+        let link = temp.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture junction creation failed");
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: link.clone(),
+                read: true,
+                write: true,
+            });
+        let preflight = confine_grants(&config, &[private]);
+        let direct_open = Filesystem::new(&config.policy.filesystem);
+        std::fs::remove_dir(&link).unwrap();
+        assert!(preflight.is_err(), "junction must not pass preflight");
+        assert!(
+            direct_open.is_err(),
+            "junction must not open as a confined root"
+        );
+        assert_eq!(std::fs::read(note).unwrap(), b"unchanged");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn owner_configuration_rejects_untrusted_file_write_acl() {
         let temp = tempfile::tempdir().unwrap();
