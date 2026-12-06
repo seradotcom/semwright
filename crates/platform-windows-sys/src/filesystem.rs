@@ -109,7 +109,7 @@ pub(crate) fn retained_directory_identity(root: &File) -> Result<String> {
     Ok(native_identity("directory", identity(&observed)))
 }
 
-fn safe_root_syntax(path: &Path) -> Result<()> {
+pub(crate) fn safe_root_syntax(path: &Path) -> Result<()> {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(Error::invalid(
             "Windows scoped root must be an explicit directory below a volume root",
@@ -122,6 +122,30 @@ fn safe_root_syntax(path: &Path) -> Result<()> {
             ErrorCode::PolicyDenied,
             "UNC, extended and device roots are not accepted by Windows confinement",
         ));
+    }
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        || components.next() != Some(Component::RootDir)
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Only drive-absolute roots are supported",
+        ));
+    }
+    for (index, component) in components.enumerate() {
+        let Component::Normal(name) = component else {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Root traversal is forbidden",
+            ));
+        };
+        if index >= MAX_COMPONENTS {
+            return Err(Error::new(
+                ErrorCode::ResourceExhausted,
+                "Scoped root exceeds component budget",
+            ));
+        }
+        validate_component(name)?;
     }
     Ok(())
 }

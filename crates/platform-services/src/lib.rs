@@ -35,6 +35,16 @@ pub fn private_data_directory(path: &Path) -> Result<()> {
     semwright_platform_windows_sys::paths::ensure_owner_only_directory(path)
 }
 #[cfg(target_os = "windows")]
+pub fn validate_private_data_directory(path: &Path) -> Result<()> {
+    semwright_platform_windows_sys::paths::validate_private_data_directory(path)
+}
+#[cfg(target_os = "windows")]
+pub fn retain_private_setup_directory(
+    path: &Path,
+) -> Result<semwright_platform_windows_sys::launch::PrivateSetupDirectory> {
+    semwright_platform_windows_sys::launch::retain_private_setup_directory(path)
+}
+#[cfg(target_os = "windows")]
 pub fn windows_pipe_path(kind: &str) -> Result<PathBuf> {
     semwright_platform_windows_sys::pipe::pipe_path(kind)
 }
