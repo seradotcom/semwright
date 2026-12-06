@@ -65,3 +65,50 @@ fn write_only_file_grant_does_not_require_read_data() {
     );
     assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
 }
+
+#[test]
+fn read_only_file_grant_does_not_require_write_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("read-only.txt");
+    let moved = temp.path().join("read-only-moved.txt");
+    std::fs::write(&file, b"owner bytes").unwrap();
+    let status = std::process::Command::new("icacls")
+        .arg(&file)
+        .args(["/deny", "*S-1-1-0:(WD)"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture write-deny ACL failed");
+    assert!(
+        std::fs::OpenOptions::new().write(true).open(&file).is_err(),
+        "fixture still permits writes"
+    );
+    let guard = retain_grant_path(&file, true, false).expect("read-only grant must be retainable");
+    let attempted = std::fs::rename(&file, &moved);
+    drop(guard);
+    if attempted.is_ok() {
+        std::fs::rename(&moved, &file).unwrap();
+    }
+    let status = std::process::Command::new("icacls")
+        .arg(&file)
+        .args(["/remove:d", "*S-1-1-0"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture write-deny ACL removal failed");
+    assert!(
+        attempted.is_err(),
+        "read-only grant must remain bound while retained"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
+}
+
+#[test]
+fn file_grant_without_read_or_write_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("inactive.txt");
+    std::fs::write(&file, b"owner bytes").unwrap();
+    let error = retain_grant_path(&file, false, false)
+        .err()
+        .expect("a grant without read or write authority must fail closed");
+    assert_eq!(error.code, ErrorCode::PolicyDenied);
+    assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
+}
