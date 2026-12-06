@@ -255,13 +255,22 @@ jobs:
         shell: python
         run: |
           import re, subprocess
-          command = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys", "--lib",
-                     "paths::tests::data_root_", "--", "--nocapture"]
-          result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, encoding="utf-8", errors="replace")
-          print(result.stdout, flush=True)
-          if result.returncode or len(re.findall(r"^test result: ok\. 8 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
-              raise SystemExit("Expected exactly eight passing Windows data-root tests")
+          base = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys", "--lib"]
+          suites = [
+              ("path contracts", 8, [*base, "paths::tests::data_root_", "--", "--nocapture"]),
+              ("environment process", 1, [*base, "paths::tests::selected_data_environment_real_process",
+                                         "--", "--ignored", "--exact", "--nocapture"]),
+          ]
+          failures = []
+          for name, count, command in suites:
+              result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, encoding="utf-8", errors="replace")
+              print(result.stdout, flush=True)
+              pattern = rf"^test result: ok\. {count} passed; 0 failed; 0 ignored;"
+              if result.returncode or len(re.findall(pattern, result.stdout, re.MULTILINE)) != 1:
+                  failures.append(name)
+          if failures:
+              raise SystemExit("Unexpected failure or count in: " + ", ".join(failures))
 
   windows-native:
     if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && inputs.windows_data_root_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
