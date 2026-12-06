@@ -6,19 +6,20 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HLOCAL, LocalFree},
+        Foundation::{ERROR_ALREADY_EXISTS, HLOCAL, LocalFree},
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
             DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SECURITY_ATTRIBUTES,
         },
-        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
         UI::Shell::{
             FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
         },
     },
-    core::{HSTRING, PWSTR},
+    core::{HRESULT, HSTRING, PCWSTR, PWSTR},
 };
 
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
@@ -151,10 +152,78 @@ pub fn ensure_owner_only_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn create_private_child(path: &Path) -> Result<()> {
+    let sid = crate::identity::current_user_sid()?;
+    let sddl = HSTRING::from(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})"));
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: SDDL input and the writable descriptor pointer remain valid for this call.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::PermissionDenied,
+            "Windows private-child security descriptor creation failed",
+        )
+    })?;
+    let descriptor = OwnedSecurityDescriptor(descriptor);
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: Default::default(),
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: path, security attributes and descriptor live through this synchronous call.
+    match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attrs)) } {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) => Ok(()),
+        Err(_) => Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "Windows private data child directory could not be created",
+        )),
+    }
+}
+
+fn selected_data_paths(root: &Path) -> Result<PlatformPaths> {
+    // Retain the root and its ancestry until every existing/new child is validated.
+    let _root_guard = crate::launch::retain_private_setup_directory(root)?;
+    let paths = PlatformPaths {
+        runtime: root.join("runtime"),
+        state: root.join("state"),
+        config: root.join("config"),
+        cache: root.join("cache"),
+    };
+    let mut retained = Vec::new();
+    let mut missing = Vec::new();
+    // Reject insecure existing children before creating any missing sibling.
+    for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
+        validate_private_data_directory(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => retained.push(crate::launch::retain_private_setup_directory(path)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing.push(path),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for path in missing {
+        create_private_child(path)?;
+        // A competing creator is never overwritten or hardened: it must pass the same check.
+        retained.push(crate::launch::retain_private_setup_directory(path)?);
+    }
+    Ok(paths)
+}
+
 fn paths_with_selected_root(
-    _selected: Option<&Path>,
+    selected: Option<&Path>,
     defaults: impl FnOnce() -> Result<(PathBuf, PathBuf)>,
 ) -> Result<PlatformPaths> {
+    if let Some(root) = selected {
+        return selected_data_paths(root);
+    }
     let (local, roaming) = defaults()?;
     let local = local.join("Semwright");
     let roaming = roaming.join("Semwright");
