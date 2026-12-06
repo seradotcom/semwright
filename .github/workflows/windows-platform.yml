@@ -33,6 +33,10 @@ on:
         description: Run the focused Windows scoped-path component contract
         type: boolean
         default: false
+      windows_acl_mask_only:
+        description: Run the focused Windows ancestor ACL mask contract
+        type: boolean
+        default: false
       windows_setup_diagnostic_only:
         description: Diagnose selected setup directory admission on Windows
         type: boolean
@@ -56,7 +60,7 @@ env:
 
 jobs:
   setup-contracts:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_setup_diagnostic_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -97,7 +101,7 @@ jobs:
                   raise SystemExit("Expected exactly one passing Windows path test: " + test)
 
   windows-scope-contracts:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_scope_contracts_only && !inputs.setup_contracts_only && !inputs.windows_setup_diagnostic_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && ((inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only) || (inputs.windows_acl_mask_only && !inputs.windows_scope_contracts_only)) && !inputs.setup_contracts_only && !inputs.windows_setup_diagnostic_only }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -118,12 +122,16 @@ jobs:
         with:
           toolchain: 1.98.1
       - name: Run exact Windows scoped-path contract
+        env:
+          SCOPED_PATH_TEST: ${{ inputs.windows_scope_contracts_only }}
         shell: python
         run: |
-          import re, subprocess
+          import os, re, subprocess
+          test = ("filesystem::tests::rejects_superscript_device_aliases_without_rejecting_other_names"
+                  if os.environ["SCOPED_PATH_TEST"] == "true"
+                  else "launch::verifier_tests::read_only_ancestor_rights_do_not_grant_mutation")
           command = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys",
-                     "--lib", "filesystem::tests::rejects_superscript_device_aliases_without_rejecting_other_names",
-                     "--", "--exact"]
+                     "--lib", test, "--", "--exact"]
           result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace")
           print(result.stdout, flush=True)
@@ -131,7 +139,7 @@ jobs:
               raise SystemExit("Expected exactly one passing Windows path test")
 
   windows-setup-diagnostic:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_setup_diagnostic_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_setup_diagnostic_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only }}
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -170,7 +178,7 @@ jobs:
           setup_tests::setup_selected_private_directory_preserves_existing_files -- --exact --nocapture
 
   windows-native:
-    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_setup_diagnostic_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     name: windows-${{ matrix.arch }} native noninteractive
     strategy:
       fail-fast: false
@@ -333,7 +341,7 @@ jobs:
           retention-days: 14
 
   sealed-tool-compat:
-    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_setup_diagnostic_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     name: sealed-tool compat ${{ matrix.name }}
     strategy:
       fail-fast: false

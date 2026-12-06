@@ -332,6 +332,29 @@ fn sid_matches(sid: PSID, expected: &[u8]) -> bool {
     unsafe { EqualSid(sid, PSID(expected.as_ptr().cast_mut().cast())).is_ok() }
 }
 
+fn untrusted_acl_restricted_mask(private_data: bool, directory: bool) -> u32 {
+    let mutation = FILE_WRITE_DATA.0
+        | FILE_APPEND_DATA.0
+        | FILE_WRITE_EA.0
+        | FILE_WRITE_ATTRIBUTES.0
+        | DELETE.0
+        | WRITE_DAC.0
+        | WRITE_OWNER.0
+        | FILE_GENERIC_WRITE.0
+        | GENERIC_WRITE.0
+        | GENERIC_ALL.0;
+    let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
+    let mut restricted = if private_data {
+        mutation | confidential
+    } else {
+        mutation
+    };
+    if directory {
+        restricted |= FILE_DELETE_CHILD.0;
+    }
+    restricted
+}
+
 fn verify_trusted_file_acl(
     file: &File,
     kind: &str,
@@ -411,25 +434,7 @@ fn verify_trusted_file_acl(
         ));
     }
 
-    let mutation = FILE_WRITE_DATA.0
-        | FILE_APPEND_DATA.0
-        | FILE_WRITE_EA.0
-        | FILE_WRITE_ATTRIBUTES.0
-        | DELETE.0
-        | WRITE_DAC.0
-        | WRITE_OWNER.0
-        | FILE_GENERIC_WRITE.0
-        | GENERIC_WRITE.0
-        | GENERIC_ALL.0;
-    let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
-    let mut restricted = if private_data {
-        mutation | confidential
-    } else {
-        mutation
-    };
-    if directory {
-        restricted |= FILE_DELETE_CHILD.0;
-    }
+    let restricted = untrusted_acl_restricted_mask(private_data, directory);
 
     for index in 0..acl_info.AceCount {
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -2834,6 +2839,29 @@ impl SandboxLauncher for WindowsSandbox {
 #[cfg(test)]
 mod verifier_tests {
     use super::*;
+
+    #[test]
+    fn read_only_ancestor_rights_do_not_grant_mutation() {
+        let ancestor = untrusted_acl_restricted_mask(false, true);
+        assert_eq!(ancestor & FILE_GENERIC_READ.0, 0);
+        for right in [
+            FILE_WRITE_DATA.0,
+            FILE_APPEND_DATA.0,
+            FILE_WRITE_EA.0,
+            FILE_WRITE_ATTRIBUTES.0,
+            FILE_DELETE_CHILD.0,
+            DELETE.0,
+            WRITE_DAC.0,
+            WRITE_OWNER.0,
+            GENERIC_WRITE.0,
+            GENERIC_ALL.0,
+        ] {
+            assert_ne!(ancestor & right, 0, "mutation right {right:#x}");
+        }
+        let private = untrusted_acl_restricted_mask(true, true);
+        assert_ne!(private & FILE_READ_DATA.0, 0);
+        assert_ne!(private & GENERIC_READ.0, 0);
+    }
 
     #[test]
     fn hardened_staged_executable_passes_acl_digest_and_pe_verification() {
