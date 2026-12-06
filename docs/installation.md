@@ -121,6 +121,13 @@ Normal setup requires the daemon, MCP server, inspector and sandbox executables 
 any are missing, it identifies them and stops before writing configuration. Dry-run still reports
 the missing components without creating files. This presence check does not verify binary identity.
 
+To select a different configuration location, use `semwright setup --config-dir <absolute-path>`.
+The selected directory must already exist and be owner-private; setup refuses symbolic-link or
+reparse-point ancestors and does not change the directory's existing permissions. On Windows it
+also checks directory ancestry and existing setup files before writing. Dry-run may show a proposed
+nonexistent path without creating it. This option selects configuration only: it does not move broker
+state or session tickets, so it is not by itself an all-on-one-volume runtime profile.
+
 It does not edit PATH, install/start a service, modify Claude/ChatGPT/Codex/other MCP clients, grant
 broker policy, change TCC/portal settings, or approve sensitive operations. Those boundaries remain
 explicit owner/OS actions. This keeps one simple setup command without turning onboarding into an
