@@ -147,6 +147,11 @@ verify `SEMWRIGHT_DATA_DIR`; it does not validate or modify that snippet. Dry-ru
 children. This setting does not relocate Windows AppContainer profile TEMP or establish
 persistent-session or peer-attestation guarantees.
 
+Windows broker connections require a live process handle supplied to the client by a trusted
+launcher. A PID or a handle value copied from another process is not sufficient, and a
+general-purpose launcher for this handoff is not yet included. Until the handoff is provided,
+Windows clients fail closed rather than sending a handshake to an unverified server.
+
 The daemon rejects filesystem grants that overlap the selected data root, including its ancestors
 and descendants, using canonical path comparisons. Keep project grants in a separate directory;
 equivalence through drive remapping or mapped-network aliases is not qualified by this check.
