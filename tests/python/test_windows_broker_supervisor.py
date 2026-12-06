@@ -7,11 +7,15 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import uuid
 
 import tests.python.test_windows_mcp_handle_handoff as mcp_fixture
+
+if sys.platform == "win32":
+    import msvcrt
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows process handles required")
@@ -50,6 +54,60 @@ class BrokerSupervisor(unittest.TestCase):
         )
         self.processes.append(process)
         return process
+
+    def independent_broker(self, pipe, data):
+        env = os.environ.copy()
+        env.pop("SEMWRIGHT_BROKER_PROCESS_HANDLE", None)
+        env["SEMWRIGHT_DATA_DIR"] = str(data)
+        process = subprocess.Popen(
+            [str(self.daemon), "--fake", "--socket", pipe], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=True,
+        )
+        self.processes.append(process)
+        return process
+
+    def gated_supervisor(self, pipe, data):
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        for fd in (ready_read, release_write):
+            self.addCleanup(self.close_fixture_fd, fd)
+        ready_handle = msvcrt.get_osfhandle(ready_write)
+        release_handle = msvcrt.get_osfhandle(release_read)
+        os.set_handle_inheritable(ready_handle, True)
+        os.set_handle_inheritable(release_handle, True)
+        startup = subprocess.STARTUPINFO()
+        startup.lpAttributeList = {"handle_list": [ready_handle, release_handle]}
+        env = os.environ.copy()
+        env.pop("SEMWRIGHT_BROKER_PROCESS_HANDLE", None)
+        env["SEMWRIGHT_DATA_DIR"] = str(data)
+        env["SEMWRIGHT_TEST_RACE_READY"] = format(ready_handle, "x")
+        env["SEMWRIGHT_TEST_RACE_RELEASE"] = format(release_handle, "x")
+        try:
+            process = subprocess.Popen(
+                [sys.executable, str(self.root / "tests" / "python" / "windows_supervisor_race_fixture.py"),
+                 "--daemon", str(self.daemon), "--mcp", str(self.mcp), "--socket", pipe, "--fake"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, startupinfo=startup, close_fds=True, bufsize=0,
+            )
+        finally:
+            os.close(ready_write)
+            os.close(release_read)
+        self.processes.append(process)
+        signals = queue.Queue()
+        threading.Thread(target=lambda: signals.put(os.read(ready_read, 1)), daemon=True).start()
+        try:
+            self.assertEqual(signals.get(timeout=15), b"R", "supervisor did not reach absent-pipe barrier")
+        except queue.Empty:
+            self.fail("supervisor preflight barrier timed out")
+        return process, release_write
+
+    @staticmethod
+    def close_fixture_fd(fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
     def broker_process_handle(self, pipe):
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -173,6 +231,41 @@ class BrokerSupervisor(unittest.TestCase):
                 break
         else:
             self.fail("MCP stdout did not close after supervisor termination")
+
+    def test_independent_broker_wins_preflight_race_without_loser_data(self):
+        pipe = rf"\\.\pipe\semwright-test-start-race-{uuid.uuid4()}"
+        loser_data = self.private_root("supervisor-loser")
+        supervisor, release = self.gated_supervisor(pipe, loser_data)
+        winner = self.independent_broker(pipe, self.private_root("independent-winner"))
+        _, _, winner_pid = self.broker_process_handle(pipe)
+        self.assertEqual(winner_pid, winner.pid)
+        os.write(release, b"G")
+        stdout, stderr = supervisor.communicate(input=b"", timeout=30)
+        self.assertNotEqual(supervisor.returncode, 0, stderr)
+        self.assertEqual(stdout, b"")
+        self.assertIsNone(winner.poll(), "independent winner must remain alive")
+        _, _, after_pid = self.broker_process_handle(pipe)
+        self.assertEqual(after_pid, winner_pid)
+        self.assertFalse(any((loser_data / name).exists() for name in ("runtime", "state", "config", "cache")),
+                         "losing supervisor daemon changed its selected data root")
+
+    def test_independent_daemon_loses_to_live_supervisor_before_data_creation(self):
+        pipe = rf"\\.\pipe\semwright-test-start-race-{uuid.uuid4()}"
+        supervisor = self.supervisor(pipe, self.private_root("supervisor-winner"))
+        lines = self.initialize(supervisor)
+        result = self.rpc(supervisor, lines, 2, "tools/call", {"name": "semwright_doctor", "arguments": {}})
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        _, _, winner_pid = self.broker_process_handle(pipe)
+        loser_data = self.private_root("independent-loser")
+        loser = self.independent_broker(pipe, loser_data)
+        stdout, stderr = loser.communicate(timeout=30)
+        self.assertNotEqual(loser.returncode, 0, (stdout, stderr))
+        self.assertFalse(any((loser_data / name).exists() for name in ("runtime", "state", "config", "cache")),
+                         "losing independent daemon changed its selected data root")
+        result = self.rpc(supervisor, lines, 3, "tools/call", {"name": "semwright_doctor", "arguments": {}})
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        _, _, after_pid = self.broker_process_handle(pipe)
+        self.assertEqual(after_pid, winner_pid)
 
 
 if __name__ == "__main__":
