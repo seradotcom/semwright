@@ -1228,10 +1228,21 @@ mod owner_operation_issuer {
             assert_eq!(f.provider.owner_dispatches.load(Ordering::SeqCst), 1);
             assert_eq!(f.provider.ordinary_calls.load(Ordering::SeqCst), 0);
             assert_eq!(f.provider.guarded_actions.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                f.provider.last_error.lock().unwrap().as_ref().unwrap().code,
-                ErrorCode::StaleReference
-            );
+            let provider_error = f.provider.last_error.lock().unwrap().clone();
+            match provider_error {
+                Some(error) => assert_eq!(error.code, ErrorCode::StaleReference),
+                None if revoke_session => {
+                    // Direct-call revocation can cancel the provider before it
+                    // reaches acquire. The effect remains uncertain to callers.
+                    let error = result
+                        .error
+                        .as_ref()
+                        .expect("cancelled call needs an error");
+                    assert_eq!(error.code, ErrorCode::Cancelled);
+                    assert!(!error.outcome_known);
+                }
+                None => panic!("root replacement must reach the owner gate"),
+            }
             assert!(
                 f.broker
                     .provider(&f.provider.identity.id)
