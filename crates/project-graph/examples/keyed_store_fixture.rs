@@ -24,6 +24,15 @@ fn main() {
     .unwrap();
 
     drop(GraphStore::open(&root.join("v1"), project.clone(), principal.clone(), false).unwrap());
+    drop(
+        GraphStore::open(
+            &root.join("race"),
+            project.clone(),
+            principal.clone(),
+            false,
+        )
+        .unwrap(),
+    );
     let mut store = GraphStore::open(&root.join("v2"), project, principal, false).unwrap();
     let asset = Asset {
         id: LogicalAssetId::parse("asset_11111111111111111111111111111111".into()).unwrap(),
@@ -52,7 +61,7 @@ fn main() {
             graph.record_registration_key(&access, record.clone())
         })
         .unwrap();
-    println!("Created independent v1 and keyed v2 store fixtures");
+    println!("Created independent v1, v2 and race store fixtures");
 }
 
 #[cfg(not(feature = "store"))]
