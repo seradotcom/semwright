@@ -189,7 +189,8 @@ fn create_private_child(path: &Path) -> Result<()> {
     }
 }
 
-fn selected_data_paths(root: &Path) -> Result<PlatformPaths> {
+/// Validate an owner-selected root and create only missing private data children.
+pub fn selected_data_paths(root: &Path) -> Result<PlatformPaths> {
     // Retain the root and its ancestry until every existing/new child is validated.
     let _root_guard = crate::launch::retain_private_setup_directory(root)?;
     let paths = PlatformPaths {
