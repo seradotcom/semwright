@@ -145,7 +145,8 @@ uses its platform default. This setting does not relocate Windows AppContainer p
 establish persistent-session or peer-attestation guarantees.
 
 The daemon rejects filesystem grants that overlap the selected data root, including its ancestors
-and descendants. Keep project grants in a separate directory.
+and descendants, using canonical path comparisons. Keep project grants in a separate directory;
+equivalence through drive remapping or mapped-network aliases is not qualified by this check.
 
 It does not edit PATH, install/start a service, modify Claude/ChatGPT/Codex/other MCP clients, grant
 broker policy, change TCC/portal settings, or approve sensitive operations. Those boundaries remain
