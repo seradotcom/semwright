@@ -721,12 +721,29 @@ impl ProjectGraph {
                         if state.latest.as_ref() != Some(revision)
                             || observed.pin.asset != record.asset
                             || observed.binding_generation != record.binding_generation
+                            || state.probe != ProbeOutcome::Present
+                            || state.gap
                         {
                             return Err(GraphError::Conflict);
                         }
                     }
-                    RegistrationObservation::NotObserved { .. } => {
-                        if state.latest.is_some() || state.probe == ProbeOutcome::Present {
+                    RegistrationObservation::NotObserved { reason, .. } => {
+                        let expected = match reason.as_str() {
+                            "not_found" => ProbeOutcome::ConclusiveNotFound,
+                            "access_denied" => ProbeOutcome::Denied,
+                            "unavailable" => ProbeOutcome::Offline,
+                            "changed_during_observation"
+                            | "unsupported"
+                            | "continuity_unproven"
+                            | "identity_unbound" => ProbeOutcome::Ambiguous,
+                            "read_limit_exceeded" | "resource_exhausted" | "observation_failed" => {
+                                ProbeOutcome::Failed
+                            }
+                            _ => {
+                                return Err(GraphError::Invalid("registration observation reason"));
+                            }
+                        };
+                        if state.latest.is_some() || state.probe != expected {
                             return Err(GraphError::Conflict);
                         }
                     }

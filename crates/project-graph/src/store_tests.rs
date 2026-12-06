@@ -1,5 +1,6 @@
 use super::*;
 use composition::Owner;
+use std::sync::atomic::AtomicBool;
 fn fixture() -> (tempfile::TempDir, PathBuf, ProjectId, ProjectAccess) {
     let temp = tempfile::tempdir().unwrap();
     let path = std::fs::canonicalize(temp.path()).unwrap().join("graph");
@@ -136,12 +137,12 @@ fn keyed_replay_checks_durable_head_before_executing_closure() {
     let asset = item("keyed");
     let record = key_record(&asset, b"operation");
     first
-        .transact_keyed(&access, true, |graph| {
+        .transact_keyed(&access, true, &AtomicBool::new(false), |graph| {
             register_keyed_fixture(graph, &access, &asset, &record)
         })
         .unwrap();
     let entered = std::cell::Cell::new(false);
-    let result = stale.transact_keyed(&access, true, |_| {
+    let result = stale.transact_keyed(&access, true, &AtomicBool::new(false), |_| {
         entered.set(true);
         Ok(())
     });
@@ -149,6 +150,92 @@ fn keyed_replay_checks_durable_head_before_executing_closure() {
     assert!(
         !entered.get(),
         "stale view must not reach lookup or observation"
+    );
+}
+
+#[test]
+fn keyed_cancellation_observed_before_commit_rolls_back_registration_and_upgrade() {
+    struct CancelAtCommit(std::cell::Cell<u32>);
+    impl CancellationCheck for CancelAtCommit {
+        fn cancelled(&self) -> bool {
+            let previous = self.0.get();
+            self.0.set(previous + 1);
+            previous >= 2
+        }
+    }
+
+    let (_temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    let cancellation = CancelAtCommit(std::cell::Cell::new(0));
+    let result = store.transact_keyed(&access, true, &cancellation, |graph| {
+        register_keyed_fixture(graph, &access, &asset, &record)
+    });
+    assert!(
+        matches!(
+            result,
+            Err(KeyedTransactionError::Graph(GraphError::Cancelled))
+        ),
+        "{result:?}"
+    );
+    drop(store);
+    let reopened = open(&path, &project, &access);
+    let version: u32 = reopened
+        .connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT_V1);
+    assert!(!reopened.graph().unwrap().assets.contains_key(&asset.id));
+    assert!(
+        reopened
+            .graph()
+            .unwrap()
+            .registration_key(&access, &record.key_digest)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn keyed_cancellation_after_lock_does_not_enter_registration_closure() {
+    struct CancelAfterInitialCheck(std::cell::Cell<u32>);
+    impl CancellationCheck for CancelAfterInitialCheck {
+        fn cancelled(&self) -> bool {
+            let previous = self.0.get();
+            self.0.set(previous + 1);
+            previous >= 1
+        }
+    }
+
+    let (_temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    let cancellation = CancelAfterInitialCheck(std::cell::Cell::new(0));
+    let entered = std::cell::Cell::new(false);
+    let result = store.transact_keyed(&access, true, &cancellation, |graph| {
+        entered.set(true);
+        register_keyed_fixture(graph, &access, &asset, &record)
+    });
+    assert!(
+        matches!(
+            result,
+            Err(KeyedTransactionError::Graph(GraphError::Cancelled))
+        ),
+        "{result:?}"
+    );
+    assert!(!entered.get(), "cancelled call must not observe or create");
+    drop(store);
+    let reopened = open(&path, &project, &access);
+    assert!(!reopened.graph().unwrap().assets.contains_key(&asset.id));
+    assert!(
+        reopened
+            .graph()
+            .unwrap()
+            .registration_key(&access, &record.key_digest)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -174,7 +261,7 @@ fn concurrent_keyed_writers_enter_only_one_registration_closure() {
         let access = access.clone();
         std::thread::spawn(move || {
             barrier.wait();
-            store.transact_keyed(&access, true, |graph| {
+            store.transact_keyed(&access, true, &AtomicBool::new(false), |graph| {
                 entered.fetch_add(1, Ordering::SeqCst);
                 register_keyed_fixture(graph, &access, &asset, &record)
             })
@@ -210,7 +297,7 @@ fn keyed_records_survive_backup_and_restore() {
     let asset = item("keyed");
     let record = key_record(&asset, b"operation");
     store
-        .transact_keyed(&access, true, |graph| {
+        .transact_keyed(&access, true, &AtomicBool::new(false), |graph| {
             register_keyed_fixture(graph, &access, &asset, &record)
         })
         .unwrap();
@@ -258,7 +345,7 @@ fn keyed_registration_rejects_reason_that_disagrees_with_probe() {
     let mut store = open(&path, &project, &access);
     let asset = item("keyed");
     let record = key_record(&asset, b"operation");
-    let result = store.transact_keyed(&access, true, |graph| {
+    let result = store.transact_keyed(&access, true, &AtomicBool::new(false), |graph| {
         graph.register(&access, asset.clone())?;
         graph.record_probe(&access, &asset.id, ProbeOutcome::Denied)?;
         graph.record_registration_key(&access, record)
@@ -279,7 +366,7 @@ fn v1_store_rejects_a_version_2_registration_key_event() {
     let asset = item("keyed");
     let record = key_record(&asset, b"operation");
     store
-        .transact_keyed(&access, true, |graph| {
+        .transact_keyed(&access, true, &AtomicBool::new(false), |graph| {
             register_keyed_fixture(graph, &access, &asset, &record)
         })
         .unwrap();

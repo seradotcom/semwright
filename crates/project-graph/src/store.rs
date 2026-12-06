@@ -454,8 +454,12 @@ impl GraphStore {
         &mut self,
         access: &ProjectAccess,
         allow_upgrade: bool,
+        cancellation: &dyn CancellationCheck,
         operation: impl FnOnce(&mut ProjectGraph) -> Result<T>,
     ) -> std::result::Result<T, KeyedTransactionError> {
+        if cancellation.cancelled() {
+            return Err(KeyedTransactionError::Graph(GraphError::Cancelled));
+        }
         self.transact_keyed_inner(access, allow_upgrade, operation, None)
     }
 

@@ -316,69 +316,75 @@ impl ProjectGraphs {
                     ))
                     .map_err(|_| Error::invalid("Registration request cannot be fingerprinted"))?;
                     let allow_upgrade = args["allow_store_upgrade"].as_bool().unwrap_or(false);
-                    let transaction = store.transact_keyed(&full, allow_upgrade, |graph| {
-                        let current_scope = graph.file_scope(&full, root_name)?;
-                        if let Some(record) = graph.registration_key(&current_scope, &key_digest)? {
-                            if record.request_digest != request_digest {
-                                return Err(g::GraphError::Conflict);
-                            }
-                            let mut view = graph.inspect(&current_scope, &record.asset)?;
-                            if view.knowledge.freshness == g::Freshness::Current {
-                                view.knowledge.freshness = g::Freshness::Unknown;
-                            }
-                            view.knowledge.requires_reconcile = true;
-                            let limit = match &record.observation {
-                                g::RegistrationObservation::Observed { limit_bytes, .. }
-                                | g::RegistrationObservation::NotObserved { limit_bytes, .. } => {
-                                    *limit_bytes
+                    let cancellation = Cancel(context.cancellation.clone());
+                    let transaction =
+                        store.transact_keyed(&full, allow_upgrade, &cancellation, |graph| {
+                            let current_scope = graph.file_scope(&full, root_name)?;
+                            if let Some(record) =
+                                graph.registration_key(&current_scope, &key_digest)?
+                            {
+                                if record.request_digest != request_digest {
+                                    return Err(g::GraphError::Conflict);
                                 }
-                            };
-                            let observation = json!({
-                                "status":"not_observed",
-                                "reason":"idempotent_replay",
-                                "limit_bytes":limit,
-                                "next_action":"reconcile_if_needed"
-                            });
-                            return Ok((view, observation, record, "already_applied"));
-                        }
+                                let mut view = graph.inspect(&current_scope, &record.asset)?;
+                                if view.knowledge.freshness == g::Freshness::Current {
+                                    view.knowledge.freshness = g::Freshness::Unknown;
+                                }
+                                view.knowledge.requires_reconcile = true;
+                                let limit = match &record.observation {
+                                    g::RegistrationObservation::Observed {
+                                        limit_bytes, ..
+                                    }
+                                    | g::RegistrationObservation::NotObserved {
+                                        limit_bytes, ..
+                                    } => *limit_bytes,
+                                };
+                                let observation = json!({
+                                    "status":"not_observed",
+                                    "reason":"idempotent_replay",
+                                    "limit_bytes":limit,
+                                    "next_action":"reconcile_if_needed"
+                                });
+                                return Ok((view, observation, record, "already_applied"));
+                            }
 
-                        graph.ensure_registration_key_capacity(&full)?;
-                        let asset = g::Asset {
-                            id: g::LogicalAssetId::new(),
-                            label: label.clone(),
-                            resource_type: resource_type.clone(),
-                            locator: Some(g::DurableLocator::ScopedFile {
-                                root: root_name.into(),
-                                relative_path: path.clone(),
-                            }),
-                        };
-                        graph.register(&full, asset.clone())?;
-                        let observation = reconcile(
-                            graph,
-                            &full,
-                            context,
-                            &owner,
-                            root,
-                            &asset.id,
-                            byte_limit(args),
-                            true,
-                        )?;
-                        let view = graph.inspect(&full, &asset.id)?;
-                        let record = g::RegistrationKeyRecord {
-                            version: 1,
-                            key_digest: key_digest.clone(),
-                            request_digest: request_digest.clone(),
-                            asset: asset.id,
-                            binding_generation: view.binding_generation,
-                            observation: registration_observation(
-                                &view,
-                                &observation,
-                                byte_limit(args) as u32,
-                            )?,
-                        };
-                        graph.record_registration_key(&full, record.clone())?;
-                        Ok((view, observation, record, "created"))
-                    });
+                            graph.ensure_registration_key_capacity(&full)?;
+                            let asset = g::Asset {
+                                id: g::LogicalAssetId::new(),
+                                label: label.clone(),
+                                resource_type: resource_type.clone(),
+                                locator: Some(g::DurableLocator::ScopedFile {
+                                    root: root_name.into(),
+                                    relative_path: path.clone(),
+                                }),
+                            };
+                            graph.register(&full, asset.clone())?;
+                            let observation = reconcile(
+                                graph,
+                                &full,
+                                context,
+                                &owner,
+                                root,
+                                &asset.id,
+                                byte_limit(args),
+                                true,
+                            )?;
+                            let view = graph.inspect(&full, &asset.id)?;
+                            let record = g::RegistrationKeyRecord {
+                                version: 1,
+                                key_digest: key_digest.clone(),
+                                request_digest: request_digest.clone(),
+                                asset: asset.id,
+                                binding_generation: view.binding_generation,
+                                observation: registration_observation(
+                                    &view,
+                                    &observation,
+                                    byte_limit(args) as u32,
+                                )?,
+                            };
+                            graph.record_registration_key(&full, record.clone())?;
+                            Ok((view, observation, record, "created"))
+                        });
                     let (view, observation, record, status) = match transaction {
                         Ok(value) => value,
                         Err(g::KeyedTransactionError::UpgradeRequired) => {
