@@ -226,6 +226,27 @@ class McpHandleHandoff(unittest.TestCase):
         else:
             self.fail("MCP stdout did not close after broker exit")
 
+    def test_abrupt_launcher_exit_does_not_leave_mcp_stdout_open(self):
+        daemon, pipe = self.broker("launcher-exit")
+        process = self.wrapper(daemon, pipe)
+        lines = self.initialize(process)
+        result = self.rpc(process, lines, 2, "tools/call", {
+            "name": "semwright_doctor", "arguments": {},
+        })
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        process.kill()
+        process.wait(timeout=10)
+        self.assertIsNone(daemon.poll(), "launcher must not own or terminate the broker")
+        for _ in range(20):
+            try:
+                line = lines.get(timeout=5)
+            except queue.Empty:
+                self.fail("an MCP descendant still holds stdout open after launcher exit")
+            if not line:
+                break
+        else:
+            self.fail("MCP stdout did not close after launcher exit")
+
 
 if __name__ == "__main__":
     unittest.main()
