@@ -298,10 +298,10 @@ impl ProjectGraphs {
                         relative_path: arg_str(args, "path")?.into(),
                     }),
                 };
-                let view = store
+                let (view, observation) = store
                     .transact(&full, |graph| {
                         graph.register(&full, asset.clone())?;
-                        reconcile(
+                        let observation = reconcile(
                             graph,
                             &full,
                             context,
@@ -311,18 +311,31 @@ impl ProjectGraphs {
                             byte_limit(args),
                             true,
                         )?;
-                        graph.inspect(&full, &asset.id)
+                        Ok((graph.inspect(&full, &asset.id)?, observation))
                     })
                     .map_err(graph_error)?;
-                serde_json::to_value(view)?
+                observation_view(view, observation)?
             }
-            "project.asset.inspect" => serde_json::to_value(
-                store
+            "project.asset.inspect" => {
+                let mut view = store
                     .graph()
                     .map_err(graph_error)?
                     .inspect(&scoped, &asset_id(args)?)
-                    .map_err(graph_error)?,
-            )?,
+                    .map_err(graph_error)?;
+                let last_observed_revision = view.latest_revision.clone();
+                if !view.tombstoned {
+                    if view.knowledge.freshness == g::Freshness::Current {
+                        view.knowledge.freshness = g::Freshness::Unknown;
+                    }
+                    view.knowledge.requires_reconcile = true;
+                }
+                let mut result = serde_json::to_value(view)?;
+                result["content_observation"] = json!({
+                    "status":"not_revalidated",
+                    "last_observed_revision":last_observed_revision
+                });
+                result
+            }
             "project.asset.provenance" => serde_json::to_value(
                 store
                     .graph()
@@ -347,9 +360,9 @@ impl ProjectGraphs {
             }
             "project.asset.reconcile" => {
                 let asset = asset_id(args)?;
-                let view = store
+                let (view, observation) = store
                     .transact(&scoped, |graph| {
-                        reconcile(
+                        let observation = reconcile(
                             graph,
                             &scoped,
                             context,
@@ -359,10 +372,10 @@ impl ProjectGraphs {
                             byte_limit(args),
                             false,
                         )?;
-                        graph.inspect(&scoped, &asset)
+                        Ok((graph.inspect(&scoped, &asset)?, observation))
                     })
                     .map_err(graph_error)?;
-                serde_json::to_value(view)?
+                observation_view(view, observation)?
             }
             "project.asset.rebind" => {
                 let asset = asset_id(args)?;
@@ -374,10 +387,10 @@ impl ProjectGraphs {
                     relative_path: arg_str(args, "path")?.into(),
                 };
                 let reason = arg_str(args, "reason")?.into();
-                let view = store
+                let (view, observation) = store
                     .transact(&scoped, |graph| {
                         graph.rebind(&scoped, &asset, generation, locator, reason)?;
-                        reconcile(
+                        let observation = reconcile(
                             graph,
                             &scoped,
                             context,
@@ -387,10 +400,10 @@ impl ProjectGraphs {
                             byte_limit(args),
                             true,
                         )?;
-                        graph.inspect(&scoped, &asset)
+                        Ok((graph.inspect(&scoped, &asset)?, observation))
                     })
                     .map_err(graph_error)?;
-                serde_json::to_value(view)?
+                observation_view(view, observation)?
             }
             "project.asset.tombstone" => {
                 let asset = asset_id(args)?;
@@ -522,6 +535,28 @@ impl ProjectGraphs {
 fn byte_limit(args: &Value) -> usize {
     args["max_bytes"].as_u64().unwrap_or(4 * 1024 * 1024) as usize
 }
+fn observation_view(view: g::AssetView, observation: Value) -> Result<Value> {
+    let mut result = serde_json::to_value(view)?;
+    result["observation"] = observation;
+    Ok(result)
+}
+fn unobserved(
+    graph: &mut g::ProjectGraph,
+    access: &g::ProjectAccess,
+    id: &g::LogicalAssetId,
+    outcome: g::ProbeOutcome,
+    reason: &str,
+    limit: usize,
+    next_action: &str,
+) -> g::Result<Value> {
+    graph.record_probe(access, id, outcome)?;
+    Ok(json!({
+        "status":"not_observed",
+        "reason":reason,
+        "limit_bytes":limit,
+        "next_action":next_action
+    }))
+}
 fn reconcile(
     graph: &mut g::ProjectGraph,
     access: &g::ProjectAccess,
@@ -531,7 +566,7 @@ fn reconcile(
     id: &g::LogicalAssetId,
     limit: usize,
     explicit_binding: bool,
-) -> g::Result<()> {
+) -> g::Result<Value> {
     if context.cancellation.is_cancelled() {
         return Err(g::GraphError::Cancelled);
     }
@@ -567,18 +602,65 @@ fn reconcile(
                 ErrorCode::Conflict | ErrorCode::Unsupported => g::ProbeOutcome::Ambiguous,
                 _ => g::ProbeOutcome::Failed,
             };
-            return graph.record_probe(access, id, outcome);
+            // The scoped filesystem API has no typed read-limit error. Only
+            // classify the two known Linux observation errors as that limit;
+            // other resource exhaustion remains deliberately unspecified.
+            let reason = match error.code {
+                ErrorCode::ResourceExhausted
+                    if cfg!(target_os = "linux")
+                        && matches!(
+                            error.message.as_str(),
+                            "Observation exceeds read budget" | "File grew beyond read budget"
+                        ) =>
+                {
+                    "read_limit_exceeded"
+                }
+                ErrorCode::ResourceExhausted => "resource_exhausted",
+                ErrorCode::NotFound => "not_found",
+                ErrorCode::PolicyDenied
+                | ErrorCode::PermissionDenied
+                | ErrorCode::SandboxDenied => "access_denied",
+                ErrorCode::Unavailable | ErrorCode::Timeout => "unavailable",
+                ErrorCode::Conflict => "changed_during_observation",
+                ErrorCode::Unsupported => "unsupported",
+                _ => "observation_failed",
+            };
+            let bound = graph.bound_instance(access, id)?.is_some();
+            let next_action = match (reason, bound) {
+                (_, false) => "rebind_when_observable",
+                ("read_limit_exceeded", true) => "reconcile_when_within_limit",
+                _ => "resolve_cause_then_reconcile",
+            };
+            return unobserved(graph, access, id, outcome, reason, limit, next_action);
         }
     };
     let instance = Digest::of_bytes(observation.instance_identity.as_bytes());
     match graph.bound_instance(access, id)? {
         Some(bound) if bound != instance => {
-            return graph.record_probe(access, id, g::ProbeOutcome::Ambiguous);
+            return unobserved(
+                graph,
+                access,
+                id,
+                g::ProbeOutcome::Ambiguous,
+                "continuity_unproven",
+                limit,
+                "rebind_if_replacement_confirmed",
+            );
         }
         None if explicit_binding => {
             graph.bind_instance(access, id, view.binding_generation, instance)?
         }
-        None => return graph.record_probe(access, id, g::ProbeOutcome::Ambiguous),
+        None => {
+            return unobserved(
+                graph,
+                access,
+                id,
+                g::ProbeOutcome::Ambiguous,
+                "identity_unbound",
+                limit,
+                "rebind_when_observable",
+            );
+        }
         _ => (),
     }
     let digest = Digest::of_bytes(&observation.bytes);
@@ -642,7 +724,13 @@ fn reconcile(
         view.binding_generation,
         candidate,
     )?;
-    graph.accept_revision(access, admitted)
+    graph.accept_revision(access, admitted)?;
+    Ok(json!({
+        "status":"observed",
+        "reason":null,
+        "limit_bytes":limit,
+        "next_action":null
+    }))
 }
 fn prospective_canonical_directory(directory: &Path) -> Result<PathBuf> {
     if !directory.is_absolute() {
