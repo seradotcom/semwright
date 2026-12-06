@@ -201,6 +201,34 @@ mod tests {
         output.stdout
     }
 
+    fn set_non_inheritable_fixture_acl(path: &Path) {
+        let sid = crate::identity::current_user_sid().unwrap();
+        let sddl = HSTRING::from(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: test fixture input and descriptor output live for the conversion call.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .unwrap();
+        let descriptor = OwnedSecurityDescriptor(descriptor);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: path and descriptor stay live while updating this test-owned directory.
+        unsafe {
+            windows::Win32::Security::SetFileSecurityW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor.0,
+            )
+        }
+        .ok()
+        .unwrap();
+    }
+
     #[test]
     fn data_root_creates_private_children_without_rewriting_existing_acl() {
         let temp = tempfile::tempdir().unwrap();
@@ -230,16 +258,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("owner-data");
         ensure_owner_only_directory(&root).unwrap();
-        let owner = format!("*{}:(F)", crate::identity::current_user_sid().unwrap());
-        let status = std::process::Command::new("icacls")
-            .arg(&root)
-            .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", &owner])
-            .status()
-            .unwrap();
-        assert!(status.success(), "fixture ACL setup failed");
+        set_non_inheritable_fixture_acl(&root);
         let before = acl(&root);
         let displayed = String::from_utf8_lossy(&before);
-        assert!(!displayed.contains("(OI)") && !displayed.contains("(CI)"));
+        assert!(
+            !displayed.contains("(OI)") && !displayed.contains("(CI)"),
+            "fixture still has inheritable ACEs: {displayed}"
+        );
         let paths = selected_paths(&root, temp.path()).unwrap();
         assert_eq!(paths.runtime, root.join("runtime"));
         for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
@@ -372,5 +397,44 @@ mod tests {
         assert_eq!(paths.state, local.join("Semwright/state"));
         assert_eq!(paths.cache, local.join("Semwright/cache"));
         assert_eq!(paths.config, roaming.join("Semwright/config"));
+    }
+
+    #[test]
+    #[ignore = "Hosted isolation required: a broken override may touch runner Known Folders"]
+    fn selected_data_environment_real_process() {
+        assert_eq!(
+            std::env::var("GITHUB_ACTIONS").ok().as_deref(),
+            Some("true")
+        );
+        if std::env::var_os("SEMWRIGHT_TEST_DATA_ROOT_PROBE").is_some() {
+            let root = PathBuf::from(std::env::var_os("SEMWRIGHT_DATA_DIR").unwrap());
+            let paths = paths().unwrap();
+            assert_eq!(paths.runtime, root.join("runtime"));
+            assert_eq!(paths.state, root.join("state"));
+            assert_eq!(paths.config, root.join("config"));
+            assert_eq!(paths.cache, root.join("cache"));
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "paths::tests::selected_data_environment_real_process",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("SEMWRIGHT_DATA_DIR", &root)
+            .env("SEMWRIGHT_TEST_DATA_ROOT_PROBE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated data-root process failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
