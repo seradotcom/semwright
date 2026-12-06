@@ -67,7 +67,7 @@ fn validate_selected_setup_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn setup_config_directory(explicit: Option<&Path>) -> Result<PathBuf> {
+fn setup_config_directory(explicit: Option<&Path>, _data_root: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         validate_selected_setup_path(path)?;
         return Ok(path.to_path_buf());
@@ -161,7 +161,7 @@ fn setup_file(path: &Path, content: &str, dry_run: bool) -> Result<&'static str>
     Ok("created")
 }
 
-fn setup_mcp_document(mcp: &Path) -> Result<String> {
+fn setup_mcp_document(mcp: &Path, _data_root: Option<&Path>) -> Result<String> {
     serde_json::to_string_pretty(&json!({
         "mcpServers": {
             "semwright": {
@@ -178,7 +178,11 @@ fn setup_result(cli: &Cli) -> Result<Value> {
         Command::Setup { config_dir } => config_dir.as_deref(),
         _ => None,
     };
-    let config_dir = setup_config_directory(explicit)?;
+    #[cfg(target_os = "windows")]
+    let data_root = std::env::var_os("SEMWRIGHT_DATA_DIR").map(PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let data_root: Option<PathBuf> = None;
+    let config_dir = setup_config_directory(explicit, data_root.as_deref())?;
     let current = std::env::current_exe()?;
     let bin_dir = current
         .parent()
@@ -271,7 +275,7 @@ fn setup_result_with_directories(cli: &Cli, config_dir: &Path, bin_dir: &Path) -
     let mcp_document_path = config_dir.join("mcp-client.json");
 
     let config_status = setup_file(&config, OBSERVE_CONFIG, cli.dry_run)?;
-    let mcp_document = setup_mcp_document(&mcp)?;
+    let mcp_document = setup_mcp_document(&mcp, None)?;
     let mcp_status = setup_file(&mcp_document_path, &mcp_document, cli.dry_run)?;
     let config_profile = (config_status != "kept-existing").then_some("observe");
 
@@ -1566,6 +1570,43 @@ mod setup_tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(windows)]
+    #[test]
+    fn setup_data_root_selects_config_without_creating_children() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        semwright_platform_services::private_data_directory(&root).unwrap();
+        let selected = setup_config_directory(None, Some(&root)).unwrap();
+        assert_eq!(selected, root.join("config"));
+        for name in ["runtime", "state", "config", "cache"] {
+            assert!(!root.join(name).exists(), "{name}");
+        }
+        let explicit = temp.path().join("explicit-config");
+        assert_eq!(
+            setup_config_directory(Some(&explicit), Some(&root)).unwrap(),
+            explicit
+        );
+        assert!(!explicit.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_mcp_snippet_carries_only_the_selected_data_root() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        let mcp = temp.path().join("semwright-mcp.exe");
+        let doc: Value =
+            serde_json::from_str(&setup_mcp_document(&mcp, Some(&root)).unwrap()).unwrap();
+        assert_eq!(doc["mcpServers"]["semwright"]["command"], json!(&mcp));
+        assert_eq!(
+            doc["mcpServers"]["semwright"]["env"],
+            json!({"SEMWRIGHT_DATA_DIR": &root})
+        );
+        let plain: Value = serde_json::from_str(&setup_mcp_document(&mcp, None).unwrap()).unwrap();
+        assert!(plain["mcpServers"]["semwright"].get("env").is_none());
+        assert!(!root.exists());
+    }
+
     fn selected_setup_cli(path: &Path, dry_run: bool) -> Cli {
         let mut args = vec![std::ffi::OsString::from("semwright")];
         if dry_run {
@@ -2035,7 +2076,7 @@ mod setup_tests {
 
     #[test]
     fn setup_mcp_document_uses_exact_sibling_binary() {
-        let doc = setup_mcp_document(Path::new("/opt/semwright/bin/semwright-mcp")).unwrap();
+        let doc = setup_mcp_document(Path::new("/opt/semwright/bin/semwright-mcp"), None).unwrap();
         let value: Value = serde_json::from_str(&doc).unwrap();
         assert_eq!(
             value["mcpServers"]["semwright"]["command"],
