@@ -38,8 +38,9 @@ use windows::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-            FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo,
-            GetFileInformationByHandle, SYNCHRONIZE, SetFileInformationByHandle,
+            FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
+            FileDispositionInfo, GetFileInformationByHandle, GetFileType, SYNCHRONIZE,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -220,7 +221,12 @@ fn nt_error(status: windows::Win32::Foundation::NTSTATUS, context: &'static str)
     )
 }
 
-fn open_no_reparse(path: &Path, directory: bool, writable_directory: bool) -> Result<File> {
+fn open_no_reparse(
+    path: &Path,
+    directory: bool,
+    writable_directory: bool,
+    share_access: FILE_SHARE_MODE,
+) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
     let access = if directory {
         let mut access = (FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE).0;
@@ -234,7 +240,7 @@ fn open_no_reparse(path: &Path, directory: bool, writable_directory: bool) -> Re
     // access_mode overrides the generic OpenOptions read/write flags so directory handles
     // receive only traversal/metadata authority plus FILE_ADD_FILE when owner policy is writable.
     options.access_mode(access);
-    options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0);
+    options.share_mode(share_access.0);
     let mut flags = FILE_FLAG_OPEN_REPARSE_POINT.0;
     if directory {
         flags |= FILE_FLAG_BACKUP_SEMANTICS.0;
@@ -382,7 +388,12 @@ fn open_pinned_root(path: &Path, writable: bool) -> Result<(Vec<File>, File, Fil
         return Err(Error::invalid("Scoped root must be below the drive anchor"));
     }
     let anchor_path = PathBuf::from(format!("{}:\\", char::from(drive)));
-    let anchor = open_no_reparse(&anchor_path, true, false)?;
+    let anchor = open_no_reparse(
+        &anchor_path,
+        true,
+        false,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )?;
     let volume = information(&anchor)?.dwVolumeSerialNumber;
     validate_directory(&anchor, volume)?;
     let count = names.len();
@@ -415,7 +426,93 @@ pub struct RetainedGrantPath {
 }
 
 pub fn retain_grant_path(path: &Path) -> Result<RetainedGrantPath> {
-    let (ancestors, root, _) = open_pinned_root(path, false)?;
+    safe_root_syntax(path)?;
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(Error::invalid("Windows grant has no drive anchor"));
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Only drive-absolute grants are supported",
+        ));
+    };
+    if !matches!(parts.next(), Some(Component::RootDir)) {
+        return Err(Error::invalid("Windows grant is not drive-absolute"));
+    }
+    let mut names = Vec::new();
+    for component in parts {
+        let Component::Normal(name) = component else {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Grant traversal is forbidden",
+            ));
+        };
+        validate_component(name)?;
+        names.push(name.to_os_string());
+        if names.len() > MAX_COMPONENTS {
+            return Err(Error::new(
+                ErrorCode::ResourceExhausted,
+                "Windows grant exceeds component budget",
+            ));
+        }
+    }
+    if names.is_empty() {
+        return Err(Error::invalid("Grant must be below the drive anchor"));
+    }
+
+    let anchor_path = PathBuf::from(format!("{}:\\", char::from(drive)));
+    let anchor = open_no_reparse(
+        &anchor_path,
+        true,
+        false,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )?;
+    let volume = information(&anchor)?.dwVolumeSerialNumber;
+    validate_directory(&anchor, volume)?;
+    let count = names.len();
+    let mut ancestors = vec![anchor];
+    for (index, name) in names.into_iter().enumerate() {
+        let final_component = index + 1 == count;
+        let mut access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        if !final_component {
+            access |= FILE_TRAVERSE;
+        }
+        let options = if final_component {
+            NTCREATEFILE_CREATE_OPTIONS::default()
+        } else {
+            FILE_DIRECTORY_FILE
+        };
+        let opened = nt_open_relative(
+            ancestors.last().expect("drive anchor is retained"),
+            &name,
+            access,
+            NT_FILE_OPEN,
+            options,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            "Windows grant component could not be safely retained; check access and delete-sharing conflicts",
+        )?;
+        // SAFETY: opened owns a live file handle for the duration of this call.
+        if unsafe { GetFileType(handle(&opened)) } != FILE_TYPE_DISK {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Grant is not a disk object",
+            ));
+        }
+        let info = information(&opened)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            validate_directory(&opened, volume)?;
+        } else if final_component {
+            validate_regular_file(&opened, volume, true)?;
+        } else {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Grant ancestor is not a directory",
+            ));
+        }
+        ancestors.push(opened);
+    }
+    let root = ancestors.pop().expect("grant component is retained");
     Ok(RetainedGrantPath {
         _ancestors: ancestors,
         _root: root,
@@ -1251,11 +1348,15 @@ mod tests {
         std::fs::create_dir_all(outside.join("workspace")).unwrap();
         let link = temp.path().join("link");
         junction(&link, &outside);
-        let result = retain_grant_path(&link.join("workspace"));
+        let error = match retain_grant_path(&link.join("workspace")) {
+            Ok(guard) => {
+                drop(guard);
+                std::fs::remove_dir(&link).unwrap();
+                panic!("grant junction ancestor must be refused");
+            }
+            Err(error) => error,
+        };
         std::fs::remove_dir(&link).unwrap();
-        let error = result
-            .err()
-            .expect("grant junction ancestor must be refused");
         assert_eq!(error.code, ErrorCode::PolicyDenied);
         assert!(outside.join("workspace").is_dir());
     }

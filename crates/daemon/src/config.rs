@@ -182,7 +182,11 @@ pub fn directory_filesystem_grants(
 
 pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     for grant in &config.policy.filesystem {
+        #[cfg(target_os = "windows")]
+        let _grant_guard =
+            semwright_platform_services::retain_windows_filesystem_grant(&grant.path)?;
         let root = std::fs::canonicalize(&grant.path)?;
+        #[cfg(not(target_os = "windows"))]
         if root != grant.path {
             return Err(Error::invalid(
                 "Filesystem grant must be canonical; links in its path are not accepted",
@@ -265,7 +269,14 @@ mod tests {
                 read: true,
                 write: true,
             });
+        let guard = semwright_platform_services::retain_windows_filesystem_grant(&workspace)
+            .expect("valid drive path must retain the selected root");
         confine_grants(&config, &[private]).expect("valid drive path must pass preflight");
+        let moved = temp.path().join("workspace-moved");
+        assert!(
+            std::fs::rename(&workspace, &moved).is_err(),
+            "workspace must remain bound between preflight and backend open"
+        );
         let backend = Filesystem::new(&config.policy.filesystem)
             .unwrap_or_else(|error| panic!("valid drive path must open confined root: {error}"));
         let context = Context {
@@ -291,6 +302,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(workspace.join("note.txt")).unwrap(), b"after");
+        drop(backend);
+        drop(guard);
+        std::fs::rename(&workspace, &moved).unwrap();
+        assert_eq!(std::fs::read(moved.join("note.txt")).unwrap(), b"after");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_file_grant_passes_preflight_without_becoming_directory_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("owner-file.txt");
+        let private = temp.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(&file, b"owner bytes").unwrap();
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "owner-file".into(),
+                path: file.clone(),
+                read: true,
+                write: false,
+            });
+        let guard = semwright_platform_services::retain_windows_filesystem_grant(&file)
+            .expect("valid file grant must be retainable");
+        confine_grants(&config, &[private]).expect("valid file grant must pass preflight");
+        assert!(directory_filesystem_grants(&config).unwrap().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
+        drop(guard);
     }
 
     #[cfg(windows)]

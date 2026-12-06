@@ -109,6 +109,15 @@ async fn run(args: Args) -> Result<()> {
     if args.approval_console {
         Console::validate()?;
     }
+    #[cfg(target_os = "windows")]
+    let data_root = std::env::var_os("SEMWRIGHT_DATA_DIR").map(PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let data_root: Option<PathBuf> = None;
+    #[cfg(target_os = "windows")]
+    let _data_root_guard = data_root
+        .as_deref()
+        .map(semwright_platform_services::retain_private_setup_directory)
+        .transpose()?;
     let runtime = runtime_directory()?;
     let socket = match args.socket {
         Some(path) => path,
@@ -179,10 +188,6 @@ async fn run(args: Args) -> Result<()> {
             ));
         }
         let state = config::state_directory(args.fake, &runtime)?;
-        #[cfg(target_os = "windows")]
-        let data_root = std::env::var_os("SEMWRIGHT_DATA_DIR").map(PathBuf::from);
-        #[cfg(not(target_os = "windows"))]
-        let data_root: Option<PathBuf> = None;
         let mut protected = protected_runtime_paths(&runtime, &state, data_root.as_deref());
         if let Some(path) = &args.config {
             protected.push(path.clone());
@@ -210,6 +215,13 @@ async fn run(args: Args) -> Result<()> {
         if let Some(custody) = &startup_stderr {
             protected.push(custody.directory().to_path_buf());
         }
+        #[cfg(target_os = "windows")]
+        let grant_guards = config
+            .policy
+            .filesystem
+            .iter()
+            .map(|grant| semwright_platform_services::retain_windows_filesystem_grant(&grant.path))
+            .collect::<Result<Vec<_>>>()?;
         config::confine_grants(&config, &protected)?;
         // Driver secret/tool authorities may be individual files. Generic filesystem,
         // browser-upload, artifact and plugin roots are directory-scoped and must not
@@ -407,6 +419,8 @@ async fn run(args: Args) -> Result<()> {
             custody.finish().await;
         }
         drop(platform_keepalive);
+        #[cfg(target_os = "windows")]
+        drop(grant_guards);
         result
     }
     .await;
@@ -434,7 +448,7 @@ mod data_root_grant_tests {
         }
         let nested = cache.join("nested");
         std::fs::create_dir(&nested).unwrap();
-        let alias = std::fs::canonicalize(cache.to_string_lossy().to_ascii_uppercase()).unwrap();
+        let alias = PathBuf::from(cache.to_string_lossy().to_ascii_uppercase());
         let ancestor = temp.path().to_path_buf();
         let protected = protected_runtime_paths(&runtime, &state, Some(&root));
         for path in [&cache, &nested, &alias, &config_dir, &root, &ancestor] {
@@ -445,7 +459,7 @@ mod data_root_grant_tests {
                     .filesystem
                     .push(semwright_policy::FilesystemGrant {
                         name: "test-scope".into(),
-                        path: std::fs::canonicalize(path).unwrap(),
+                        path: path.to_path_buf(),
                         read: true,
                         write,
                     });
@@ -474,7 +488,7 @@ mod data_root_grant_tests {
             .filesystem
             .push(semwright_policy::FilesystemGrant {
                 name: "workspace".into(),
-                path: std::fs::canonicalize(workspace).unwrap(),
+                path: workspace,
                 read: true,
                 write: true,
             });
