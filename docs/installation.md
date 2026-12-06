@@ -158,9 +158,11 @@ An optional source-tree helper, `scripts/windows/supervise-mcp-broker.py`, can s
 selected broker and hand its process handle to the MCP helper. It requires Python, an existing
 private `SEMWRIGHT_DATA_DIR`, explicit trusted executable paths and an explicit local pipe name.
 It refuses a pipe that already exists and serializes cooperating supervisors for that name; it
-does not attach to or stop a pre-existing broker. Independently starting brokers do not use that
-supervisor lock, so this is not a universal single-instance guarantee. The helper owns the broker
-and its descendants for its lifetime; stopping them does not roll back any dispatched effect.
+does not attach to or stop a pre-existing broker. Windows daemons reserve their first pipe instance
+before initializing their data and retain it through startup. Older or unrelated binaries need not
+follow that ordering, and the supervisor lock is not a universal single-instance guarantee. The
+helper owns the broker and its descendants for its lifetime; stopping them does not roll back any
+dispatched effect.
 These helpers are not yet integrated into the portable package or an installed client profile.
 
 The daemon rejects filesystem grants that overlap the selected data root, including its ancestors

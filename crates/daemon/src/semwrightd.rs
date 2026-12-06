@@ -110,6 +110,15 @@ async fn run(args: Args) -> Result<()> {
         Console::validate()?;
     }
     #[cfg(target_os = "windows")]
+    let socket = args
+        .socket
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| default_endpoint(if args.fake { "fake" } else { "broker" }))?;
+    // Reserve the first pipe instance before creating private data or starting providers.
+    #[cfg(target_os = "windows")]
+    let endpoint = server::reserve_windows_endpoint(&socket)?;
+    #[cfg(target_os = "windows")]
     let data_root = std::env::var_os("SEMWRIGHT_DATA_DIR").map(PathBuf::from);
     #[cfg(not(target_os = "windows"))]
     let data_root: Option<PathBuf> = None;
@@ -119,6 +128,7 @@ async fn run(args: Args) -> Result<()> {
         .map(semwright_platform_services::retain_private_setup_directory)
         .transpose()?;
     let runtime = runtime_directory()?;
+    #[cfg(not(target_os = "windows"))]
     let socket = match args.socket {
         Some(path) => path,
         None => default_endpoint(if args.fake { "fake" } else { "broker" })?,
@@ -419,6 +429,9 @@ async fn run(args: Args) -> Result<()> {
             fake = args.fake,
             "broker ready; authorization defaults deny side effects"
         );
+        #[cfg(target_os = "windows")]
+        let result = server::serve_reserved_windows_endpoint(endpoint, broker, stop).await;
+        #[cfg(not(target_os = "windows"))]
         let result = server::serve(&socket, broker, stop).await;
         #[cfg(feature = "private-host-stdin-custody")]
         if let Some(custody) = &mut stdin_custody {
