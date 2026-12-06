@@ -17,6 +17,8 @@ For native read-only/import/readback evidence, use the separate host-only revisi
 ## Broker runtime route
 The candidate registers bounded `project.*` built-ins through the existing core execution path. They receive the normal schema validation, policy check, audit, execution gate, cancellation/timeout handling and output validation before Project Graph code runs. Read routes require the named `filesystem.read:root` grant. Mutating private graph-state routes additionally require explicit `project.manage`; a filesystem read grant alone cannot create, rebind, tombstone or import project state.
 
+For scoped-file observation results, revision pagination and handoff limits, see [OBSERVATIONS.md](OBSERVATIONS.md).
+
 The daemon configures the private graph service under its protected state directory using `platform-services::current_user_principal()`. That principal is derived from the OS user only (`uid` on Unix, user SID on Windows), excludes Broker/logon session identity and is never accepted from request JSON. Session IDs remain ephemeral and bind cursors/request evidence, not durable ownership. The project root boundary fingerprints the resolved root path so symlink retargeting invalidates access.
 
 There is intentionally no `project.receipt.admit` or `project.rebuild.execute` capability. Receipt admission remains a registered trusted-host API. Typed rebuild proposal/reservation remains C/A library functionality; the trusted capability-to-preparation mapping and Broker handoff are now host APIs rather than client capabilities. Native owners/integrators register only relationships they own, then use A's vault/controller lifecycle around the Broker preparation call.

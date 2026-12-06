@@ -66,6 +66,419 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (temp, root, state)
 }
 
+#[cfg(target_os = "linux")]
+async fn create_file_project(broker: &Arc<Broker>, session: &str) -> String {
+    let response = call(
+        broker,
+        session,
+        "project.create",
+        json!({"root":"workspace"}),
+    )
+    .await;
+    assert!(response.ok, "{response:?}");
+    response.data.unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[cfg(target_os = "linux")]
+async fn register_file(broker: &Arc<Broker>, session: &str, project: &str, path: &str) -> Value {
+    let response = call(
+        broker,
+        session,
+        "project.asset.register",
+        json!({
+            "root":"workspace", "project":project, "label":path,
+            "resource_type":"fixture", "path":path
+        }),
+    )
+    .await;
+    assert!(response.ok, "{response:?}");
+    let result = response.data.unwrap()["result"].clone();
+    println!("register {path}: {result}");
+    result
+}
+
+#[cfg(target_os = "linux")]
+async fn reconcile_file(broker: &Arc<Broker>, session: &str, project: &str, asset: &str) -> Value {
+    let response = call(
+        broker,
+        session,
+        "project.asset.reconcile",
+        json!({"root":"workspace", "project":project, "asset":asset}),
+    )
+    .await;
+    assert!(response.ok, "{response:?}");
+    let result = response.data.unwrap()["result"].clone();
+    println!("reconcile {asset}: {result}");
+    result
+}
+
+#[cfg(target_os = "linux")]
+async fn revision_bytes(
+    broker: &Arc<Broker>,
+    session: &str,
+    project: &str,
+    asset: &str,
+    revision: &str,
+) -> String {
+    let response = call(
+        broker,
+        session,
+        "project.revisions",
+        json!({"root":"workspace", "project":project, "asset":asset}),
+    )
+    .await;
+    assert!(response.ok, "{response:?}");
+    let data = response.data.unwrap();
+    let revisions = data["result"]["revisions"].as_array().unwrap();
+    let entry = revisions
+        .iter()
+        .find(|item| item["pin"]["revision"] == revision)
+        .unwrap_or_else(|| panic!("revision {revision} missing: {data}"));
+    assert_eq!(entry["pin"]["equivalence"], "exact_bytes");
+    entry["pin"]["fingerprint"]["bytes"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn register_at_exact_observation_limit_records_revision() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("limit.bin"), vec![0x41; 4_194_304]).unwrap();
+    let broker = broker(&root, &state, "audit-limit", "os-user-v1:fixture:limit");
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+
+    let result = register_file(&broker, &session, &project, "limit.bin").await;
+    assert!(result["latest_revision"].as_str().is_some(), "{result}");
+    assert_eq!(result["knowledge"]["existence"], "present");
+    assert_eq!(result["knowledge"]["verification"], "UNKNOWN");
+    assert_eq!(result["observation"]["status"], "observed", "{result}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn register_above_observation_limit_preserves_identity_and_reports_reason() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("large.bin"), vec![0x42; 4_194_305]).unwrap();
+    let broker = broker(&root, &state, "audit-large", "os-user-v1:fixture:large");
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+
+    let result = register_file(&broker, &session, &project, "large.bin").await;
+    assert!(result["asset"]["id"].as_str().is_some(), "{result}");
+    assert!(result["latest_revision"].is_null(), "{result}");
+    assert_eq!(result["knowledge"]["requires_reconcile"], true);
+    assert_eq!(result["observation"]["status"], "not_observed", "{result}");
+    assert_eq!(result["observation"]["reason"], "read_limit_exceeded");
+    assert_eq!(result["observation"]["limit_bytes"], 4_194_304);
+    assert_eq!(
+        result["observation"]["next_action"],
+        "rebind_when_observable"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reconcile_at_exact_observation_limit_records_new_unapproved_revision() {
+    let (_temp, root, state) = fixture();
+    let path = root.join("growing.bin");
+    std::fs::write(&path, b"first revision").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-reconcile-limit",
+        "os-user-v1:fixture:reconcile-limit",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let initial = register_file(&broker, &session, &project, "growing.bin").await;
+    let asset = initial["asset"]["id"].as_str().unwrap();
+    let initial_revision = initial["latest_revision"].as_str().unwrap();
+
+    std::fs::write(&path, vec![0x43; 4_194_304]).unwrap();
+    let result = reconcile_file(&broker, &session, &project, asset).await;
+    let revision = result["latest_revision"].as_str().unwrap();
+    assert_ne!(revision, initial_revision, "{result}");
+    assert_eq!(result["knowledge"]["existence"], "present");
+    assert_eq!(result["knowledge"]["verification"], "UNKNOWN");
+    assert_eq!(result["observation"]["status"], "observed", "{result}");
+    assert_eq!(
+        revision_bytes(&broker, &session, &project, asset, revision).await,
+        "95089da17de75fb26a2ce27e1ed429b42d29c42917d69ad329b17e21f3351492"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reconcile_above_observation_limit_reports_failure_and_keeps_last_revision() {
+    let (_temp, root, state) = fixture();
+    let path = root.join("growing.bin");
+    std::fs::write(&path, b"first revision").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-reconcile-large",
+        "os-user-v1:fixture:reconcile-large",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let initial = register_file(&broker, &session, &project, "growing.bin").await;
+    let asset = initial["asset"]["id"].as_str().unwrap();
+    let initial_revision = initial["latest_revision"].as_str().unwrap();
+
+    std::fs::write(&path, vec![0x44; 4_194_305]).unwrap();
+    let result = reconcile_file(&broker, &session, &project, asset).await;
+    assert_eq!(result["latest_revision"], initial_revision);
+    assert_eq!(result["knowledge"]["requires_reconcile"], true);
+    assert_eq!(result["observation"]["status"], "not_observed", "{result}");
+    assert_eq!(result["observation"]["reason"], "read_limit_exceeded");
+    assert_eq!(result["observation"]["limit_bytes"], 4_194_304);
+    assert_eq!(
+        result["observation"]["next_action"],
+        "reconcile_when_within_limit"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reconcile_above_limit_on_unbound_asset_reports_no_new_revision() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("large.bin"), vec![0x45; 4_194_305]).unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-unbound-large",
+        "os-user-v1:fixture:unbound-large",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let initial = register_file(&broker, &session, &project, "large.bin").await;
+    let asset = initial["asset"]["id"].as_str().unwrap();
+    assert!(initial["latest_revision"].is_null(), "{initial}");
+
+    let result = reconcile_file(&broker, &session, &project, asset).await;
+    assert!(result["latest_revision"].is_null(), "{result}");
+    assert_eq!(result["observation"]["status"], "not_observed", "{result}");
+    assert_eq!(result["observation"]["reason"], "read_limit_exceeded");
+    assert_eq!(result["observation"]["limit_bytes"], 4_194_304);
+    assert_eq!(
+        result["observation"]["next_action"],
+        "rebind_when_observable"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn register_reports_the_caller_selected_observation_limit() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("small.bin"), b"12345").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-small-limit",
+        "os-user-v1:fixture:small-limit",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let response = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        json!({
+            "root":"workspace", "project":project, "label":"small",
+            "resource_type":"fixture", "path":"small.bin", "max_bytes":4
+        }),
+    )
+    .await;
+    assert!(response.ok, "{response:?}");
+    let result = &response.data.unwrap()["result"];
+    assert!(result["latest_revision"].is_null(), "{result}");
+    assert_eq!(result["observation"]["status"], "not_observed", "{result}");
+    assert_eq!(result["observation"]["reason"], "read_limit_exceeded");
+    assert_eq!(result["observation"]["limit_bytes"], 4);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unobserved_registration_requires_explicit_rebind_before_first_revision() {
+    let (_temp, root, state) = fixture();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-unobserved",
+        "os-user-v1:fixture:unobserved",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let initial = register_file(&broker, &session, &project, "later.bin").await;
+    let asset = initial["asset"]["id"].as_str().unwrap();
+    assert!(initial["latest_revision"].is_null(), "{initial}");
+    assert_eq!(
+        initial["observation"]["status"], "not_observed",
+        "{initial}"
+    );
+    assert_eq!(initial["observation"]["reason"], "not_found");
+    assert_eq!(
+        initial["observation"]["next_action"],
+        "rebind_when_observable"
+    );
+
+    std::fs::write(root.join("later.bin"), b"first observable bytes").unwrap();
+    let pending = reconcile_file(&broker, &session, &project, asset).await;
+    assert!(pending["latest_revision"].is_null(), "{pending}");
+    assert_eq!(pending["knowledge"]["requires_reconcile"], true);
+    assert_eq!(pending["observation"]["reason"], "identity_unbound");
+    assert_eq!(
+        pending["observation"]["next_action"],
+        "rebind_when_observable"
+    );
+    let rebound = call(
+        &broker,
+        &session,
+        "project.asset.rebind",
+        json!({
+            "root":"workspace", "project":project, "asset":asset,
+            "expected_generation":1, "path":"later.bin", "reason":"first observation"
+        }),
+    )
+    .await;
+    assert!(rebound.ok, "{rebound:?}");
+    let result = &rebound.data.unwrap()["result"];
+    assert_eq!(result["binding_generation"], 2);
+    assert!(result["latest_revision"].as_str().is_some(), "{result}");
+    assert_eq!(result["knowledge"]["verification"], "UNKNOWN");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn external_replacement_requires_rebind_even_for_identical_bytes() {
+    let (_temp, root, state) = fixture();
+    let path = root.join("asset.bin");
+    let replacement = root.join("replacement.bin");
+    std::fs::write(&path, b"identical bytes").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-replacement",
+        "os-user-v1:fixture:replacement",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let initial = register_file(&broker, &session, &project, "asset.bin").await;
+    let asset = initial["asset"]["id"].as_str().unwrap();
+    let initial_revision = initial["latest_revision"].as_str().unwrap();
+
+    std::fs::write(&replacement, b"identical bytes").unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let pending = reconcile_file(&broker, &session, &project, asset).await;
+    assert_eq!(pending["latest_revision"], initial_revision);
+    assert_eq!(pending["knowledge"]["existence"], "unknown");
+    assert_eq!(pending["knowledge"]["requires_reconcile"], true);
+    assert_eq!(
+        pending["observation"]["reason"], "continuity_unproven",
+        "{pending}"
+    );
+    assert_eq!(
+        pending["observation"]["next_action"],
+        "rebind_if_replacement_confirmed"
+    );
+
+    let wrong_generation = call(
+        &broker,
+        &session,
+        "project.asset.rebind",
+        json!({
+            "root":"workspace", "project":project, "asset":asset,
+            "expected_generation":2, "path":"asset.bin", "reason":"external replacement"
+        }),
+    )
+    .await;
+    assert_eq!(wrong_generation.error.unwrap().code, ErrorCode::Conflict);
+
+    let rebound = call(
+        &broker,
+        &session,
+        "project.asset.rebind",
+        json!({
+            "root":"workspace", "project":project, "asset":asset,
+            "expected_generation":1, "path":"asset.bin", "reason":"external replacement"
+        }),
+    )
+    .await;
+    assert!(rebound.ok, "{rebound:?}");
+    let result = &rebound.data.unwrap()["result"];
+    assert_eq!(result["binding_generation"], 2);
+    assert!(result["latest_revision"].as_str().is_some(), "{result}");
+    assert_ne!(result["latest_revision"], initial_revision);
+    assert_eq!(result["knowledge"]["verification"], "UNKNOWN");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inspect_does_not_confirm_content_changed_with_same_size_and_mtime() {
+    let (_temp, root, state) = fixture();
+    let path = root.join("same-metadata.bin");
+    std::fs::write(&path, b"AAAA").unwrap();
+    let broker = broker(&root, &state, "audit-inspect", "os-user-v1:fixture:inspect");
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let initial = register_file(&broker, &session, &project, "same-metadata.bin").await;
+    let asset = initial["asset"]["id"].as_str().unwrap();
+    let initial_revision = initial["latest_revision"].as_str().unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    std::fs::write(&path, b"BBBB").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    assert_eq!(metadata.len(), 4);
+    assert_eq!(metadata.modified().unwrap(), modified);
+    assert_eq!(std::fs::read(&path).unwrap(), b"BBBB");
+    let inspected = call(
+        &broker,
+        &session,
+        "project.asset.inspect",
+        json!({"root":"workspace", "project":project, "asset":asset}),
+    )
+    .await;
+    assert!(inspected.ok, "{inspected:?}");
+    let result = &inspected.data.unwrap()["result"];
+    println!("inspect same-metadata.bin: {result}");
+    assert_eq!(result["latest_revision"], initial_revision);
+    assert_eq!(
+        result["content_observation"]["status"], "not_revalidated",
+        "{result}"
+    );
+    assert_eq!(
+        result["content_observation"]["last_observed_revision"],
+        initial_revision
+    );
+    assert_eq!(result["knowledge"]["freshness"], "unknown", "{result}");
+    assert_eq!(result["knowledge"]["requires_reconcile"], true);
+
+    let observed = reconcile_file(&broker, &session, &project, asset).await;
+    assert_ne!(observed["latest_revision"], initial_revision);
+    assert_eq!(observed["knowledge"]["verification"], "UNKNOWN");
+    let new_revision = observed["latest_revision"].as_str().unwrap();
+    assert_eq!(
+        revision_bytes(&broker, &session, &project, asset, initial_revision).await,
+        "63c1dd951ffedf6f7fd968ad4efa39b8ed584f162f46e715114ee184f8de9201"
+    );
+    assert_eq!(
+        revision_bytes(&broker, &session, &project, asset, new_revision).await,
+        "4a8d8134f29b0b7b60c126f5532bc9f5d9bb73037373cf6fb872d81f1dcefdfd"
+    );
+}
+
 #[tokio::test]
 async fn project_routes_reenter_broker_policy_and_survive_session_rotation() {
     let (_temp, root, state) = fixture();
