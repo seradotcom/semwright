@@ -154,6 +154,15 @@ launcher. A PID or a handle value copied from another process is not sufficient.
 and an upstream trusted supervisor that owns and passes the actual process handle; it does not
 establish executable provenance or provide that supervisor. Clients without the handoff fail closed.
 
+An optional source-tree helper, `scripts/windows/supervise-mcp-broker.py`, can start one explicitly
+selected broker and hand its process handle to the MCP helper. It requires Python, an existing
+private `SEMWRIGHT_DATA_DIR`, explicit trusted executable paths and an explicit local pipe name.
+It refuses a pipe that already exists and serializes cooperating supervisors for that name; it
+does not attach to or stop a pre-existing broker. Independently starting brokers do not use that
+supervisor lock, so this is not a universal single-instance guarantee. The helper owns the broker
+and its descendants for its lifetime; stopping them does not roll back any dispatched effect.
+These helpers are not yet integrated into the portable package or an installed client profile.
+
 The daemon rejects filesystem grants that overlap the selected data root, including its ancestors
 and descendants, using canonical path comparisons. Keep project grants in a separate directory;
 equivalence through drive remapping or mapped-network aliases is not qualified by this check.
