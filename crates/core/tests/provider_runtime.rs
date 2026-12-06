@@ -1428,15 +1428,12 @@ async fn replay_fence_refuses_completed_same_session_request_without_reexecuting
         )
         .await;
     assert!(first.ok, "{first:?}");
+    let mut changed = replay_fence_request();
+    changed.args = json!({"ref":"different"});
     let replay = fixture
         .broker
         .clone()
-        .execute(
-            session,
-            request_id,
-            replay_fence_request(),
-            CancellationToken::new(),
-        )
+        .execute(session, request_id, changed, CancellationToken::new())
         .await;
     assert!(
         !replay.ok,
@@ -1478,6 +1475,36 @@ async fn replay_fence_reserves_request_id_before_first_future_poll() {
     let first = pending.await;
     assert!(first.ok, "{first:?}");
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replay_fence_dropped_unpolled_future_is_never_replayed_blindly() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    drop(pending);
+    let error = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .expect("a dropped submission must not be replayed blindly");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1700,4 +1727,38 @@ async fn revoking_retained_session_executor_refuses_followup_execution_and_descr
         .expect_err("a revoked executor must not dispatch");
     assert_eq!(error.code, ErrorCode::StaleReference);
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_unrelated_session_preserves_another_executor_lease() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let executor = fixture.broker.session_executor(unique_id());
+    fixture.broker.revoke_session(&unique_id());
+    assert!(executor.describe("driver.fixture.count").is_ok());
+    let result = executor
+        .execute(replay_fence_request(), CancellationToken::new())
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn executor_lease_capacity_fails_closed_and_releases_on_drop() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let mut leases = (0..256)
+        .map(|_| fixture.broker.session_executor(session.clone()))
+        .collect::<Vec<_>>();
+    assert!(leases[0].describe("driver.fixture.count").is_ok());
+    let overflow = fixture.broker.session_executor(session.clone());
+    let error = overflow
+        .describe("driver.fixture.count")
+        .expect_err("lease exhaustion must fail closed");
+    assert_eq!(error.code, ErrorCode::ResourceExhausted);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    drop(leases.pop());
+    let replacement = fixture.broker.session_executor(session);
+    assert!(replacement.describe("driver.fixture.count").is_ok());
 }
