@@ -409,6 +409,19 @@ fn open_pinned_root(path: &Path, writable: bool) -> Result<(Vec<File>, File, Fil
     Ok((ancestors, root, root_identity))
 }
 
+pub struct RetainedGrantPath {
+    _ancestors: Vec<File>,
+    _root: File,
+}
+
+pub fn retain_grant_path(path: &Path) -> Result<RetainedGrantPath> {
+    let (ancestors, root, _) = open_pinned_root(path, false)?;
+    Ok(RetainedGrantPath {
+        _ancestors: ancestors,
+        _root: root,
+    })
+}
+
 fn mark_delete_on_close(file: &File) -> Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: file is a live temp HANDLE and disposition is a correctly sized input buffer.
@@ -1151,6 +1164,100 @@ mod tests {
             .status()
             .expect("run mklink /J");
         assert!(status.success(), "junction fixture creation must succeed");
+    }
+
+    #[test]
+    fn grant_guard_prevents_root_rename_until_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let moved = temp.path().join("workspace-moved");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), b"unchanged").unwrap();
+        let guard = retain_grant_path(&root).unwrap();
+        let attempted = std::fs::rename(&root, &moved);
+        if attempted.is_ok() {
+            std::fs::rename(&moved, &root).unwrap();
+        }
+        assert!(
+            attempted.is_err(),
+            "retained grant root must not be renamed"
+        );
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"unchanged");
+        drop(guard);
+        std::fs::rename(&root, &moved).unwrap();
+        assert_eq!(std::fs::read(moved.join("keep.txt")).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn grant_guard_prevents_ancestor_rename_until_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let moved = temp.path().join("parent-moved");
+        let root = parent.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let guard = retain_grant_path(&root).unwrap();
+        let attempted = std::fs::rename(&parent, &moved);
+        if attempted.is_ok() {
+            std::fs::rename(&moved, &parent).unwrap();
+        }
+        assert!(
+            attempted.is_err(),
+            "retained grant ancestry must not be renamed"
+        );
+        drop(guard);
+        std::fs::rename(&parent, &moved).unwrap();
+        assert!(moved.join("workspace").is_dir());
+    }
+
+    #[test]
+    fn grant_guard_retains_single_link_file_without_changing_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("secret.txt");
+        let moved = temp.path().join("secret-moved.txt");
+        std::fs::write(&file, b"owner bytes").unwrap();
+        let guard = retain_grant_path(&file).unwrap();
+        let attempted = std::fs::rename(&file, &moved);
+        if attempted.is_ok() {
+            std::fs::rename(&moved, &file).unwrap();
+        }
+        assert!(
+            attempted.is_err(),
+            "retained file grant must not be renamed"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
+        drop(guard);
+        std::fs::rename(&file, &moved).unwrap();
+        assert_eq!(std::fs::read(moved).unwrap(), b"owner bytes");
+    }
+
+    #[test]
+    fn grant_guard_rejects_hardlinked_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("secret.txt");
+        let alias = temp.path().join("alias.txt");
+        std::fs::write(&file, b"owner bytes").unwrap();
+        std::fs::hard_link(&file, &alias).unwrap();
+        let error = retain_grant_path(&file)
+            .err()
+            .expect("hardlinked file grant must be refused");
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
+        assert_eq!(std::fs::read(alias).unwrap(), b"owner bytes");
+    }
+
+    #[test]
+    fn grant_guard_rejects_junction_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(outside.join("workspace")).unwrap();
+        let link = temp.path().join("link");
+        junction(&link, &outside);
+        let result = retain_grant_path(&link.join("workspace"));
+        std::fs::remove_dir(&link).unwrap();
+        let error = result
+            .err()
+            .expect("grant junction ancestor must be refused");
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
+        assert!(outside.join("workspace").is_dir());
     }
 
     #[test]

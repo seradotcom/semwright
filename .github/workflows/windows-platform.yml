@@ -260,6 +260,7 @@ jobs:
               ("path contracts", 8, [*base, "paths::tests::data_root_", "--", "--nocapture"]),
               ("environment process", 1, [*base, "paths::tests::selected_data_environment_real_process",
                                          "--", "--ignored", "--exact", "--nocapture"]),
+              ("grant retention", 5, [*base, "filesystem::tests::grant_guard_", "--", "--nocapture"]),
               ("daemon grant boundary", 3, ["cargo", "test", "--locked", "-p", "semwright-daemon",
                                             "--bin", "semwrightd", "data_root_grant_tests::", "--", "--nocapture"]),
               ("workspace preflight", 2, ["cargo", "test", "--locked", "-p", "semwright-daemon",
