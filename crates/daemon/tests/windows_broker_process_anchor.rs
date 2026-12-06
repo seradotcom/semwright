@@ -1,13 +1,30 @@
 #![cfg(target_os = "windows")]
 
-use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
-use semwright_types::PROTOCOL_VERSION;
+use semwright_protocol::{Client, ClientMessage, ServerMessage, read_frame, write_frame};
+use semwright_types::{ErrorCode, PROTOCOL_VERSION};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, net::windows::named_pipe::NamedPipeClient, process::Child};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::windows::named_pipe::NamedPipeClient,
+    process::Child,
+};
+use windows_sys::Win32::{
+    Foundation::{DuplicateHandle, HANDLE},
+    Storage::FileSystem::SYNCHRONIZE,
+    System::Threading::{GetCurrentProcess, GetProcessId, PROCESS_QUERY_LIMITED_INFORMATION},
+};
 
 const FAKE_PIPE: &str = "SEMWRIGHT_TEST_ANCHOR_FAKE_PIPE";
 const CLOSED: &str = "ANCHOR_FIXTURE_CLOSED_WITHOUT_BYTES";
 const RECEIVED: &str = "ANCHOR_FIXTURE_RECEIVED_BYTES";
+const HANDOFF_ROLE: &str = "SEMWRIGHT_TEST_HANDLE_HANDOFF_ROLE";
+const HANDOFF_PIPE: &str = "SEMWRIGHT_TEST_HANDLE_HANDOFF_PIPE";
+const HANDOFF_PID: &str = "SEMWRIGHT_TEST_HANDLE_HANDOFF_PID";
+const HANDLE_ENV: &str = "SEMWRIGHT_BROKER_PROCESS_HANDLE";
+const HANDLE_TEST: &str = "duplicated_broker_handle_reaches_client_and_rejects_fake";
+const HANDLE_OK: &str = "HANDOFF_PROCESS_HANDLE_VALID";
+const CLIENT_ACCEPTED: &str = "HANDOFF_CLIENT_ACCEPTED";
+const CLIENT_DENIED: &str = "HANDOFF_CLIENT_DENIED";
 
 // Diagnostic only: the caller is the process that directly created and retained
 // the trusted broker. This does not establish trust in an arbitrary PID or image.
@@ -179,4 +196,214 @@ async fn spawned_broker_anchor_accepts_real_daemon_and_rejects_fake_peer() {
         "a terminated broker cannot remain an authority"
     );
     println!("ANCHOR_TERMINATED_BROKER_REJECTED");
+}
+
+async fn spawned_client_with_broker_handle(
+    pipe: &str,
+    broker: &Child,
+    fake: bool,
+) -> std::process::Output {
+    let expected_pid = broker.id().expect("broker must be live");
+    let mut client = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([HANDLE_TEST, "--exact", "--nocapture"])
+        .env(
+            HANDOFF_ROLE,
+            if fake { "fake-client" } else { "real-client" },
+        )
+        .env(HANDOFF_PIPE, pipe)
+        .env(HANDOFF_PID, expected_pid.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("client process did not start");
+    let broker_handle = broker.raw_handle().expect("broker handle unavailable");
+    let client_handle = client.raw_handle().expect("client handle unavailable");
+    let mut remote: HANDLE = std::ptr::null_mut();
+    // SAFETY: both process handles belong to this parent and stay live for the call;
+    // remote is written into the client handle table, with query/wait rights only.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            broker_handle.cast(),
+            client_handle.cast(),
+            &mut remote,
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            0,
+            0,
+        )
+    };
+    assert_ne!(duplicated, 0, "broker process handle duplication failed");
+    let mut bootstrap = client.stdin.take().expect("client bootstrap unavailable");
+    bootstrap
+        .write_all(format!("{:x}\n", remote as usize).as_bytes())
+        .await
+        .expect("client bootstrap write failed");
+    bootstrap.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), client.wait_with_output())
+        .await
+        .expect("client process did not exit")
+        .expect("client output unavailable")
+}
+
+#[tokio::test]
+async fn duplicated_broker_handle_reaches_client_and_rejects_fake() {
+    let role = std::env::var(HANDOFF_ROLE).unwrap_or_default();
+    if role == "fake-server" {
+        let pipe = std::env::var_os(HANDOFF_PIPE).unwrap();
+        let mut server =
+            semwright_platform_services::windows_pipe_server(Path::new(&pipe), true).unwrap();
+        tokio::time::timeout(Duration::from_secs(25), server.connect())
+            .await
+            .expect("fake connection timed out")
+            .unwrap();
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_secs(10), server.read(&mut byte))
+            .await
+            .unwrap()
+        {
+            Ok(count) if count > 0 => {
+                println!("{RECEIVED}");
+                write_frame(
+                    &mut server,
+                    &ServerMessage::Welcome {
+                        version: PROTOCOL_VERSION,
+                        session: "00000000-0000-4000-8000-000000000001".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            Ok(_) => println!("{CLOSED}"),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                println!("{CLOSED}")
+            }
+            Err(error) => panic!("fake pipe read failed: {error}"),
+        }
+        return;
+    }
+    if role == "real-client" || role == "fake-client" {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        let mut bootstrap = BufReader::new(tokio::io::stdin());
+        let mut value = String::new();
+        bootstrap.read_line(&mut value).await.unwrap();
+        let raw = usize::from_str_radix(value.trim(), 16).unwrap() as HANDLE;
+        let expected_pid: u32 = std::env::var(HANDOFF_PID).unwrap().parse().unwrap();
+        // SAFETY: the parent duplicated a process handle into this process and supplied
+        // its value on this fixture's private bootstrap pipe; this call only queries it.
+        let pid = unsafe { GetProcessId(raw) };
+        assert_ne!(pid, 0, "transferred handle is not a queryable process");
+        assert_eq!(
+            pid, expected_pid,
+            "transferred handle is for another process"
+        );
+        // SAFETY: after successful query, the child takes sole ownership of the handle
+        // that the parent explicitly duplicated into this child process.
+        let authority = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+        println!("{HANDLE_OK}");
+        // SAFETY: Windows process environment updates are safe; this fixture has its
+        // own process and the handle is kept alive until after the connection attempt.
+        unsafe {
+            std::env::set_var(
+                HANDLE_ENV,
+                format!("{:x}", authority.as_raw_handle() as usize),
+            )
+        };
+        let pipe = std::env::var_os(HANDOFF_PIPE).unwrap();
+        let session =
+            (role == "fake-client").then(|| "00000000-0000-4000-8000-000000000002".to_owned());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            Client::connect(Path::new(&pipe), session),
+        )
+        .await
+        .expect("client connection timed out");
+        match result {
+            Ok(_) => println!("{CLIENT_ACCEPTED}"),
+            Err(error) if error.code == ErrorCode::PermissionDenied => println!("{CLIENT_DENIED}"),
+            Err(error) => panic!("unexpected client error: {error}"),
+        }
+        drop(authority);
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    semwright_platform_services::private_data_directory(&root).unwrap();
+    let daemon_pipe = format!(r"\\.\pipe\semwright-test-handoff-{}", uuid::Uuid::new_v4());
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_semwrightd"))
+        .args(["--fake", "--socket", &daemon_pipe])
+        .env("SEMWRIGHT_DATA_DIR", &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ready = connect_to_spawned_broker(Path::new(&daemon_pipe), &mut daemon)
+        .await
+        .unwrap();
+    drop(ready);
+    let positive = spawned_client_with_broker_handle(&daemon_pipe, &daemon, false).await;
+    let positive_stdout = String::from_utf8_lossy(&positive.stdout);
+    let positive_stderr = String::from_utf8_lossy(&positive.stderr);
+    assert!(
+        positive.status.success(),
+        "real client fixture failed: {positive_stdout}\n{positive_stderr}"
+    );
+    assert!(positive_stdout.contains(HANDLE_OK) && positive_stdout.contains(CLIENT_ACCEPTED));
+    println!("HANDOFF_REAL_BROKER_CLIENT_ACCEPTED");
+
+    let fake_pipe = format!(
+        r"\\.\pipe\semwright-test-handoff-fake-{}",
+        uuid::Uuid::new_v4()
+    );
+    let fake = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([HANDLE_TEST, "--exact", "--nocapture"])
+        .env(HANDOFF_ROLE, "fake-server")
+        .env(HANDOFF_PIPE, &fake_pipe)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let negative = spawned_client_with_broker_handle(&fake_pipe, &daemon, true).await;
+    let fake_output = tokio::time::timeout(Duration::from_secs(15), fake.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let client_stdout = String::from_utf8_lossy(&negative.stdout);
+    let client_stderr = String::from_utf8_lossy(&negative.stderr);
+    let fake_stdout = String::from_utf8_lossy(&fake_output.stdout);
+    let fake_stderr = String::from_utf8_lossy(&fake_output.stderr);
+    assert!(
+        negative.status.success(),
+        "fake client fixture failed: {client_stdout}\n{client_stderr}"
+    );
+    assert!(
+        fake_output.status.success(),
+        "fake server fixture failed: {fake_stdout}\n{fake_stderr}"
+    );
+    assert!(
+        client_stdout.contains(HANDLE_OK),
+        "client did not receive the broker handle"
+    );
+    assert!(
+        fake_stdout.contains(CLOSED) && !fake_stdout.contains(RECEIVED),
+        "fake received client bytes: {fake_stdout}"
+    );
+    assert!(
+        client_stdout.contains(CLIENT_DENIED),
+        "fake client was not denied: {client_stdout}"
+    );
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
 }
