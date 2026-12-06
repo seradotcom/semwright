@@ -159,6 +159,16 @@ fn validate_client_peer(stream: &NamedPipeClient) -> Result<()> {
     semwright_platform_services::validate_windows_client_peer(stream).map(|_| ())
 }
 
+#[cfg(unix)]
+fn broker_endpoint_error(error: std::io::Error) -> Error {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => Error::unavailable(
+            "Broker endpoint unavailable; check that the broker started and the configured socket matches the client",
+        ),
+        _ => error.into(),
+    }
+}
+
 pub struct Client {
     pub stream: LocalClientStream,
     pub session: String,
@@ -167,7 +177,7 @@ impl Client {
     async fn open_local(path: &Path) -> Result<LocalClientStream> {
         #[cfg(unix)]
         {
-            let meta = std::fs::symlink_metadata(path)?;
+            let meta = std::fs::symlink_metadata(path).map_err(broker_endpoint_error)?;
             use std::os::unix::fs::FileTypeExt;
             if !meta.file_type().is_socket()
                 || meta.uid() != current_uid()
@@ -178,7 +188,9 @@ impl Client {
                     "Broker socket must be user-owned with mode 0600",
                 ));
             }
-            return UnixStream::connect(path).await.map_err(Into::into);
+            return UnixStream::connect(path)
+                .await
+                .map_err(broker_endpoint_error);
         }
         #[cfg(target_os = "windows")]
         {
