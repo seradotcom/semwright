@@ -370,7 +370,7 @@ jobs:
               ("grant access", 5, [*base, "grant_retention", "--", "--nocapture"]),
               ("broker identity", 1, ["cargo", "test", "--locked", "-p", "semwright-protocol",
                                       "--test", "windows_server_attestation", "--", "--nocapture"]),
-              ("spawned broker anchor diagnostic", 1, ["cargo", "test", "--locked", "-p", "semwright-daemon",
+              ("spawned broker anchor diagnostic", 2, ["cargo", "test", "--locked", "-p", "semwright-daemon",
                                                        "--test", "windows_broker_process_anchor", "--", "--nocapture"]),
           ]
           failures = []
