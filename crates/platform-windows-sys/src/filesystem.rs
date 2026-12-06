@@ -134,12 +134,12 @@ fn reserved_device(name: &str) -> bool {
         .unwrap_or("");
     let upper = stem.to_ascii_uppercase();
     matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
-        || upper
-            .strip_prefix("COM")
-            .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=9).contains(&n)))
-        || upper
-            .strip_prefix("LPT")
-            .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=9).contains(&n)))
+        || upper.strip_prefix("COM").is_some_and(reserved_port_number)
+        || upper.strip_prefix("LPT").is_some_and(reserved_port_number)
+}
+
+fn reserved_port_number(value: &str) -> bool {
+    matches!(value, "¹" | "²" | "³") || value.parse::<u8>().is_ok_and(|n| (1..=9).contains(&n))
 }
 
 fn validate_component(name: &OsStr) -> Result<()> {
@@ -1161,7 +1161,8 @@ mod tests {
             "lpt²",
             "LPT³.bin",
         ] {
-            assert!(validated_components(Path::new(value)).is_err(), "{value}");
+            let error = validated_components(Path::new(value)).expect_err(value);
+            assert_eq!(error.code, ErrorCode::PolicyDenied, "{value}");
         }
         for value in ["COM10", "COM¹report.txt", "LPT²-data", "report.txt"] {
             assert!(validated_components(Path::new(value)).is_ok(), "{value}");
