@@ -197,6 +197,13 @@ pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u
     semwright_platform_windows_sys::launch::read_owner_private_data_file(path, max_bytes)
 }
 
+#[cfg(target_os = "windows")]
+pub fn retain_windows_filesystem_grant(
+    path: &Path,
+) -> Result<semwright_platform_windows_sys::filesystem::RetainedGrantPath> {
+    semwright_platform_windows_sys::filesystem::retain_grant_path(path)
+}
+
 pub fn sandbox_command(
     s: &semwright_platform_api::launch::SandboxSpec,
 ) -> Result<tokio::process::Command> {

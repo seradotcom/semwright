@@ -2,7 +2,9 @@
 
 Semwright does not translate the Linux `openat2` guarantee into a misleading pathname-equivalence claim. Windows scoped filesystem authority is enforced with pinned directory HANDLEs, HANDLE-relative NT opens and object metadata checks. The reported confinement is `WindowsHandleRelativeNoReparse`, deliberately distinct from `LinuxOpenat2NoSymlinksNoMounts`.
 
-Accepted roots are explicit absolute local directories below a volume root. UNC, extended-length and device paths, volume roots and reparse-point roots are rejected. Read and write authority are independent owner grants. The root HANDLE pins its volume/file identity and remains authoritative even if the directory pathname is renamed after opening.
+Accepted roots use explicit drive-absolute paths below a volume root. UNC, extended-length and device paths, volume roots and reparse-point roots are rejected. Read and write authority are independent owner grants. A directly opened root HANDLE pins its volume/file identity and remains authoritative even if the directory pathname is renamed after opening; drive remapping or mapped-network alias equivalence is not qualified.
+
+The daemon also retains each configured grant and its ancestor handles without delete sharing from preflight until shutdown. This prevents a later pathname replacement from changing which object independently opened consumers receive; an existing conflicting delete handle causes startup to fail closed. File-backed grants must be single-linked. The retained paths do not prove what existed before acquisition, freeze file contents, or imply confinement of unrelated applications.
 
 Relative paths are bounded to 64 normal components. Every component rejects NULs, ADS colon syntax, dot/parent traversal, reserved DOS device names (including COM/LPT with superscript ¹, ² or ³), trailing dots/spaces and oversized names. Intermediate directories are opened relative to the already-pinned parent with `NtCreateFile`, `OBJECT_ATTRIBUTES.RootDirectory` and `FILE_OPEN_REPARSE_POINT`; each resulting HANDLE must be a same-volume, non-reparse directory. No confined operation falls back to `canonicalize + join + open`.
 
