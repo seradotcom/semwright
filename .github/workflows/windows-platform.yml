@@ -285,7 +285,7 @@ jobs:
               ("environment process", 1, [*base, "paths::tests::selected_data_environment_real_process",
                                          "--", "--ignored", "--exact", "--nocapture"]),
               ("grant retention", 7, [*base, "filesystem::tests::grant_guard_", "--", "--nocapture"]),
-              ("file grant retention", 4, ["cargo", "test", "--locked", "-p",
+              ("file grant retention", 5, ["cargo", "test", "--locked", "-p",
                                                 "semwright-platform-windows-sys", "--test", "grant_retention",
                                                 "--", "--nocapture"]),
               ("existing root rename", 1, [*base, "filesystem::tests::pinned_root_survives_pathname_rename",
@@ -364,13 +364,21 @@ jobs:
         shell: python
         run: |
           import re, subprocess
-          command = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys",
-                     "--test", "share_mode_probe", "--", "--nocapture"]
-          result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, encoding="utf-8", errors="replace")
-          print(result.stdout, flush=True)
-          if result.returncode or len(re.findall(r"^test result: ok\. 4 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
-              raise SystemExit("Expected four passing Windows share-mode probes")
+          base = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys", "--test"]
+          suites = [
+              ("OS access", 4, [*base, "share_mode_probe", "--", "--nocapture"]),
+              ("grant access", 5, [*base, "grant_retention", "--", "--nocapture"]),
+          ]
+          failures = []
+          for name, count, command in suites:
+              result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, encoding="utf-8", errors="replace")
+              print(result.stdout, flush=True)
+              pattern = rf"^test result: ok\. {count} passed; 0 failed; 0 ignored;"
+              if result.returncode or len(re.findall(pattern, result.stdout, re.MULTILINE)) != 1:
+                  failures.append(name)
+          if failures:
+              raise SystemExit("Unexpected failure or count in: " + ", ".join(failures))
 
   windows-native:
     if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && inputs.windows_data_root_only != true && inputs.windows_share_probe_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
