@@ -144,9 +144,8 @@ directory from this setting: use `setup --config-dir <root>\config` after the ch
 uses its platform default. This setting does not relocate Windows AppContainer profile TEMP or
 establish persistent-session or peer-attestation guarantees.
 
-Do not grant filesystem access to the selected data root or any of its descendants. Current daemon
-overlap checks protect runtime, state and selected configuration files but do not yet cover every
-sibling under the root, including cache. Keep project grants in a separate directory.
+The daemon rejects filesystem grants that overlap the selected data root, including its ancestors
+and descendants. Keep project grants in a separate directory.
 
 It does not edit PATH, install/start a service, modify Claude/ChatGPT/Codex/other MCP clients, grant
 broker policy, change TCC/portal settings, or approve sensitive operations. Those boundaries remain
