@@ -48,6 +48,8 @@ letters, digits, underscores or hyphens. Generate a distinct key per intended
 registration and reuse it for retries, including after a lost response or a
 broker restart. A key is scoped to the authenticated principal and project;
 it is not a grant and normal policy and visibility checks still apply.
+Use a fresh transport request ID for each retry: the daemon rejects reuse of an
+ID in the same session before the keyed registration reaches Project Graph.
 
 For the first keyed registration, `registration.status` is `created`. A matching
 retry returns `already_applied` without reading the file or creating an asset.
