@@ -1710,6 +1710,13 @@ mod setup_tests {
         let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
             .expect_err("a non-private selected directory must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+        let last = chosen.ancestors().count() - 1;
+        assert!(
+            error
+                .message
+                .contains(&format!("component {last} of {last}")),
+            "unexpected denial: {error:?}"
+        );
         assert!(!chosen.join("daemon.toml").exists());
         assert!(!chosen.join("mcp-client.json").exists());
         let dry = selected_setup_cli(&chosen, true);
@@ -1738,6 +1745,10 @@ mod setup_tests {
         let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
             .expect_err("an insecure existing config file must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(
+            error.message.contains("private data file DACL"),
+            "{error:?}"
+        );
         assert_eq!(std::fs::read(config).unwrap(), b"owner config\n");
         assert!(!chosen.join("mcp-client.json").exists());
     }
@@ -1757,6 +1768,7 @@ mod setup_tests {
         let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
             .expect_err("a hardlinked config must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains("type or link count"), "{error:?}");
         assert_eq!(std::fs::read(original).unwrap(), b"owner config\n");
         assert!(!chosen.join("mcp-client.json").exists());
     }
@@ -1781,6 +1793,13 @@ mod setup_tests {
         let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
             .expect_err("a writable ancestor must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+        let last = chosen.ancestors().count() - 1;
+        assert!(
+            error
+                .message
+                .contains(&format!("component {} of {last}", last - 1)),
+            "unexpected denial: {error:?}"
+        );
         assert!(!chosen.join("daemon.toml").exists());
         assert!(!chosen.join("mcp-client.json").exists());
     }
