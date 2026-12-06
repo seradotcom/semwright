@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+from owned_lifecycle_job import OwnedLifecycleJob
+
 
 HANDLE_ENV = "SEMWRIGHT_BROKER_PROCESS_HANDLE"
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -47,6 +49,8 @@ def run(argv=None):
         raise ValueError("The trusted broker process handle is unavailable") from error
 
     child = None
+    wait_broker = None
+    job = None
     try:
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.GetProcessId.argtypes = [wintypes.HANDLE]
@@ -54,6 +58,12 @@ def run(argv=None):
         if not kernel.GetProcessId(inherited) or _winapi.WaitForSingleObject(inherited, 0) != _winapi.WAIT_TIMEOUT:
             raise ValueError("The trusted broker process handle is invalid or no longer live")
 
+        wait_broker = _winapi.DuplicateHandle(
+            current, inherited, current,
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, 0,
+        )
+        # Join before spawn so the MCP child enters the lifecycle job at creation.
+        job = OwnedLifecycleJob()
         startup = subprocess.STARTUPINFO()
         startup.lpAttributeList = {"handle_list": [inherited]}
         env = {key: item for key, item in os.environ.items() if key.casefold() != HANDLE_ENV.casefold()}
@@ -67,13 +77,27 @@ def run(argv=None):
         )
     finally:
         _winapi.CloseHandle(inherited)
+        if child is None:
+            if wait_broker is not None:
+                _winapi.CloseHandle(wait_broker)
+            if job is not None:
+                job.release_if_only_current_process()
 
     try:
+        result = _winapi.WaitForMultipleObjects((wait_broker, int(child._handle)), False)
+        if result == _winapi.WAIT_OBJECT_0:
+            raise RuntimeError("The trusted broker exited; MCP was stopped")
+        if result != _winapi.WAIT_OBJECT_0 + 1:
+            raise RuntimeError("MCP launcher child wait failed")
         return child.wait()
     finally:
-        if child.poll() is None:
-            child.terminate()
-            child.wait()
+        try:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=10)
+        finally:
+            _winapi.CloseHandle(wait_broker)
+            job.release_if_only_current_process()
 
 
 def main():
