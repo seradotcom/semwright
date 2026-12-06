@@ -250,6 +250,58 @@ mod tests {
         assert_eq!(error.code, ErrorCode::PermissionDenied);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_rejects_hardlinked_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        let original = directory.join("original.toml");
+        std::fs::write(&original, b"[policy]\nprofile = \"observe\"\n").unwrap();
+        let linked = directory.join("daemon.toml");
+        std::fs::hard_link(&original, &linked).unwrap();
+        let error = owner_text(&linked, 4096).expect_err("hardlinked owner config must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_accepts_empty_private_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        let path = directory.join("daemon.toml");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(owner_text(&path, 4096).unwrap(), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_rejects_junction_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let directory = outside.join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        std::fs::write(
+            directory.join("daemon.toml"),
+            b"[policy]\nprofile = \"observe\"\n",
+        )
+        .unwrap();
+        let link = temp.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture junction creation failed");
+        let result = owner_text(&link.join("owner-config").join("daemon.toml"), 4096);
+        std::fs::remove_dir(&link).unwrap();
+        let error = result.expect_err("junction ancestors must be rejected");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+    }
     #[test]
     fn unknown_config_key_rejected() {
         assert!(toml::from_str::<Config>("enable_everything = true").is_err());
