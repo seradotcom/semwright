@@ -1401,3 +1401,102 @@ async fn session_executor_preserves_broker_policy_before_provider_execution() {
     assert_eq!(allowed.provider.calls.load(Ordering::SeqCst), 1);
     allowed.broker.shutdown().await;
 }
+
+fn replay_fence_request() -> ExecuteRequest {
+    ExecuteRequest {
+        command: "driver.fixture.count".into(),
+        args: json!({}),
+        dry_run: false,
+        backend: None,
+    }
+}
+
+#[tokio::test]
+async fn replay_fence_refuses_completed_same_session_request_without_reexecuting() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let first = fixture
+        .broker
+        .clone()
+        .execute(
+            session.clone(),
+            request_id.clone(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(first.ok, "{first:?}");
+    let replay = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        !replay.ok,
+        "a submitted request ID must not be dispatched twice"
+    );
+    let error = replay.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replay_fence_reserves_request_id_before_first_future_poll() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    let duplicate = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!duplicate.ok, "an unpolled submission must reserve its ID");
+    let error = duplicate.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    let first = pending.await;
+    assert!(first.ok, "{first:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replay_fence_keeps_distinct_sessions_independent() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let request_id = unique_id();
+    for _ in 0..2 {
+        let result = fixture
+            .broker
+            .clone()
+            .execute(
+                unique_id(),
+                request_id.clone(),
+                replay_fence_request(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(result.ok, "{result:?}");
+    }
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 2);
+}

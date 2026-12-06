@@ -18,7 +18,7 @@ if set(selection) != {"suite"} or selection["suite"] not in {"contracts", "store
 if len(sys.argv) != 2:
     raise SystemExit("expected one bounded suite selector")
 requested = sys.argv[1]
-if requested == "native-master" and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+if requested in {"native-master", "replay-fence"} and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
     suite = requested
 elif requested in {"auto", selection["suite"]}:
     suite = selection["suite"]
@@ -47,6 +47,20 @@ try:
     if suite == "fuzz-lock":
         run("fuzz-lock", [sys.executable, "scripts/project-graph/fuzz-lane.py", "resolve"])
         report["outcome"] = "LOCKFILE_RESOLVED_NOT_TESTED"
+    elif suite == "replay-fence":
+        report["scope"] = "broker-lifetime-replay-fence-fixture-only"
+        report["requested_tests"] = 3
+        output = run("replay-fence", ["cargo", "test", "--locked", "-p", "semwright-core",
+                                      "--test", "provider_runtime", "replay_fence_", "--", "--nocapture"],
+                     check=False)
+        summaries = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
+        if len(summaries) != 1:
+            raise RuntimeError("replay-fence test summary missing or ambiguous")
+        passed, failed, ignored = map(int, summaries[0])
+        report.update(executed_tests=passed + failed, ignored_tests=ignored, failed_tests=failed)
+        if report["steps"][-1]["exit_code"] or passed != 3 or failed or ignored:
+            raise RuntimeError("replay-fence fixture tests did not all pass")
+        report["outcome"] = "PASS"
     elif suite == "native-master":
         report["scope"] = "native-provenance-and-voice-admission-contracts-no-media-execution"
         run("native-master-format", ["cargo", "fmt", "-p", "semwright-core", "-p", "semwright-driver-host",
