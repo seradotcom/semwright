@@ -57,12 +57,12 @@ struct Args {
     startup_stderr: driver_startup_stderr_custody::Options,
 }
 
-fn protected_runtime_paths(
-    runtime: &Path,
-    state: &Path,
-    _data_root: Option<&Path>,
-) -> Vec<PathBuf> {
-    vec![runtime.to_path_buf(), state.to_path_buf()]
+fn protected_runtime_paths(runtime: &Path, state: &Path, data_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut protected = vec![runtime.to_path_buf(), state.to_path_buf()];
+    if let Some(root) = data_root {
+        protected.push(root.to_path_buf());
+    }
+    protected
 }
 
 fn main() {
@@ -434,21 +434,26 @@ mod data_root_grant_tests {
         }
         let nested = cache.join("nested");
         std::fs::create_dir(&nested).unwrap();
+        let alias = std::fs::canonicalize(cache.to_string_lossy().to_ascii_uppercase()).unwrap();
+        let ancestor = temp.path().to_path_buf();
         let protected = protected_runtime_paths(&runtime, &state, Some(&root));
-        for path in [&cache, &nested, &config_dir, &root] {
-            let mut config = config::Config::default();
-            config
-                .policy
-                .filesystem
-                .push(semwright_policy::FilesystemGrant {
-                    name: "test-scope".into(),
-                    path: std::fs::canonicalize(path).unwrap(),
-                    read: true,
-                    write: true,
-                });
-            let error = config::confine_grants(&config, &protected)
-                .expect_err("a grant inside the selected private data root must be denied");
-            assert_eq!(error.code, ErrorCode::PolicyDenied, "{}", path.display());
+        for path in [&cache, &nested, &alias, &config_dir, &root, &ancestor] {
+            for write in [false, true] {
+                let mut config = config::Config::default();
+                config
+                    .policy
+                    .filesystem
+                    .push(semwright_policy::FilesystemGrant {
+                        name: "test-scope".into(),
+                        path: std::fs::canonicalize(path).unwrap(),
+                        read: true,
+                        write,
+                    });
+                let error = config::confine_grants(&config, &protected).expect_err(
+                    "a grant overlapping the selected private data root must be denied",
+                );
+                assert_eq!(error.code, ErrorCode::PolicyDenied, "{}", path.display());
+            }
         }
     }
 
@@ -474,6 +479,16 @@ mod data_root_grant_tests {
                 write: true,
             });
         config::confine_grants(&config, &protected).unwrap();
+    }
+
+    #[test]
+    fn no_selected_data_root_keeps_existing_runtime_state_protection() {
+        let runtime = PathBuf::from("runtime-fixture");
+        let state = PathBuf::from("state-fixture");
+        assert_eq!(
+            protected_runtime_paths(&runtime, &state, None),
+            vec![runtime, state]
+        );
     }
 }
 
