@@ -145,6 +145,337 @@ async fn revision_bytes(
 }
 
 #[cfg(target_os = "linux")]
+fn keyed_registration_args(project: &str, path: &str, key: &str) -> Value {
+    json!({
+        "root":"workspace", "project":project, "label":"asset",
+        "resource_type":"fixture", "path":path,
+        "idempotency_key":key, "allow_store_upgrade":true
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn asset_revisions(broker: &Arc<Broker>, session: &str, project: &str, asset: &str) -> Value {
+    let result = call(
+        broker,
+        session,
+        "project.revisions",
+        json!({"root":"workspace", "project":project, "asset":asset}),
+    )
+    .await;
+    assert!(result.ok, "{result:?}");
+    result.data.unwrap()["result"].clone()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_replays_across_restart_without_new_revision() {
+    let (_temp, root, state) = fixture();
+    let path = root.join("asset.bin");
+    std::fs::write(&path, b"first").unwrap();
+    let first = broker(
+        &root,
+        &state,
+        "audit-keyed-first",
+        "os-user-v1:fixture:keyed",
+    );
+    let session = unique_id();
+    let project = create_file_project(&first, &session).await;
+    let args = keyed_registration_args(&project, "asset.bin", "retry-key-1");
+    let created = call(&first, &session, "project.asset.register", args.clone()).await;
+    assert!(created.ok, "{created:?}");
+    let original = created.data.unwrap()["result"].clone();
+    assert_eq!(original["registration"]["status"], "created");
+    let asset = original["asset"]["id"].as_str().unwrap().to_owned();
+    let revision = original["latest_revision"].as_str().unwrap().to_owned();
+    assert_eq!(
+        original["registration"]["original_observation"]["revision"],
+        revision
+    );
+    let history = asset_revisions(&first, &session, &project, &asset).await;
+    assert_eq!(history["revisions"].as_array().unwrap().len(), 1);
+    let snapshot = history["snapshot"].clone();
+
+    std::fs::write(&path, b"other").unwrap();
+    drop(first);
+    let reopened = broker(
+        &root,
+        &state,
+        "audit-keyed-reopen",
+        "os-user-v1:fixture:keyed",
+    );
+    let next_session = unique_id();
+    let mut retry_args = args;
+    retry_args["max_bytes"] = json!(4_194_304);
+    retry_args["allow_store_upgrade"] = json!(false);
+    let replay = call(
+        &reopened,
+        &next_session,
+        "project.asset.register",
+        retry_args,
+    )
+    .await;
+    assert!(replay.ok, "{replay:?}");
+    let result = replay.data.unwrap()["result"].clone();
+    println!("keyed registration replay: {result}");
+    assert_eq!(result["registration"]["status"], "already_applied");
+    assert_eq!(result["asset"]["id"], asset);
+    assert_eq!(
+        result["registration"]["original_observation"]["revision"],
+        revision
+    );
+    assert_eq!(result["observation"]["status"], "not_observed");
+    assert_eq!(result["observation"]["reason"], "idempotent_replay");
+    assert_eq!(result["knowledge"]["freshness"], "unknown");
+    assert_eq!(result["knowledge"]["requires_reconcile"], true);
+    let after = asset_revisions(&reopened, &next_session, &project, &asset).await;
+    assert_eq!(after["snapshot"], snapshot);
+    assert_eq!(after["revisions"].as_array().unwrap().len(), 1);
+    assert_eq!(after["revisions"][0]["pin"]["revision"], revision);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_conflicts_on_changed_arguments() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("asset.bin"), b"fixture").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-keyed-conflict",
+        "os-user-v1:fixture:keyed-conflict",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let args = keyed_registration_args(&project, "asset.bin", "retry-key-2");
+    let first = call(&broker, &session, "project.asset.register", args.clone()).await;
+    assert!(first.ok, "{first:?}");
+    let asset = first.data.unwrap()["result"]["asset"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = asset_revisions(&broker, &session, &project, &asset).await;
+
+    let mut changed = args;
+    changed["max_bytes"] = json!(1);
+    let conflict = call(&broker, &session, "project.asset.register", changed).await;
+    assert_eq!(conflict.error.unwrap().code, ErrorCode::Conflict);
+    let after = asset_revisions(&broker, &session, &project, &asset).await;
+    assert_eq!(after["snapshot"], before["snapshot"]);
+    assert_eq!(after["revisions"], before["revisions"]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_requires_explicit_v1_store_upgrade() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("asset.bin"), b"fixture").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-keyed-upgrade",
+        "os-user-v1:fixture:keyed-upgrade",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let mut args = keyed_registration_args(&project, "asset.bin", "retry-key-3");
+    args.as_object_mut().unwrap().remove("allow_store_upgrade");
+    let denied = call(&broker, &session, "project.asset.register", args).await;
+    assert_eq!(denied.error.unwrap().code, ErrorCode::Unsupported);
+    let query = call(
+        &broker,
+        &session,
+        "project.query",
+        json!({"root":"workspace", "project":project}),
+    )
+    .await;
+    assert!(query.ok, "{query:?}");
+    assert!(
+        query.data.unwrap()["result"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_preserves_unobserved_result_and_collected_key() {
+    let (_temp, root, state) = fixture();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-keyed-gc",
+        "os-user-v1:fixture:keyed-gc",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let args = keyed_registration_args(&project, "later.bin", "retry-key-4");
+    let first = call(&broker, &session, "project.asset.register", args.clone()).await;
+    assert!(first.ok, "{first:?}");
+    let original = first.data.unwrap()["result"].clone();
+    let asset = original["asset"]["id"].as_str().unwrap().to_owned();
+    assert!(original["latest_revision"].is_null());
+    assert_eq!(
+        original["registration"]["original_observation"]["reason"],
+        "not_found"
+    );
+
+    std::fs::write(root.join("later.bin"), b"now present").unwrap();
+    let replay = call(&broker, &session, "project.asset.register", args.clone()).await;
+    assert!(replay.ok, "{replay:?}");
+    let replay = replay.data.unwrap()["result"].clone();
+    assert_eq!(replay["registration"]["status"], "already_applied");
+    assert_eq!(
+        replay["registration"]["original_observation"]["reason"],
+        "not_found"
+    );
+    assert!(replay["latest_revision"].is_null());
+    assert!(
+        asset_revisions(&broker, &session, &project, &asset).await["revisions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let tombstone = call(
+        &broker,
+        &session,
+        "project.asset.tombstone",
+        json!({"root":"workspace", "project":project, "asset":asset}),
+    )
+    .await;
+    assert!(tombstone.ok, "{tombstone:?}");
+    let collected = call(
+        &broker,
+        &session,
+        "project.gc.collect",
+        json!({"root":"workspace", "project":project, "assets":[asset]}),
+    )
+    .await;
+    assert!(collected.ok, "{collected:?}");
+    let denied = call(&broker, &session, "project.asset.register", args).await;
+    assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+    let query = call(
+        &broker,
+        &session,
+        "project.query",
+        json!({"root":"workspace", "project":project}),
+    )
+    .await;
+    assert!(query.ok, "{query:?}");
+    assert!(
+        query.data.unwrap()["result"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        std::fs::read(root.join("later.bin")).unwrap(),
+        b"now present"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_stale_store_requires_reopen() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("asset.bin"), b"fixture").unwrap();
+    let first = broker(
+        &root,
+        &state,
+        "audit-keyed-writer",
+        "os-user-v1:fixture:keyed-race",
+    );
+    let stale = broker(
+        &root,
+        &state,
+        "audit-keyed-stale",
+        "os-user-v1:fixture:keyed-race",
+    );
+    let session = unique_id();
+    let project = create_file_project(&first, &session).await;
+    let initial_query = call(
+        &stale,
+        &session,
+        "project.query",
+        json!({"root":"workspace", "project":project}),
+    )
+    .await;
+    assert!(initial_query.ok, "{initial_query:?}");
+    let args = keyed_registration_args(&project, "asset.bin", "retry-key-5");
+    let created = call(&first, &session, "project.asset.register", args.clone()).await;
+    assert!(created.ok, "{created:?}");
+    let asset = created.data.unwrap()["result"]["asset"]["id"].clone();
+
+    let stale_result = call(&stale, &session, "project.asset.register", args.clone()).await;
+    assert_eq!(stale_result.error.unwrap().code, ErrorCode::Conflict);
+    drop(stale);
+    let reopened = broker(
+        &root,
+        &state,
+        "audit-keyed-fresh",
+        "os-user-v1:fixture:keyed-race",
+    );
+    let replay = call(&reopened, &unique_id(), "project.asset.register", args).await;
+    assert!(replay.ok, "{replay:?}");
+    let result = replay.data.unwrap()["result"].clone();
+    assert_eq!(result["registration"]["status"], "already_applied");
+    assert_eq!(result["asset"]["id"], asset);
+    let query = call(
+        &reopened,
+        &unique_id(),
+        "project.query",
+        json!({"root":"workspace", "project":project}),
+    )
+    .await;
+    assert!(query.ok, "{query:?}");
+    assert_eq!(
+        query.data.unwrap()["result"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_distinct_keys_and_legacy_calls_remain_distinct() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("asset.bin"), b"fixture").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-keyed-distinct",
+        "os-user-v1:fixture:keyed-distinct",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    let args = keyed_registration_args(&project, "asset.bin", "retry-key-6");
+    let first = call(&broker, &session, "project.asset.register", args.clone()).await;
+    assert!(first.ok, "{first:?}");
+    let first_id = first.data.unwrap()["result"]["asset"]["id"].clone();
+    let mut other = args.clone();
+    other["idempotency_key"] = json!("retry-key-7");
+    other.as_object_mut().unwrap().remove("allow_store_upgrade");
+    let second = call(&broker, &session, "project.asset.register", other).await;
+    assert!(second.ok, "{second:?}");
+    let second_id = second.data.unwrap()["result"]["asset"]["id"].clone();
+    assert_ne!(first_id, second_id);
+    let mut legacy = args;
+    legacy.as_object_mut().unwrap().remove("idempotency_key");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_store_upgrade");
+    let third = call(&broker, &session, "project.asset.register", legacy).await;
+    assert!(third.ok, "{third:?}");
+    let third_id = third.data.unwrap()["result"]["asset"]["id"].clone();
+    assert_ne!(first_id, third_id);
+    assert_ne!(second_id, third_id);
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn register_at_exact_observation_limit_records_revision() {
     let (_temp, root, state) = fixture();
