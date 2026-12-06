@@ -200,8 +200,10 @@ pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u
 #[cfg(target_os = "windows")]
 pub fn retain_windows_filesystem_grant(
     path: &Path,
+    read: bool,
+    write: bool,
 ) -> Result<semwright_platform_windows_sys::filesystem::RetainedGrantPath> {
-    semwright_platform_windows_sys::filesystem::retain_grant_path(path)
+    semwright_platform_windows_sys::filesystem::retain_grant_path(path, read, write)
 }
 
 pub fn sandbox_command(
