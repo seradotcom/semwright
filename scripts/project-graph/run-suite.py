@@ -55,6 +55,7 @@ try:
         required = {
             "replay_fence_refuses_completed_same_session_request_without_reexecuting",
             "replay_fence_reserves_request_id_before_first_future_poll",
+            "replay_fence_dropped_unpolled_future_is_never_replayed_blindly",
             "replay_fence_blocks_replay_while_original_provider_is_running",
             "replay_fence_keeps_distinct_sessions_independent",
             "replay_fence_keeps_uncertainty_after_broker_shutdown",
@@ -62,6 +63,8 @@ try:
             "revoking_session_cancels_dispatched_direct_call_with_uncertain_outcome",
             "revoking_unrelated_session_preserves_running_direct_call",
             "revoking_retained_session_executor_refuses_followup_execution_and_describe",
+            "revoking_unrelated_session_preserves_another_executor_lease",
+            "executor_lease_capacity_fails_closed_and_releases_on_drop",
             "shutdown_cancels_unpolled_direct_call_without_dispatch",
         }
         if not required.issubset(names):
