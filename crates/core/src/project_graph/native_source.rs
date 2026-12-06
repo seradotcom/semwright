@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn reconciliation_is_monotone_and_retains_one_native_locator_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let directory = dir.path().to_owned();
+        let directory = std::fs::canonicalize(dir.path()).unwrap().join("graph");
         let principal = PrincipalBinding::Named("graph-source-test-owner".into());
         let project = g::ProjectId::new();
         let owner = Owner {
