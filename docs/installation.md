@@ -133,6 +133,21 @@ from private, non-reparse directories and single-link files with trusted owner a
 verified file is read through the same handle; a public or writable-by-others owner file is
 refused rather than silently changing its ACL. Keep these files in an owner-private location.
 
+On Windows, an owner can select the broker's data root by setting `SEMWRIGHT_DATA_DIR` to an
+existing absolute owner-private directory before starting Semwright. Runtime, state, config and
+cache are separate children of that root. Existing child directories must already be private;
+Semwright refuses unsafe roots or children rather than changing their ACLs or falling back to
+Known Folders. For new children Semwright requests protected owner/SYSTEM ACLs at creation and
+validates them before use. All related processes must receive the same setting.
+`semwright config paths` initializes and reports the selected children. `setup` does not infer its own configuration
+directory from this setting: use `setup --config-dir <root>\config` after the child exists, or setup
+uses its platform default. This setting does not relocate Windows AppContainer profile TEMP or
+establish persistent-session or peer-attestation guarantees.
+
+Do not grant filesystem access to the selected data root or any of its descendants. Current daemon
+overlap checks protect runtime, state and selected configuration files but do not yet cover every
+sibling under the root, including cache. Keep project grants in a separate directory.
+
 It does not edit PATH, install/start a service, modify Claude/ChatGPT/Codex/other MCP clients, grant
 broker policy, change TCC/portal settings, or approve sensitive operations. Those boundaries remain
 explicit owner/OS actions. This keeps one simple setup command without turning onboarding into an
