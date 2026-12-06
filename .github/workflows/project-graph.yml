@@ -23,9 +23,9 @@ on:
   workflow_dispatch:
     inputs:
       verification_scope:
-        description: Run the configured suite or the focused Broker observation suite
+        description: Run the configured suite or a focused observation suite
         type: choice
-        options: [configured, broker-observation]
+        options: [configured, broker-observation, graph-verification]
         default: configured
       expected_sha:
         description: Exact immutable checkout SHA
@@ -43,7 +43,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  RUSTUP_TOOLCHAIN: ${{ inputs.verification_scope == 'broker-observation' && '1.98.1' || '1.88.0' }}
+  RUSTUP_TOOLCHAIN: ${{ (inputs.verification_scope == 'broker-observation' || inputs.verification_scope == 'graph-verification') && '1.98.1' || '1.88.0' }}
 jobs:
   project-graph:
     runs-on: ubuntu-24.04
@@ -61,7 +61,7 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
       - name: Read bounded suite selector
-        if: inputs.verification_scope != 'broker-observation'
+        if: inputs.verification_scope != 'broker-observation' && inputs.verification_scope != 'graph-verification'
         id: suite
         run: |
           python3 - <<'PYSELECT'
@@ -82,7 +82,7 @@ jobs:
           rustup toolchain install 1.98.1 nightly-2026-09-18 --profile minimal
           cargo +1.98.1 install --locked cargo-fuzz --version 0.13.2
       - name: Allowlisted exact-SHA lane
-        if: inputs.verification_scope != 'broker-observation'
+        if: inputs.verification_scope != 'broker-observation' && inputs.verification_scope != 'graph-verification'
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
           RUSTDOCFLAGS: -D warnings
@@ -90,8 +90,11 @@ jobs:
       - name: Broker Project Graph observation contracts
         if: inputs.verification_scope == 'broker-observation'
         run: cargo test --locked -p semwright-core --test project_graph -- --nocapture
+      - name: Project Graph revision verification contracts
+        if: inputs.verification_scope == 'graph-verification'
+        run: cargo test --locked -p semwright-project-graph --test graph -- --nocapture
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always() && inputs.verification_scope != 'broker-observation'
+        if: always() && inputs.verification_scope != 'broker-observation' && inputs.verification_scope != 'graph-verification'
         with:
           name: project-graph-${{ github.sha }}-${{ github.run_attempt }}
           path: verification/project-graph
