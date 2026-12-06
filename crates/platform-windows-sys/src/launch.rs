@@ -52,13 +52,15 @@ use windows::Win32::{
         },
         CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName,
         EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+        INHERIT_ONLY_ACE,
         Isolation::{
             CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
         },
         NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
         SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        WinBuiltinAdministratorsSid, WinCapabilityInternetClientSid, WinLocalSystemSid,
+        WinBuiltinAdministratorsSid, WinCapabilityInternetClientSid, WinCreatorOwnerRightsSid,
+        WinLocalSystemSid,
         WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
             WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
@@ -330,7 +332,12 @@ fn sid_matches(sid: PSID, expected: &[u8]) -> bool {
     unsafe { EqualSid(sid, PSID(expected.as_ptr().cast_mut().cast())).is_ok() }
 }
 
-fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Result<()> {
+fn verify_trusted_file_acl(
+    file: &File,
+    kind: &str,
+    private_data: bool,
+    directory: bool,
+) -> Result<()> {
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -373,6 +380,12 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
             format!("Windows {kind} owner is not the current user, SYSTEM or Administrators"),
         ));
     }
+    // OWNER RIGHTS denotes the independently verified owner, not an arbitrary group.
+    let owner_rights = if directory || private_data {
+        Some(well_known_sid(WinCreatorOwnerRightsSid)?)
+    } else {
+        None
+    };
 
     let mut acl_info = ACL_SIZE_INFORMATION::default();
     // SAFETY: the DACL points into the live security descriptor retained by the RAII guard,
@@ -409,11 +422,14 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
         | GENERIC_WRITE.0
         | GENERIC_ALL.0;
     let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
-    let restricted = if private_data {
+    let mut restricted = if private_data {
         mutation | confidential
     } else {
         mutation
     };
+    if directory {
+        restricted |= FILE_DELETE_CHILD.0;
+    }
 
     for index in 0..acl_info.AceCount {
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -433,6 +449,9 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
         }
         // SAFETY: GetAce returned storage owned by the live DACL/security descriptor.
         let header = unsafe { &*(raw.cast::<ACE_HEADER>()) };
+        if directory && !private_data && u32::from(header.AceFlags) & INHERIT_ONLY_ACE.0 != 0 {
+            continue;
+        }
         let ace_type = header.AceType as u32;
         if matches!(
             ace_type,
@@ -460,7 +479,10 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
                 ));
             }
             let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-            if !trusted.iter().any(|expected| sid_matches(sid, expected)) {
+            let trusted_owner_rights = owner_rights
+                .as_ref()
+                .is_some_and(|expected| sid_matches(sid, expected));
+            if !trusted.iter().any(|expected| sid_matches(sid, expected)) && !trusted_owner_rights {
                 return Err(Error::new(
                     ErrorCode::PermissionDenied,
                     format!(
@@ -592,7 +614,7 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
             "Windows private data source identity changed during validation",
         ));
     }
-    verify_trusted_file_acl(&file, "private data file", true)?;
+    verify_trusted_file_acl(&file, "private data file", true, false)?;
     let size = (u64::from(before.nFileSizeHigh) << 32) | u64::from(before.nFileSizeLow);
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
@@ -628,6 +650,51 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// Retain the selected setup directory and its ancestors while setup writes.
+/// Existing ACLs are verified rather than modified.
+pub struct PrivateSetupDirectory {
+    _directories: Vec<File>,
+}
+
+pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirectory> {
+    crate::paths::validate_private_data_directory(path)?;
+    let mut ancestors = path.ancestors().collect::<Vec<_>>();
+    ancestors.reverse();
+    let count = ancestors.len();
+    let mut retained = Vec::with_capacity(count);
+    for (index, ancestor) in ancestors.into_iter().enumerate() {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0);
+        let file = options.open(ancestor).map_err(|_| {
+            Error::new(
+                ErrorCode::PermissionDenied,
+                "Setup directory ancestry could not be safely retained",
+            )
+        })?;
+        let metadata = info(&file)?;
+        if metadata.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || metadata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "Setup directory ancestry must be non-reparse directories",
+            ));
+        }
+        // The volume anchor is retained against deletion/rename; its owner and
+        // DACL belong to the system rather than to the selected setup folder.
+        if index != 0 {
+            verify_trusted_file_acl(&file, "setup directory", index + 1 == count, true)?;
+        }
+        retained.push(file);
+    }
+    Ok(PrivateSetupDirectory {
+        _directories: retained,
+    })
+}
+
 fn verify_windows_executable(
     path: &Path,
     digest: &str,
@@ -654,7 +721,7 @@ fn verify_windows_executable(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     let mut file = options.open(path)?;
     let before = info(&file)?;
-    verify_trusted_file_acl(&file, "executable", false)?;
+    verify_trusted_file_acl(&file, "executable", false, false)?;
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.nNumberOfLinks != 1
         || before.nFileSizeHigh != 0

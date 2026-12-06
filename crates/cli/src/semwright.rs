@@ -33,7 +33,45 @@ fn installed_command(bin_dir: &Path, name: &str) -> PathBuf {
     bin_dir.join(name)
 }
 
-fn setup_config_directory() -> Result<PathBuf> {
+fn validate_selected_setup_path(path: &Path) -> Result<()> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(Error::invalid(
+            "Setup directory must be an absolute path below a filesystem root",
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "Setup directory cannot contain parent traversal",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    semwright_platform_services::validate_private_data_directory(path)?;
+    #[cfg(unix)]
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+                return Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "Setup directory cannot contain files or symbolic links",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn setup_config_directory(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        validate_selected_setup_path(path)?;
+        return Ok(path.to_path_buf());
+    }
     #[cfg(target_os = "linux")]
     {
         let home = std::env::var_os("HOME")
@@ -79,12 +117,33 @@ fn validate_existing_private_file(path: &Path) -> Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if metadata.uid() != semwright_platform_services::current_uid()
             || metadata.permissions().mode() & 0o077 != 0
+            || metadata.nlink() != 1
         {
             return Err(Error::new(
                 ErrorCode::PermissionDenied,
-                format!("Setup file must be owner-only: {}", path.display()),
+                format!(
+                    "Setup file must be owner-only and single-linked: {}",
+                    path.display()
+                ),
             ));
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_existing_private_directory(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != semwright_platform_services::current_uid()
+        || metadata.permissions().mode() & 0o777 != 0o700
+    {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "Selected setup directory must be owner-only mode 0700",
+        ));
     }
     Ok(())
 }
@@ -115,7 +174,11 @@ fn setup_mcp_document(mcp: &Path) -> Result<String> {
 }
 
 fn setup_result(cli: &Cli) -> Result<Value> {
-    let config_dir = setup_config_directory()?;
+    let explicit = match &cli.command {
+        Command::Setup { config_dir } => config_dir.as_deref(),
+        _ => None,
+    };
+    let config_dir = setup_config_directory(explicit)?;
     let current = std::env::current_exe()?;
     let bin_dir = current
         .parent()
@@ -147,12 +210,55 @@ fn require_setup_companions(bin_dir: &Path, dry_run: bool) -> Result<()> {
 
 fn setup_result_with_directories(cli: &Cli, config_dir: &Path, bin_dir: &Path) -> Result<Value> {
     require_setup_companions(bin_dir, cli.dry_run)?;
-    if let Some(parent) = config_dir.parent()
+    let selected = match &cli.command {
+        Command::Setup {
+            config_dir: Some(path),
+        } => {
+            if path != config_dir {
+                return Err(Error::invalid("Selected setup directory changed"));
+            }
+            validate_selected_setup_path(path)?;
+            true
+        }
+        _ => false,
+    };
+    let selected_exists = selected && config_dir.exists();
+    if selected && !cli.dry_run && !selected_exists {
+        return Err(Error::unavailable(
+            "Explicit setup directory must already exist and be owner-private",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    let _selected_guard = if selected_exists {
+        Some(semwright_platform_services::retain_private_setup_directory(
+            config_dir,
+        )?)
+    } else {
+        None
+    };
+    if selected_exists {
+        #[cfg(unix)]
+        validate_existing_private_directory(config_dir)?;
+        for name in ["daemon.toml", "mcp-client.json"] {
+            let path = config_dir.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    validate_existing_private_file(&path)?;
+                    #[cfg(target_os = "windows")]
+                    semwright_platform_services::verify_private_data_file(&path, 1024 * 1024)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    if !selected
+        && let Some(parent) = config_dir.parent()
         && !cli.dry_run
     {
         std::fs::create_dir_all(parent)?;
     }
-    if !cli.dry_run {
+    if !selected && !cli.dry_run {
         semwright_platform_services::private_directory(&config_dir)?;
     }
 
@@ -167,6 +273,7 @@ fn setup_result_with_directories(cli: &Cli, config_dir: &Path, bin_dir: &Path) -
     let config_status = setup_file(&config, OBSERVE_CONFIG, cli.dry_run)?;
     let mcp_document = setup_mcp_document(&mcp)?;
     let mcp_status = setup_file(&mcp_document_path, &mcp_document, cli.dry_run)?;
+    let config_profile = (config_status != "kept-existing").then_some("observe");
 
     let component = |path: &Path| {
         json!({
@@ -184,7 +291,7 @@ fn setup_result_with_directories(cli: &Cli, config_dir: &Path, bin_dir: &Path) -
         "config": {
             "path": config,
             "status": config_status,
-            "profile": "observe"
+            "profile": config_profile
         },
         "mcp_client_snippet": {
             "path": mcp_document_path,
@@ -1181,7 +1288,7 @@ async fn manage_skill_remote(cli: &Cli, command: &Skill, client: &mut ipc::Clien
 
 async fn local(cli: &Cli) -> Result<bool> {
     match &cli.command {
-        Command::Setup => {
+        Command::Setup { .. } => {
             let result = setup_result(cli)?;
             print_setup(&result, cli.json)?;
         }
@@ -1458,6 +1565,310 @@ async fn main() {
 mod setup_tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn selected_setup_cli(path: &Path, dry_run: bool) -> Cli {
+        let mut args = vec![std::ffi::OsString::from("semwright")];
+        if dry_run {
+            args.push(std::ffi::OsString::from("--dry-run"));
+        }
+        args.extend([
+            std::ffi::OsString::from("--json"),
+            std::ffi::OsString::from("setup"),
+            std::ffi::OsString::from("--config-dir"),
+            path.as_os_str().to_owned(),
+        ]);
+        Cli::try_parse_from(args).expect("setup must accept an explicit config directory")
+    }
+
+    fn complete_fixture_bundle(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        for name in [
+            "semwrightd",
+            "semwright-mcp",
+            "semwright-inspect",
+            "semwright-sandbox",
+        ] {
+            std::fs::write(installed_command(path, name), b"fixture").unwrap();
+        }
+    }
+
+    #[test]
+    fn setup_selected_private_directory_preserves_existing_files() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let first = setup_result_with_directories(&cli, &chosen, &bin_dir).unwrap();
+        assert_eq!(first["config"]["path"], json!(chosen.join("daemon.toml")));
+        let config = chosen.join("daemon.toml");
+        let snippet = chosen.join("mcp-client.json");
+        std::fs::write(&config, b"[policy]\nprofile = \"workspace\"\n").unwrap();
+        let original_config = std::fs::read(&config).unwrap();
+        let original_snippet = std::fs::read(&snippet).unwrap();
+        let second = setup_result_with_directories(&cli, &chosen, &bin_dir).unwrap();
+        assert_eq!(second["config"]["status"], "kept-existing");
+        assert!(second["config"]["profile"].is_null());
+        assert_eq!(second["mcp_client_snippet"]["status"], "kept-existing");
+        assert_eq!(std::fs::read(config).unwrap(), original_config);
+        assert_eq!(std::fs::read(snippet).unwrap(), original_snippet);
+    }
+
+    #[test]
+    fn setup_selected_missing_directory_is_not_created() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("missing-config");
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
+            .expect_err("normal setup must require an existing private directory");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(!chosen.exists());
+    }
+
+    #[test]
+    fn setup_selected_directory_rejects_parent_traversal_before_writing() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("child").join("..").join("owner-config");
+        let cli = selected_setup_cli(&chosen, true);
+        let error = setup_result(&cli).expect_err("parent traversal must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!temp.path().join("owner-config").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_selected_non_private_directory_is_refused_before_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("public-config");
+        std::fs::create_dir(&chosen).unwrap();
+        std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
+            .expect_err("a non-private selected directory must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!chosen.join("daemon.toml").exists());
+        assert!(!chosen.join("mcp-client.json").exists());
+        let dry = selected_setup_cli(&chosen, true);
+        let error = setup_result_with_directories(&dry, &chosen, &bin_dir)
+            .expect_err("dry-run must also refuse a non-private selected directory");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_selected_hardlinked_config_is_refused_without_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let original = temp.path().join("original");
+        std::fs::write(&original, b"owner config\n").unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&original, chosen.join("daemon.toml")).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
+            .expect_err("a hardlinked config must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(std::fs::read(original).unwrap(), b"owner config\n");
+        assert!(!chosen.join("mcp-client.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_non_private_directory_is_refused_before_writing() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("public-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&chosen)
+            .args(["/grant", "*S-1-1-0:(RX)"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
+            .expect_err("a non-private selected directory must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!chosen.join("daemon.toml").exists());
+        assert!(!chosen.join("mcp-client.json").exists());
+        let dry = selected_setup_cli(&chosen, true);
+        let error = setup_result_with_directories(&dry, &chosen, &bin_dir)
+            .expect_err("dry-run must also refuse a non-private selected directory");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_non_private_existing_file_is_refused_without_writing() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let config = chosen.join("daemon.toml");
+        std::fs::write(&config, b"owner config\n").unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&config)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
+            .expect_err("an insecure existing config file must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(std::fs::read(config).unwrap(), b"owner config\n");
+        assert!(!chosen.join("mcp-client.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_hardlinked_config_is_refused_without_writing() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let original = chosen.join("original");
+        std::fs::write(&original, b"owner config\n").unwrap();
+        std::fs::hard_link(&original, chosen.join("daemon.toml")).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
+            .expect_err("a hardlinked config must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(std::fs::read(original).unwrap(), b"owner config\n");
+        assert!(!chosen.join("mcp-client.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_directory_below_writable_ancestor_is_refused() {
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("untrusted-parent");
+        semwright_platform_services::private_data_directory(&parent).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&parent)
+            .args(["/grant", "*S-1-1-0:(M)"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let chosen = parent.join("owner-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let error = setup_result_with_directories(&cli, &chosen, &bin_dir)
+            .expect_err("a writable ancestor must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!chosen.join("daemon.toml").exists());
+        assert!(!chosen.join("mcp-client.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_directory_accepts_trusted_owner_rights() {
+        let temp = tempdir().unwrap();
+        let chosen = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&chosen)
+            .args(["/grant", "*S-1-3-4:(OI)(CI)F"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        setup_result_with_directories(&cli, &chosen, &bin_dir).unwrap();
+        let second = setup_result_with_directories(&cli, &chosen, &bin_dir).unwrap();
+        assert_eq!(second["config"]["status"], "kept-existing");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_directory_allows_inherit_only_ancestor_entry() {
+        let temp = tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        semwright_platform_services::private_data_directory(&parent).unwrap();
+        let chosen = parent.join("owner-config");
+        semwright_platform_services::private_data_directory(&chosen).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&parent)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(IO)M"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&chosen, false);
+        let result = setup_result_with_directories(&cli, &chosen, &bin_dir).unwrap();
+        assert_eq!(result["config"]["status"], "created");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_directory_rejects_ambiguous_windows_names() {
+        for value in [
+            r"C:\",
+            r"C:relative",
+            r"\\server\share\config",
+            r"\\?\C:\config",
+            r"C:\config:stream",
+            r"C:\COM¹",
+            r"C:\folder\..\config",
+        ] {
+            let cli = selected_setup_cli(Path::new(value), true);
+            assert!(setup_result(&cli).is_err(), "{value}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_selected_directory_rejects_symlink_ancestor_before_writing() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link = temp.path().join("link");
+        symlink(&outside, &link).unwrap();
+        let chosen = link.join("owner-config");
+        let cli = selected_setup_cli(&chosen, true);
+        let error = setup_result(&cli).expect_err("symlink ancestors must be rejected");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!outside.join("owner-config").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_selected_directory_rejects_junction_ancestor_before_writing() {
+        let temp = tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link = temp.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let chosen = link.join("owner-config");
+        let cli = selected_setup_cli(&chosen, true);
+        let error = setup_result(&cli).expect_err("junction ancestors must be rejected");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!outside.join("owner-config").exists());
+        std::fs::remove_dir(link).unwrap();
+    }
 
     #[test]
     fn setup_dry_run_reports_an_explicit_configuration_directory_without_writing() {
