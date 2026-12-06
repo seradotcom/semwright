@@ -45,6 +45,29 @@ fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Validate a selected setup path without creating or changing any object.
+pub fn validate_private_data_directory(path: &Path) -> Result<()> {
+    crate::filesystem::safe_root_syntax(path)?;
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata)
+                if !metadata.is_dir()
+                    || metadata.file_type().is_symlink()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 =>
+            {
+                return Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "Setup directory cannot contain files or reparse points",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_private_directory(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     let meta = std::fs::symlink_metadata(path)?;
