@@ -116,6 +116,14 @@ fn setup_mcp_document(mcp: &Path) -> Result<String> {
 
 fn setup_result(cli: &Cli) -> Result<Value> {
     let config_dir = setup_config_directory()?;
+    let current = std::env::current_exe()?;
+    let bin_dir = current
+        .parent()
+        .ok_or_else(|| Error::unavailable("Cannot locate the Semwright binary directory"))?;
+    setup_result_with_directories(cli, &config_dir, bin_dir)
+}
+
+fn setup_result_with_directories(cli: &Cli, config_dir: &Path, bin_dir: &Path) -> Result<Value> {
     if let Some(parent) = config_dir.parent()
         && !cli.dry_run
     {
@@ -126,10 +134,6 @@ fn setup_result(cli: &Cli) -> Result<Value> {
     }
 
     let config = config_dir.join("daemon.toml");
-    let current = std::env::current_exe()?;
-    let bin_dir = current
-        .parent()
-        .ok_or_else(|| Error::unavailable("Cannot locate the Semwright binary directory"))?;
     let daemon = installed_command(bin_dir, "semwrightd");
     let mcp = installed_command(bin_dir, "semwright-mcp");
     let inspector = installed_command(bin_dir, "semwright-inspect");
@@ -1431,6 +1435,65 @@ async fn main() {
 mod setup_tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn setup_refuses_missing_companions_before_writing_configuration() {
+        let temp = tempdir().unwrap();
+        let bin_dir = temp.path().join("incomplete-bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let config_dir = temp.path().join("owner-config");
+        let mut cli = Cli::try_parse_from(["semwright", "--json", "setup"]).unwrap();
+
+        let error = setup_result_with_directories(&cli, &config_dir, &bin_dir)
+            .expect_err("an incomplete bundle must not produce a complete setup");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        for name in [
+            "semwrightd",
+            "semwright-mcp",
+            "semwright-inspect",
+            "semwright-sandbox",
+        ] {
+            assert!(error.message.contains(name), "missing {name}");
+        }
+        assert!(!config_dir.exists());
+
+        cli.dry_run = true;
+        let dry = setup_result_with_directories(&cli, &config_dir, &bin_dir).unwrap();
+        assert_eq!(dry["setup"], "dry-run");
+        assert_eq!(dry["components"]["daemon"]["present"], false);
+        assert_eq!(dry["components"]["mcp"]["present"], false);
+        assert!(!config_dir.exists());
+    }
+
+    #[test]
+    fn setup_accepts_a_complete_bundle_without_overwriting_existing_files() {
+        let temp = tempdir().unwrap();
+        let bin_dir = temp.path().join("complete-bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        for name in [
+            "semwrightd",
+            "semwright-mcp",
+            "semwright-inspect",
+            "semwright-sandbox",
+        ] {
+            std::fs::write(installed_command(&bin_dir, name), b"fixture").unwrap();
+        }
+        let config_dir = temp.path().join("owner-config");
+        let cli = Cli::try_parse_from(["semwright", "--json", "setup"]).unwrap();
+        let first = setup_result_with_directories(&cli, &config_dir, &bin_dir).unwrap();
+        assert_eq!(first["setup"], "complete");
+        assert_eq!(first["permissions_granted"], false);
+        assert_eq!(first["service_started"], false);
+        let config = config_dir.join("daemon.toml");
+        let snippet = config_dir.join("mcp-client.json");
+        let initial_config = std::fs::read(&config).unwrap();
+        let initial_snippet = std::fs::read(&snippet).unwrap();
+        let second = setup_result_with_directories(&cli, &config_dir, &bin_dir).unwrap();
+        assert_eq!(second["config"]["status"], "kept-existing");
+        assert_eq!(second["mcp_client_snippet"]["status"], "kept-existing");
+        assert_eq!(std::fs::read(config).unwrap(), initial_config);
+        assert_eq!(std::fs::read(snippet).unwrap(), initial_snippet);
+    }
 
     #[test]
     fn setup_file_is_non_overwriting_and_idempotent() {
