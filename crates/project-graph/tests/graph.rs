@@ -54,6 +54,34 @@ fn external_output_change_is_diverged_and_downstream_stale() {
         Freshness::Stale
     );
 }
+
+fn assert_new_observation_does_not_inherit_verification(bytes: &str) {
+    let (mut graph, access, records) = chain();
+    let output = &records[1].pin.asset;
+    assert_eq!(
+        graph
+            .inspect(&access, output)
+            .unwrap()
+            .knowledge
+            .verification,
+        Verdict::Pass
+    );
+    let observed = observe(&mut graph, &access, output, bytes, 6);
+    assert_ne!(observed.pin.revision, records[1].pin.revision);
+    let knowledge = graph.inspect(&access, output).unwrap().knowledge;
+    assert_eq!(knowledge.verification, Verdict::Unknown, "bytes: {bytes}");
+    assert!(!knowledge.cache_safe());
+}
+
+#[test]
+fn changed_output_observation_does_not_inherit_prior_revision_verification() {
+    assert_new_observation_does_not_inherit_verification("external edit");
+}
+
+#[test]
+fn identical_output_observation_does_not_inherit_prior_revision_verification() {
+    assert_new_observation_does_not_inherit_verification("y");
+}
 #[test]
 fn restart_and_watcher_gap_require_new_observation() {
     let (mut g, a, records) = chain();
