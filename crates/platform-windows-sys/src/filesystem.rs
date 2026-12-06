@@ -425,7 +425,7 @@ pub struct RetainedGrantPath {
     _root: File,
 }
 
-pub fn retain_grant_path(path: &Path) -> Result<RetainedGrantPath> {
+pub fn retain_grant_path(path: &Path, _read: bool, _write: bool) -> Result<RetainedGrantPath> {
     safe_root_syntax(path)?;
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -1270,7 +1270,7 @@ mod tests {
         let moved = temp.path().join("workspace-moved");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("keep.txt"), b"unchanged").unwrap();
-        let guard = retain_grant_path(&root).unwrap();
+        let guard = retain_grant_path(&root, true, true).unwrap();
         let attempted = std::fs::rename(&root, &moved);
         if attempted.is_ok() {
             std::fs::rename(&moved, &root).unwrap();
@@ -1292,7 +1292,7 @@ mod tests {
         let moved = temp.path().join("parent-moved");
         let root = parent.join("workspace");
         std::fs::create_dir_all(&root).unwrap();
-        let guard = retain_grant_path(&root).unwrap();
+        let guard = retain_grant_path(&root, true, true).unwrap();
         let attempted = std::fs::rename(&parent, &moved);
         if attempted.is_ok() {
             std::fs::rename(&moved, &parent).unwrap();
@@ -1312,7 +1312,7 @@ mod tests {
         let file = temp.path().join("secret.txt");
         let moved = temp.path().join("secret-moved.txt");
         std::fs::write(&file, b"owner bytes").unwrap();
-        let guard = retain_grant_path(&file).unwrap();
+        let guard = retain_grant_path(&file, true, false).unwrap();
         let attempted = std::fs::rename(&file, &moved);
         if attempted.is_ok() {
             std::fs::rename(&moved, &file).unwrap();
@@ -1334,7 +1334,7 @@ mod tests {
         let alias = temp.path().join("alias.txt");
         std::fs::write(&file, b"owner bytes").unwrap();
         std::fs::hard_link(&file, &alias).unwrap();
-        let error = retain_grant_path(&file)
+        let error = retain_grant_path(&file, true, false)
             .err()
             .expect("hardlinked file grant must be refused");
         assert_eq!(error.code, ErrorCode::PolicyDenied);
@@ -1348,7 +1348,7 @@ mod tests {
         std::fs::create_dir_all(outside.join("workspace")).unwrap();
         let link = temp.path().join("link");
         junction(&link, &outside);
-        let error = match retain_grant_path(&link.join("workspace")) {
+        let error = match retain_grant_path(&link.join("workspace"), true, true) {
             Ok(guard) => {
                 drop(guard);
                 std::fs::remove_dir(&link).unwrap();

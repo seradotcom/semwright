@@ -20,12 +20,48 @@ fn existing_delete_handle_prevents_grant_retention() {
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
     let existing = options.open(&root).unwrap();
-    let error = retain_grant_path(&root)
+    let error = retain_grant_path(&root, true, true)
         .err()
         .expect("a pre-existing delete handle must prevent stable grant retention");
     assert_eq!(error.code, ErrorCode::PolicyDenied);
     drop(existing);
-    let guard = retain_grant_path(&root).expect("grant must be retainable after handle release");
+    let guard = retain_grant_path(&root, true, true)
+        .expect("grant must be retainable after handle release");
     drop(guard);
     assert!(root.is_dir());
+}
+
+#[test]
+fn write_only_file_grant_does_not_require_read_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("write-only.txt");
+    let moved = temp.path().join("write-only-moved.txt");
+    std::fs::write(&file, b"owner bytes").unwrap();
+    let status = std::process::Command::new("icacls")
+        .arg(&file)
+        .args(["/deny", "*S-1-1-0:(RD)"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture read-deny ACL failed");
+    assert!(
+        std::fs::File::open(&file).is_err(),
+        "fixture still permits reads"
+    );
+    let guard = retain_grant_path(&file, false, true).expect("write-only grant must be retainable");
+    let attempted = std::fs::rename(&file, &moved);
+    drop(guard);
+    if attempted.is_ok() {
+        std::fs::rename(&moved, &file).unwrap();
+    }
+    let status = std::process::Command::new("icacls")
+        .arg(&file)
+        .args(["/remove:d", "*S-1-1-0"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture read-deny ACL removal failed");
+    assert!(
+        attempted.is_err(),
+        "write-only grant must remain bound while retained"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
 }

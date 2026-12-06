@@ -183,8 +183,11 @@ pub fn directory_filesystem_grants(
 pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     for grant in &config.policy.filesystem {
         #[cfg(target_os = "windows")]
-        let _grant_guard =
-            semwright_platform_services::retain_windows_filesystem_grant(&grant.path)?;
+        let _grant_guard = semwright_platform_services::retain_windows_filesystem_grant(
+            &grant.path,
+            grant.read,
+            grant.write,
+        )?;
         let root = std::fs::canonicalize(&grant.path)?;
         #[cfg(not(target_os = "windows"))]
         if root != grant.path {
@@ -269,8 +272,9 @@ mod tests {
                 read: true,
                 write: true,
             });
-        let guard = semwright_platform_services::retain_windows_filesystem_grant(&workspace)
-            .expect("valid drive path must retain the selected root");
+        let guard =
+            semwright_platform_services::retain_windows_filesystem_grant(&workspace, true, true)
+                .expect("valid drive path must retain the selected root");
         confine_grants(&config, &[private]).expect("valid drive path must pass preflight");
         let moved = temp.path().join("workspace-moved");
         assert!(
@@ -326,8 +330,9 @@ mod tests {
                 read: true,
                 write: false,
             });
-        let guard = semwright_platform_services::retain_windows_filesystem_grant(&file)
-            .expect("valid file grant must be retainable");
+        let guard =
+            semwright_platform_services::retain_windows_filesystem_grant(&file, true, false)
+                .expect("valid file grant must be retainable");
         confine_grants(&config, &[private]).expect("valid file grant must pass preflight");
         assert!(directory_filesystem_grants(&config).unwrap().is_empty());
         assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
