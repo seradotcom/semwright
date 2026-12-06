@@ -4216,7 +4216,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.register`
 
-Register one logical file asset and immediately reconcile its bounded current observation.
+Register a logical file identity and attempt a bounded byte observation. Inspect result.observation for success, failure reason and the next action; successful registration alone does not prove a revision was observed or approved.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -4267,7 +4267,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.inspect`
 
-Inspect one visible logical asset with independent existence, freshness, divergence and evidence coverage.
+Inspect stored graph knowledge without rereading file bytes or metadata. content_observation identifies the last observed revision; current content is not confirmed and reconcile is required to observe it again.
 
 Idempotency: `read_only`. Dry run: `true`.
 
@@ -4339,7 +4339,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.reconcile`
 
-Re-observe one scoped file asset under its current binding without treating denial/offline as absence.
+Attempt a bounded byte observation under the existing file binding. Inspect result.observation for the outcome; observation does not approve the revision, and an unproven replacement requires explicit rebind.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -4377,7 +4377,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.rebind`
 
-Explicitly bind an existing logical asset to a replacement scoped file generation and reconcile it.
+Explicitly bind an existing logical asset to a file generation and attempt a bounded observation. Inspect result.observation; rebind does not approve the observed revision.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -4590,7 +4590,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `project.revisions`
 
-Read bounded immutable revision summaries for one visible logical asset.
+Read bounded immutable revision summaries for one visible logical asset. Pages and the after cursor are ordered by revision ID, not observed_unix_ms; sort retrieved records explicitly when chronology is needed.
 
 Idempotency: `read_only`. Dry run: `true`.
 

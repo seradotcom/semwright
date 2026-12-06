@@ -18995,7 +18995,7 @@
   {
     "name": "project.asset.register",
     "version": "1.0",
-    "description": "Register one logical file asset and immediately reconcile its bounded current observation.",
+    "description": "Register a logical file identity and attempt a bounded byte observation. Inspect result.observation for success, failure reason and the next action; successful registration alone does not prove a revision was observed or approved.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -19055,7 +19055,21 @@
           "const": 1
         },
         "result": {
-          "type": "object"
+          "type": "object",
+          "required": ["observation"],
+          "properties": {
+            "observation": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status", "reason", "limit_bytes", "next_action"],
+              "properties": {
+                "status": {"enum": ["observed", "not_observed"]},
+                "reason": {"type": ["string", "null"], "maxLength": 64},
+                "limit_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304},
+                "next_action": {"type": ["string", "null"], "maxLength": 64}
+              }
+            }
+          }
         }
       }
     },
@@ -19075,7 +19089,7 @@
   {
     "name": "project.asset.inspect",
     "version": "1.0",
-    "description": "Inspect one visible logical asset with independent existence, freshness, divergence and evidence coverage.",
+    "description": "Inspect stored graph knowledge without rereading file bytes or metadata. content_observation identifies the last observed revision; current content is not confirmed and reconcile is required to observe it again.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -19117,7 +19131,22 @@
           "const": 1
         },
         "result": {
-          "type": "object"
+          "type": "object",
+          "required": ["content_observation"],
+          "properties": {
+            "content_observation": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status", "last_observed_revision"],
+              "properties": {
+                "status": {"const": "not_revalidated"},
+                "last_observed_revision": {
+                  "type": ["string", "null"],
+                  "pattern": "^rev_[0-9a-f]{32}$"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -19204,7 +19233,7 @@
   {
     "name": "project.asset.reconcile",
     "version": "1.0",
-    "description": "Re-observe one scoped file asset under its current binding without treating denial/offline as absence.",
+    "description": "Attempt a bounded byte observation under the existing file binding. Inspect result.observation for the outcome; observation does not approve the revision, and an unproven replacement requires explicit rebind.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -19251,7 +19280,21 @@
           "const": 1
         },
         "result": {
-          "type": "object"
+          "type": "object",
+          "required": ["observation"],
+          "properties": {
+            "observation": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status", "reason", "limit_bytes", "next_action"],
+              "properties": {
+                "status": {"enum": ["observed", "not_observed"]},
+                "reason": {"type": ["string", "null"], "maxLength": 64},
+                "limit_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304},
+                "next_action": {"type": ["string", "null"], "maxLength": 64}
+              }
+            }
+          }
         }
       }
     },
@@ -19271,7 +19314,7 @@
   {
     "name": "project.asset.rebind",
     "version": "1.0",
-    "description": "Explicitly bind an existing logical asset to a replacement scoped file generation and reconcile it.",
+    "description": "Explicitly bind an existing logical asset to a file generation and attempt a bounded observation. Inspect result.observation; rebind does not approve the observed revision.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -19335,7 +19378,21 @@
           "const": 1
         },
         "result": {
-          "type": "object"
+          "type": "object",
+          "required": ["observation"],
+          "properties": {
+            "observation": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status", "reason", "limit_bytes", "next_action"],
+              "properties": {
+                "status": {"enum": ["observed", "not_observed"]},
+                "reason": {"type": ["string", "null"], "maxLength": 64},
+                "limit_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304},
+                "next_action": {"type": ["string", "null"], "maxLength": 64}
+              }
+            }
+          }
         }
       }
     },
@@ -19598,7 +19655,7 @@
   {
     "name": "project.revisions",
     "version": "1.0",
-    "description": "Read bounded immutable revision summaries for one visible logical asset.",
+    "description": "Read bounded immutable revision summaries for one visible logical asset. Pages and the after cursor are ordered by revision ID, not observed_unix_ms; sort retrieved records explicitly when chronology is needed.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
