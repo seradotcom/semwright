@@ -220,7 +220,13 @@ async fn run(args: Args) -> Result<()> {
             .policy
             .filesystem
             .iter()
-            .map(|grant| semwright_platform_services::retain_windows_filesystem_grant(&grant.path))
+            .map(|grant| {
+                semwright_platform_services::retain_windows_filesystem_grant(
+                    &grant.path,
+                    grant.read,
+                    grant.write,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         config::confine_grants(&config, &protected)?;
         // Driver secret/tool authorities may be individual files. Generic filesystem,
