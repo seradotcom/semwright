@@ -395,8 +395,8 @@ jobs:
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace")
           print(result.stdout, flush=True)
-          if result.returncode or len(re.findall(r"^Ran 3 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
-              raise SystemExit("Expected three passing MCP stdio handle-handoff contracts")
+          if result.returncode or len(re.findall(r"^Ran 5 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
+              raise SystemExit("Expected five passing MCP stdio handle-handoff contracts")
 
   windows-native:
     if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && inputs.windows_data_root_only != true && inputs.windows_share_probe_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
