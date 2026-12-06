@@ -10,10 +10,11 @@ use semwright_protocol::private_directory;
 use semwright_types::*;
 use serde::Deserialize;
 #[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     collections::BTreeMap,
-    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -103,27 +104,9 @@ pub fn owner_text(path: &Path, max: usize) -> Result<String> {
 }
 #[cfg(target_os = "windows")]
 pub fn owner_text(path: &Path, max: usize) -> Result<String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::invalid("Owner configuration requires a parent directory"))?;
-    private_directory(parent)?;
-    let file = std::fs::OpenOptions::new().read(true).open(path)?;
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max as u64 {
-        return Err(Error::new(
-            ErrorCode::PermissionDenied,
-            "Windows owner configuration must be a bounded regular non-link file in a private directory",
-        ));
-    }
-    let mut text = String::new();
-    file.take(max as u64 + 1).read_to_string(&mut text)?;
-    if text.len() > max {
-        return Err(Error::new(
-            ErrorCode::ResourceExhausted,
-            "Configuration grew beyond its budget",
-        ));
-    }
-    Ok(text)
+    let bytes = semwright_platform_services::read_owner_private_data_file(path, max as u64)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error).into())
 }
 pub fn load(path: Option<&Path>) -> Result<Config> {
     match path {
@@ -239,6 +222,7 @@ mod tests {
         let bytes = b"[policy]\nprofile = \"observe\"\n";
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(owner_text(&path, 4096).unwrap().as_bytes(), bytes);
+        assert!(load(Some(&path)).is_ok());
         let status = std::process::Command::new("icacls")
             .arg(&path)
             .args(["/grant", "*S-1-1-0:(W)"])
@@ -248,6 +232,10 @@ mod tests {
         let error = owner_text(&path, 4096)
             .expect_err("owner configuration must reject untrusted file write access");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            load(Some(&path)).err().unwrap().code,
+            ErrorCode::PermissionDenied
+        );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
@@ -274,6 +262,21 @@ mod tests {
         let path = directory.join("daemon.toml");
         std::fs::write(&path, b"").unwrap();
         assert_eq!(owner_text(&path, 4096).unwrap(), "");
+        assert_eq!(owner_text(&path, 0).unwrap(), "");
+        assert!(load(Some(&path)).is_ok());
+
+        let manifest_path = directory.join("driver.json");
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "manifest_version": 1, "protocol": 1, "id": "fixture", "version": "1",
+            "publisher": "tests", "executable": directory.join("driver.exe"),
+            "sha256": "a".repeat(64), "application": {"desktop_id": "org.example.Fixture"},
+            "transport": "stdio_v1"
+        }))
+        .unwrap();
+        std::fs::write(&manifest_path, &manifest).unwrap();
+        let retained = retained_driver_manifest(&manifest_path).unwrap();
+        let (_, original) = retained.into_parts();
+        assert_eq!(original.as_ref(), manifest.as_slice());
     }
 
     #[cfg(windows)]
