@@ -91,10 +91,10 @@ jobs:
         if: inputs.verification_scope == 'broker-observation'
         run: cargo test --locked -p semwright-core --test project_graph -- --nocapture
       - name: Project Graph revision verification contracts
-        if: inputs.verification_scope == 'graph-verification' || inputs.verification_scope == 'broker-observation'
+        if: ${{ !cancelled() && (inputs.verification_scope == 'graph-verification' || inputs.verification_scope == 'broker-observation') }}
         run: cargo test --locked -p semwright-project-graph --test graph -- --nocapture
       - name: Project Graph durable store contracts
-        if: inputs.verification_scope == 'broker-observation'
+        if: ${{ !cancelled() && inputs.verification_scope == 'broker-observation' }}
         run: cargo test --locked -p semwright-project-graph --features store --lib -- --nocapture
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always() && inputs.verification_scope != 'broker-observation' && inputs.verification_scope != 'graph-verification'
