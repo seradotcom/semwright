@@ -311,6 +311,7 @@ mod tests {
     #[test]
     fn records_the_two_consumed_media_revisions_once_and_reopens_the_master() {
         let dir = tempfile::tempdir().unwrap();
+        let graph_dir = std::fs::canonicalize(dir.path()).unwrap().join("graph");
         let project = g::ProjectId::new();
         let principal = PrincipalBinding::Named("mux-graph-test".into());
         let owner = Owner {
@@ -360,7 +361,7 @@ mod tests {
         )
         .unwrap();
         let mut store =
-            g::GraphStore::open(dir.path(), project.clone(), principal.clone(), false).unwrap();
+            g::GraphStore::open(&graph_dir, project.clone(), principal.clone(), false).unwrap();
         let output = store
             .transact(&access, |graph| mux.record(graph, &access, &owner))
             .unwrap();
@@ -378,7 +379,7 @@ mod tests {
         assert_eq!(store.graph().unwrap().snapshot_revision(), snapshot);
         drop(store);
         let store =
-            g::GraphStore::open(dir.path(), project.clone(), principal.clone(), false).unwrap();
+            g::GraphStore::open(&graph_dir, project.clone(), principal.clone(), false).unwrap();
         let graph = store.graph().unwrap();
         let reopened = g::ProjectAccess::authorized(
             Owner {
@@ -420,5 +421,26 @@ mod tests {
         assert_eq!(producer.inputs[1].fingerprint.bytes, Some(mux.audio));
         assert_eq!(producer.verification, c::Verdict::Unknown);
         assert!(!producer.coverage.complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn master_store_refuses_a_non_private_directory_before_creating_a_database() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let graph_dir = dir.path().join("untrusted");
+        std::fs::create_dir(&graph_dir).unwrap();
+        std::fs::set_permissions(&graph_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            g::GraphStore::open(
+                &graph_dir,
+                g::ProjectId::new(),
+                PrincipalBinding::Named("mux-graph-test".into()),
+                false,
+            ),
+            Err(g::GraphError::Denied)
+        ));
+        assert!(!graph_dir.join("project.sqlite3").exists());
     }
 }
