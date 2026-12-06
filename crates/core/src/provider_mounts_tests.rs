@@ -310,6 +310,40 @@ async fn live_binding_preserves_original_provenance_and_canonical_audit_parent()
         f.provider.identity.id
     );
 }
+
+#[tokio::test]
+async fn bound_request_replay_never_dispatches_a_second_provider_effect() {
+    let f = Fixture::new(|_| {}, Arc::new(NoApprover)).await;
+    let token = f.issue().await;
+    let id = unique_id();
+    let first = f
+        .broker
+        .clone()
+        .execute(
+            "s".into(),
+            id.clone(),
+            f.bound(&token, false),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(first.ok, "{:?}", first.error);
+    let replay = f
+        .broker
+        .clone()
+        .execute(
+            "s".into(),
+            id,
+            f.bound(&token, false),
+            CancellationToken::new(),
+        )
+        .await;
+    let error = replay
+        .error
+        .expect("bound replay must not dispatch a second effect");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(f.provider.calls.load(Ordering::SeqCst), 1);
+}
 #[tokio::test]
 async fn explicit_wrapper_and_nested_policy_denials_prevent_dispatch() {
     for wrapper in [true, false] {

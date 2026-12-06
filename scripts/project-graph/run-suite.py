@@ -49,17 +49,43 @@ try:
         report["outcome"] = "LOCKFILE_RESOLVED_NOT_TESTED"
     elif suite == "replay-fence":
         report["scope"] = "broker-lifetime-replay-fence-fixture-only"
-        report["requested_tests"] = 3
-        output = run("replay-fence", ["cargo", "test", "--locked", "-p", "semwright-core",
-                                      "--test", "provider_runtime", "replay_fence_", "--", "--nocapture"],
-                     check=False)
+        command = ["cargo", "test", "--locked", "-p", "semwright-core", "--test", "provider_runtime"]
+        inventory = run("provider-runtime-inventory", [*command, "--", "--list"])
+        names = set(re.findall(r"^([^\r\n]+): test$", inventory, re.MULTILINE))
+        required = {
+            "replay_fence_refuses_completed_same_session_request_without_reexecuting",
+            "replay_fence_reserves_request_id_before_first_future_poll",
+            "replay_fence_blocks_replay_while_original_provider_is_running",
+            "replay_fence_keeps_distinct_sessions_independent",
+            "replay_fence_keeps_uncertainty_after_broker_shutdown",
+            "revoking_session_cancels_unpolled_direct_call_before_dispatch",
+            "revoking_session_cancels_dispatched_direct_call_with_uncertain_outcome",
+            "revoking_unrelated_session_preserves_running_direct_call",
+            "revoking_retained_session_executor_refuses_followup_execution_and_describe",
+            "shutdown_cancels_unpolled_direct_call_without_dispatch",
+        }
+        if not required.issubset(names):
+            raise RuntimeError("replay and revocation test inventory is incomplete")
+        report["requested_tests"] = len(names) + 1
+        output = run("provider-runtime", [*command, "--", "--nocapture"], check=False)
+        provider_exit = report["steps"][-1]["exit_code"]
         summaries = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
         if len(summaries) != 1:
-            raise RuntimeError("replay-fence test summary missing or ambiguous")
+            raise RuntimeError("provider-runtime test summary missing or ambiguous")
         passed, failed, ignored = map(int, summaries[0])
-        report.update(executed_tests=passed + failed, ignored_tests=ignored, failed_tests=failed)
-        if report["steps"][-1]["exit_code"] or passed != 3 or failed or ignored:
-            raise RuntimeError("replay-fence fixture tests did not all pass")
+        bound = run("bound-request-replay", ["cargo", "test", "--locked", "-p", "semwright-core",
+                    "--lib", "provider_mounts::tests::bound_request_replay_never_dispatches_a_second_provider_effect",
+                    "--", "--exact"], check=False)
+        bound_exit = report["steps"][-1]["exit_code"]
+        bound_summaries = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", bound, re.MULTILINE)
+        if len(bound_summaries) != 1:
+            raise RuntimeError("bound replay test summary missing or ambiguous")
+        bound_passed, bound_failed, bound_ignored = map(int, bound_summaries[0])
+        report.update(executed_tests=passed + failed + bound_passed + bound_failed,
+                      ignored_tests=ignored + bound_ignored, failed_tests=failed + bound_failed)
+        if (provider_exit or bound_exit or passed != len(names) or failed or ignored
+                or bound_passed != 1 or bound_failed or bound_ignored):
+            raise RuntimeError("replay and revocation fixture tests did not all pass")
         report["outcome"] = "PASS"
     elif suite == "native-master":
         report["scope"] = "native-provenance-and-voice-admission-contracts-no-media-execution"
