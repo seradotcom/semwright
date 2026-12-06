@@ -114,6 +114,12 @@ pub fn validate_windows_client_peer(
 ) -> Result<u32> {
     semwright_platform_windows_sys::pipe::validate_tokio_client_peer(pipe)
 }
+#[cfg(target_os = "windows")]
+pub fn validate_windows_broker_peer(
+    pipe: &tokio::net::windows::named_pipe::NamedPipeClient,
+) -> Result<()> {
+    semwright_platform_windows_sys::pipe::validate_tokio_broker_peer(pipe)
+}
 
 #[cfg(target_os = "linux")]
 pub fn verifier() -> impl ExecutableVerifier {
