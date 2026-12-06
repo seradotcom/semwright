@@ -336,6 +336,41 @@ fn keyed_records_survive_backup_and_restore() {
 }
 
 #[test]
+fn backup_from_before_registration_does_not_prove_later_key_was_applied() {
+    let (temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let before = store.backup(&access).unwrap();
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    store
+        .transact_keyed(&access, true, &AtomicBool::new(false), |graph| {
+            register_keyed_fixture(graph, &access, &asset, &record)
+        })
+        .unwrap();
+    let destination = std::fs::canonicalize(temp.path())
+        .unwrap()
+        .join("older-restore");
+    let restored =
+        GraphStore::restore(&path, &destination, access.owner.principal.clone(), &before).unwrap();
+    assert!(
+        restored
+            .graph()
+            .unwrap()
+            .registration_key(&access, &record.key_digest)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .graph()
+            .unwrap()
+            .registration_key(&access, &record.key_digest)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn collected_asset_does_not_erase_its_registration_key_on_reopen() {
     let (_temp, path, project, access) = fixture();
     let mut store = open(&path, &project, &access);
