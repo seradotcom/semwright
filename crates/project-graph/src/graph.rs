@@ -64,6 +64,66 @@ pub struct AssetView {
     pub tombstoned: bool,
     pub knowledge: Knowledge,
 }
+
+/// Historical registration outcome, not evidence of the current file state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RegistrationObservation {
+    Observed {
+        revision: AssetRevision,
+        limit_bytes: u32,
+    },
+    NotObserved {
+        reason: String,
+        limit_bytes: u32,
+    },
+}
+
+/// A client operation key is a correlation identifier, never an access grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationKeyRecord {
+    pub version: u32,
+    pub key_digest: Digest,
+    pub request_digest: Digest,
+    pub asset: LogicalAssetId,
+    pub binding_generation: u64,
+    pub observation: RegistrationObservation,
+}
+
+impl RegistrationKeyRecord {
+    fn validate(&self) -> Result<()> {
+        ensure(self.version == 1, "registration key record version")?;
+        ensure(self.binding_generation > 0, "registration key generation")?;
+        let limit = match &self.observation {
+            RegistrationObservation::Observed { limit_bytes, .. } => *limit_bytes,
+            RegistrationObservation::NotObserved {
+                reason,
+                limit_bytes,
+            } => {
+                ensure(
+                    matches!(
+                        reason.as_str(),
+                        "read_limit_exceeded"
+                            | "resource_exhausted"
+                            | "not_found"
+                            | "access_denied"
+                            | "unavailable"
+                            | "changed_during_observation"
+                            | "unsupported"
+                            | "observation_failed"
+                            | "continuity_unproven"
+                            | "identity_unbound"
+                    ),
+                    "registration observation reason",
+                )?;
+                *limit_bytes
+            }
+        };
+        ensure((1..=4_194_304).contains(&limit), "registration read limit")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GarbageCollectionPreview {
@@ -95,6 +155,7 @@ pub(crate) struct AssetState {
 )]
 pub(crate) enum GraphEvent {
     Register(Asset),
+    RegistrationKey(RegistrationKeyRecord),
     BindInstance {
         id: LogicalAssetId,
         expected_generation: u64,
@@ -138,6 +199,7 @@ pub struct ProjectGraph {
     pub(crate) sequence: u64,
     pub(crate) epoch: String,
     pub(crate) assets: BTreeMap<LogicalAssetId, AssetState>,
+    pub(crate) registration_keys: BTreeMap<Digest, RegistrationKeyRecord>,
     pub(crate) revisions: BTreeMap<AssetRevision, RevisionRecord>,
     pub(crate) receipts: BTreeMap<ReceiptId, ExecutionReceipt>,
     pub(crate) external_intents: BTreeMap<ExternalIntentId, ExternalIntent>,
@@ -161,6 +223,7 @@ impl ProjectGraph {
             sequence: 0,
             epoch: uuid::Uuid::new_v4().to_string(),
             assets: BTreeMap::new(),
+            registration_keys: BTreeMap::new(),
             revisions: BTreeMap::new(),
             receipts: BTreeMap::new(),
             external_intents: BTreeMap::new(),
@@ -369,6 +432,36 @@ impl ProjectGraph {
             return Err(GraphError::Denied);
         }
         self.apply(GraphEvent::Register(asset), true)
+    }
+    /// Lookup only after current project and asset visibility have been checked.
+    pub fn registration_key(
+        &self,
+        access: &ProjectAccess,
+        key: &Digest,
+    ) -> Result<Option<RegistrationKeyRecord>> {
+        self.access(access, false)?;
+        let Some(record) = self.registration_keys.get(key) else {
+            return Ok(None);
+        };
+        self.visible(access, &record.asset)?;
+        Ok(Some(record.clone()))
+    }
+    pub fn ensure_registration_key_capacity(&self, access: &ProjectAccess) -> Result<()> {
+        self.access(access, true)?;
+        if self.registration_keys.len() >= MAX_RESOURCES {
+            return Err(GraphError::Limit("registration key capacity"));
+        }
+        Ok(())
+    }
+    /// The caller must commit this event atomically with the registration it describes.
+    pub fn record_registration_key(
+        &mut self,
+        access: &ProjectAccess,
+        record: RegistrationKeyRecord,
+    ) -> Result<()> {
+        self.access(access, true)?;
+        self.visible(access, &record.asset)?;
+        self.apply(GraphEvent::RegistrationKey(record), true)
     }
     pub fn rename(
         &mut self,
@@ -609,6 +702,37 @@ impl ProjectGraph {
                         instance: None,
                     },
                 );
+            }
+            GraphEvent::RegistrationKey(record) => {
+                record.validate()?;
+                if self.registration_keys.contains_key(&record.key_digest) {
+                    return Err(GraphError::Conflict);
+                }
+                if self.registration_keys.len() >= MAX_RESOURCES {
+                    return Err(GraphError::Limit("registration key capacity"));
+                }
+                let state = self.assets.get(&record.asset).ok_or(GraphError::Denied)?;
+                if state.binding_generation != record.binding_generation || state.tombstoned {
+                    return Err(GraphError::Conflict);
+                }
+                match &record.observation {
+                    RegistrationObservation::Observed { revision, .. } => {
+                        let observed = self.revisions.get(revision).ok_or(GraphError::Conflict)?;
+                        if state.latest.as_ref() != Some(revision)
+                            || observed.pin.asset != record.asset
+                            || observed.binding_generation != record.binding_generation
+                        {
+                            return Err(GraphError::Conflict);
+                        }
+                    }
+                    RegistrationObservation::NotObserved { .. } => {
+                        if state.latest.is_some() || state.probe == ProbeOutcome::Present {
+                            return Err(GraphError::Conflict);
+                        }
+                    }
+                }
+                self.registration_keys
+                    .insert(record.key_digest.clone(), record.clone());
             }
             GraphEvent::BindInstance {
                 id,

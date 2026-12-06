@@ -41,9 +41,35 @@ The original verdict remains available in its historical receipt.
 revision ID, not a timestamp; it is not chronological. Retrieve the necessary
 pages and explicitly compare `observed_unix_ms` if observation order matters.
 
+## Registration retries
+
+`project.asset.register` accepts an optional `idempotency_key` of 1–128 ASCII
+letters, digits, underscores or hyphens. Generate a distinct key per intended
+registration and reuse it for retries, including after a lost response or a
+broker restart. A key is scoped to the authenticated principal and project;
+it is not a grant and normal policy and visibility checks still apply.
+
+For the first keyed registration, `registration.status` is `created`. A matching
+retry returns `already_applied` without reading the file or creating an asset.
+`registration.original_observation` describes the first committed attempt only;
+the retry's `observation.reason` is `idempotent_replay`, not a new observation.
+The returned graph snapshot does not confirm current file contents. Reusing a
+key with different normalized arguments is a conflict. A collected or no-longer-
+visible asset is not recreated, and access to its historical result is denied.
+Calls without a key remain non-idempotent.
+
+For an existing version-1 store, the first keyed registration requires explicit
+`allow_store_upgrade: true`; old readers cannot open the upgraded store. The
+key record and registration are committed together. Keys are retained for the
+life of the journal, including after garbage collection, up to 20,000 per
+project. When full, new keys are rejected instead of evicting old keys.
+If the journal is lost or restored from an older backup, it may not contain
+later keys: reconcile outstanding operations before retrying; this contract
+does not provide exactly-once behavior across rollback or independent copies.
+
 `artifact.handoff` checks `expected_sha256` against the source. Its normal
 overwrite does not condition publication on the destination's prior revision;
 `overwrite: false` only provides no-replace when supported. Repeated handoffs
-may write again, and repeating a registration may create another logical ID.
-The current operations do not provide durable retry deduplication or a
-destination compare-and-swap against independent concurrent writers.
+may write again. A registration retry without a key may create another logical
+ID. Handoff does not provide durable retry deduplication or destination
+compare-and-swap against independent concurrent writers.

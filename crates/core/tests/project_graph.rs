@@ -154,6 +154,52 @@ fn keyed_registration_args(project: &str, path: &str, key: &str) -> Value {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_rejects_invalid_keys_before_creating_assets() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("asset.bin"), b"fixture").unwrap();
+    let broker = broker(
+        &root,
+        &state,
+        "audit-keyed-invalid",
+        "os-user-v1:fixture:keyed-invalid",
+    );
+    let session = unique_id();
+    let project = create_file_project(&broker, &session).await;
+    for key in ["".to_owned(), "contains space".to_owned(), "x".repeat(129)] {
+        let result = call(
+            &broker,
+            &session,
+            "project.asset.register",
+            keyed_registration_args(&project, "asset.bin", &key),
+        )
+        .await;
+        assert_eq!(result.error.unwrap().code, ErrorCode::InvalidArgument);
+    }
+    let mut missing_key = keyed_registration_args(&project, "asset.bin", "valid");
+    missing_key
+        .as_object_mut()
+        .unwrap()
+        .remove("idempotency_key");
+    let result = call(&broker, &session, "project.asset.register", missing_key).await;
+    assert_eq!(result.error.unwrap().code, ErrorCode::InvalidArgument);
+    let query = call(
+        &broker,
+        &session,
+        "project.query",
+        json!({"root":"workspace", "project":project}),
+    )
+    .await;
+    assert!(query.ok, "{query:?}");
+    assert!(
+        query.data.unwrap()["result"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(target_os = "linux")]
 async fn asset_revisions(broker: &Arc<Broker>, session: &str, project: &str, asset: &str) -> Value {
     let result = call(
         broker,
@@ -262,6 +308,76 @@ async fn idempotent_registration_conflicts_on_changed_arguments() {
     let after = asset_revisions(&broker, &session, &project, &asset).await;
     assert_eq!(after["snapshot"], before["snapshot"]);
     assert_eq!(after["revisions"], before["revisions"]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idempotent_registration_rechecks_current_filesystem_authority() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("asset.bin"), b"fixture").unwrap();
+    let authorized = broker(
+        &root,
+        &state,
+        "audit-keyed-authorized",
+        "os-user-v1:fixture:keyed-authority",
+    );
+    let session = unique_id();
+    let project = create_file_project(&authorized, &session).await;
+    let args = keyed_registration_args(&project, "asset.bin", "retry-key-authority");
+    let first = call(
+        &authorized,
+        &session,
+        "project.asset.register",
+        args.clone(),
+    )
+    .await;
+    assert!(first.ok, "{first:?}");
+    let asset = first.data.unwrap()["result"]["asset"]["id"].clone();
+
+    let config = PolicyConfig {
+        allow: ["project.manage"].into_iter().map(String::from).collect(),
+        ..Default::default()
+    };
+    let audit = Audit::open(
+        &state.parent().unwrap().join("audit-keyed-revoked"),
+        65_536,
+        2,
+    )
+    .unwrap();
+    let revoked = Broker::new(
+        Policy::new(config).unwrap(),
+        vec![Arc::new(FakeDesktop::new())],
+        audit,
+        Arc::new(NoApprover),
+        None,
+        json!({"fixture":"project-graph-keyed-revoked"}),
+        true,
+    )
+    .unwrap();
+    revoked
+        .configure_project_graphs(&state, "os-user-v1:fixture:keyed-authority".into())
+        .unwrap();
+    let denied = call(
+        &revoked,
+        &unique_id(),
+        "project.asset.register",
+        args.clone(),
+    )
+    .await;
+    assert!(!denied.ok);
+    assert!(denied.data.is_none());
+    assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+    let mut changed = args.clone();
+    changed["label"] = json!("different");
+    let denied_mismatch = call(&revoked, &unique_id(), "project.asset.register", changed).await;
+    assert!(!denied_mismatch.ok);
+    assert!(denied_mismatch.data.is_none());
+    assert_eq!(denied_mismatch.error.unwrap().code, ErrorCode::PolicyDenied);
+    let replay = call(&authorized, &session, "project.asset.register", args).await;
+    assert!(replay.ok, "{replay:?}");
+    let result = replay.data.unwrap()["result"].clone();
+    assert_eq!(result["registration"]["status"], "already_applied");
+    assert_eq!(result["asset"]["id"], asset);
 }
 
 #[cfg(target_os = "linux")]
