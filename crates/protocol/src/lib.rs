@@ -574,7 +574,10 @@ pub async fn connect_persistent(socket: &Path, ticket: &Path) -> Result<Client> 
 #[cfg(all(test, unix))]
 mod unix_endpoint_tests {
     use super::*;
-    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixListener,
+    };
 
     #[tokio::test]
     async fn missing_broker_endpoint_reports_actionable_unavailability() {
@@ -622,6 +625,61 @@ mod unix_endpoint_tests {
         let error = Client::connect(&socket, None).await.err().unwrap();
         assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
         assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn symlink_to_broker_socket_still_denies_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("broker.sock");
+        let alias = directory.path().join("alias.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&socket, &alias).unwrap();
+        let error = Client::connect(&alias, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn secure_live_peer_still_completes_the_broker_handshake() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("broker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let returned_session = session.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello: ClientMessage = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(
+                hello,
+                ClientMessage::Hello {
+                    version: PROTOCOL_VERSION,
+                    session: None
+                }
+            ));
+            write_frame(
+                &mut stream,
+                &ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    session: returned_session,
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let client = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            Client::connect(&socket, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(client.session, session);
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
