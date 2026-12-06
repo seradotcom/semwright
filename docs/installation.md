@@ -128,6 +128,11 @@ also checks directory ancestry and existing setup files before writing. Dry-run 
 nonexistent path without creating it. This option selects configuration only: it does not move broker
 state or session tickets, so it is not by itself an all-on-one-volume runtime profile.
 
+On Windows, the daemon reads owner configuration and referenced driver or plugin manifests only
+from private, non-reparse directories and single-link files with trusted owner and ACLs. The
+verified file is read through the same handle; a public or writable-by-others owner file is
+refused rather than silently changing its ACL. Keep these files in an owner-private location.
+
 It does not edit PATH, install/start a service, modify Claude/ChatGPT/Codex/other MCP clients, grant
 broker policy, change TCC/portal settings, or approve sensitive operations. Those boundaries remain
 explicit owner/OS actions. This keeps one simple setup command without turning onboarding into an
