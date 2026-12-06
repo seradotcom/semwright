@@ -37,10 +37,10 @@ use windows::{
             BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-            FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
-            FileDispositionInfo, GetFileInformationByHandle, GetFileType, SYNCHRONIZE,
-            SetFileInformationByHandle,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+            FILE_TYPE_DISK, FILE_WRITE_DATA, FileDispositionInfo, GetFileInformationByHandle,
+            GetFileType, SYNCHRONIZE, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -425,8 +425,14 @@ pub struct RetainedGrantPath {
     _root: File,
 }
 
-pub fn retain_grant_path(path: &Path, _read: bool, _write: bool) -> Result<RetainedGrantPath> {
+pub fn retain_grant_path(path: &Path, read: bool, write: bool) -> Result<RetainedGrantPath> {
     safe_root_syntax(path)?;
+    if !read && !write {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Windows grant must allow read or write",
+        ));
+    }
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return Err(Error::invalid("Windows grant has no drive anchor"));
@@ -474,46 +480,94 @@ pub fn retain_grant_path(path: &Path, _read: bool, _write: bool) -> Result<Retai
     let mut ancestors = vec![anchor];
     for (index, name) in names.into_iter().enumerate() {
         let final_component = index + 1 == count;
-        let mut access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
         if !final_component {
-            access |= FILE_TRAVERSE;
+            let opened = nt_open_relative(
+                ancestors.last().expect("drive anchor is retained"),
+                &name,
+                FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+                NT_FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                "Windows grant ancestor could not be safely retained",
+            )?;
+            // SAFETY: opened owns a live file handle for this call.
+            if unsafe { GetFileType(handle(&opened)) } != FILE_TYPE_DISK {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "Grant is not a disk object",
+                ));
+            }
+            validate_directory(&opened, volume)?;
+            ancestors.push(opened);
+            continue;
         }
-        let options = if final_component {
-            NTCREATEFILE_CREATE_OPTIONS::default()
+
+        // Attributes alone do not establish delete-sharing custody. Probe the
+        // object type, then acquire a share-participating handle for that same
+        // identity using only an authority present in the owner's grant.
+        let observed = nt_open_relative(
+            ancestors.last().expect("drive anchor is retained"),
+            &name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            NT_FILE_OPEN,
+            NTCREATEFILE_CREATE_OPTIONS::default(),
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            "Windows grant final object could not be observed",
+        )?;
+        // SAFETY: observed owns a live file handle for this call.
+        if unsafe { GetFileType(handle(&observed)) } != FILE_TYPE_DISK {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Grant is not a disk object",
+            ));
+        }
+        let observed_info = information(&observed)?;
+        let directory = observed_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        if directory {
+            validate_directory(&observed, volume)?;
         } else {
-            FILE_DIRECTORY_FILE
-        };
-        #[cfg(test)]
-        if final_component {
-            run_grant_final_open_hook();
+            validate_regular_file(&observed, volume, true)?;
         }
+
+        #[cfg(test)]
+        run_grant_final_open_hook();
+
+        let (access, options) = if directory {
+            (FILE_TRAVERSE, FILE_DIRECTORY_FILE)
+        } else if read {
+            (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE)
+        } else {
+            (FILE_WRITE_DATA, FILE_NON_DIRECTORY_FILE)
+        };
         let opened = nt_open_relative(
             ancestors.last().expect("drive anchor is retained"),
             &name,
-            access,
+            FILE_READ_ATTRIBUTES | access | SYNCHRONIZE,
             NT_FILE_OPEN,
             options,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            "Windows grant component could not be safely retained; check access and delete-sharing conflicts",
+            "Windows grant could not be safely retained; check access and delete-sharing conflicts",
         )?;
-        // SAFETY: opened owns a live file handle for the duration of this call.
+        // SAFETY: opened owns a live file handle for this call.
         if unsafe { GetFileType(handle(&opened)) } != FILE_TYPE_DISK {
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
                 "Grant is not a disk object",
             ));
         }
-        let info = information(&opened)?;
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-            validate_directory(&opened, volume)?;
-        } else if final_component {
-            validate_regular_file(&opened, volume, true)?;
-        } else {
+        let opened_info = information(&opened)?;
+        if identity(&observed_info) != identity(&opened_info) {
             return Err(Error::new(
-                ErrorCode::PolicyDenied,
-                "Grant ancestor is not a directory",
+                ErrorCode::StaleReference,
+                "Windows grant object changed before it was retained",
             ));
         }
+        if directory {
+            validate_directory(&opened, volume)?;
+        } else {
+            validate_regular_file(&opened, volume, true)?;
+        }
+        drop(observed);
         ancestors.push(opened);
     }
     let root = ancestors.pop().expect("grant component is retained");
