@@ -385,6 +385,7 @@ jobs:
               raise SystemExit("Unexpected failure or count in: " + ", ".join(failures))
 
       - name: Build MCP and broker for stdio handoff
+        id: build_handoff
         run: cargo build --locked -p semwright-daemon --bin semwrightd -p semwright-mcp --bin semwright-mcp
       - name: Run Windows MCP handle handoff
         shell: python
@@ -398,6 +399,7 @@ jobs:
           if result.returncode or len(re.findall(r"^Ran 7 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
               raise SystemExit("Expected seven passing MCP stdio handle-handoff contracts")
       - name: Run Windows broker supervisor contracts
+        if: ${{ !cancelled() && steps.build_handoff.outcome == 'success' }}
         shell: python
         run: |
           import re, subprocess, sys
@@ -406,8 +408,8 @@ jobs:
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace")
           print(result.stdout, flush=True)
-          if result.returncode or len(re.findall(r"^Ran 4 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
-              raise SystemExit("Expected four passing broker supervisor contracts")
+          if result.returncode or len(re.findall(r"^Ran 5 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
+              raise SystemExit("Expected five passing broker supervisor contracts")
 
   windows-native:
     if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && inputs.windows_data_root_only != true && inputs.windows_share_probe_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
