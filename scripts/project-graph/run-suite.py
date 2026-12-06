@@ -18,7 +18,7 @@ if set(selection) != {"suite"} or selection["suite"] not in {"contracts", "store
 if len(sys.argv) != 2:
     raise SystemExit("expected one bounded suite selector")
 requested = sys.argv[1]
-if requested in {"native-master", "replay-fence"} and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+if requested in {"native-master", "replay-fence", "replay-workflow"} and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
     suite = requested
 elif requested in {"auto", selection["suite"]}:
     suite = selection["suite"]
@@ -47,6 +47,21 @@ try:
     if suite == "fuzz-lock":
         run("fuzz-lock", [sys.executable, "scripts/project-graph/fuzz-lane.py", "resolve"])
         report["outcome"] = "LOCKFILE_RESOLVED_NOT_TESTED"
+    elif suite == "replay-workflow":
+        report["scope"] = "broker-workflow-continuity-fixture-only"
+        tests = [
+            "learned_workflow_infers_input_verifies_replays_promotes_and_executes",
+            "repeated_workflows_surface_suggestions_compile_and_resurface_after_new_evidence",
+        ]
+        report["requested_tests"] = len(tests)
+        for index, test in enumerate(tests):
+            output = run(f"workflow-continuity-{index}", ["cargo", "test", "--locked", "-p", "semwright-core",
+                         "--test", "broker_contract", test, "--", "--exact"])
+            summaries = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
+            if summaries != [("1", "0", "0")]:
+                raise RuntimeError("workflow continuity test did not execute exactly once")
+            report["executed_tests"] += 1
+        report["outcome"] = "PASS"
     elif suite == "replay-fence":
         report["scope"] = "broker-lifetime-replay-fence-fixture-only"
         command = ["cargo", "test", "--locked", "-p", "semwright-core", "--test", "provider_runtime"]
