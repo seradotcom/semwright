@@ -27,9 +27,9 @@ on:
   workflow_dispatch:
     inputs:
       verification_scope:
-        description: Run the configured Graph suite or the exact saved-master regressions
+        description: Run the configured suite or focused native-master/replay regressions
         type: choice
-        options: [configured, native-master]
+        options: [configured, native-master, replay-fence]
         default: configured
       expected_sha:
         description: Exact immutable checkout SHA
@@ -47,7 +47,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  RUSTUP_TOOLCHAIN: ${{ inputs.verification_scope == 'native-master' && '1.98.1' || '1.88.0' }}
+  RUSTUP_TOOLCHAIN: ${{ (inputs.verification_scope == 'native-master' || inputs.verification_scope == 'replay-fence') && '1.98.1' || '1.88.0' }}
 jobs:
   project-graph:
     runs-on: ubuntu-24.04
@@ -74,13 +74,13 @@ jobs:
           value = json.load(open('scripts/project-graph/lane.json'))
           assert set(value) == {'suite'} and value['suite'] in {'contracts','store','lockfile','fuzz-lock','full'}
           requested = os.environ['GRAPH_SCOPE']
-          assert requested == 'configured' or (requested == 'native-master' and os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch')
+          assert requested == 'configured' or (requested in {'native-master', 'replay-fence'} and os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write('suite=' + (value['suite'] if requested == 'configured' else requested) + '\n')
               out.write('selector=' + ('auto' if requested == 'configured' else requested) + '\n')
           PYSELECT
       - name: Install Linux media development libraries
-        if: steps.suite.outputs.suite == 'full' || steps.suite.outputs.suite == 'native-master'
+        if: steps.suite.outputs.suite == 'full' || steps.suite.outputs.suite == 'native-master' || steps.suite.outputs.suite == 'replay-fence'
         run: |
           sudo apt-get update
           sudo apt-get install -y libpipewire-0.3-dev
