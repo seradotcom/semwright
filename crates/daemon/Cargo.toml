@@ -48,6 +48,9 @@ libc.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys.workspace = true
+
 [[bin]]
 name = "semwrightd"
 path = "src/semwrightd.rs"
