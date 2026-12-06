@@ -120,6 +120,54 @@ jobs:
           after="$(sha256sum "$fixture/v2/project.sqlite3" | cut -d ' ' -f 1)"
           test "$before" = "$after"
           echo 'Released v1 reader rejected v2 without changing the database bytes'
+          cargo build --locked -p semwright-project-graph --features store --example keyed_store_worker
+          python3 - "$fixture/race" <<'PYRACE'
+          import select, subprocess, sys
+
+          worker = "target/debug/examples/keyed_store_worker"
+          processes = []
+
+          def start():
+              process = subprocess.Popen(
+                  [worker, sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE, text=True, bufsize=1,
+              )
+              processes.append(process)
+              readable, _, _ = select.select([process.stdout], [], [], 15)
+              if not readable or process.stdout.readline().strip() != "READY":
+                  raise RuntimeError("worker did not open the shared store")
+              return process
+
+          def release(process):
+              process.stdin.write("go\n")
+              process.stdin.flush()
+
+          def finish(process):
+              stdout, stderr = process.communicate(timeout=30)
+              if process.returncode:
+                  raise RuntimeError(f"worker failed: {stderr}")
+              return stdout.strip()
+
+          try:
+              first, second = start(), start()
+              release(first)
+              release(second)
+              results = [finish(first), finish(second)]
+              created = [line for line in results if line.startswith("CREATED asset_")]
+              if len(created) != 1 or results.count("CONFLICT") != 1:
+                  raise RuntimeError(f"unexpected concurrent results: {results}")
+              retry = start()
+              release(retry)
+              replay = finish(retry)
+              if replay != created[0].replace("CREATED ", "ALREADY_APPLIED ", 1):
+                  raise RuntimeError(f"unexpected replay: {replay}")
+              print("Independent processes:", *results, "; replay:", replay)
+          finally:
+              for process in processes:
+                  if process.poll() is None:
+                      process.kill()
+                      process.communicate()
+          PYRACE
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always() && inputs.verification_scope != 'broker-observation' && inputs.verification_scope != 'graph-verification'
         with:
