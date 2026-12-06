@@ -123,7 +123,30 @@ fn setup_result(cli: &Cli) -> Result<Value> {
     setup_result_with_directories(cli, &config_dir, bin_dir)
 }
 
+fn require_setup_companions(bin_dir: &Path, dry_run: bool) -> Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    let missing = [
+        "semwrightd",
+        "semwright-mcp",
+        "semwright-inspect",
+        "semwright-sandbox",
+    ]
+    .into_iter()
+    .filter(|name| !installed_command(bin_dir, name).is_file())
+    .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(Error::unavailable(format!(
+            "Semwright setup requires a complete executable bundle next to semwright (missing: {}). Install or extract the complete package before running setup; no configuration was written",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn setup_result_with_directories(cli: &Cli, config_dir: &Path, bin_dir: &Path) -> Result<Value> {
+    require_setup_companions(bin_dir, cli.dry_run)?;
     if let Some(parent) = config_dir.parent()
         && !cli.dry_run
     {
@@ -1462,6 +1485,17 @@ mod setup_tests {
         assert_eq!(dry["setup"], "dry-run");
         assert_eq!(dry["components"]["daemon"]["present"], false);
         assert_eq!(dry["components"]["mcp"]["present"], false);
+        assert!(!config_dir.exists());
+
+        cli.dry_run = false;
+        for name in ["semwrightd", "semwright-mcp", "semwright-inspect"] {
+            std::fs::write(installed_command(&bin_dir, name), b"fixture").unwrap();
+        }
+        std::fs::create_dir(installed_command(&bin_dir, "semwright-sandbox")).unwrap();
+        let error = setup_result_with_directories(&cli, &config_dir, &bin_dir)
+            .expect_err("a directory is not a sandbox executable");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(error.message.contains("semwright-sandbox"));
         assert!(!config_dir.exists());
     }
 
