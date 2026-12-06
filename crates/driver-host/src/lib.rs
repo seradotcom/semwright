@@ -5005,7 +5005,7 @@ impl DriverProvider {
             if self.identity.id != "driver:audio-analysis"
                 || !cfg!(target_os = "linux")
                 || self.manifest.protocol < 7
-                || !self.interfaces.host_tools
+                || !self.manifest.interfaces.host_tools
                 || context.session.is_empty()
             {
                 return Err(Error::new(
