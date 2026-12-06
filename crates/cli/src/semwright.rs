@@ -336,6 +336,12 @@ fn setup_result_with_data_root(
     let config_status = setup_file(&config, OBSERVE_CONFIG, cli.dry_run)?;
     let mcp_document = setup_mcp_document(&mcp, data_root)?;
     let mcp_status = setup_file(&mcp_document_path, &mcp_document, cli.dry_run)?;
+    let requires_environment_review = data_root.is_some() && mcp_status == "kept-existing";
+    let next_mcp = if requires_environment_review {
+        "Verify SEMWRIGHT_DATA_DIR in the existing mcp-client.json before copying it into your MCP client."
+    } else {
+        "Copy the generated mcp-client.json entry into the MCP client you choose."
+    };
     let config_profile = (config_status != "kept-existing").then_some("observe");
 
     let component = |path: &Path| {
@@ -359,6 +365,7 @@ fn setup_result_with_data_root(
         "mcp_client_snippet": {
             "path": mcp_document_path,
             "status": mcp_status,
+            "requires_environment_review": requires_environment_review,
             "client_configuration_modified": false
         },
         "components": {
@@ -372,7 +379,7 @@ fn setup_result_with_data_root(
             "broker": [daemon, "--config", config],
             "doctor": [cli_path, "--json", "doctor"],
             "tui": [inspector],
-            "mcp": "Copy the generated mcp-client.json entry into the MCP client you choose."
+            "mcp": next_mcp
         },
         "notes": [
             "Setup never grants desktop/application authority.",

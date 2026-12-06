@@ -142,8 +142,10 @@ validates them before use. All related processes must receive the same setting.
 `semwright config paths` initializes and reports the selected children. `setup` selects the root's
 `config` child unless `--config-dir` is supplied, and includes the selected root in newly generated
 MCP snippets. Existing snippets are never overwritten; check their environment before copying them.
-Dry-run does not create children. This setting does not relocate Windows AppContainer profile TEMP
-or establish persistent-session or peer-attestation guarantees.
+When a snippet already exists, setup reports `requires_environment_review` and prompts you to
+verify `SEMWRIGHT_DATA_DIR`; it does not validate or modify that snippet. Dry-run does not create
+children. This setting does not relocate Windows AppContainer profile TEMP or establish
+persistent-session or peer-attestation guarantees.
 
 The daemon rejects filesystem grants that overlap the selected data root, including its ancestors
 and descendants, using canonical path comparisons. Keep project grants in a separate directory;
