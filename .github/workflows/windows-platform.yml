@@ -103,7 +103,7 @@ jobs:
         shell: python
         run: |
           import os, re, subprocess
-          count = 25 if os.environ["RUNNER_OS"] == "Windows" else 13
+          count = 26 if os.environ["RUNNER_OS"] == "Windows" else 13
           command = ["cargo", "test", "--locked", "-p", "semwright-cli", "--bin", "semwright",
                      "setup_tests::", "--", "--nocapture"]
           result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

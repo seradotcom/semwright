@@ -1732,6 +1732,36 @@ mod setup_tests {
             snippet["mcpServers"]["semwright"]["env"],
             json!({"SEMWRIGHT_DATA_DIR": &root})
         );
+        assert_eq!(
+            result["mcp_client_snippet"]["requires_environment_review"],
+            json!(false)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_data_root_preserved_snippet_requires_environment_review() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        semwright_platform_services::private_data_directory(&root).unwrap();
+        let config = root.join("config");
+        semwright_platform_services::private_data_directory(&config).unwrap();
+        let snippet_path = config.join("mcp-client.json");
+        let original = b"{\"mcpServers\":{\"semwright\":{\"command\":\"old-mcp\"}}}";
+        std::fs::write(&snippet_path, original).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = Cli::try_parse_from(["semwright", "--json", "setup"]).unwrap();
+        let result = setup_result_with_data_root(&cli, &config, &bin_dir, Some(&root)).unwrap();
+        assert_eq!(result["mcp_client_snippet"]["status"], "kept-existing");
+        assert_eq!(
+            result["mcp_client_snippet"]["requires_environment_review"],
+            json!(true)
+        );
+        let next = result["next"]["mcp"].as_str().unwrap();
+        assert!(next.to_ascii_lowercase().contains("verify"));
+        assert!(next.contains("SEMWRIGHT_DATA_DIR"));
+        assert_eq!(std::fs::read(snippet_path).unwrap(), original);
     }
 
     #[cfg(windows)]
