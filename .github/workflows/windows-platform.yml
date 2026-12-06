@@ -260,8 +260,8 @@ jobs:
           result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace")
           print(result.stdout, flush=True)
-          if result.returncode or len(re.findall(r"^test result: ok\. 7 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
-              raise SystemExit("Expected exactly seven passing Windows data-root tests")
+          if result.returncode or len(re.findall(r"^test result: ok\. 8 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
+              raise SystemExit("Expected exactly eight passing Windows data-root tests")
 
   windows-native:
     if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && inputs.windows_data_root_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}

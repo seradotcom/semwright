@@ -226,6 +226,29 @@ mod tests {
     }
 
     #[test]
+    fn data_root_creates_private_children_when_root_has_no_inheritable_aces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let owner = format!("*{}:(F)", crate::identity::current_user_sid().unwrap());
+        let status = std::process::Command::new("icacls")
+            .arg(&root)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", &owner])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL setup failed");
+        let before = acl(&root);
+        let displayed = String::from_utf8_lossy(&before);
+        assert!(!displayed.contains("(OI)") && !displayed.contains("(CI)"));
+        let paths = selected_paths(&root, temp.path()).unwrap();
+        assert_eq!(paths.runtime, root.join("runtime"));
+        for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
+            crate::launch::retain_private_setup_directory(path).unwrap();
+        }
+        assert_eq!(acl(&root), before, "root ACL must remain unchanged");
+    }
+
+    #[test]
     fn data_root_missing_is_rejected_without_creating_or_falling_back() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("missing");
