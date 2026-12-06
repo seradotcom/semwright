@@ -212,6 +212,36 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_workspace_canonical_preflight_keeps_link_denial() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(temp.path()).unwrap();
+        let workspace = parent.join("workspace");
+        let private = parent.join("private");
+        let alias = parent.join("alias");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        symlink(&workspace, &alias).unwrap();
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: std::fs::canonicalize(&workspace).unwrap(),
+                read: true,
+                write: true,
+            });
+        confine_grants(&config, std::slice::from_ref(&private)).unwrap();
+        config.policy.filesystem[0].path = alias;
+        let error = confine_grants(&config, &[private])
+            .expect_err("Unix workspace symlink must still be refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_workspace_drive_path_passes_preflight_and_confined_read_write() {
