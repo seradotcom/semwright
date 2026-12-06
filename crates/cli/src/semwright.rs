@@ -187,7 +187,7 @@ fn setup_result(cli: &Cli) -> Result<Value> {
     let bin_dir = current
         .parent()
         .ok_or_else(|| Error::unavailable("Cannot locate the Semwright binary directory"))?;
-    setup_result_with_directories(cli, &config_dir, bin_dir)
+    setup_result_with_data_root(cli, &config_dir, bin_dir, data_root.as_deref())
 }
 
 fn require_setup_companions(bin_dir: &Path, dry_run: bool) -> Result<()> {
@@ -212,7 +212,17 @@ fn require_setup_companions(bin_dir: &Path, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn setup_result_with_directories(cli: &Cli, config_dir: &Path, bin_dir: &Path) -> Result<Value> {
+    setup_result_with_data_root(cli, config_dir, bin_dir, None)
+}
+
+fn setup_result_with_data_root(
+    cli: &Cli,
+    config_dir: &Path,
+    bin_dir: &Path,
+    _data_root: Option<&Path>,
+) -> Result<Value> {
     require_setup_companions(bin_dir, cli.dry_run)?;
     let selected = match &cli.command {
         Command::Setup {
@@ -1618,7 +1628,7 @@ mod setup_tests {
             assert_eq!(result["setup"], "dry-run");
             assert_eq!(
                 result["config"]["path"],
-                json!(root.join("config/daemon.toml"))
+                json!(root.join("config").join("daemon.toml"))
             );
             assert!(!root.join("config").exists());
             return;
@@ -1644,6 +1654,115 @@ mod setup_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!root.join("config").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_data_root_complete_bundle_prepares_private_children_and_client_environment() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        semwright_platform_services::private_data_directory(&root).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = Cli::try_parse_from(["semwright", "--json", "setup"]).unwrap();
+        let result =
+            setup_result_with_data_root(&cli, &root.join("config"), &bin_dir, Some(&root)).unwrap();
+        assert_eq!(result["setup"], "complete");
+        assert_eq!(
+            result["config"]["path"],
+            json!(root.join("config").join("daemon.toml"))
+        );
+        for name in ["runtime", "state", "config", "cache"] {
+            assert!(root.join(name).is_dir(), "expected private {name} child");
+            semwright_platform_services::retain_private_setup_directory(&root.join(name)).unwrap();
+        }
+        let snippet: Value =
+            serde_json::from_slice(&std::fs::read(root.join("config/mcp-client.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            snippet["mcpServers"]["semwright"]["env"],
+            json!({"SEMWRIGHT_DATA_DIR": &root})
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_data_root_rejects_insecure_child_without_changing_existing_data() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        semwright_platform_services::private_data_directory(&root).unwrap();
+        let state = root.join("state");
+        semwright_platform_services::private_data_directory(&state).unwrap();
+        let keep = state.join("keep.txt");
+        std::fs::write(&keep, b"owner bytes").unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&state)
+            .args(["/grant", "*S-1-1-0:(RX)"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL setup failed");
+        let before = std::process::Command::new("icacls")
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(before.status.success());
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = Cli::try_parse_from(["semwright", "--json", "setup"]).unwrap();
+        let error = setup_result_with_data_root(&cli, &root.join("config"), &bin_dir, Some(&root))
+            .expect_err("insecure data child must be refused before setup writes");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!root.join("config").exists());
+        assert!(!root.join("runtime").exists());
+        assert!(!root.join("cache").exists());
+        assert_eq!(std::fs::read(keep).unwrap(), b"owner bytes");
+        let after = std::process::Command::new("icacls")
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(after.status.success());
+        assert_eq!(
+            after.stdout, before.stdout,
+            "existing ACL must remain unchanged"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_data_root_missing_bundle_does_not_create_children() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        semwright_platform_services::private_data_directory(&root).unwrap();
+        let bin_dir = temp.path().join("incomplete-bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let cli = Cli::try_parse_from(["semwright", "--json", "setup"]).unwrap();
+        let error = setup_result_with_data_root(&cli, &root.join("config"), &bin_dir, Some(&root))
+            .expect_err("an incomplete bundle must not initialize the data root");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        for name in ["runtime", "state", "config", "cache"] {
+            assert!(!root.join(name).exists(), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_data_root_invalid_with_explicit_config_fails_before_writing() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("missing-data-root");
+        let config_dir = temp.path().join("explicit-config");
+        semwright_platform_services::private_data_directory(&config_dir).unwrap();
+        let bin_dir = temp.path().join("bin");
+        complete_fixture_bundle(&bin_dir);
+        let cli = selected_setup_cli(&config_dir, false);
+        let error = setup_result_with_data_root(&cli, &config_dir, &bin_dir, Some(&root))
+            .expect_err("an invalid data root must fail even with explicit config");
+        assert!(matches!(
+            error.code,
+            ErrorCode::PermissionDenied | ErrorCode::Unavailable
+        ));
+        assert!(!root.exists());
+        assert!(!config_dir.join("daemon.toml").exists());
+        assert!(!config_dir.join("mcp-client.json").exists());
     }
 
     fn selected_setup_cli(path: &Path, dry_run: bool) -> Cli {
