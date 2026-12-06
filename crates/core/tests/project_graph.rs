@@ -116,6 +116,35 @@ async fn reconcile_file(broker: &Arc<Broker>, session: &str, project: &str, asse
 }
 
 #[cfg(target_os = "linux")]
+async fn revision_bytes(
+    broker: &Arc<Broker>,
+    session: &str,
+    project: &str,
+    asset: &str,
+    revision: &str,
+) -> String {
+    let response = call(
+        broker,
+        session,
+        "project.revisions",
+        json!({"root":"workspace", "project":project, "asset":asset}),
+    )
+    .await;
+    assert!(response.ok, "{response:?}");
+    let data = response.data.unwrap();
+    let revisions = data["result"]["revisions"].as_array().unwrap();
+    let entry = revisions
+        .iter()
+        .find(|item| item["pin"]["revision"] == revision)
+        .unwrap_or_else(|| panic!("revision {revision} missing: {data}"));
+    assert_eq!(entry["pin"]["equivalence"], "exact_bytes");
+    entry["pin"]["fingerprint"]["bytes"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn register_at_exact_observation_limit_records_revision() {
     let (_temp, root, state) = fixture();
@@ -128,6 +157,7 @@ async fn register_at_exact_observation_limit_records_revision() {
     assert!(result["latest_revision"].as_str().is_some(), "{result}");
     assert_eq!(result["knowledge"]["existence"], "present");
     assert_eq!(result["knowledge"]["verification"], "UNKNOWN");
+    assert_eq!(result["observation"]["status"], "observed", "{result}");
 }
 
 #[cfg(target_os = "linux")]
@@ -176,6 +206,11 @@ async fn reconcile_at_exact_observation_limit_records_new_unapproved_revision() 
     assert_ne!(revision, initial_revision, "{result}");
     assert_eq!(result["knowledge"]["existence"], "present");
     assert_eq!(result["knowledge"]["verification"], "UNKNOWN");
+    assert_eq!(result["observation"]["status"], "observed", "{result}");
+    assert_eq!(
+        revision_bytes(&broker, &session, &project, asset, revision).await,
+        "95089da17de75fb26a2ce27e1ed429b42d29c42917d69ad329b17e21f3351492"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -283,11 +318,25 @@ async fn unobserved_registration_requires_explicit_rebind_before_first_revision(
     let initial = register_file(&broker, &session, &project, "later.bin").await;
     let asset = initial["asset"]["id"].as_str().unwrap();
     assert!(initial["latest_revision"].is_null(), "{initial}");
+    assert_eq!(
+        initial["observation"]["status"], "not_observed",
+        "{initial}"
+    );
+    assert_eq!(initial["observation"]["reason"], "not_found");
+    assert_eq!(
+        initial["observation"]["next_action"],
+        "rebind_when_observable"
+    );
 
     std::fs::write(root.join("later.bin"), b"first observable bytes").unwrap();
     let pending = reconcile_file(&broker, &session, &project, asset).await;
     assert!(pending["latest_revision"].is_null(), "{pending}");
     assert_eq!(pending["knowledge"]["requires_reconcile"], true);
+    assert_eq!(pending["observation"]["reason"], "identity_unbound");
+    assert_eq!(
+        pending["observation"]["next_action"],
+        "rebind_when_observable"
+    );
     let rebound = call(
         &broker,
         &session,
@@ -330,6 +379,14 @@ async fn external_replacement_requires_rebind_even_for_identical_bytes() {
     assert_eq!(pending["latest_revision"], initial_revision);
     assert_eq!(pending["knowledge"]["existence"], "unknown");
     assert_eq!(pending["knowledge"]["requires_reconcile"], true);
+    assert_eq!(
+        pending["observation"]["reason"], "continuity_unproven",
+        "{pending}"
+    );
+    assert_eq!(
+        pending["observation"]["next_action"],
+        "rebind_if_replacement_confirmed"
+    );
 
     let wrong_generation = call(
         &broker,
@@ -396,12 +453,29 @@ async fn inspect_does_not_confirm_content_changed_with_same_size_and_mtime() {
     assert!(inspected.ok, "{inspected:?}");
     let result = &inspected.data.unwrap()["result"];
     assert_eq!(result["latest_revision"], initial_revision);
+    assert_eq!(
+        result["content_observation"]["status"], "not_revalidated",
+        "{result}"
+    );
+    assert_eq!(
+        result["content_observation"]["last_observed_revision"],
+        initial_revision
+    );
     assert_eq!(result["knowledge"]["freshness"], "unknown", "{result}");
     assert_eq!(result["knowledge"]["requires_reconcile"], true);
 
     let observed = reconcile_file(&broker, &session, &project, asset).await;
     assert_ne!(observed["latest_revision"], initial_revision);
     assert_eq!(observed["knowledge"]["verification"], "UNKNOWN");
+    let new_revision = observed["latest_revision"].as_str().unwrap();
+    assert_eq!(
+        revision_bytes(&broker, &session, &project, asset, initial_revision).await,
+        "63c1dd951ffedf6f7fd968ad4efa39b8ed584f162f46e715114ee184f8de9201"
+    );
+    assert_eq!(
+        revision_bytes(&broker, &session, &project, asset, new_revision).await,
+        "4a8d8134f29b0b7b60c126f5532bc9f5d9bb73037373cf6fb872d81f1dcefdfd"
+    );
 }
 
 #[tokio::test]
