@@ -23,8 +23,9 @@ use semwright_registry::Registry;
 use semwright_types::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
@@ -64,10 +65,48 @@ struct Events {
     sequence: u64,
     history: VecDeque<Event>,
 }
+
+// Request IDs are retained for the broker lifetime, not in a durable journal.
+const MAX_RECORDED_REQUEST_IDS: usize = 65_536;
+
+#[derive(Default)]
+struct ActiveCallRegistry {
+    calls: BTreeMap<String, BTreeMap<String, CancellationToken>>,
+    request_ids: BTreeSet<[u8; 32]>,
+}
+
+fn request_fingerprint(session: &str, request_id: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update((session.len() as u64).to_le_bytes());
+    digest.update(session.as_bytes());
+    digest.update(request_id.as_bytes());
+    digest.finalize().into()
+}
+
+struct ActiveCall {
+    broker: Arc<Broker>,
+    session: String,
+    key: String,
+}
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.broker.active_calls.lock()
+            && let Some(calls) = active.calls.get_mut(&self.session)
+        {
+            calls.remove(&self.key);
+            if calls.is_empty() {
+                active.calls.remove(&self.session);
+            }
+        }
+    }
+}
+
 pub struct Broker {
     registry: StdRwLock<ProviderCatalog>,
     policy: Policy,
     references: StdMutex<RefStore>,
+    active_calls: StdMutex<ActiveCallRegistry>,
     #[cfg(all(test, target_os = "linux"))]
     native_read_completion_pause: StdMutex<Option<Arc<native_reads::ReadCompletionPause>>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -126,6 +165,7 @@ impl Broker {
             registry: StdRwLock::new(catalog),
             policy,
             references: StdMutex::new(RefStore::new(Duration::from_secs(60), 65536)),
+            active_calls: StdMutex::new(ActiveCallRegistry::default()),
             #[cfg(all(test, target_os = "linux"))]
             native_read_completion_pause: StdMutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
@@ -162,6 +202,16 @@ impl Broker {
             .clone())
     }
     pub fn revoke_session(&self, session: &str) {
+        let pending = self
+            .active_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .calls
+            .remove(session)
+            .unwrap_or_default();
+        for cancellation in pending.into_values() {
+            cancellation.cancel();
+        }
         if let Ok(mut store) = self.references.lock() {
             store.revoke_session(session);
         }
@@ -645,6 +695,72 @@ impl Broker {
         }
         Ok(())
     }
+    fn track_active_call(
+        self: &Arc<Self>,
+        session: &str,
+        request_id: Option<&str>,
+        parent: &CancellationToken,
+    ) -> Result<(ActiveCall, CancellationToken)> {
+        let cancellation = parent.child_token();
+        let key = unique_id();
+        let fingerprint = request_id.map(|id| request_fingerprint(session, id));
+        let mut active = self.active_calls.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Active execution registry is unavailable",
+            )
+        })?;
+        if fingerprint
+            .as_ref()
+            .is_some_and(|id| active.request_ids.contains(id))
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Request ID was already submitted in this broker session; inspect the original result before any new effect",
+            )
+            .uncertain());
+        }
+        if self.runtime_stop.is_cancelled() {
+            return Err(Error::unavailable("Broker is shutting down"));
+        }
+        if let Some(calls) = active.calls.get(session) {
+            if calls.len() >= 256 {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "Session already has too many in-flight Core operations",
+                ));
+            }
+            if calls.contains_key(&key) {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "Duplicate active execution identity",
+                ));
+            }
+        }
+        if let Some(fingerprint) = fingerprint {
+            if active.request_ids.len() >= MAX_RECORDED_REQUEST_IDS {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "Broker request-ID replay fence reached its capacity; reconcile work before restart",
+                ));
+            }
+            active.request_ids.insert(fingerprint);
+        }
+        active
+            .calls
+            .entry(session.to_owned())
+            .or_default()
+            .insert(key.clone(), cancellation.clone());
+        Ok((
+            ActiveCall {
+                broker: self.clone(),
+                session: session.to_owned(),
+                key,
+            },
+            cancellation,
+        ))
+    }
+
     pub fn execute(
         self: Arc<Self>,
         session: String,
@@ -652,8 +768,24 @@ impl Broker {
         request: ExecuteRequest,
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Envelope> + Send>> {
+        // Reserve before the future is first polled so dropped or concurrent
+        // submissions cannot be replayed with the same session and ID.
+        let tracked = self.track_active_call(&session, Some(&id), &cancellation);
         Box::pin(async move {
-            self.execute_inner(session, id, request, cancellation, None)
+            let (_active_call, session_cancellation) = match tracked {
+                Ok(tracked) => tracked,
+                Err(error) => {
+                    return Envelope::finish(
+                        id,
+                        request.command,
+                        "core".into(),
+                        Duration::ZERO,
+                        request.dry_run,
+                        Err(error),
+                    );
+                }
+            };
+            self.execute_inner(session, id, request, session_cancellation, None)
                 .await
         })
     }
@@ -894,10 +1026,7 @@ impl Broker {
             audit.backend(selected);
             audit.executed_provider("semwright-core", None);
             let recipe: Recipe = serde_json::from_value(request.args["recipe"].clone())?;
-            let bridge = BrokerSessionExecutor {
-                broker: self.clone(),
-                session: session.into(),
-            };
+            let bridge = self.session_executor(session.to_owned());
             let output = recipe
                 .run(
                     &bridge,
@@ -1546,10 +1675,7 @@ impl Broker {
             ),
             "recipe.validate" => {
                 let recipe: Recipe = serde_json::from_value(args["recipe"].clone())?;
-                recipe.validate(&BrokerSessionExecutor {
-                    broker: self.clone(),
-                    session: session.into(),
-                })
+                recipe.validate(&self.session_executor(session.to_owned()))
             }
             "plugin.list" => match &self.plugins {
                 Some(host) => host.list(),
@@ -1620,14 +1746,39 @@ impl Broker {
         Ok(())
     }
     pub fn session_executor(self: &Arc<Self>, session: impl Into<String>) -> BrokerSessionExecutor {
+        let session = session.into();
+        let (guard, lease, lease_error) =
+            match self.track_active_call(&session, None, &CancellationToken::new()) {
+                Ok((guard, lease)) => (Some(guard), lease, None),
+                Err(error) => {
+                    let cancelled = CancellationToken::new();
+                    cancelled.cancel();
+                    (None, cancelled, Some(error))
+                }
+            };
         BrokerSessionExecutor {
             broker: self.clone(),
-            session: session.into(),
+            session,
+            lease,
+            lease_error,
+            _lease_guard: guard,
         }
     }
 
     pub async fn shutdown(&self) {
         self.runtime_stop.cancel();
+        let outstanding = {
+            let mut active = self
+                .active_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut active.calls)
+        };
+        for calls in outstanding.into_values() {
+            for cancellation in calls.into_values() {
+                cancellation.cancel();
+            }
+        }
         for lease in self.providers() {
             let _ = lease.operation_gate.close();
         }
@@ -1667,22 +1818,54 @@ fn event_time() -> u64 {
 pub struct BrokerSessionExecutor {
     broker: Arc<Broker>,
     session: String,
+    lease: CancellationToken,
+    lease_error: Option<Error>,
+    _lease_guard: Option<ActiveCall>,
+}
+impl BrokerSessionExecutor {
+    fn require_live_lease(&self) -> Result<()> {
+        if let Some(error) = &self.lease_error {
+            return Err(error.clone());
+        }
+        if self.lease.is_cancelled() {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Session executor was revoked; renew authorization through the host",
+            ));
+        }
+        Ok(())
+    }
 }
 #[async_trait]
 impl Executor for BrokerSessionExecutor {
     fn describe(&self, command: &str) -> Result<CommandDescriptor> {
-        self.broker.describe(command)
+        self.require_live_lease()?;
+        let descriptor = self.broker.describe(command)?;
+        self.require_live_lease()?;
+        Ok(descriptor)
     }
     async fn execute(
         &self,
         request: ExecuteRequest,
         cancellation: CancellationToken,
     ) -> Result<Value> {
-        let envelope = self
-            .broker
-            .clone()
-            .execute(self.session.clone(), unique_id(), request, cancellation)
-            .await;
+        self.require_live_lease()?;
+        let call_cancellation = cancellation.child_token();
+        let pending = self.broker.clone().execute(
+            self.session.clone(),
+            unique_id(),
+            request,
+            call_cancellation.clone(),
+        );
+        tokio::pin!(pending);
+        let envelope = tokio::select! {
+            biased;
+            _ = self.lease.cancelled() => {
+                call_cancellation.cancel();
+                pending.await
+            },
+            result = &mut pending => result,
+        };
         if let Some(error) = envelope.error {
             Err(error)
         } else {

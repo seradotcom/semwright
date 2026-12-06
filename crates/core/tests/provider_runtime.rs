@@ -1730,6 +1730,61 @@ async fn revoking_retained_session_executor_refuses_followup_execution_and_descr
 }
 
 #[tokio::test]
+async fn revoking_session_cancels_dispatched_session_executor_call() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    let running = tokio::spawn(async move {
+        executor
+            .execute(replay_fence_request(), CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.broker.revoke_session(&session);
+    let error = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.provider.cancelled.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn shutdown_revokes_executor_leases_and_refuses_new_direct_requests() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    fixture.broker.shutdown().await;
+    let lease_error = executor
+        .describe("driver.fixture.count")
+        .expect_err("shutdown must revoke retained executors");
+    assert_eq!(lease_error.code, ErrorCode::StaleReference);
+    let error = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            unique_id(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn revoking_unrelated_session_preserves_another_executor_lease() {
     let fixture = Fixture::new(true);
     fixture.mount().await;

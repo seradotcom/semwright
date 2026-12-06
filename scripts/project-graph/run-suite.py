@@ -61,33 +61,46 @@ try:
             "replay_fence_keeps_uncertainty_after_broker_shutdown",
             "revoking_session_cancels_unpolled_direct_call_before_dispatch",
             "revoking_session_cancels_dispatched_direct_call_with_uncertain_outcome",
+            "revoking_session_cancels_dispatched_session_executor_call",
             "revoking_unrelated_session_preserves_running_direct_call",
             "revoking_retained_session_executor_refuses_followup_execution_and_describe",
             "revoking_unrelated_session_preserves_another_executor_lease",
             "executor_lease_capacity_fails_closed_and_releases_on_drop",
             "shutdown_cancels_unpolled_direct_call_without_dispatch",
+            "shutdown_revokes_executor_leases_and_refuses_new_direct_requests",
         }
         if not required.issubset(names):
             raise RuntimeError("replay and revocation test inventory is incomplete")
-        report["requested_tests"] = len(names) + 1
+        bound_tests = [
+            "provider_mounts::tests::bound_request_replay_never_dispatches_a_second_provider_effect",
+            "provider_mounts::tests::owner_operation_issuer::bound_native_dispatch_receives_real_core_authority_and_retains_its_gate",
+            "provider_mounts::tests::owner_operation_issuer::owner_change_after_dispatch_but_before_acquire_prevents_guarded_action",
+            "operation_permits::tests::session_revocation_closes_only_its_admitted_scopes",
+        ]
+        report["requested_tests"] = len(names) + len(bound_tests)
         output = run("provider-runtime", [*command, "--", "--nocapture"], check=False)
         provider_exit = report["steps"][-1]["exit_code"]
         summaries = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
         if len(summaries) != 1:
             raise RuntimeError("provider-runtime test summary missing or ambiguous")
         passed, failed, ignored = map(int, summaries[0])
-        bound = run("bound-request-replay", ["cargo", "test", "--locked", "-p", "semwright-core",
-                    "--lib", "provider_mounts::tests::bound_request_replay_never_dispatches_a_second_provider_effect",
-                    "--", "--exact"], check=False)
-        bound_exit = report["steps"][-1]["exit_code"]
-        bound_summaries = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", bound, re.MULTILINE)
-        if len(bound_summaries) != 1:
-            raise RuntimeError("bound replay test summary missing or ambiguous")
-        bound_passed, bound_failed, bound_ignored = map(int, bound_summaries[0])
+        bound_passed = bound_failed = bound_ignored = 0
+        bound_exit = False
+        for index, test in enumerate(bound_tests):
+            bound = run(f"bound-authority-{index}", ["cargo", "test", "--locked", "-p", "semwright-core",
+                        "--lib", test, "--", "--exact"], check=False)
+            bound_exit |= bool(report["steps"][-1]["exit_code"])
+            bound_summaries = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", bound, re.MULTILINE)
+            if len(bound_summaries) != 1:
+                raise RuntimeError("bound authority test summary missing or ambiguous")
+            one_passed, one_failed, one_ignored = map(int, bound_summaries[0])
+            bound_passed += one_passed
+            bound_failed += one_failed
+            bound_ignored += one_ignored
         report.update(executed_tests=passed + failed + bound_passed + bound_failed,
                       ignored_tests=ignored + bound_ignored, failed_tests=failed + bound_failed)
         if (provider_exit or bound_exit or passed != len(names) or failed or ignored
-                or bound_passed != 1 or bound_failed or bound_ignored):
+                or bound_passed != len(bound_tests) or bound_failed or bound_ignored):
             raise RuntimeError("replay and revocation fixture tests did not all pass")
         report["outcome"] = "PASS"
     elif suite == "native-master":
