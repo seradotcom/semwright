@@ -22,7 +22,11 @@ use semwright_policy::Policy;
 use semwright_protocol::{current_uid, private_directory};
 use semwright_protocol::{default_endpoint, runtime_directory};
 use semwright_types::*;
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(
@@ -52,6 +56,15 @@ struct Args {
     #[command(flatten)]
     startup_stderr: driver_startup_stderr_custody::Options,
 }
+
+fn protected_runtime_paths(
+    runtime: &Path,
+    state: &Path,
+    _data_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    vec![runtime.to_path_buf(), state.to_path_buf()]
+}
+
 fn main() {
     let args = Args::parse();
     #[cfg(unix)]
@@ -166,7 +179,11 @@ async fn run(args: Args) -> Result<()> {
             ));
         }
         let state = config::state_directory(args.fake, &runtime)?;
-        let mut protected = vec![runtime.clone(), state.clone()];
+        #[cfg(target_os = "windows")]
+        let data_root = std::env::var_os("SEMWRIGHT_DATA_DIR").map(PathBuf::from);
+        #[cfg(not(target_os = "windows"))]
+        let data_root: Option<PathBuf> = None;
+        let mut protected = protected_runtime_paths(&runtime, &state, data_root.as_deref());
         if let Some(path) = &args.config {
             protected.push(path.clone());
         }
@@ -398,6 +415,66 @@ async fn run(args: Args) -> Result<()> {
         custody.finish().await;
     }
     result
+}
+
+#[cfg(all(test, windows))]
+mod data_root_grant_tests {
+    use super::*;
+
+    #[test]
+    fn selected_data_root_refuses_grants_to_private_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        let runtime = root.join("runtime");
+        let state = root.join("state");
+        let cache = root.join("cache");
+        let config_dir = root.join("config");
+        for path in [&runtime, &state, &cache, &config_dir] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let nested = cache.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let protected = protected_runtime_paths(&runtime, &state, Some(&root));
+        for path in [&cache, &nested, &config_dir, &root] {
+            let mut config = config::Config::default();
+            config
+                .policy
+                .filesystem
+                .push(semwright_policy::FilesystemGrant {
+                    name: "test-scope".into(),
+                    path: std::fs::canonicalize(path).unwrap(),
+                    read: true,
+                    write: true,
+                });
+            let error = config::confine_grants(&config, &protected)
+                .expect_err("a grant inside the selected private data root must be denied");
+            assert_eq!(error.code, ErrorCode::PolicyDenied, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn selected_data_root_allows_separate_workspace_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        let runtime = root.join("runtime");
+        let state = root.join("state");
+        let workspace = temp.path().join("workspace");
+        for path in [&runtime, &state, &workspace] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let protected = protected_runtime_paths(&runtime, &state, Some(&root));
+        let mut config = config::Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: std::fs::canonicalize(workspace).unwrap(),
+                read: true,
+                write: true,
+            });
+        config::confine_grants(&config, &protected).unwrap();
+    }
 }
 
 #[cfg(test)]

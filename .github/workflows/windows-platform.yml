@@ -260,6 +260,8 @@ jobs:
               ("path contracts", 8, [*base, "paths::tests::data_root_", "--", "--nocapture"]),
               ("environment process", 1, [*base, "paths::tests::selected_data_environment_real_process",
                                          "--", "--ignored", "--exact", "--nocapture"]),
+              ("daemon grant boundary", 2, ["cargo", "test", "--locked", "-p", "semwright-daemon",
+                                            "--bin", "semwrightd", "data_root_grant_tests::", "--", "--nocapture"]),
           ]
           failures = []
           for name, count, command in suites:
