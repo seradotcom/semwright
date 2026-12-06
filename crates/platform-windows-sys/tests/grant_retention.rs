@@ -112,3 +112,45 @@ fn file_grant_without_read_or_write_is_refused() {
     assert_eq!(error.code, ErrorCode::PolicyDenied);
     assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
 }
+
+#[test]
+fn write_only_directory_grant_does_not_require_listing() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("write-only-directory");
+    let moved = temp.path().join("write-only-directory-moved");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("keep.txt"), b"owner bytes").unwrap();
+    let status = std::process::Command::new("icacls")
+        .arg(&directory)
+        .args(["/deny", "*S-1-1-0:(RD)"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture listing-deny ACL failed");
+    assert!(
+        std::fs::read_dir(&directory).is_err(),
+        "fixture still permits directory listing"
+    );
+    std::fs::rename(&directory, &moved).expect("fixture must permit rename without a guard");
+    std::fs::rename(&moved, &directory).unwrap();
+    let guard = retain_grant_path(&directory, false, true)
+        .expect("write-only directory grant must be retainable");
+    let attempted = std::fs::rename(&directory, &moved);
+    drop(guard);
+    if attempted.is_ok() {
+        std::fs::rename(&moved, &directory).unwrap();
+    }
+    let status = std::process::Command::new("icacls")
+        .arg(&directory)
+        .args(["/remove:d", "*S-1-1-0"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture listing-deny ACL removal failed");
+    assert!(
+        attempted.is_err(),
+        "write-only directory grant must remain bound while retained"
+    );
+    assert_eq!(
+        std::fs::read(directory.join("keep.txt")).unwrap(),
+        b"owner bytes"
+    );
+}
