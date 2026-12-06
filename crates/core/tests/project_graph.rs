@@ -230,6 +230,7 @@ async fn idempotent_registration_replays_across_restart_without_new_revision() {
     let created = call(&first, &session, "project.asset.register", args.clone()).await;
     assert!(created.ok, "{created:?}");
     let original = created.data.unwrap()["result"].clone();
+    println!("keyed registration created: {original}");
     assert_eq!(original["registration"]["status"], "created");
     let asset = original["asset"]["id"].as_str().unwrap().to_owned();
     let revision = original["latest_revision"].as_str().unwrap().to_owned();

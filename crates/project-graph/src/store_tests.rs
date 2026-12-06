@@ -70,6 +70,16 @@ fn keyed_registration_and_store_upgrade_are_atomic_at_fault_boundaries() {
     ] {
         let (_tmp, path, project, access) = fixture();
         let mut store = open(&path, &project, &access);
+        let legacy = item("legacy");
+        store
+            .transact(&access, |graph| graph.register(&access, legacy.clone()))
+            .unwrap();
+        let legacy_digest: String = store
+            .connection
+            .query_row("SELECT digest FROM journal WHERE sequence=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
         let asset = item("keyed");
         let record = key_record(&asset, b"operation");
         let header: Vec<u8> = store
@@ -83,6 +93,7 @@ fn keyed_registration_and_store_upgrade_are_atomic_at_fault_boundaries() {
             true,
             |graph| register_keyed_fixture(graph, &access, &asset, &record),
             Some(boundary),
+            None,
         );
         assert!(result.is_err(), "fault boundary must fail");
         if boundary == Boundary::AfterCommit {
@@ -100,6 +111,14 @@ fn keyed_registration_and_store_upgrade_are_atomic_at_fault_boundaries() {
             })
             .unwrap();
         assert_eq!(current_header, header);
+        let reopened_digest: String = reopened
+            .connection
+            .query_row("SELECT digest FROM journal WHERE sequence=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(reopened_digest, legacy_digest);
+        assert!(reopened.graph().unwrap().assets.contains_key(&legacy.id));
         let committed = boundary == Boundary::AfterCommit;
         let version: u32 = reopened
             .connection
@@ -314,6 +333,71 @@ fn keyed_records_survive_backup_and_restore() {
         .unwrap()
         .unwrap();
     assert_eq!(found, record);
+}
+
+#[test]
+fn collected_asset_does_not_erase_its_registration_key_on_reopen() {
+    let (_temp, path, project, access) = fixture();
+    let mut store = open(&path, &project, &access);
+    let asset = item("keyed");
+    let record = key_record(&asset, b"operation");
+    store
+        .transact_keyed(&access, true, &AtomicBool::new(false), |graph| {
+            register_keyed_fixture(graph, &access, &asset, &record)
+        })
+        .unwrap();
+    store
+        .transact(&access, |graph| graph.tombstone(&access, &asset.id))
+        .unwrap();
+    store
+        .transact(&access, |graph| {
+            graph.collect_garbage(&access, vec![asset.id.clone()])
+        })
+        .unwrap();
+    drop(store);
+
+    let reopened = open(&path, &project, &access);
+    assert!(!reopened.graph().unwrap().assets.contains_key(&asset.id));
+    assert!(
+        reopened
+            .graph()
+            .unwrap()
+            .registration_keys
+            .contains_key(&record.key_digest)
+    );
+    assert!(matches!(
+        reopened
+            .graph()
+            .unwrap()
+            .registration_key(&access, &record.key_digest),
+        Err(GraphError::Denied)
+    ));
+}
+
+#[test]
+fn full_registration_key_index_rejects_new_entries_but_keeps_existing_lookup() {
+    let (_temp, _path, project, access) = fixture();
+    let mut graph = ProjectGraph::new(project, access.owner.principal.clone()).unwrap();
+    let asset = item("keyed");
+    graph.register(&access, asset.clone()).unwrap();
+    let mut record = key_record(&asset, b"operation");
+    for index in 0..MAX_RESOURCES {
+        record.key_digest = Digest::of_bytes(&(index as u64).to_be_bytes());
+        graph
+            .registration_keys
+            .insert(record.key_digest.clone(), record.clone());
+    }
+    assert!(matches!(
+        graph.ensure_registration_key_capacity(&access),
+        Err(GraphError::Limit(_))
+    ));
+    assert!(
+        graph
+            .registration_key(&access, &record.key_digest)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(graph.registration_keys.len(), MAX_RESOURCES);
 }
 
 #[test]

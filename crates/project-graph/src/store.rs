@@ -460,7 +460,7 @@ impl GraphStore {
         if cancellation.cancelled() {
             return Err(KeyedTransactionError::Graph(GraphError::Cancelled));
         }
-        self.transact_keyed_inner(access, allow_upgrade, operation, None)
+        self.transact_keyed_inner(access, allow_upgrade, operation, None, Some(cancellation))
     }
 
     fn transact_keyed_inner<T>(
@@ -469,6 +469,7 @@ impl GraphStore {
         allow_upgrade: bool,
         operation: impl FnOnce(&mut ProjectGraph) -> Result<T>,
         fault: Option<Boundary>,
+        cancellation: Option<&dyn CancellationCheck>,
     ) -> std::result::Result<T, KeyedTransactionError> {
         self.graph()?.access(access, true)?;
         let mut candidate = self.graph.clone();
@@ -494,6 +495,13 @@ impl GraphStore {
         if !matches!(version, STORE_FORMAT_V1 | STORE_FORMAT_V2) {
             return Err(GraphError::Invalid("unsupported store version").into());
         }
+        if cancellation.is_some_and(|probe| probe.cancelled()) {
+            if tx.rollback().is_err() {
+                self.poisoned = true;
+                return Err(KeyedTransactionError::CommitUncertain);
+            }
+            return Err(GraphError::Cancelled.into());
+        }
 
         let output = operation(&mut candidate)?;
         if !candidate.pending.is_empty() {
@@ -507,6 +515,13 @@ impl GraphStore {
                 ensure(updated == STORE_FORMAT_V2, "store format update")?;
             }
             Self::append_pending(&tx, &candidate, head, fault)?;
+        }
+        if cancellation.is_some_and(|probe| probe.cancelled()) {
+            if tx.rollback().is_err() {
+                self.poisoned = true;
+                return Err(KeyedTransactionError::CommitUncertain);
+            }
+            return Err(GraphError::Cancelled.into());
         }
         if tx.commit().is_err() {
             self.poisoned = true;
