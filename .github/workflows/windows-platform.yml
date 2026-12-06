@@ -277,6 +277,35 @@ jobs:
           if failures:
               raise SystemExit("Unexpected failure or count in: " + ", ".join(failures))
 
+  linux-workspace-regression:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_data_root_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify exact source
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - name: Install Linux media development libraries
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev
+      - name: Run Unix workspace preflight regression
+        shell: python
+        run: |
+          import re, subprocess
+          command = ["cargo", "test", "--locked", "-p", "semwright-daemon", "--lib",
+                     "config::tests::unix_workspace_canonical_preflight_keeps_link_denial",
+                     "--", "--exact", "--nocapture"]
+          result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          print(result.stdout, flush=True)
+          if result.returncode or len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
+              raise SystemExit("Expected exactly one passing Unix workspace regression")
+
   windows-native:
     if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && inputs.windows_data_root_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     name: windows-${{ matrix.arch }} native noninteractive
