@@ -41,7 +41,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo test --locked -p semwright-protocol --lib unix_endpoint_tests -- --nocapture
+          cargo test --locked -p semwright-protocol --lib -- --nocapture
           protocol=$?
           cargo test --locked -p semwright-cli --test startup_diagnostics -- --nocapture
           cli=$?
