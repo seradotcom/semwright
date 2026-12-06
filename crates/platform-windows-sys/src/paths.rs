@@ -151,9 +151,13 @@ pub fn ensure_owner_only_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn paths() -> Result<PlatformPaths> {
-    let local = known_folder(&FOLDERID_LocalAppData)?.join("Semwright");
-    let roaming = known_folder(&FOLDERID_RoamingAppData)?.join("Semwright");
+fn paths_with_selected_root(
+    _selected: Option<&Path>,
+    defaults: impl FnOnce() -> Result<(PathBuf, PathBuf)>,
+) -> Result<PlatformPaths> {
+    let (local, roaming) = defaults()?;
+    let local = local.join("Semwright");
+    let roaming = roaming.join("Semwright");
     let paths = PlatformPaths {
         runtime: local.join("runtime"),
         state: local.join("state"),
@@ -164,4 +168,186 @@ pub fn paths() -> Result<PlatformPaths> {
         ensure_private_directory(path)?;
     }
     Ok(paths)
+}
+
+pub fn paths() -> Result<PlatformPaths> {
+    let selected = std::env::var_os("SEMWRIGHT_DATA_DIR");
+    paths_with_selected_root(selected.as_deref().map(Path::new), || {
+        Ok((
+            known_folder(&FOLDERID_LocalAppData)?,
+            known_folder(&FOLDERID_RoamingAppData)?,
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_folders(temp: &Path) -> (PathBuf, PathBuf) {
+        (temp.join("local"), temp.join("roaming"))
+    }
+
+    fn selected_paths(selected: &Path, temp: &Path) -> Result<PlatformPaths> {
+        paths_with_selected_root(Some(selected), || Ok(default_folders(temp)))
+    }
+
+    fn acl(path: &Path) -> Vec<u8> {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fixture ACL observation failed");
+        output.stdout
+    }
+
+    #[test]
+    fn data_root_creates_private_children_without_rewriting_existing_acl() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let state = root.join("state");
+        ensure_owner_only_directory(&state).unwrap();
+        std::fs::write(state.join("keep"), b"owner bytes").unwrap();
+        let before = acl(&state);
+        let paths = selected_paths(&root, temp.path()).unwrap();
+        assert_eq!(paths.runtime, root.join("runtime"));
+        assert_eq!(paths.state, state);
+        assert_eq!(paths.config, root.join("config"));
+        assert_eq!(paths.cache, root.join("cache"));
+        for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
+            crate::launch::retain_private_setup_directory(path).unwrap();
+        }
+        assert_eq!(std::fs::read(state.join("keep")).unwrap(), b"owner bytes");
+        assert_eq!(acl(&state), before);
+        let (local, roaming) = default_folders(temp.path());
+        assert!(!local.join("Semwright").exists());
+        assert!(!roaming.join("Semwright").exists());
+    }
+
+    #[test]
+    fn data_root_missing_is_rejected_without_creating_or_falling_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let result = selected_paths(&root, temp.path());
+        assert!(!root.exists());
+        let error = result
+            .err()
+            .expect("missing explicit root must fail closed");
+        assert!(matches!(
+            error.code,
+            ErrorCode::Unavailable | ErrorCode::PermissionDenied
+        ));
+        let (local, roaming) = default_folders(temp.path());
+        assert!(!local.join("Semwright").exists());
+        assert!(!roaming.join("Semwright").exists());
+    }
+
+    #[test]
+    fn data_root_refuses_insecure_existing_child_without_changing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let state = root.join("state");
+        ensure_owner_only_directory(&state).unwrap();
+        let keep = state.join("keep");
+        std::fs::write(&keep, b"owner bytes").unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&state)
+            .args(["/grant", "*S-1-1-0:(RX)"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL modification failed");
+        let before = acl(&state);
+        let result = selected_paths(&root, temp.path());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"owner bytes");
+        assert_eq!(acl(&state), before, "existing ACL must remain unchanged");
+        let error = result.err().expect("insecure child must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!root.join("runtime").exists());
+        assert!(!root.join("config").exists());
+        assert!(!root.join("cache").exists());
+    }
+
+    #[test]
+    fn data_root_refuses_insecure_root_without_changing_acl_or_creating_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&root)
+            .args(["/grant", "*S-1-1-0:(RX)"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL modification failed");
+        let before = acl(&root);
+        let result = selected_paths(&root, temp.path());
+        assert_eq!(
+            acl(&root),
+            before,
+            "existing root ACL must remain unchanged"
+        );
+        let error = result.err().expect("insecure root must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        for name in ["runtime", "state", "config", "cache"] {
+            assert!(!root.join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn data_root_rejects_relative_and_ambiguous_spelling() {
+        for value in [
+            "relative",
+            r"C:\",
+            r"\\server\share\data",
+            r"\\?\C:\data",
+            r"C:\data:stream",
+            r"C:\COM¹",
+            r"C:\folder\..\data",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let result = selected_paths(Path::new(value), temp.path());
+            assert!(result.is_err(), "unsafe root was accepted: {value}");
+            let (local, roaming) = default_folders(temp.path());
+            assert!(!local.join("Semwright").exists());
+            assert!(!roaming.join("Semwright").exists());
+        }
+    }
+
+    #[test]
+    fn data_root_rejects_junction_ancestor_without_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let selected = outside.join("owner-data");
+        ensure_owner_only_directory(&selected).unwrap();
+        let link = temp.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture junction creation failed");
+        let result = selected_paths(&link.join("owner-data"), temp.path());
+        std::fs::remove_dir(&link).unwrap();
+        let error = result.err().expect("junction ancestry must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!selected.join("runtime").exists());
+        let (local, roaming) = default_folders(temp.path());
+        assert!(!local.join("Semwright").exists());
+        assert!(!roaming.join("Semwright").exists());
+    }
+
+    #[test]
+    fn data_root_absent_keeps_platform_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let (local, roaming) = default_folders(temp.path());
+        let paths =
+            paths_with_selected_root(None, || Ok((local.clone(), roaming.clone()))).unwrap();
+        assert_eq!(paths.runtime, local.join("Semwright/runtime"));
+        assert_eq!(paths.state, local.join("Semwright/state"));
+        assert_eq!(paths.cache, local.join("Semwright/cache"));
+        assert_eq!(paths.config, roaming.join("Semwright/config"));
+    }
 }
