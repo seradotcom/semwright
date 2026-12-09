@@ -85,6 +85,9 @@ pub struct Roots {
     pub home: PathBuf,
     /// macOS `~/Library/Application Support`, Windows `%APPDATA%`, Linux `$XDG_CONFIG_HOME`.
     pub app_config: PathBuf,
+    /// Windows `%LOCALAPPDATA%`, where the Microsoft Store build of Claude Desktop
+    /// keeps its configuration instead of `%APPDATA%\Claude`.
+    pub local_app_data: Option<PathBuf>,
 }
 
 impl Roots {
@@ -106,14 +109,24 @@ impl Roots {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
-        Ok(Self { home, app_config })
+        #[cfg(target_os = "windows")]
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        #[cfg(not(target_os = "windows"))]
+        let local_app_data = None;
+        Ok(Self {
+            home,
+            app_config,
+            local_app_data,
+        })
     }
 
     pub fn config_path(&self, client: ClientKind) -> PathBuf {
         match client {
             ClientKind::ClaudeDesktop => self
-                .app_config
-                .join("Claude")
+                .store_claude_desktop_dir()
+                .unwrap_or_else(|| self.app_config.join("Claude"))
                 .join("claude_desktop_config.json"),
             ClientKind::ClaudeCode => self.home.join(".claude.json"),
             ClientKind::Cursor => self.home.join(".cursor").join("mcp.json"),
@@ -126,6 +139,36 @@ impl Roots {
             ClientKind::Codex => self.home.join(".codex").join("config.toml"),
             ClientKind::Gemini => self.home.join(".gemini").join("settings.json"),
         }
+    }
+
+    /// The Microsoft Store (MSIX) build of Claude Desktop does not read
+    /// `%APPDATA%\Claude`. Use its own data directory when exactly one exists.
+    fn store_claude_desktop_dir(&self) -> Option<PathBuf> {
+        let local = self.local_app_data.as_ref()?;
+        let single = |parent: PathBuf, prefix: &str, suffix: &[&str]| -> Option<PathBuf> {
+            let mut found = std::fs::read_dir(parent)
+                .ok()?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.file_name().to_string_lossy().starts_with(prefix)
+                        && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                })
+                .map(|entry| {
+                    suffix
+                        .iter()
+                        .fold(entry.path(), |path, part| path.join(part))
+                })
+                .filter(|path| path.is_dir());
+            let first = found.next()?;
+            found.next().is_none().then_some(first)
+        };
+        single(local.join("Claude-Data"), "claude_", &[]).or_else(|| {
+            single(
+                local.join("Packages"),
+                "Claude_",
+                &["LocalCache", "Roaming", "Claude"],
+            )
+        })
     }
 
     /// A client counts as installed when its own configuration directory exists.
@@ -415,6 +458,7 @@ mod tests {
         Roots {
             home: dir.join("home"),
             app_config: dir.join("home/.config"),
+            local_app_data: None,
         }
     }
 
@@ -452,6 +496,33 @@ mod tests {
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(after["mcpServers"].get("semwright").is_none());
         assert_eq!(after["mcpServers"]["other"]["command"], "x");
+    }
+
+    #[test]
+    fn store_build_of_claude_desktop_uses_its_own_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roots = roots(dir.path());
+        let local = dir.path().join("local");
+        roots.local_app_data = Some(local.clone());
+        assert!(
+            roots
+                .config_path(ClientKind::ClaudeDesktop)
+                .starts_with(&roots.app_config)
+        );
+        let store = local.join("Claude-Data").join("claude_pzs8sxrjxfjjc");
+        std::fs::create_dir_all(&store).unwrap();
+        assert_eq!(
+            roots.config_path(ClientKind::ClaudeDesktop),
+            store.join("claude_desktop_config.json")
+        );
+        assert!(roots.detected(ClientKind::ClaudeDesktop));
+        // Two candidates are ambiguous: fall back rather than guess.
+        std::fs::create_dir_all(local.join("Claude-Data").join("claude_other")).unwrap();
+        assert!(
+            roots
+                .config_path(ClientKind::ClaudeDesktop)
+                .starts_with(&roots.app_config)
+        );
     }
 
     #[test]
