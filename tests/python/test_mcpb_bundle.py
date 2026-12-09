@@ -53,6 +53,7 @@ class McpbBundleTests(unittest.TestCase):
             with zipfile.ZipFile(target) as archive:
                 manifest = json.loads(archive.read("manifest.json"))
             self.assertTrue(manifest["server"]["entry_point"].endswith("semwright-mcp.exe"))
+            self.assertEqual(manifest["version"], "1.2.0")
             (bundle / "bin" / "semwrightd.exe").write_bytes(b"tampered")
             with self.assertRaises(ValueError):
                 MCPB.build(bundle, "win32", Path(folder) / "out2")

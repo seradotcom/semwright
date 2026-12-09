@@ -38,13 +38,18 @@ def manifest(version: str, platform: str) -> dict:
     return json.loads(text)
 
 
+# Longest first, so "windows-x86_64" is never read as version "-windows" plus "x86_64".
+SUFFIXES = ("windows-x86_64", "windows-arm64", "macos-arm64", "macos-x86_64", "x86_64", "aarch64")
+
+
 def bundle_version(bundle: Path) -> str:
-    match = re.fullmatch(r"semwright-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)-"
-                         r"(?:x86_64|aarch64|macos-(?:arm64|x86_64)|windows-(?:x86_64|arm64))",
-                         bundle.name)
-    if not match:
-        raise ValueError(f"cannot read the version from bundle directory name: {bundle.name}")
-    return match.group(1)
+    name = bundle.name
+    for suffix in SUFFIXES:
+        if name.startswith("semwright-") and name.endswith("-" + suffix):
+            version = name[len("semwright-"):-len(suffix) - 1]
+            if re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?", version):
+                return version
+    raise ValueError(f"cannot read the version from bundle directory name: {name}")
 
 
 def build(bundle: Path, platform: str, output: Path, icon: Path | None = None) -> Path:
