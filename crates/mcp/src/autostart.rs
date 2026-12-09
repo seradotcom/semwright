@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn accepts_only_sibling_daemon_with_config() {
         let bin = PathBuf::from("/opt/semwright/bin");
-        let ok = json!({"next":{"broker":[sibling(&bin,"semwrightd"),"--config","/home/u/.config/semwright/daemon.toml"]}});
+        let ok = json!({"next":{"broker":[sibling(&bin,"semwrightd"),"--config","/opt/semwright/config/daemon.toml"]}});
         let (program, config) = broker_command(&ok, &bin).unwrap();
         assert_eq!(program, sibling(&bin, "semwrightd"));
         assert!(config.ends_with("daemon.toml"));
