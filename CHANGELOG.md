@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- One-step onboarding: `semwright-mcp --start-broker` starts the sibling broker on demand with the
+  owner's configuration (observe-only when none exists) and recovers only a provably dead socket in
+  the private runtime directory; policy is never widened.
+- Added `semwright connect` to register Semwright in Claude Desktop, Claude Code, Cursor, VS Code,
+  Windsurf, Codex and Gemini CLI. It edits only the `semwright` entry, keeps a timestamped backup,
+  refuses symlinks and unparseable files and writes atomically.
+- Added one-command installers (`scripts/install/install.sh`, `scripts/install/install.ps1`) that
+  verify the release checksum before extraction and reuse the receipt-checked bundle installers.
+- Added `scripts/release/build_mcpb.py` to build double-click Claude Desktop bundles (`.mcpb`) from a
+  verified portable bundle.
+
 ## 1.0.0
 
 Public publication remains gated by genuine independent exact-SHA security review,

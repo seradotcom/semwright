@@ -6,6 +6,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+pub mod connect;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -51,6 +52,21 @@ pub struct Cli {
 pub enum Command {
     /// Prepare a safe local observe-only configuration and MCP client snippet.
     Setup,
+    /// Register Semwright in MCP clients. Explicit owner action: edits only the `semwright`
+    /// entry, keeps a backup, never grants policy. Without arguments, lists clients.
+    Connect {
+        #[arg(value_enum)]
+        clients: Vec<connect::ClientKind>,
+        /// Connect every client whose configuration directory exists.
+        #[arg(long, conflicts_with = "clients")]
+        detected: bool,
+        /// Remove the semwright entry instead of adding it.
+        #[arg(long)]
+        remove: bool,
+        /// Print the entry to paste by hand and change nothing.
+        #[arg(long, conflicts_with_all = ["detected", "remove"])]
+        print: bool,
+    },
     Doctor,
     #[command(visible_alias = "capability")]
     Capabilities {
@@ -1265,6 +1281,7 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
             command: Audit::Tail { limit },
         } => ("audit.tail".into(), json!({"limit":limit})),
         Command::Setup
+        | Command::Connect { .. }
         | Command::Watch { .. }
         | Command::Driver { .. }
         | Command::Mcp { .. }
