@@ -51,29 +51,29 @@ flowchart LR
 
 You need an **MCP-compatible agent** and a **Linux, macOS or Windows computer**. Install Semwright once; the agent and the applications you want to use are installed separately.
 
-### 1. Install and start Semwright
+### 1. Install with one command
 
-Download the package for your system and `SHA256SUMS` from the [1.0.0 release](https://github.com/seradotcom/semwright/releases/tag/v1.0.0). Verify the checksum, extract the archive, then run the installer inside it:
-
-| System | Command inside the extracted bundle |
+| System | Run in a terminal |
 | --- | --- |
-| Linux | `./install.sh` |
-| macOS | `./install.sh` |
-| Windows (PowerShell) | `.\Install-Semwright.ps1` |
+| Linux / macOS | `curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.sh \| sh` |
+| Windows (PowerShell) | `irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 \| iex` |
 
-Run the **setup command printed by the installer**. Setup creates your local configuration and agent connection file, beginning with read-only permissions.
+The installer downloads the release for your system, verifies its SHA-256 before extracting anything,
+installs it for your user only (no sudo or administrator), creates the observe-only configuration and
+connects the AI apps it finds: Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Codex and
+Gemini CLI. It never grants desktop or application permissions. [What the installer does →](docs/installation.md#one-command-install)
 
-Next, run the **Broker command printed by setup** and leave that terminal open. This starts the local process that handles your agent's requests.
+**Claude Desktop only?** Download `semwright-<version>-<system>.mcpb` from the release and double-click it.
+Nothing else to install.
 
-[Package selection, checksum commands and installation help →](docs/installation.md#install-a-release-bundle)
+### 2. Restart your AI app
 
-### 2. Connect your agent
+Restart (or reconnect) the app so it loads the Semwright tools. There is no terminal to keep open: the
+connection starts the local broker on demand with your configuration, beginning with read-only
+permissions. To connect another app later run `semwright connect <app>`; `semwright connect` lists them.
 
-Setup creates **`mcp-client.json`** with the installed connection command. In your agent's MCP settings, add a **local / stdio** server named **`semwright`**, using the `command` path from that file. If your client accepts `mcpServers` JSON, merge the generated entry with your existing servers.
-
-Restart or reconnect the agent to load the tools. Keep the Semwright terminal running.
-
-[Find your connection file →](docs/quickstart.md#3-connect-an-agent-through-mcp) · [MCP configuration →](docs/mcp.md)
+Prefer to do it by hand? The [manual install](docs/installation.md#install-a-release-bundle) and
+`semwright connect --print` still work. [MCP configuration →](docs/mcp.md)
 
 ### 3. Try your first request
 

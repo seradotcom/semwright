@@ -1,4 +1,5 @@
 //! Official rmcp frontend: protocol negotiation stays in the SDK, authority in the broker.
+pub mod autostart;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -39,6 +40,7 @@ pub struct Server {
     ticket: Option<PathBuf>,
     session: Arc<Mutex<Option<String>>>,
     tools: Arc<Vec<Tool>>,
+    autostart: Option<Arc<autostart::Autostart>>,
 }
 impl Server {
     pub fn new(socket: PathBuf, ticket: Option<PathBuf>) -> Result<Self> {
@@ -47,9 +49,52 @@ impl Server {
             ticket,
             session: Arc::new(Mutex::new(None)),
             tools: Arc::new(tools()?),
+            autostart: None,
         })
     }
+    /// Start the owner's broker on demand (see [`autostart`]). Policy is unchanged.
+    pub fn with_autostart(mut self, autostart: autostart::Autostart) -> Self {
+        self.autostart = Some(Arc::new(autostart));
+        self
+    }
+    fn connect_budget(&self) -> Duration {
+        if self.autostart.is_some() {
+            Duration::from_secs(25)
+        } else {
+            Duration::from_secs(6)
+        }
+    }
     async fn connect(&self) -> Result<Client> {
+        match self.connect_once().await {
+            Ok(client) => Ok(client),
+            Err(error) => {
+                let Some(autostart) = &self.autostart else {
+                    return Err(error);
+                };
+                if !autostart.ensure_started(&self.socket).await? {
+                    return Err(error);
+                }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    match self.connect_once().await {
+                        Ok(client) => return Ok(client),
+                        Err(retry) if Instant::now() >= deadline => {
+                            return Err(Error::new(
+                                retry.code,
+                                format!(
+                                    "Broker was started but did not answer in time ({}); see broker-autostart.log in the Semwright runtime directory",
+                                    retry.message
+                                ),
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    async fn connect_once(&self) -> Result<Client> {
         // Lock only the handshake, not a command or an approval wait.
         let mut ticket = self.session.lock().await;
         let client = if let Some(session) = ticket.clone() {
@@ -90,7 +135,7 @@ impl Server {
                 )),
             );
         }
-        let connection = tokio::time::timeout(Duration::from_secs(6), self.connect()).await;
+        let connection = tokio::time::timeout(self.connect_budget(), self.connect()).await;
         let mut client = match connection {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => {

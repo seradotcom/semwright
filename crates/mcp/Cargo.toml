@@ -24,6 +24,9 @@ chrono.workspace = true
 clap.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 semwright-daemon.workspace = true
 semwright-core.workspace = true
