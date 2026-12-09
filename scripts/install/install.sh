@@ -99,7 +99,7 @@ else
   mkdir "$work/x"
   tar -xzf "$work/$asset" -C "$work/x" --no-same-owner
   bundle=$(find "$work/x" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-  [ -n "$bundle" ] && [ -f "$bundle/install.sh" ] || fail "unexpected bundle layout."
+  if [ -z "$bundle" ] || [ ! -f "$bundle/install.sh" ]; then fail "unexpected bundle layout."; fi
 
   if [ -e "$prefix" ]; then
     [ -x "$prefix/uninstall.sh" ] || fail "$prefix exists but is not a Semwright install; move it away and retry."
