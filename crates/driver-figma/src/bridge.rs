@@ -387,11 +387,28 @@ async fn bind_loopback_listeners(
             if matches!(
                 error.kind(),
                 ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
-            ) => {}
+            ) || ipv6_family_unsupported(&error) => {}
         Err(_) => return Err(BridgeError::Io),
     }
 
     Ok((addr, listeners, hosts))
+}
+
+/// Hosts with IPv6 disabled report EAFNOSUPPORT, which std does not map to `Unsupported`.
+#[cfg(unix)]
+fn ipv6_family_unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+
+/// Windows reports WSAEAFNOSUPPORT (10047) when the IPv6 stack is unavailable.
+#[cfg(windows)]
+fn ipv6_family_unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(10047)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ipv6_family_unsupported(_: &std::io::Error) -> bool {
+    false
 }
 
 pub struct BridgeHub {
