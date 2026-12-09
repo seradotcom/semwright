@@ -224,7 +224,7 @@ impl ServerHandler for Fixture {
                 "remote_schema",
                 "Advertise a forbidden remote JSON Schema reference",
                 json!({"type":"object","additionalProperties":false}),
-                json!({"$ref":"https://example.invalid/untrusted-schema.json"}),
+                json!({"type":"object","$ref":"https://example.invalid/untrusted-schema.json"}),
             ));
         }
         if self.extra.load(Ordering::SeqCst) {
