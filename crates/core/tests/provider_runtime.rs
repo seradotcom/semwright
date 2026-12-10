@@ -1611,6 +1611,7 @@ struct ScriptedApprover {
     answer: semwright_core::ApprovalAnswer,
     prompts: AtomicUsize,
     offers: Mutex<Vec<Option<semwright_core::GrantOffer>>>,
+    escalations: Mutex<Vec<Option<&'static str>>>,
 }
 impl ScriptedApprover {
     fn new(answer: semwright_core::ApprovalAnswer) -> Arc<Self> {
@@ -1618,6 +1619,7 @@ impl ScriptedApprover {
             answer,
             prompts: AtomicUsize::new(0),
             offers: Mutex::new(Vec::new()),
+            escalations: Mutex::new(Vec::new()),
         })
     }
     fn prompts(&self) -> usize {
@@ -1633,6 +1635,7 @@ impl semwright_core::Approver for ScriptedApprover {
     ) -> Result<semwright_core::ApprovalAnswer> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
         self.offers.lock().unwrap().push(approval.grant_offer);
+        self.escalations.lock().unwrap().push(approval.escalation);
         Ok(self.answer)
     }
 }
@@ -1672,6 +1675,7 @@ impl GrantFixture {
             };
             descriptor.risk = risk;
             descriptor.idempotency = Idempotency::NonIdempotent;
+            descriptor.input_schema = json!({"type":"object"});
         }
         let approver = ScriptedApprover::new(answer);
         let broker = Broker::new(
@@ -1700,6 +1704,9 @@ impl GrantFixture {
         }
     }
     async fn call(&self, session: &str, suffix: &str) -> Envelope {
+        self.call_with(session, suffix, json!({})).await
+    }
+    async fn call_with(&self, session: &str, suffix: &str, args: Value) -> Envelope {
         self.broker
             .clone()
             .execute(
@@ -1707,7 +1714,7 @@ impl GrantFixture {
                 unique_id(),
                 ExecuteRequest {
                     command: format!("{}{suffix}", self.provider.identity.namespace),
-                    args: json!({}),
+                    args,
                     dry_run: false,
                     backend: None,
                 },
@@ -1975,6 +1982,7 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
             ttl_seconds: 1_800,
             max_operations: 200,
             max_operations_per_minute: 60,
+            max_items_per_operation: 25,
         }),
     );
     let text = lines.join("\n");
@@ -1984,6 +1992,7 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
     assert!(text.contains("session-provider abc123"));
     assert!(text.contains("200 operations"));
     assert!(text.contains("30 minutes"));
+    assert!(text.contains("more than 25 items"));
     assert_eq!(
         semwright_core::approval_instructions("abc123", None),
         vec!["Type exactly: approve abc123".to_owned()]
@@ -2015,5 +2024,83 @@ async fn only_driver_operations_are_eligible_for_session_grants() {
             .iter()
             .all(Option::is_none)
     );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn large_operation_under_a_session_grant_returns_to_the_operator_once() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig {
+            max_items_per_operation: 3,
+            ..Default::default()
+        },
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(
+        fixture
+            .call_with(&session, "count", json!({"nodes":["a","b","c"]}))
+            .await
+            .ok
+    );
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    let large = fixture
+        .call_with(&session, "count", json!({"nodes":["a","b","c","d"]}))
+        .await;
+    assert!(large.ok, "{large:?}");
+    assert_eq!(large.execution.policy_decision, "allow_after_confirmation");
+    assert_eq!(fixture.approver.prompts(), 2);
+    assert_eq!(
+        fixture.approver.escalations.lock().unwrap().as_slice(),
+        [
+            None,
+            Some("operation changes more items at once than a session permission covers")
+        ]
+    );
+
+    // Small operations remain covered afterwards.
+    let small = fixture.call(&session, "count").await;
+    assert_eq!(small.execution.policy_decision, "allow_under_grant");
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_context_change_ends_its_session_grants() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    let mut events = fixture.broker.subscribe();
+    fixture
+        .provider
+        .signal
+        .send(ProviderSignal::Event {
+            kind: semwright_types::provider_event::CONTEXT_CHANGED.into(),
+            payload: json!({"document":"other"}),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if events.recv().await.unwrap().event.kind == "approval_grant_ended" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let after = fixture.call(&session, "count").await;
+    assert_eq!(after.execution.policy_decision, "allow_after_confirmation");
+    assert_eq!(fixture.approver.prompts(), 2);
     fixture.broker.shutdown().await;
 }

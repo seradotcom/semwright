@@ -91,11 +91,15 @@ impl Approver for Console {
         terminal.0.flush()?;
         let challenge = unique_id()[..12].to_owned();
         terminal.0.write(&format!(
-            "\r\nSEMWRIGHT HUMAN APPROVAL\r\nCommand: {}\r\nBackend: {}\r\nRisk: {:?}\r\n{}\r\nBroker desktop I/O is locked while this question is pending.\r\n{}\r\n> ",
+            "\r\nSEMWRIGHT HUMAN APPROVAL\r\nCommand: {}\r\nBackend: {}\r\nRisk: {:?}\r\n{}\r\n{}Broker desktop I/O is locked while this question is pending.\r\n{}\r\n> ",
             escaped(&approval.command),
             escaped(&approval.backend),
             approval.risk,
             escaped(&approval.summary),
+            approval
+                .escalation
+                .map(|reason| format!("Asked because: {reason}\r\n"))
+                .unwrap_or_default(),
             approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\r\n"),
         ))?;
         let answer = tokio::time::timeout(

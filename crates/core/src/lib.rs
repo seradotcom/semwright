@@ -12,7 +12,7 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
+    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, argument_items,
     confirmation_summary, displayed_summary_len, reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
@@ -38,6 +38,8 @@ pub struct Approval {
     pub risk: Risk,
     /// Present only when policy allows this approval to be extended to a session grant.
     pub grant_offer: Option<GrantOffer>,
+    /// Why an operation that a session grant would otherwise cover is being asked about.
+    pub escalation: Option<&'static str>,
 }
 /// The trusted operator's answer to one approval request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,10 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
             offer.max_operations,
             offer.ttl_seconds.div_ceil(60),
             offer.max_operations_per_minute
+        ));
+        lines.push(format!(
+            "An operation that changes more than {} items at once still asks.",
+            offer.max_items_per_operation
         ));
         lines.push(
             "Destructive, secret, code-execution and privilege-sensitive actions always ask."
@@ -245,6 +251,21 @@ impl Broker {
             && let Some(project_graphs) = project_graphs.as_mut()
         {
             project_graphs.revoke_session(session);
+        }
+    }
+    /// End the session grants issued for one provider, for example because it reported
+    /// that it now operates on a different document.
+    pub(crate) fn end_provider_grants(&self, provider: &str, reason: &str) {
+        let ended = match self.grants.lock() {
+            Ok(mut grants) => grants.revoke_provider(provider),
+            Err(_) => return,
+        };
+        for grant in ended {
+            self.event(
+                self.core_event("approval_grant_ended")
+                    .with_attribute("grant", json!(grant))
+                    .with_attribute("reason", json!(reason)),
+            );
         }
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -1022,6 +1043,7 @@ impl Broker {
                 app: self.application(request, reference.as_ref(), &capability.metadata),
                 command: descriptor.name.as_str(),
                 risk: descriptor.risk,
+                items: argument_items(&request.args),
             });
             let grant_lock = || {
                 self.grants
@@ -1036,13 +1058,23 @@ impl Broker {
                 audit.grant(grant);
                 audit.decision("allow_under_grant");
             } else {
-                if let Authorization::Escalated { grant, reason } = &authorization {
-                    self.event(
-                        self.core_event("approval_grant_ended")
-                            .with_attribute("grant", json!(grant))
-                            .with_attribute("reason", json!(reason)),
-                    );
-                }
+                let escalation = match &authorization {
+                    Authorization::Escalated {
+                        grant,
+                        reason,
+                        ended,
+                    } => {
+                        if *ended {
+                            self.event(
+                                self.core_event("approval_grant_ended")
+                                    .with_attribute("grant", json!(grant))
+                                    .with_attribute("reason", json!(reason)),
+                            );
+                        }
+                        Some(*reason)
+                    }
+                    _ => None,
+                };
                 let summary = if request.command == "plugin.install" {
                     let m = &request.args["manifest"];
                     json!({"plugin":m["name"],"sha256":m["sha256"],"executable":m["executable"],"mounts":m["mounts"],"network":m["network"]}).to_string()
@@ -1070,6 +1102,7 @@ impl Broker {
                             backend: selected.clone(),
                             risk: descriptor.risk,
                             grant_offer,
+                            escalation,
                         },
                         cancellation.clone(),
                     )

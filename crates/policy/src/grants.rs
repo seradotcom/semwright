@@ -7,6 +7,7 @@
 //! protocol can create, extend or inspect a grant.
 use semwright_types::{Error, Result, Risk, unique_id};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -30,6 +31,9 @@ fn default_max_operations_per_minute() -> u32 {
 fn default_max_consecutive_failures() -> u32 {
     3
 }
+fn default_max_items_per_operation() -> u32 {
+    25
+}
 
 /// Owner limits for session grants. `enabled = false` restores one prompt per operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +49,9 @@ pub struct SessionGrantConfig {
     pub max_operations_per_minute: u32,
     #[serde(default = "default_max_consecutive_failures")]
     pub max_consecutive_failures: u32,
+    /// Largest collection one covered operation may carry in its arguments.
+    #[serde(default = "default_max_items_per_operation")]
+    pub max_items_per_operation: u32,
 }
 impl Default for SessionGrantConfig {
     fn default() -> Self {
@@ -54,6 +61,7 @@ impl Default for SessionGrantConfig {
             max_operations: default_max_operations(),
             max_operations_per_minute: default_max_operations_per_minute(),
             max_consecutive_failures: default_max_consecutive_failures(),
+            max_items_per_operation: default_max_items_per_operation(),
         }
     }
 }
@@ -63,6 +71,7 @@ impl SessionGrantConfig {
             || !(1..=10_000).contains(&self.max_operations)
             || !(1..=600).contains(&self.max_operations_per_minute)
             || !(1..=100).contains(&self.max_consecutive_failures)
+            || !(1..=10_000).contains(&self.max_items_per_operation)
         {
             return Err(Error::invalid(
                 "Session grant limits are outside the supported range",
@@ -96,6 +105,33 @@ pub struct GrantRequest<'a> {
     pub app: Option<&'a str>,
     pub command: &'a str,
     pub risk: Risk,
+    /// Size of the largest collection in the validated arguments; see [`argument_items`].
+    pub items: usize,
+}
+
+/// Size of the largest array or nested object anywhere in `args`. A typed operation names
+/// the things it changes in its arguments, so this bounds how much one call can touch
+/// without relying on any provider-specific field name. The top-level argument object
+/// itself is not counted.
+pub fn argument_items(args: &Value) -> usize {
+    fn walk(value: &Value, top: bool) -> usize {
+        match value {
+            Value::Array(items) => items
+                .iter()
+                .map(|item| walk(item, false))
+                .max()
+                .unwrap_or(0)
+                .max(items.len()),
+            Value::Object(map) => map
+                .values()
+                .map(|item| walk(item, false))
+                .max()
+                .unwrap_or(0)
+                .max(if top { 0 } else { map.len() }),
+            _ => 0,
+        }
+    }
+    walk(args, true)
 }
 
 /// What the operator is told a session grant would cover.
@@ -107,16 +143,19 @@ pub struct GrantOffer {
     pub ttl_seconds: u64,
     pub max_operations: u32,
     pub max_operations_per_minute: u32,
+    pub max_items_per_operation: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authorization {
     /// The operation consumed one unit of this grant.
     Covered(String),
-    /// A matching grant existed but a limit ended it; the operator must decide again.
+    /// A matching grant exists or existed, but this operation must return to the operator.
+    /// `ended` tells whether the grant was removed.
     Escalated {
         grant: String,
         reason: &'static str,
+        ended: bool,
     },
     NotCovered,
 }
@@ -174,6 +213,7 @@ impl GrantStore {
             ttl_seconds: self.config.ttl_seconds,
             max_operations: self.config.max_operations,
             max_operations_per_minute: self.config.max_operations_per_minute,
+            max_items_per_operation: self.config.max_items_per_operation,
         })
     }
     /// Decide whether an existing grant covers `request`, consuming budget when it does.
@@ -187,6 +227,15 @@ impl GrantStore {
         };
         let per_minute = self.config.max_operations_per_minute as usize;
         let grant = &mut self.grants[index];
+        // A single large change is outside what the operator agreed to, but it says nothing
+        // against the grant itself: ask for this operation and keep the grant.
+        if request.items > self.config.max_items_per_operation as usize {
+            return Authorization::Escalated {
+                grant: grant.id.clone(),
+                reason: "operation changes more items at once than a session permission covers",
+                ended: false,
+            };
+        }
         while grant
             .window
             .front()
@@ -206,6 +255,7 @@ impl GrantStore {
             return Authorization::Escalated {
                 grant: grant.id,
                 reason,
+                ended: true,
             };
         }
         grant.remaining -= 1;
@@ -268,6 +318,14 @@ impl GrantStore {
         }
         reason
     }
+    /// End every grant issued for `provider`, returning their identifiers.
+    pub fn revoke_provider(&mut self, provider: &str) -> Vec<String> {
+        let (ended, kept) = std::mem::take(&mut self.grants)
+            .into_iter()
+            .partition(|grant| grant.provider == provider);
+        self.grants = kept;
+        ended.into_iter().map(|grant| grant.id).collect()
+    }
     pub fn revoke_session(&mut self, session: &str) -> usize {
         let before = self.grants.len();
         self.grants.retain(|grant| grant.session != session);
@@ -287,6 +345,7 @@ mod tests {
             app: Some("com.figma.Desktop"),
             command,
             risk,
+            items: 1,
         }
     }
     fn store() -> GrantStore {
@@ -441,7 +500,8 @@ mod tests {
             store.authorize(&request, now),
             Authorization::Escalated {
                 grant: id,
-                reason: "operation budget exhausted"
+                reason: "operation budget exhausted",
+                ended: true
             }
         );
         assert_eq!(store.authorize(&request, now), Authorization::NotCovered);
@@ -545,6 +605,67 @@ mod tests {
     }
 
     #[test]
+    fn large_operation_asks_once_and_keeps_the_grant() {
+        let mut store = GrantStore::new(SessionGrantConfig {
+            max_items_per_operation: 3,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        let small = request("node.fill.set", Risk::MutatingReversible);
+        let id = store.issue(&small, GrantScope::Provider, now).unwrap();
+        let large = GrantRequest { items: 4, ..small };
+        assert_eq!(
+            store.authorize(&large, now),
+            Authorization::Escalated {
+                grant: id,
+                reason: "operation changes more items at once than a session permission covers",
+                ended: false
+            }
+        );
+        assert!(covered(
+            &mut store,
+            &GrantRequest { items: 3, ..small },
+            now
+        ));
+    }
+
+    #[test]
+    fn argument_items_is_the_largest_nested_collection() {
+        use serde_json::json;
+        assert_eq!(argument_items(&json!({})), 0);
+        assert_eq!(argument_items(&json!({"a":1,"b":2,"c":3,"d":4})), 0);
+        assert_eq!(argument_items(&json!({"nodeIds":["1","2","3"]})), 3);
+        assert_eq!(
+            argument_items(&json!({"changes":[{"ids":[1,2,3,4,5]},{"ids":[1]}]})),
+            5
+        );
+        assert_eq!(
+            argument_items(&json!({"overrides":{"a":1,"b":2,"c":3,"d":4}})),
+            4
+        );
+        assert_eq!(
+            argument_items(&json!({"name":"x","nested":{"deep":[[1,2],[3]]}})),
+            2
+        );
+    }
+
+    #[test]
+    fn provider_revocation_ends_only_that_providers_grants() {
+        let mut store = store();
+        let now = Instant::now();
+        let figma = request("node.fill.set", Risk::MutatingReversible);
+        let blender = GrantRequest {
+            provider: "driver:blender",
+            ..figma
+        };
+        let id = store.issue(&figma, GrantScope::Provider, now).unwrap();
+        store.issue(&blender, GrantScope::Provider, now).unwrap();
+        assert_eq!(store.revoke_provider("driver:figma"), vec![id]);
+        assert_eq!(store.authorize(&figma, now), Authorization::NotCovered);
+        assert!(covered(&mut store, &blender, now));
+    }
+
+    #[test]
     fn limits_are_range_checked() {
         assert!(SessionGrantConfig::default().validate().is_ok());
         for config in [
@@ -566,6 +687,10 @@ mod tests {
             },
             SessionGrantConfig {
                 max_consecutive_failures: 0,
+                ..Default::default()
+            },
+            SessionGrantConfig {
+                max_items_per_operation: 0,
                 ..Default::default()
             },
         ] {
