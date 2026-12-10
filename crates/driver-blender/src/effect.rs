@@ -667,6 +667,8 @@ pub struct EffectPlanReport {
     pub rounds: usize,
     pub typed: Vec<TypedChange>,
     pub opaque: Vec<OpaqueChange>,
+    /// Digest of the base as the replay started from it; `apply` requires the same start.
+    pub base_state: String,
     /// Digest of the replay after the typed changes; `apply` must reproduce it exactly.
     pub replay_state: String,
     pub target_state: String,
@@ -698,6 +700,8 @@ pub struct EffectApplyInput {
     /// Workspace-relative `.blend` to change and overwrite after verification.
     pub path: String,
     pub typed: Vec<TypedChange>,
+    /// `base_state` from the plan this apply implements.
+    pub expected_base: String,
     /// `replay_state` from the plan this apply implements.
     pub expected_state: String,
 }
@@ -799,6 +803,7 @@ pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result
 
     open(bridge, base).await?;
     let mut current = read_state(bridge, &[]).await?;
+    let base_state = state_digest(&current)?;
     let mut typed = Vec::new();
     let mut rejected = Vec::new();
     let mut rounds = 0;
@@ -842,6 +847,7 @@ pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result
         base: base.into(),
         target: target.into(),
         rounds,
+        base_state,
         replay_state: state_digest(&current)?,
         target_state,
         fully_typed: opaque.is_empty(),
@@ -852,13 +858,23 @@ pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result
 
 /// Apply a typed plan to `path`, verify the in-memory result against the replay digest, and only
 /// then save. Persistence is confirmed by reopening the saved file.
+///
+/// The file must read exactly as the plan's base did, observed the same way the plan observed it
+/// (one snapshot after opening, before any change); otherwise nothing is changed or saved.
 pub async fn apply(
     bridge: &dyn EffectBridge,
     path: &str,
     typed: &[TypedChange],
+    expected_base: &str,
     expected_state: &str,
 ) -> Result<EffectApplyReport> {
     open(bridge, path).await?;
+    if state_digest(&read_state(bridge, &[]).await?)? != expected_base {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "The file no longer reads as the plan's base; nothing was changed or saved",
+        ));
+    }
     for (index, change) in typed.iter().enumerate() {
         if let Err(error) = perform(bridge, change).await {
             if uncertain(&error) {
@@ -1546,9 +1562,15 @@ mod replay_tests {
             "planning never saves"
         );
 
-        let applied = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
-            .await
-            .unwrap();
+        let applied = apply(
+            &bridge,
+            "scene.blend",
+            &report.typed,
+            &report.base_state,
+            &report.replay_state,
+        )
+        .await
+        .unwrap();
         assert!(applied.verified && applied.persisted, "{applied:?}");
         assert_eq!(bridge.file("scene.blend"), scripted_doc());
     }
@@ -1605,9 +1627,15 @@ mod replay_tests {
             report.opaque
         );
 
-        let applied = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
-            .await
-            .unwrap();
+        let applied = apply(
+            &bridge,
+            "scene.blend",
+            &report.typed,
+            &report.base_state,
+            &report.replay_state,
+        )
+        .await
+        .unwrap();
         assert!(applied.verified && applied.persisted);
         let saved = bridge.file("scene.blend");
         assert_ne!(saved, target, "opaque effects are not reproduced");
@@ -1625,9 +1653,15 @@ mod replay_tests {
         let mut drifted = base_doc();
         drifted.remove(&id("materials", "Old"));
         let bridge = bridge.with_file("scene.blend", drifted.clone());
-        let error = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
-            .await
-            .unwrap_err();
+        let error = apply(
+            &bridge,
+            "scene.blend",
+            &report.typed,
+            &report.base_state,
+            &report.replay_state,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(bridge.file("scene.blend"), drifted);
         assert!(
@@ -1640,7 +1674,7 @@ mod replay_tests {
     }
 
     #[tokio::test]
-    async fn verification_mismatch_does_not_save() {
+    async fn an_unexpected_base_is_a_conflict_before_any_change() {
         let bridge = FakeBridge::default()
             .with_file("shadow/base.blend", base_doc())
             .with_file("shadow/target.blend", scripted_doc());
@@ -1650,11 +1684,29 @@ mod replay_tests {
         let mut extra = base_doc();
         extra.insert(id("materials", "Unrelated"), material(0.9));
         let bridge = bridge.with_file("scene.blend", extra.clone());
-        let applied = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
-            .await
-            .unwrap();
-        assert!(!applied.verified && !applied.persisted);
+        let error = apply(
+            &bridge,
+            "scene.blend",
+            &report.typed,
+            &report.base_state,
+            &report.replay_state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(bridge.file("scene.blend"), extra);
+        let calls = bridge.calls.lock().unwrap();
+        let opened = calls
+            .iter()
+            .rposition(|call| call == "driver.blender.file.open")
+            .unwrap();
+        assert!(
+            calls[opened..]
+                .iter()
+                .all(|call| call == "driver.blender.file.open"
+                    || call == "driver.blender.semantic.state"),
+            "no change is attempted on an unexpected base: {calls:?}"
+        );
     }
 
     #[tokio::test]
