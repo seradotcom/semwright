@@ -66,6 +66,7 @@ semwright-types = { path = "crates/types", version = "=1.0.0" }
 semwright-project-graph = { path = "crates/project-graph", version = "=1.0.0" }
 semwright-effect-conformance = { path = "crates/effect-conformance", version = "=1.0.0" }
 semwright-semantic-composition = { path = "crates/semantic-composition", version = "=1.0.0" }
+semwright-effect-governance = { path = "crates/effect-governance", version = "=1.0.0" }
 semwright-av-composition = { path = "crates/av-composition", version = "=1.0.0" }
 semwright-motion-authoring = { path = "crates/motion-authoring", version = "=1.0.0" }
 semwright-media-time = { path = "crates/media-time", version = "=1.0.0" }
