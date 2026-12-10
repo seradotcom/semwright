@@ -709,11 +709,23 @@ pub struct EffectApplyInput {
 /// Bound on typed changes accepted by one apply.
 pub const MAX_TYPED_CHANGES: usize = 1024;
 
-/// Digest of a snapshot's datablock list; details and generation are deliberately excluded.
+/// Digest of a snapshot's datablock list and completeness; details and generation are
+/// deliberately excluded. Completeness is hashed so a truncated reading never equals a full one.
 pub fn state_digest(snapshot: &StateSnapshot) -> Result<String> {
     use sha2::Digest as _;
-    let bytes = serde_json::to_vec(&snapshot.ids)?;
+    let bytes = serde_json::to_vec(&json!({"complete": snapshot.complete, "ids": snapshot.ids}))?;
     Ok(hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+/// A snapshot that hit a traversal budget covers only part of the document; its digest cannot
+/// verify the whole file.
+fn fully_read(snapshot: &StateSnapshot) -> bool {
+    snapshot.complete && snapshot.ids.iter().all(|entry| entry.complete)
+}
+
+/// Best-effort discard of unverified in-memory changes so a later save cannot persist them.
+async fn discard_changes(bridge: &dyn EffectBridge, path: &str) {
+    let _ = open(bridge, path).await;
 }
 
 async fn open(bridge: &dyn EffectBridge, path: &str) -> Result<()> {
@@ -869,7 +881,14 @@ pub async fn apply(
     expected_state: &str,
 ) -> Result<EffectApplyReport> {
     open(bridge, path).await?;
-    if state_digest(&read_state(bridge, &[]).await?)? != expected_base {
+    let base = read_state(bridge, &[]).await?;
+    if !fully_read(&base) {
+        return Err(Error::new(
+            ErrorCode::ResourceExhausted,
+            "The file exceeds the snapshot budget, so the result could not be verified; nothing was changed or saved",
+        ));
+    }
+    if state_digest(&base)? != expected_base {
         return Err(Error::new(
             ErrorCode::Conflict,
             "The file no longer reads as the plan's base; nothing was changed or saved",
@@ -880,6 +899,7 @@ pub async fn apply(
             if uncertain(&error) {
                 return Err(error);
             }
+            discard_changes(bridge, path).await;
             return Err(Error::new(
                 ErrorCode::Conflict,
                 format!(
@@ -889,8 +909,10 @@ pub async fn apply(
             ));
         }
     }
-    let observed = state_digest(&read_state(bridge, &[]).await?)?;
-    if observed != expected_state {
+    let result = read_state(bridge, &[]).await?;
+    let observed = state_digest(&result)?;
+    if !fully_read(&result) || observed != expected_state {
+        discard_changes(bridge, path).await;
         return Ok(EffectApplyReport {
             path: path.into(),
             applied: typed.len(),
@@ -903,12 +925,13 @@ pub async fn apply(
         .call("driver.blender.file.save", json!({"path":path}))
         .await?;
     open(bridge, path).await?;
-    let reopened = state_digest(&read_state(bridge, &[]).await?)?;
+    let saved = read_state(bridge, &[]).await?;
+    let reopened = state_digest(&saved)?;
     Ok(EffectApplyReport {
         path: path.into(),
         applied: typed.len(),
         verified: true,
-        persisted: reopened == expected_state,
+        persisted: fully_read(&saved) && reopened == expected_state,
         observed_state: reopened,
     })
 }
@@ -1287,6 +1310,8 @@ mod replay_tests {
         open: Mutex<Doc>,
         fail_on: Mutex<Option<(String, Error)>>,
         calls: Mutex<Vec<String>>,
+        /// Report snapshots as truncated by a traversal budget.
+        truncated: Mutex<bool>,
     }
 
     fn id(root: &str, name: &str) -> DatablockId {
@@ -1356,7 +1381,7 @@ mod replay_tests {
         fn file(&self, path: &str) -> Doc {
             self.files.lock().unwrap()[path].clone()
         }
-        fn snapshot(doc: &Doc, detail: &[DatablockId]) -> Value {
+        fn snapshot(doc: &Doc, detail: &[DatablockId], truncated: bool) -> Value {
             let ids: Vec<_> = doc
                 .iter()
                 .map(|(key, item)| StateEntry {
@@ -1387,7 +1412,7 @@ mod replay_tests {
                 schema: STATE_SCHEMA.into(),
                 blender_version: [4, 5, 14],
                 generation: 1,
-                complete: true,
+                complete: !truncated,
                 ids,
                 details,
             })
@@ -1434,7 +1459,11 @@ mod replay_tests {
                         .map(|value| serde_json::from_value(value.clone()).unwrap())
                         .unwrap_or_default();
                     assert!(detail.len() <= DETAIL_BATCH);
-                    Ok(Self::snapshot(&open, &detail))
+                    Ok(Self::snapshot(
+                        &open,
+                        &detail,
+                        *self.truncated.lock().unwrap(),
+                    ))
                 }
                 REF_COMMAND => {
                     let key: DatablockId = serde_json::from_value(args.clone()).unwrap();
@@ -1670,6 +1699,47 @@ mod replay_tests {
                 .lock()
                 .unwrap()
                 .contains(&"driver.blender.file.save".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_snapshot_never_verifies_and_nothing_is_saved() {
+        let bridge = FakeBridge::default()
+            .with_file("scene.blend", base_doc())
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+            .await
+            .unwrap();
+        *bridge.truncated.lock().unwrap() = true;
+        let error = apply(
+            &bridge,
+            "scene.blend",
+            &report.typed,
+            &report.base_state,
+            &report.replay_state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceExhausted);
+        assert_eq!(bridge.file("scene.blend"), base_doc());
+        let calls = bridge.calls.lock().unwrap();
+        assert!(!calls.contains(&"driver.blender.file.save".to_string()));
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.starts_with("driver.blender.semantic.")
+                    && call != "driver.blender.semantic.state"),
+            "no change is attempted on a truncated base: {calls:?}"
+        );
+        drop(calls);
+
+        let full = StateSnapshot::parse(FakeBridge::snapshot(&base_doc(), &[], false)).unwrap();
+        let partial = StateSnapshot::parse(FakeBridge::snapshot(&base_doc(), &[], true)).unwrap();
+        assert_ne!(
+            state_digest(&full).unwrap(),
+            state_digest(&partial).unwrap(),
+            "a truncated reading never compares equal to a full one"
         );
     }
 
