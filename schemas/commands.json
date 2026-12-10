@@ -1068,7 +1068,7 @@
     ],
     "risk": "mutating",
     "idempotency": "non_idempotent",
-    "timeout_ms": 900000,
+    "timeout_ms": 300000,
     "dry_run": false,
     "interactive_consent": false,
     "backends": [
@@ -1147,7 +1147,7 @@
     ],
     "risk": "mutating",
     "idempotency": "non_idempotent",
-    "timeout_ms": 900000,
+    "timeout_ms": 300000,
     "dry_run": false,
     "interactive_consent": false,
     "backends": [
