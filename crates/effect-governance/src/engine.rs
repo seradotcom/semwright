@@ -594,9 +594,10 @@ fn sections(change: &NodeChange, current: &StateTree, goal: &StateTree) -> Vec<S
     }
 }
 
-/// One `change` item per residual change, as short text such as
-/// `.layers[0] Layer values: weight`, so the approval prompt shows where the
-/// subtree differs and which properties are involved.
+/// One item per residual change, named `change.<aspect>` and holding short text such
+/// as `.layers[0] Layer: weight`, so the approval prompt shows where the subtree
+/// differs and which properties are involved, and audit can count aspects without
+/// parsing the text.
 fn engine_evidence(
     changes: &[&NodeChange],
     current: &StateTree,
@@ -606,12 +607,7 @@ fn engine_evidence(
         .iter()
         .take(MAX_EVIDENCE_ITEMS / 2)
         .map(|c| {
-            let mut text = format!(
-                "{} {} {}",
-                describe(&c.address),
-                c.kind,
-                json!(c.aspect).as_str().unwrap_or_default()
-            );
+            let mut text = format!("{} {}", describe(&c.address), c.kind);
             let named = sections(c, current, goal);
             if !named.is_empty() {
                 text.push_str(": ");
@@ -619,7 +615,10 @@ fn engine_evidence(
             }
             let (after, _) = bound_evidence_value(Value::String(text));
             EvidenceItem {
-                field: "change".into(),
+                field: format!(
+                    "{CHANGE_EVIDENCE_PREFIX}{}",
+                    json!(c.aspect).as_str().unwrap_or_default()
+                ),
                 before: None,
                 after: Some(after),
             }
@@ -627,13 +626,19 @@ fn engine_evidence(
         .collect()
 }
 
+/// Prefix of engine evidence fields; the rest of the field names the change aspect.
+pub const CHANGE_EVIDENCE_PREFIX: &str = "change.";
+
 /// Keeps only adapter facts that fit the evidence contract. Returns whether anything
 /// was dropped or cut.
 fn bound_summary(items: Vec<EvidenceItem>) -> (Vec<EvidenceItem>, bool) {
     let mut cut = false;
     let mut kept = Vec::new();
     for item in items {
-        if identifier(&item.field, "evidence field").is_err() {
+        // Engine change lines own their prefix; an adapter fact cannot pose as one.
+        if identifier(&item.field, "evidence field").is_err()
+            || item.field.starts_with(CHANGE_EVIDENCE_PREFIX)
+        {
             cut = true;
             continue;
         }

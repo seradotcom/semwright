@@ -630,10 +630,10 @@ async fn opaque_evidence_names_the_differing_properties() {
         .evidence
         .items
         .iter()
-        .find(|i| i.field == "change")
+        .find(|i| i.field == "change.relations")
         .and_then(|i| i.after.clone())
         .unwrap();
-    assert_eq!(change, json!("self Item relations: link"));
+    assert_eq!(change, json!("self Item: link"));
 }
 
 #[tokio::test]
