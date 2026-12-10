@@ -3406,12 +3406,6 @@ class _StateReader:
         values, relations, content = _Hasher(), _Hasher(), _Hasher()
         walk = _Walk()
         properties, pointers, collections, sections = {}, {}, {}, {}
-        geometry = None
-        if root == "meshes":
-            # Bulk geometry reads settle lazily computed mesh state; reading them first keeps the
-            # first snapshot after opening a file equal to every later one.
-            geometry = _Hasher()
-            _mesh_geometry(geometry, item, walk)
         for prop in list(rna.properties)[:1024] if rna is not None else []:
             identifier = str(getattr(prop, "identifier", ""))
             if identifier in {"rna_type", "name"} or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
@@ -3466,7 +3460,9 @@ class _StateReader:
             content.add([identifier, digest])
             if detail:
                 sections[identifier] = digest
-        if geometry is not None:
+        if root == "meshes":
+            geometry = _Hasher()
+            _mesh_geometry(geometry, item, walk)
             content.add(["geometry", geometry.hex()])
             if detail:
                 sections["geometry"] = geometry.hex()
@@ -3499,6 +3495,26 @@ def _runtime_only(root, item):
     return root == "images" and str(getattr(item, "type", "")) in RUNTIME_IMAGE_TYPES
 
 
+def _settle_mesh(store, reader, mesh):
+    """Read a mesh once before its first snapshot in this session.
+
+    Real Blender 4.5 reports different content for a mesh on its first reading after a file is
+    opened than on every later one (lazily materialized data). Without this, a plan and an apply
+    that start from byte-identical files would not observe the same base.
+    """
+    settled = getattr(store, "_settled_meshes", None)
+    if settled is None:
+        settled = set()
+        store._settled_meshes = settled
+    identity = getattr(mesh, "session_uid", None)
+    if identity is None or identity in settled:
+        return
+    if len(settled) >= STATE_MAX_NODES:
+        settled.clear()
+    reader.entry("meshes", mesh, False)
+    settled.add(identity)
+
+
 def _state(store, detail_requests):
     reader = _StateReader(store)
     ids, complete = [], True
@@ -3515,6 +3531,8 @@ def _state(store, detail_requests):
             if len(ids) >= STATE_MAX_IDS:
                 complete = False
                 break
+            if root == "meshes":
+                _settle_mesh(store, reader, item)
             entry = reader.entry(root, item, False)
             complete = complete and entry["complete"]
             ids.append(entry)
