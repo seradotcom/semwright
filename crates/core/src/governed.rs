@@ -99,6 +99,7 @@ struct GovernedPlan {
     digest: String,
     typed: Value,
     opaque: Value,
+    base_state: String,
     replay_state: String,
 }
 
@@ -319,6 +320,7 @@ impl GovernedBlender {
                     "Effect plan has no opaque list",
                 )
             })?;
+        let base_state = text(&report, "base_state")?.to_owned();
         let replay_state = text(&report, "replay_state")?.to_owned();
         let fully_typed = report["fully_typed"].as_bool().unwrap_or(false);
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(&json!([
@@ -328,6 +330,7 @@ impl GovernedBlender {
             target_sha256,
             typed,
             opaque,
+            base_state,
             replay_state,
         ]))?));
         let upstream_text = serde_json::to_string(&upstream)?;
@@ -361,6 +364,7 @@ impl GovernedBlender {
                 digest,
                 typed,
                 opaque,
+                base_state,
                 replay_state,
             },
         );
@@ -429,6 +433,7 @@ impl GovernedBlender {
                     args: json!({
                         "path": plan.blend,
                         "typed": plan.typed,
+                        "expected_base": plan.base_state,
                         "expected_state": plan.replay_state,
                     }),
                     dry_run: false,
@@ -640,6 +645,7 @@ mod tests {
             "rounds": 1,
             "typed": [{"op": "set_property", "id": {"root": "objects", "name": "Cube"}, "property": "location", "value": [5.0, 0.0, 0.0]}],
             "opaque": [],
+            "base_state": "b".repeat(64),
             "replay_state": "a".repeat(64),
             "target_state": "a".repeat(64),
             "fully_typed": true,
@@ -754,6 +760,7 @@ mod tests {
         let (command, apply_args) = calls.last().unwrap();
         assert_eq!(command, EFFECT_APPLY);
         assert_eq!(apply_args["path"], "scene.blend");
+        assert_eq!(apply_args["expected_base"], "b".repeat(64));
         assert_eq!(apply_args["expected_state"], "a".repeat(64));
         drop(calls);
         let again = governed
