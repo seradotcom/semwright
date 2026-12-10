@@ -11,7 +11,7 @@ default = []
 store = ["dep:rusqlite", "dep:semwright-platform-services", "dep:libc"]
 
 [dependencies]
-rusqlite = { version = "=0.40.2", features = ["bundled", "backup"], optional = true }
+rusqlite = { version = "=0.41.1", features = ["bundled", "backup"], optional = true }
 semwright-platform-services = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 serde.workspace = true
