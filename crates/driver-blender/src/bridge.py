@@ -374,6 +374,15 @@ def dispatch(command, args):
         if set(args) != {"root"}:
             raise CommandError("InvalidArgument", "Semantic type description requires root")
         return semantic.type_describe(args["root"])
+    if command == "driver.blender._effect.ref":
+        # Driver-internal: effect replay addresses datablocks by root/name and needs the ref of
+        # the current generation immediately before each typed mutation.
+        if set(args) != {"root", "name"}:
+            raise CommandError("InvalidArgument", "Effect ref lookup requires root and name")
+        root, name = args["root"], args["name"]
+        if not isinstance(name, str) or semantic._root(root).get(name) is None:
+            raise CommandError("NotFound", "Datablock does not exist in the open document")
+        return {"ref": semantic._ref(root, name)}
     if command == "driver.blender.semantic.state":
         if not set(args).issubset({"detail"}):
             raise CommandError("InvalidArgument", "Semantic state accepts only detail")

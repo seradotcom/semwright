@@ -3204,5 +3204,99 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     let blend = std::fs::read(workspace_path.join("scene.blend")).unwrap();
     assert!(blend.starts_with(b"BLENDER"));
 
+    // Effect replay: a target produced outside the plan is reproduced on a third file through
+    // typed changes only, verified before saving and confirmed after reopening.
+    for path in ["effect-base.blend", "effect-real.blend"] {
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.save",
+            json!({ "path": path }),
+        )
+        .await
+        .unwrap();
+    }
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.object.transform",
+        json!({"name":"SemwrightCube","location":[5.0,0.0,0.0]}),
+    )
+    .await
+    .unwrap();
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.datablock.create",
+        json!({"root":"materials","name":"EffectPaint"}),
+    )
+    .await
+    .unwrap();
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.file.save",
+        json!({"path":"effect-target.blend"}),
+    )
+    .await
+    .unwrap();
+    let plan = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.plan",
+        json!({"base":"effect-base.blend","target":"effect-target.blend"}),
+    )
+    .await
+    .unwrap();
+    eprintln!("effect plan: {plan}");
+    assert_eq!(plan["fully_typed"], true, "{plan}");
+    assert_eq!(plan["replay_state"], plan["target_state"]);
+    let typed = plan["typed"].as_array().unwrap();
+    assert!(typed.iter().any(|change| change["op"] == "set_property"
+        && change["id"]["name"] == "SemwrightCube"
+        && change["property"] == "location"));
+    assert!(
+        typed
+            .iter()
+            .any(|change| change["op"] == "create_datablock"
+                && change["id"]["name"] == "EffectPaint")
+    );
+    let base_digest = digest(&workspace_path.join("effect-base.blend"));
+    let real_before = digest(&workspace_path.join("effect-real.blend"));
+    let applied = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.apply",
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_state":plan["replay_state"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["verified"], true, "{applied}");
+    assert_eq!(applied["persisted"], true, "{applied}");
+    assert_ne!(
+        digest(&workspace_path.join("effect-real.blend")),
+        real_before
+    );
+    assert_eq!(
+        digest(&workspace_path.join("effect-base.blend")),
+        base_digest,
+        "planning never writes its inputs"
+    );
+    let real_after = digest(&workspace_path.join("effect-real.blend"));
+    let repeated = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.apply",
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_state":plan["replay_state"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(repeated.code, semwright_types::ErrorCode::Conflict);
+    assert_eq!(
+        digest(&workspace_path.join("effect-real.blend")),
+        real_after,
+        "a plan that no longer applies saves nothing"
+    );
+
     Provider::shutdown(provider.as_ref()).await.unwrap();
 }

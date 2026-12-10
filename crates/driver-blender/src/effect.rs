@@ -5,10 +5,12 @@
 //! expressed with the driver's existing typed mutations. Differences without a typed mutation are
 //! reported as opaque, never approximated.
 //!
-//! Translation is one round of a fix-point: a caller applies the returned operations to a replay
-//! copy, snapshots it again and repeats until no operation is produced. Whatever still differs from
-//! the target at that point is the opaque residual. A typed plan is therefore only claimed after
-//! the replay has been observed to converge, not because a rule said it should.
+//! Translation is one round of a fix-point. [`plan`] applies each round to an unsaved replay of the
+//! base file, snapshots it again and repeats until no operation is produced; whatever still differs
+//! from the target is the opaque residual. A typed plan is therefore only claimed after the replay
+//! has been observed to converge, not because a rule said it should. [`apply`] reproduces the
+//! replay on the real file, verifies the result before saving and confirms it after reopening.
+use schemars::JsonSchema;
 use semwright_types::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,14 +52,16 @@ const KIND_CREATE_ROOTS: &[(&str, &str)] = &[
     ("textures", "type"),
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct DatablockId {
     pub root: String,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StateEntry {
     pub root: String,
@@ -79,34 +83,34 @@ impl StateEntry {
 }
 
 /// Relation target as reported by the snapshot: `null`, `"external"` or a portable identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum RelationTarget {
     Datablock(DatablockId),
     Marker(ExternalMarker),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalMarker {
     External,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PointerDetail {
     pub target: Option<RelationTarget>,
     pub writable: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CollectionDetail {
     pub members: Vec<RelationTarget>,
     pub linkable: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StateDetail {
     pub root: String,
@@ -126,7 +130,7 @@ impl StateDetail {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StateSnapshot {
     pub schema: String,
@@ -168,7 +172,9 @@ impl StateSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Aspect {
     Values,
@@ -176,14 +182,14 @@ pub enum Aspect {
     Content,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChangedDatablock {
     pub id: DatablockId,
     pub rna_type: String,
     pub aspects: BTreeSet<Aspect>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct StateDelta {
     pub added: Vec<DatablockId>,
     pub removed: Vec<DatablockId>,
@@ -272,7 +278,7 @@ pub fn compare(current: &StateSnapshot, target: &StateSnapshot) -> Result<StateD
 
 /// One typed mutation, addressed by portable identity. A caller resolves identities to the
 /// driver's generation-bound refs immediately before each call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypedChange {
     CreateDatablock {
@@ -552,7 +558,7 @@ pub fn translate_round(
 }
 
 /// A difference that remains after replay and has no typed reproduction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OpaqueChange {
     pub id: Option<DatablockId>,
     pub kind: OpaqueKind,
@@ -560,7 +566,7 @@ pub struct OpaqueChange {
     pub sections: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpaqueKind {
     Added,
@@ -641,6 +647,254 @@ fn differing_keys<V: PartialEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>
         .filter(|key| a.get(*key) != b.get(*key))
         .cloned()
         .collect()
+}
+
+/// Narrow channel into the sandboxed Blender bridge. The driver implements it over its runtime
+/// session; tests implement it over an in-memory document model.
+#[async_trait::async_trait]
+pub trait EffectBridge: Send + Sync {
+    async fn call(&self, command: &str, args: Value) -> Result<Value>;
+}
+
+/// Private bridge command that resolves a portable identity to the current generation-bound ref.
+pub const REF_COMMAND: &str = "driver.blender._effect.ref";
+pub const MAX_REPLAY_ROUNDS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EffectPlanReport {
+    pub base: String,
+    pub target: String,
+    pub rounds: usize,
+    pub typed: Vec<TypedChange>,
+    pub opaque: Vec<OpaqueChange>,
+    /// Digest of the replay after the typed changes; `apply` must reproduce it exactly.
+    pub replay_state: String,
+    pub target_state: String,
+    /// True only when the replay converged on the target with complete snapshots.
+    pub fully_typed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EffectApplyReport {
+    pub path: String,
+    pub applied: usize,
+    pub verified: bool,
+    pub persisted: bool,
+    pub observed_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EffectPlanInput {
+    /// Workspace-relative `.blend` the plan starts from (a copy of the real file).
+    pub base: String,
+    /// Workspace-relative `.blend` holding the state to reproduce.
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EffectApplyInput {
+    /// Workspace-relative `.blend` to change and overwrite after verification.
+    pub path: String,
+    pub typed: Vec<TypedChange>,
+    /// `replay_state` from the plan this apply implements.
+    pub expected_state: String,
+}
+
+/// Bound on typed changes accepted by one apply.
+pub const MAX_TYPED_CHANGES: usize = 1024;
+
+/// Digest of a snapshot's datablock list; details and generation are deliberately excluded.
+pub fn state_digest(snapshot: &StateSnapshot) -> Result<String> {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(&snapshot.ids)?;
+    Ok(hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+async fn open(bridge: &dyn EffectBridge, path: &str) -> Result<()> {
+    bridge
+        .call("driver.blender.file.open", json!({"path":path}))
+        .await
+        .map(|_| ())
+}
+
+async fn read_state(bridge: &dyn EffectBridge, detail: &[DatablockId]) -> Result<StateSnapshot> {
+    let mut snapshot = StateSnapshot::parse(
+        bridge
+            .call("driver.blender.semantic.state", json!({}))
+            .await?,
+    )?;
+    for batch in detail.chunks(DETAIL_BATCH) {
+        let extra = StateSnapshot::parse(
+            bridge
+                .call("driver.blender.semantic.state", json!({ "detail": batch }))
+                .await?,
+        )?;
+        if extra.ids != snapshot.ids {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Blender document changed while its state was being read",
+            ));
+        }
+        snapshot.details.extend(extra.details);
+    }
+    Ok(snapshot)
+}
+
+fn existing(snapshot: &StateSnapshot, wanted: &[DatablockId]) -> Vec<DatablockId> {
+    let present: BTreeSet<_> = snapshot.ids.iter().map(StateEntry::id).collect();
+    wanted
+        .iter()
+        .filter(|id| present.contains(*id))
+        .cloned()
+        .collect()
+}
+
+async fn resolve(bridge: &dyn EffectBridge, id: &DatablockId) -> Result<String> {
+    let value = bridge.call(REF_COMMAND, json!(id)).await?;
+    value["ref"].as_str().map(str::to_owned).ok_or_else(|| {
+        Error::new(
+            ErrorCode::PluginProtocolError,
+            "Blender bridge returned no ref for a datablock identity",
+        )
+    })
+}
+
+async fn perform(bridge: &dyn EffectBridge, change: &TypedChange) -> Result<()> {
+    let call = change.driver_call();
+    let mut args = call.args;
+    for (key, id) in &call.refs {
+        args[*key] = match id {
+            Some(id) => json!(resolve(bridge, id).await?),
+            None => Value::Null,
+        };
+    }
+    bridge.call(call.command, args).await.map(|_| ())
+}
+
+/// Errors after which the bridge state is unknown: the plan stops instead of continuing.
+fn uncertain(error: &Error) -> bool {
+    !error.outcome_known
+        || matches!(
+            error.code,
+            ErrorCode::Timeout
+                | ErrorCode::Unavailable
+                | ErrorCode::Cancelled
+                | ErrorCode::ProtocolMismatch
+                | ErrorCode::PluginProtocolError
+        )
+}
+
+/// Derive the typed plan that turns `base` into `target`, by replaying candidate changes on an
+/// in-memory copy of `base`. Nothing is saved. The driver's open document is replaced.
+pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result<EffectPlanReport> {
+    open(bridge, base).await?;
+    let initial = read_state(bridge, &[]).await?;
+    open(bridge, target).await?;
+    let probe = read_state(bridge, &[]).await?;
+    let wanted = compare(&initial, &probe)?.detail_requests();
+    let goal = read_state(bridge, &existing(&probe, &wanted)).await?;
+    let target_state = state_digest(&goal)?;
+
+    open(bridge, base).await?;
+    let mut current = read_state(bridge, &[]).await?;
+    let mut typed = Vec::new();
+    let mut rejected = Vec::new();
+    let mut rounds = 0;
+    while rounds < MAX_REPLAY_ROUNDS {
+        let delta = compare(&current, &goal)?;
+        if delta.is_empty() {
+            break;
+        }
+        let details = read_state(bridge, &existing(&current, &delta.detail_requests())).await?;
+        let candidates = translate_round(&delta, &details.details, &goal.details);
+        if candidates.is_empty() {
+            break;
+        }
+        rounds += 1;
+        let mut progressed = false;
+        for change in candidates {
+            if typed.contains(&change) || rejected.contains(&change) {
+                // A change that was applied or rejected and is proposed again did not take
+                // effect; skipping it lets the loop end instead of cycling.
+                continue;
+            }
+            match perform(bridge, &change).await {
+                Ok(()) => {
+                    typed.push(change);
+                    progressed = true;
+                }
+                Err(error) if uncertain(&error) => return Err(error),
+                // A rejected change stays visible in the residual instead of being guessed.
+                Err(_) => rejected.push(change),
+            }
+        }
+        current = read_state(bridge, &[]).await?;
+        if !progressed {
+            break;
+        }
+    }
+    let delta = compare(&current, &goal)?;
+    let details = read_state(bridge, &existing(&current, &delta.detail_requests())).await?;
+    let opaque = residual(&delta, &details.details, &goal.details);
+    Ok(EffectPlanReport {
+        base: base.into(),
+        target: target.into(),
+        rounds,
+        replay_state: state_digest(&current)?,
+        target_state,
+        fully_typed: opaque.is_empty(),
+        typed,
+        opaque,
+    })
+}
+
+/// Apply a typed plan to `path`, verify the in-memory result against the replay digest, and only
+/// then save. Persistence is confirmed by reopening the saved file.
+pub async fn apply(
+    bridge: &dyn EffectBridge,
+    path: &str,
+    typed: &[TypedChange],
+    expected_state: &str,
+) -> Result<EffectApplyReport> {
+    open(bridge, path).await?;
+    for (index, change) in typed.iter().enumerate() {
+        if let Err(error) = perform(bridge, change).await {
+            if uncertain(&error) {
+                return Err(error);
+            }
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                format!(
+                    "Typed change {index} no longer applies to the file; nothing was saved: {}",
+                    error.message
+                ),
+            ));
+        }
+    }
+    let observed = state_digest(&read_state(bridge, &[]).await?)?;
+    if observed != expected_state {
+        return Ok(EffectApplyReport {
+            path: path.into(),
+            applied: typed.len(),
+            verified: false,
+            persisted: false,
+            observed_state: observed,
+        });
+    }
+    bridge
+        .call("driver.blender.file.save", json!({"path":path}))
+        .await?;
+    open(bridge, path).await?;
+    let reopened = state_digest(&read_state(bridge, &[]).await?)?;
+    Ok(EffectApplyReport {
+        path: path.into(),
+        applied: typed.len(),
+        verified: true,
+        persisted: reopened == expected_state,
+        observed_state: reopened,
+    })
 }
 
 #[cfg(test)]
@@ -990,5 +1244,439 @@ mod tests {
             Some(RelationTarget::Marker(ExternalMarker::External))
         );
         assert_eq!(parsed.pointers["track"].target, None);
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    //! In-memory stand-in for the Blender bridge. It models documents as typed maps, not Blender
+    //! behaviour; real-Blender coverage lives in the native CI oracle.
+    use super::*;
+    use sha2::Digest as _;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Default, PartialEq)]
+    struct FakeId {
+        rna_type: String,
+        props: BTreeMap<String, Value>,
+        pointers: BTreeMap<String, PointerDetail>,
+        collections: BTreeMap<String, CollectionDetail>,
+        content: BTreeMap<String, String>,
+    }
+    type Doc = BTreeMap<DatablockId, FakeId>;
+
+    #[derive(Default)]
+    struct FakeBridge {
+        files: Mutex<BTreeMap<String, Doc>>,
+        open: Mutex<Doc>,
+        fail_on: Mutex<Option<(String, Error)>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    fn id(root: &str, name: &str) -> DatablockId {
+        DatablockId {
+            root: root.into(),
+            name: name.into(),
+        }
+    }
+    fn digest(value: &impl Serialize) -> String {
+        hex::encode(sha2::Sha256::digest(serde_json::to_vec(value).unwrap()))
+    }
+    fn parse_ref(value: &Value) -> Result<DatablockId> {
+        let text = value.as_str().ok_or_else(|| Error::invalid("ref"))?;
+        let (root, name) = text
+            .strip_prefix("ref:")
+            .and_then(|rest| rest.split_once(':'))
+            .ok_or_else(|| Error::invalid("ref"))?;
+        Ok(id(root, name))
+    }
+    fn object(location: [f64; 3]) -> FakeId {
+        let mut object = FakeId {
+            rna_type: "Object".into(),
+            ..FakeId::default()
+        };
+        object.props.insert("location".into(), json!(location));
+        object.pointers.insert(
+            "parent".into(),
+            PointerDetail {
+                target: None,
+                writable: true,
+            },
+        );
+        object
+    }
+    fn material(roughness: f64) -> FakeId {
+        let mut material = FakeId {
+            rna_type: "Material".into(),
+            ..FakeId::default()
+        };
+        material.props.insert("roughness".into(), json!(roughness));
+        material
+    }
+    fn collection(members: &[DatablockId]) -> FakeId {
+        let mut collection = FakeId {
+            rna_type: "Collection".into(),
+            ..FakeId::default()
+        };
+        collection.collections.insert(
+            "objects".into(),
+            CollectionDetail {
+                members: members
+                    .iter()
+                    .cloned()
+                    .map(RelationTarget::Datablock)
+                    .collect(),
+                linkable: true,
+            },
+        );
+        collection
+    }
+
+    impl FakeBridge {
+        fn with_file(self, path: &str, doc: Doc) -> Self {
+            self.files.lock().unwrap().insert(path.into(), doc);
+            self
+        }
+        fn file(&self, path: &str) -> Doc {
+            self.files.lock().unwrap()[path].clone()
+        }
+        fn snapshot(doc: &Doc, detail: &[DatablockId]) -> Value {
+            let ids: Vec<_> = doc
+                .iter()
+                .map(|(key, item)| StateEntry {
+                    root: key.root.clone(),
+                    name: key.name.clone(),
+                    rna_type: item.rna_type.clone(),
+                    values: digest(&item.props),
+                    relations: digest(&(&item.pointers, &item.collections)),
+                    content: digest(&item.content),
+                    complete: true,
+                })
+                .collect();
+            let details: Vec<_> = detail
+                .iter()
+                .map(|key| {
+                    let item = &doc[key];
+                    StateDetail {
+                        root: key.root.clone(),
+                        name: key.name.clone(),
+                        properties: item.props.clone(),
+                        pointers: item.pointers.clone(),
+                        collections: item.collections.clone(),
+                        content: item.content.clone(),
+                    }
+                })
+                .collect();
+            serde_json::to_value(StateSnapshot {
+                schema: STATE_SCHEMA.into(),
+                blender_version: [4, 5, 14],
+                generation: 1,
+                complete: true,
+                ids,
+                details,
+            })
+            .unwrap()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EffectBridge for FakeBridge {
+        async fn call(&self, command: &str, args: Value) -> Result<Value> {
+            self.calls.lock().unwrap().push(command.into());
+            if let Some((failing, error)) = self.fail_on.lock().unwrap().clone() {
+                if failing == command {
+                    return Err(error);
+                }
+            }
+            let mut open = self.open.lock().unwrap();
+            let target = |key: &str| -> Result<Option<DatablockId>> {
+                match &args[key] {
+                    Value::Null => Ok(None),
+                    value => parse_ref(value).map(Some),
+                }
+            };
+            match command {
+                "driver.blender.file.open" => {
+                    let path = args["path"].as_str().unwrap();
+                    *open = self
+                        .files
+                        .lock()
+                        .unwrap()
+                        .get(path)
+                        .cloned()
+                        .ok_or_else(|| Error::new(ErrorCode::NotFound, "file"))?;
+                    Ok(json!({"changed":true}))
+                }
+                "driver.blender.file.save" => {
+                    let path = args["path"].as_str().unwrap();
+                    self.files.lock().unwrap().insert(path.into(), open.clone());
+                    Ok(json!({"changed":true}))
+                }
+                "driver.blender.semantic.state" => {
+                    let detail: Vec<DatablockId> = args
+                        .get("detail")
+                        .map(|value| serde_json::from_value(value.clone()).unwrap())
+                        .unwrap_or_default();
+                    assert!(detail.len() <= DETAIL_BATCH);
+                    Ok(Self::snapshot(&open, &detail))
+                }
+                REF_COMMAND => {
+                    let key: DatablockId = serde_json::from_value(args.clone()).unwrap();
+                    if !open.contains_key(&key) {
+                        return Err(Error::new(ErrorCode::NotFound, "missing"));
+                    }
+                    Ok(json!({"ref":format!("ref:{}:{}", key.root, key.name)}))
+                }
+                "driver.blender.semantic.property.set" => {
+                    let key = target("ref")?.unwrap();
+                    let property = args["property"].as_str().unwrap().to_owned();
+                    if property == "locked" {
+                        return Err(Error::invalid("RNA rejected the typed property value"));
+                    }
+                    let item = open.get_mut(&key).ok_or_else(|| Error::invalid("stale"))?;
+                    item.props.insert(property, args["value"].clone());
+                    Ok(json!({"changed":true}))
+                }
+                "driver.blender.semantic.relation.set" => {
+                    let key = target("ref")?.unwrap();
+                    let to = target("target_ref")?;
+                    let item = open.get_mut(&key).unwrap();
+                    item.pointers
+                        .get_mut(args["property"].as_str().unwrap())
+                        .unwrap()
+                        .target = to.map(RelationTarget::Datablock);
+                    Ok(json!({"changed":true}))
+                }
+                "driver.blender.semantic.relation.link"
+                | "driver.blender.semantic.relation.unlink" => {
+                    let key = target("ref")?.unwrap();
+                    let member = RelationTarget::Datablock(target("target_ref")?.unwrap());
+                    let item = open.get_mut(&key).unwrap();
+                    let members = &mut item
+                        .collections
+                        .get_mut(args["property"].as_str().unwrap())
+                        .unwrap()
+                        .members;
+                    if command.ends_with("link") && !command.ends_with("unlink") {
+                        members.push(member);
+                    } else {
+                        members.retain(|value| value != &member);
+                    }
+                    Ok(json!({"changed":true}))
+                }
+                "driver.blender.semantic.datablock.create" => {
+                    let key = id(
+                        args["root"].as_str().unwrap(),
+                        args["name"].as_str().unwrap(),
+                    );
+                    if open.contains_key(&key) {
+                        return Err(Error::new(ErrorCode::Conflict, "exists"));
+                    }
+                    let fresh = match key.root.as_str() {
+                        "materials" => material(0.5),
+                        "collections" => collection(&[]),
+                        _ => FakeId::default(),
+                    };
+                    open.insert(key, fresh);
+                    Ok(json!({"changed":true}))
+                }
+                "driver.blender.semantic.object.create" => {
+                    let key = id("objects", args["name"].as_str().unwrap());
+                    open.insert(key, object([0.0, 0.0, 0.0]));
+                    Ok(json!({"changed":true}))
+                }
+                "driver.blender.semantic.datablock.remove" => {
+                    let key = target("ref")?.unwrap();
+                    open.remove(&key);
+                    Ok(json!({"changed":true}))
+                }
+                other => panic!("unexpected bridge command {other}"),
+            }
+        }
+    }
+
+    fn base_doc() -> Doc {
+        BTreeMap::from([
+            (id("objects", "Cube"), object([0.0, 0.0, 0.0])),
+            (id("objects", "Anchor"), object([0.0, 0.0, 0.0])),
+            (id("collections", "Props"), collection(&[])),
+            (id("materials", "Old"), material(0.5)),
+        ])
+    }
+
+    fn scripted_doc() -> Doc {
+        let mut doc = base_doc();
+        let cube = doc.get_mut(&id("objects", "Cube")).unwrap();
+        cube.props.insert("location".into(), json!([2.0, 0.0, 0.0]));
+        cube.pointers.get_mut("parent").unwrap().target =
+            Some(RelationTarget::Datablock(id("objects", "Anchor")));
+        doc.insert(
+            id("collections", "Props"),
+            collection(&[id("objects", "Cube")]),
+        );
+        doc.remove(&id("materials", "Old"));
+        doc.insert(id("materials", "New"), material(0.2));
+        doc.insert(id("objects", "Lamp"), object([0.0, 1.0, 0.0]));
+        doc
+    }
+
+    #[tokio::test]
+    async fn replay_converges_to_a_fully_typed_plan_and_apply_persists_it() {
+        let bridge = FakeBridge::default()
+            .with_file("scene.blend", base_doc())
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+            .await
+            .unwrap();
+        assert!(report.fully_typed, "{:?}", report.opaque);
+        assert_eq!(report.replay_state, report.target_state);
+        assert!(report.rounds >= 2, "new datablocks need a second round");
+        assert!(report.typed.contains(&TypedChange::RemoveDatablock {
+            id: id("materials", "Old")
+        }));
+        assert!(report.typed.contains(&TypedChange::SetProperty {
+            id: id("materials", "New"),
+            property: "roughness".into(),
+            value: json!(0.2),
+        }));
+        assert_eq!(
+            bridge.file("shadow/base.blend"),
+            base_doc(),
+            "planning never saves"
+        );
+
+        let applied = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
+            .await
+            .unwrap();
+        assert!(applied.verified && applied.persisted, "{applied:?}");
+        assert_eq!(bridge.file("scene.blend"), scripted_doc());
+    }
+
+    #[tokio::test]
+    async fn untyped_content_stays_opaque_and_typed_only_apply_matches_the_replay() {
+        let mut target = scripted_doc();
+        target
+            .get_mut(&id("objects", "Cube"))
+            .unwrap()
+            .content
+            .insert("modifiers".into(), "bevel".into());
+        target
+            .get_mut(&id("objects", "Anchor"))
+            .unwrap()
+            .props
+            .insert("locked".into(), json!(true));
+        target
+            .get_mut(&id("objects", "Cube"))
+            .unwrap()
+            .props
+            .insert("locked".into(), json!(false));
+        let mut base = base_doc();
+        base.get_mut(&id("objects", "Anchor"))
+            .unwrap()
+            .props
+            .insert("locked".into(), json!(false));
+        base.get_mut(&id("objects", "Cube"))
+            .unwrap()
+            .props
+            .insert("locked".into(), json!(true));
+        let bridge = FakeBridge::default()
+            .with_file("scene.blend", base.clone())
+            .with_file("shadow/base.blend", base.clone())
+            .with_file("shadow/target.blend", target.clone());
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+            .await
+            .unwrap();
+        assert!(!report.fully_typed);
+        assert_ne!(report.replay_state, report.target_state);
+        let cube_content = OpaqueChange {
+            id: Some(id("objects", "Cube")),
+            kind: OpaqueKind::Content,
+            sections: vec!["modifiers".into()],
+        };
+        assert!(report.opaque.contains(&cube_content), "{:?}", report.opaque);
+        assert!(
+            report
+                .opaque
+                .iter()
+                .any(|change| change.kind == OpaqueKind::Values
+                    && change.sections == vec!["locked".to_string()]),
+            "a rejected property stays in the residual: {:?}",
+            report.opaque
+        );
+
+        let applied = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
+            .await
+            .unwrap();
+        assert!(applied.verified && applied.persisted);
+        let saved = bridge.file("scene.blend");
+        assert_ne!(saved, target, "opaque effects are not reproduced");
+        assert_eq!(saved[&id("objects", "Cube")].content, BTreeMap::new());
+    }
+
+    #[tokio::test]
+    async fn drifted_file_is_a_conflict_and_nothing_is_saved() {
+        let bridge = FakeBridge::default()
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+            .await
+            .unwrap();
+        let mut drifted = base_doc();
+        drifted.remove(&id("materials", "Old"));
+        let bridge = bridge.with_file("scene.blend", drifted.clone());
+        let error = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(bridge.file("scene.blend"), drifted);
+        assert!(
+            !bridge
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"driver.blender.file.save".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_mismatch_does_not_save() {
+        let bridge = FakeBridge::default()
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+            .await
+            .unwrap();
+        let mut extra = base_doc();
+        extra.insert(id("materials", "Unrelated"), material(0.9));
+        let bridge = bridge.with_file("scene.blend", extra.clone());
+        let applied = apply(&bridge, "scene.blend", &report.typed, &report.replay_state)
+            .await
+            .unwrap();
+        assert!(!applied.verified && !applied.persisted);
+        assert_eq!(bridge.file("scene.blend"), extra);
+    }
+
+    #[tokio::test]
+    async fn uncertain_bridge_outcome_stops_planning_without_retry() {
+        let bridge = FakeBridge::default()
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        *bridge.fail_on.lock().unwrap() = Some((
+            "driver.blender.semantic.relation.set".into(),
+            Error::new(ErrorCode::Timeout, "bridge timed out").uncertain(),
+        ));
+        let error = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        let attempts = bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "driver.blender.semantic.relation.set")
+            .count();
+        assert_eq!(attempts, 1);
     }
 }
