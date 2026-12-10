@@ -520,7 +520,7 @@ pub async fn run_conformance(adapter: &dyn EffectAdapter, document: &str) -> Res
                         .contains(&PathSegment::Member(key.clone()))
                         .then(|| MemberId::Key(key.clone())),
                     MemberIdentity::Positional => (after.len() == before.len() + 1)
-                        .then(|| MemberId::Index(before.len() as u32)),
+                        .then_some(MemberId::Index(before.len() as u32)),
                 };
                 let Some(member) = member else {
                     coverage.mark(
