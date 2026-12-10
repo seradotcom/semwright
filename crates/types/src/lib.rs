@@ -3,7 +3,7 @@ pub mod event;
 pub mod job;
 pub mod native_diagnostic;
 pub mod provider;
-pub use event::{EventEnvelope, semantic_ui_event};
+pub use event::{EventEnvelope, provider_event, semantic_ui_event};
 pub use job::{JobArtifact, JobProgress, JobSnapshot, JobState};
 pub use native_diagnostic::{NativeDiagnostic, NativeFailurePhase, NativeFailureReason};
 pub use provider::{InvocationProvenance, ProviderIdentity, SourceKind};

@@ -127,12 +127,17 @@ impl Approver for Console {
             .flat_map(char::escape_default)
             .take(8192)
             .collect();
+        let escalation = approval
+            .escalation
+            .map(|reason| format!("Asked because: {reason}\n"))
+            .unwrap_or_default();
         let message = format!(
-            "\nSEMWRIGHT HUMAN APPROVAL\nCommand: {}\nBackend: {}\nRisk: {:?}\n{}\nBroker desktop I/O is locked while this question is pending.\n{}\n> ",
+            "\nSEMWRIGHT HUMAN APPROVAL\nCommand: {}\nBackend: {}\nRisk: {:?}\n{}\n{}Broker desktop I/O is locked while this question is pending.\n{}\n> ",
             approval.command,
             approval.backend,
             approval.risk,
             summary,
+            escalation,
             approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\n")
         );
         write(&fd, message.as_bytes()).await?;

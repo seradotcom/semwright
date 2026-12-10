@@ -8,6 +8,10 @@
   and risk ceiling, limited by `[policy.session_grants]`, ended by budget, rate, failures or uncertain
   outcomes, and recorded in the audit chain (`grant`, `allow_under_grant`). Destructive, secret,
   code-execution and privilege-sensitive commands still ask every time.
+- Approval: a session permission no longer covers an operation whose arguments carry a collection
+  larger than `max_items_per_operation` (the operator is asked about that operation only), and it ends
+  when its provider emits the new `context.changed` event. The Figma driver emits that event when a
+  plugin session for a different document connects. Escalated prompts state why they were raised.
 - Security: clear the December 2026 RustSec advisories (rmcp 3.13.0, serde_json 1.0.157, url 2.5.9,
   quinn-proto 0.11.19, quinn-udp 0.5.16, rustix 1.1.6, rusqlite 0.41.1 with SQLite 3.54.1) and drop the
   unmaintained chrono dependency. Raise the declared MSRV from Rust 1.88 to 1.89, required by rusqlite 0.41.
