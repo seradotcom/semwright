@@ -47,7 +47,10 @@ change by its effect. `plan` takes two workspace files, a base and a target prod
 base using only typed semantic mutations: datablock and object creation, property and pointer
 sets, collection link/unlink and datablock removal. It repeats until the replay stops changing and
 reports the typed changes, what remains opaque (geometry, node trees, modifiers, read-only
-relations, rejected values, budget gaps), and digests of the replayed and target states. It
+relations, rejected values, budget gaps), and digests of the replayed and target states. Its
+`coverage` section counts typed and opaque changes, lists datablocks whose reading hit a budget,
+and names the data the snapshot never reads, so a fully typed plan is never mistaken for proof
+that nothing else changed. It
 replaces the session's open document and never writes a file (`mutating`).
 
 `apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the
