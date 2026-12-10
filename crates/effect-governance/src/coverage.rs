@@ -7,9 +7,10 @@
 //! [`crate::EffectPlan`]; [`EffectPlan::opaque_records`] feeds the audit trail.
 
 use crate::{
-    ApiSchema, AppIdentity, ChangeAspect, ConstructorSchema, ContractError, Digest, EffectAdapter,
-    EffectOp, EffectPlan, MemberId, MemberIdentity, NodeAddress, ParamValue, PathSegment,
-    PropertyClass, Result, StateNode, StateTree, ValueKind, ValueSpec, canonical_digest,
+    ApiSchema, AppIdentity, CHANGE_EVIDENCE_PREFIX, ChangeAspect, ConstructorSchema, ContractError,
+    Digest, EffectAdapter, EffectOp, EffectPlan, MemberId, MemberIdentity, NodeAddress, ParamValue,
+    PathSegment, PropertyClass, Result, StateNode, StateTree, ValueKind, ValueSpec,
+    canonical_digest,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -241,10 +242,8 @@ impl EffectPlan {
                     .evidence
                     .items
                     .iter()
-                    .filter(|i| i.field == "changes")
-                    .filter_map(|i| i.after.as_ref()?.as_array().cloned())
-                    .flatten()
-                    .filter_map(|c| serde_json::from_value(c.get("aspect")?.clone()).ok())
+                    .filter_map(|i| i.field.strip_prefix(CHANGE_EVIDENCE_PREFIX))
+                    .filter_map(|aspect| serde_json::from_value(aspect.into()).ok())
                     .collect();
                 let (node_type, sensitive) = match &change.op {
                     EffectOp::AdoptSubtree {
