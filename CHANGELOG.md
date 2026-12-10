@@ -6,10 +6,14 @@
   owner's configuration (observe-only when none exists) and recovers only a provably dead socket in
   the private runtime directory; policy is never widened.
 - Added `semwright connect` to register Semwright in Claude Desktop, Claude Code, Cursor, VS Code,
-  Windsurf, Codex and Gemini CLI. It edits only the `semwright` entry, keeps a timestamped backup,
-  refuses symlinks and unparseable files and writes atomically.
+  Windsurf, Codex and Gemini CLI. It edits only the `semwright` entry and keeps every other byte of
+  the file, keeps a timestamped backup, refuses symlinks, unparseable files and duplicate keys, and
+  refuses to write if the file changed after it was read.
+- The broker holds an exclusive lock on its audit journal, so a second broker sharing the state
+  directory fails clearly instead of forking the hash chain.
 - Added one-command installers (`scripts/install/install.sh`, `scripts/install/install.ps1`) that
-  verify the release checksum before extraction and reuse the receipt-checked bundle installers.
+  check the release checksum (download integrity) before extraction and reuse the receipt-checked
+  bundle installers.
 - Added `scripts/release/build_mcpb.py` to build double-click Claude Desktop bundles (`.mcpb`) from a
   verified portable bundle.
 - Approval: an operator can extend one console approval of an ordinary mutation to a bounded

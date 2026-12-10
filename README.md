@@ -58,7 +58,8 @@ You need an **MCP-compatible agent** and a **Linux, macOS or Windows computer**.
 | Linux / macOS | `curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.sh \| sh` |
 | Windows (PowerShell) | `irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 \| iex` |
 
-The installer downloads the release for your system, verifies its SHA-256 before extracting anything,
+The installer downloads the release for your system, checks its SHA-256 against the release `SHA256SUMS`
+before extracting anything (an integrity check against damaged downloads, not proof of who published it),
 installs it for your user only (no sudo or administrator), creates the observe-only configuration and
 connects the AI apps it finds: Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Codex and
 Gemini CLI. It never grants desktop or application permissions. [What the installer does →](docs/installation.md#one-command-install)
