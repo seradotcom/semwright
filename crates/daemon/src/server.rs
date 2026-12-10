@@ -457,12 +457,16 @@ pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) ->
     let connections = Arc::new(Semaphore::new(64));
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
+    let mut accept_errors = AcceptErrors::default();
     loop {
         tokio::select! {
             _=stop.cancelled()=>break,
             joined=handlers.join_next(),if !handlers.is_empty()=>{let _=joined;},
             accepted=listener.accept()=>{
-                let(stream,_)=accepted?;
+                let stream = match accepted {
+                    Ok((stream, _)) => { accept_errors.success(); stream }
+                    Err(error) => { accept_errors.failure(error, &stop).await?; continue; }
+                };
                 if validate_peer(&stream).is_err(){continue;}
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
                 let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();
@@ -482,13 +486,19 @@ pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) ->
     let mut first = true;
     let mut listener = semwright_platform_services::windows_pipe_server(path, first)?;
     first = false;
+    let mut accept_errors = AcceptErrors::default();
 
     loop {
         tokio::select! {
             _=stop.cancelled()=>break,
             joined=handlers.join_next(),if !handlers.is_empty()=>{let _=joined;},
             connected=listener.connect()=>{
-                connected?;
+                if let Err(error) = connected {
+                    accept_errors.failure(error, &stop).await?;
+                    listener = semwright_platform_services::windows_pipe_server(path, first)?;
+                    continue;
+                }
+                accept_errors.success();
                 if semwright_platform_services::validate_windows_server_peer(&listener).is_err() {
                     listener = semwright_platform_services::windows_pipe_server(path, first)?;
                     continue;
@@ -502,6 +512,32 @@ pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) ->
         }
     }
     finish_server(sessions, handlers, jobs, broker).await
+}
+
+/// A failed accept/connect (for example EMFILE, or a client that vanished before the
+/// connection completed) must not stop the broker. Back off briefly and keep serving;
+/// only a long unbroken run of failures is treated as a broken listener.
+#[derive(Default)]
+struct AcceptErrors {
+    consecutive: u32,
+}
+impl AcceptErrors {
+    const LIMIT: u32 = 100;
+    fn success(&mut self) {
+        self.consecutive = 0;
+    }
+    async fn failure(&mut self, error: std::io::Error, stop: &CancellationToken) -> Result<()> {
+        self.consecutive += 1;
+        if self.consecutive >= Self::LIMIT {
+            return Err(error.into());
+        }
+        let delay = Duration::from_millis(10u64 << self.consecutive.min(6));
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = tokio::time::sleep(delay) => {}
+        }
+        Ok(())
+    }
 }
 
 async fn finish_server(
@@ -577,5 +613,25 @@ mod tests {
         sessions.disconnect(&s, "a");
         assert!(a.is_cancelled());
         assert!(!b.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn transient_accept_errors_do_not_stop_the_server() {
+        // A cancelled token skips the backoff sleep so the test runs instantly.
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let mut errors = AcceptErrors::default();
+        let emfile = || std::io::Error::from_raw_os_error(24);
+        for _ in 1..AcceptErrors::LIMIT {
+            assert!(errors.failure(emfile(), &stop).await.is_ok());
+        }
+        errors.success();
+        assert!(errors.failure(emfile(), &stop).await.is_ok());
+        let mut persistent = AcceptErrors::default();
+        let mut outcome = Ok(());
+        for _ in 0..AcceptErrors::LIMIT {
+            outcome = persistent.failure(emfile(), &stop).await;
+        }
+        assert!(outcome.is_err());
     }
 }

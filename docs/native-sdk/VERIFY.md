@@ -4,7 +4,7 @@ Native SDK validation is split into focused CI lanes so failures are attributabl
 
 ## GitHub Actions
 
-`.github/workflows/native-sdk.yml` runs for affected pull requests and `main` pushes. It covers repository/package metadata, Rust 1.88 MSRV and the file-backed profile, portable base cooperation tests, Driver/Graph/contracts integration, TypeScript binding and clean external consumers, and clean-room source packaging.
+`.github/workflows/native-sdk.yml` runs for affected pull requests and `main` pushes. It covers repository/package metadata, Rust 1.89 MSRV and the file-backed profile, portable base cooperation tests, Driver/Graph/contracts integration, TypeScript binding and clean external consumers, and clean-room source packaging.
 
 Manual `full_portability=true` expands the portable lane to Ubuntu x64/ARM64, Windows x64/ARM64, and macOS arm64/x64.
 

@@ -95,19 +95,19 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           key: native-sdk-msrv
       - name: Current canonical dependencies and file-profile regression
         env:
-          RUSTUP_TOOLCHAIN: 1.88.0
+          RUSTUP_TOOLCHAIN: 1.89.0
         run: python3 scripts/native-sdk/run-suite.py file-profile
       - name: Capture formatting diff
         if: always()
         env:
-          RUSTUP_TOOLCHAIN: 1.88.0
+          RUSTUP_TOOLCHAIN: 1.89.0
         run: |
           cargo fmt -p semwright-native-sdk
           mkdir -p verification/native-sdk
@@ -131,7 +131,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -144,10 +144,10 @@ jobs:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          key: native-sdk-portable-${{ matrix.os }}-1.88
+          key: native-sdk-portable-${{ matrix.os }}-1.89
       - name: No filesystem or runtime feature required
         run: python scripts/native-sdk/run-suite.py portable
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -165,17 +165,17 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          key: native-sdk-driver-1.88
+          key: native-sdk-driver-1.89
       - name: Canonical Driver API contracts without fake Host acceptance
         run: python3 scripts/native-sdk/run-suite.py driver
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -194,7 +194,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -212,10 +212,10 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          key: native-sdk-binding-1.88
+          key: native-sdk-binding-1.89
       - name: TypeScript bridge and materialized lifecycle conformance
         run: python3 scripts/native-sdk/run-suite.py binding
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -234,7 +234,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
-      RUSTUP_TOOLCHAIN: 1.88.0
+      RUSTUP_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -250,10 +250,10 @@ jobs:
           cache-dependency-path: sdk/native-typescript/package-lock.json
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
-          toolchain: 1.88.0
+          toolchain: 1.89.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          key: native-sdk-package-clean-room-1.88
+          key: native-sdk-package-clean-room-1.89
       - name: Exact-SHA package and clean-room consumers
         run: python3 scripts/native-sdk/run-suite.py package-clean-room
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

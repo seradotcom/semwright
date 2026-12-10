@@ -10559,6 +10559,292 @@
     ]
   },
   {
+    "name": "route.plan",
+    "version": "1.0",
+    "description": "Plan, without executing, which route each caller-proposed candidate command would take: native operation (1), application API or MCP (2), accessibility element (3) or pixel input (4). Selects the lowest available, non-denied level and explains every rejection. Equivalence between candidates is asserted by the caller. Never falls back automatically; execution re-checks policy.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidates"
+      ],
+      "properties": {
+        "candidates": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "args": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "selected",
+        "candidates",
+        "equivalence",
+        "escalation",
+        "execution_rechecks"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "selected": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "index",
+                "command",
+                "route",
+                "provider_id",
+                "route_level",
+                "level",
+                "fidelity",
+                "status",
+                "reason"
+              ],
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "command": {
+                  "type": "string"
+                },
+                "route": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "provider_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "route_level": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 4
+                },
+                "level": {
+                  "enum": [
+                    "broker",
+                    "native",
+                    "app_api",
+                    "accessibility",
+                    "pixel_input",
+                    null
+                  ]
+                },
+                "fidelity": {
+                  "enum": [
+                    "broker",
+                    "exact",
+                    "structured",
+                    "semantic",
+                    "visual",
+                    null
+                  ]
+                },
+                "status": {
+                  "enum": [
+                    "selected",
+                    "eligible",
+                    "unavailable",
+                    "unsupported",
+                    "policy_denied",
+                    "unknown_command",
+                    "stale_reference",
+                    "invalid_reference"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "risk": {
+                  "type": "string"
+                },
+                "policy_preview": {
+                  "type": "object"
+                },
+                "fixture": {
+                  "const": true
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "command",
+              "route",
+              "provider_id",
+              "route_level",
+              "level",
+              "fidelity",
+              "status",
+              "reason"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "command": {
+                "type": "string"
+              },
+              "route": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "route_level": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 4
+              },
+              "level": {
+                "enum": [
+                  "broker",
+                  "native",
+                  "app_api",
+                  "accessibility",
+                  "pixel_input",
+                  null
+                ]
+              },
+              "fidelity": {
+                "enum": [
+                  "broker",
+                  "exact",
+                  "structured",
+                  "semantic",
+                  "visual",
+                  null
+                ]
+              },
+              "status": {
+                "enum": [
+                  "selected",
+                  "eligible",
+                  "unavailable",
+                  "unsupported",
+                  "policy_denied",
+                  "unknown_command",
+                  "stale_reference",
+                  "invalid_reference"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "risk": {
+                "type": "string"
+              },
+              "policy_preview": {
+                "type": "object"
+              },
+              "fixture": {
+                "const": true
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "equivalence": {
+          "const": "asserted_by_caller"
+        },
+        "escalation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "automatic",
+            "allowed_after",
+            "forbidden_after",
+            "how"
+          ],
+          "properties": {
+            "automatic": {
+              "const": false
+            },
+            "allowed_after": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "forbidden_after": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "how": {
+              "type": "string"
+            }
+          }
+        },
+        "execution_rechecks": {
+          "const": true
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "version": "1.0",
     "requires": [
       "desktop.observe"
