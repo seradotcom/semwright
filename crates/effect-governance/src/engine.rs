@@ -5,9 +5,10 @@
 //! The algorithm lives here once; applications contribute only an [`EffectAdapter`].
 
 use crate::{
-    ApiSchema, CollectionRef, ContractError, Digest, EffectOp, EffectPlan, Evidence, EvidenceItem,
-    MAX_EVIDENCE_ITEMS, MemberId, NodeAddress, OpaqueChange, OperationKey, ParamValue, PathSegment,
-    PlanCoverage, PlanDraft, Result, StateNode, StateTree, canonical_digest, invalid,
+    ApiSchema, CollectionRef, CollectionSchema, ContractError, Digest, EffectOp, EffectPlan,
+    EffectTier, Evidence, EvidenceItem, MAX_EVIDENCE_ITEMS, MAX_PLAN_OPS, MemberId, NodeAddress,
+    OpaqueChange, OperationKey, ParamValue, PathSegment, PlanCoverage, PlanDraft, Result,
+    StateNode, StateTree, canonical_digest, invalid,
 };
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -252,11 +253,9 @@ fn differing<'a, V: PartialEq>(
 
 /// Builds the arguments of a derived constructor from the goal node's detail.
 fn constructor_params(
-    schema: &ApiSchema,
-    collection: &CollectionRef,
+    declared: &CollectionSchema,
     goal: &StateNode,
 ) -> Option<(String, BTreeMap<String, ParamValue>)> {
-    let declared = schema.collection(&collection.owner_type, &collection.collection)?;
     'constructors: for ctor in &declared.constructors {
         let mut params = BTreeMap::new();
         for param in &ctor.params {
@@ -303,10 +302,20 @@ pub fn translate_typed(
         let address = &change.address;
         match change.aspect {
             ChangeAspect::Added if address.path.is_empty() => {
+                let (Some(root), Some(goal_node)) =
+                    (schema.root(&address.root), goal.find(address))
+                else {
+                    continue;
+                };
+                let Some((constructor, params)) = constructor_params(root, goal_node) else {
+                    continue;
+                };
                 creates.push(EffectOp::CreateNode {
                     root: address.root.clone(),
                     key: address.key.clone(),
                     kind: change.kind.clone(),
+                    constructor: Some(constructor),
+                    params,
                 });
             }
             ChangeAspect::Added => {
@@ -325,8 +334,9 @@ pub fn translate_typed(
                     owner_type: goal_parent.kind.clone(),
                     collection: name.clone(),
                 };
-                let Some((constructor, params)) =
-                    constructor_params(schema, &collection, goal_node)
+                let Some((constructor, params)) = schema
+                    .collection(&collection.owner_type, &collection.collection)
+                    .and_then(|declared| constructor_params(declared, goal_node))
                 else {
                     continue;
                 };
@@ -555,11 +565,51 @@ fn describe(address: &NodeAddress) -> String {
     if text.is_empty() { "self".into() } else { text }
 }
 
-fn engine_evidence(changes: &[&NodeChange]) -> Vec<EvidenceItem> {
+/// Names of the properties or channels that differ at one change, when both sides
+/// carry detail. Opaque and structural aspects have no named sections.
+fn sections(change: &NodeChange, current: &StateTree, goal: &StateTree) -> Vec<String> {
+    fn keys<V: PartialEq>(
+        a: Option<&BTreeMap<String, V>>,
+        b: Option<&BTreeMap<String, V>>,
+    ) -> Vec<String> {
+        let (Some(a), Some(b)) = (a, b) else {
+            return Vec::new();
+        };
+        a.keys()
+            .chain(b.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|k| a.get(*k) != b.get(*k))
+            .cloned()
+            .collect()
+    }
+    let (Some(c), Some(g)) = (current.find(&change.address), goal.find(&change.address)) else {
+        return Vec::new();
+    };
+    match change.aspect {
+        ChangeAspect::Values => keys(c.values.as_ref(), g.values.as_ref()),
+        ChangeAspect::Relations => keys(c.relations.as_ref(), g.relations.as_ref()),
+        ChangeAspect::Bulk => keys(c.bulk.as_ref(), g.bulk.as_ref()),
+        _ => Vec::new(),
+    }
+}
+
+fn engine_evidence(
+    changes: &[&NodeChange],
+    current: &StateTree,
+    goal: &StateTree,
+) -> Vec<EvidenceItem> {
     let listed: Vec<Value> = changes
         .iter()
         .take(MAX_EVIDENCE_ITEMS / 2)
-        .map(|c| json!({"at": describe(&c.address), "kind": c.kind, "aspect": c.aspect}))
+        .map(|c| {
+            let mut entry = json!({"at": describe(&c.address), "kind": c.kind, "aspect": c.aspect});
+            let named = sections(c, current, goal);
+            if !named.is_empty() {
+                entry["sections"] = json!(named);
+            }
+            entry
+        })
         .collect();
     vec![EvidenceItem {
         field: "changes".into(),
@@ -660,6 +710,9 @@ pub async fn plan(adapter: &dyn EffectAdapter, base: &str, target: &str) -> Resu
     let replay_state = current.digest()?;
 
     let residual = compare(&current, &goal)?;
+    let residual_detail = adapter
+        .state(&existing(&current, &residual.detail_requests()))
+        .await?;
     let mut scopes: BTreeMap<NodeAddress, Vec<&NodeChange>> = BTreeMap::new();
     for change in &residual.changes {
         scopes
@@ -684,7 +737,7 @@ pub async fn plan(adapter: &dyn EffectAdapter, base: &str, target: &str) -> Resu
             evidence: Evidence {
                 node: None,
                 truncated: all.len() > MAX_EVIDENCE_ITEMS / 2,
-                items: engine_evidence(&all),
+                items: engine_evidence(&all, &residual_detail, &goal),
             },
         });
     } else {
@@ -697,7 +750,7 @@ pub async fn plan(adapter: &dyn EffectAdapter, base: &str, target: &str) -> Resu
             let Some(node) = goal.find(scope) else {
                 return Err(invalid("residual scope vanished from the goal state"));
             };
-            let mut items = engine_evidence(changes);
+            let mut items = engine_evidence(changes, &residual_detail, &goal);
             let summary = merge_summaries(
                 before.remove(scope).unwrap_or_default(),
                 adapter.summarize(scope).await?,
@@ -801,7 +854,9 @@ impl ApplySelection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyReport {
-    pub plan_id: String,
+    /// The sealed plan this apply implemented, when it came from one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
     pub applied: Vec<OperationKey>,
     /// Plan operations the selection left out.
     pub discarded: Vec<OperationKey>,
@@ -850,7 +905,6 @@ pub async fn apply(
             chosen
         }
     };
-    let mut applied = Vec::new();
     let mut discarded = Vec::new();
     for op in &plan.bulk {
         if !selection.bulk {
@@ -863,28 +917,13 @@ pub async fn apply(
         }
     }
 
-    adapter.open_scratch(document).await?;
-    let initial = adapter.state(&[]).await?;
-    check_same(
-        &initial.digest()?,
-        &plan.base_state,
-        "the document no longer reads as the plan's base; nothing was changed or saved",
-    )?;
-    let ops = plan
+    let ops: Vec<&EffectOp> = plan
         .typed
         .iter()
-        .chain(plan.bulk.iter().filter(|_| selection.bulk));
-    for (index, op) in ops.enumerate() {
-        match adapter.apply(op, source).await {
-            Ok(()) => applied.push(op.validate(&schema)?),
-            Err(error) if uncertain(&error) => return Err(error),
-            Err(error) => {
-                return Err(ContractError::Stale(format!(
-                    "operation {index} no longer applies; nothing was saved: {error}"
-                )));
-            }
-        }
-    }
+        .chain(plan.bulk.iter().filter(|_| selection.bulk))
+        .collect();
+    let mut applied =
+        replay_ops(adapter, &schema, document, source, &ops, &plan.base_state).await?;
     let replayed = adapter.state(&[]).await?;
     let expected = if selection.bulk {
         &plan.replay_state
@@ -931,10 +970,73 @@ pub async fn apply(
             verified = observed.digest()? == plan.target_state;
         }
     }
+    finish(
+        adapter,
+        Some(plan.plan_id.clone()),
+        applied,
+        discarded,
+        verified,
+        &observed,
+    )
+    .await
+}
+
+/// Opens `document`, refuses unless it reads as `expected_base`, and applies `ops` in
+/// order. Nothing is saved. A rejected operation is reported as a conflict.
+async fn replay_ops(
+    adapter: &dyn EffectAdapter,
+    schema: &ApiSchema,
+    document: &str,
+    source: &str,
+    ops: &[&EffectOp],
+    expected_base: &Digest,
+) -> Result<Vec<OperationKey>> {
+    let keys = ops
+        .iter()
+        .map(|op| {
+            if op.tier() == EffectTier::Opaque {
+                return Err(invalid("adoptions are applied through a plan selection"));
+            }
+            op.validate(schema)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if ops.len() > MAX_PLAN_OPS {
+        return Err(ContractError::Limit("too many operations".into()));
+    }
+    adapter.open_scratch(document).await?;
+    let initial = adapter.state(&[]).await?;
+    check_same(
+        &initial.digest()?,
+        expected_base,
+        "the document no longer reads as the plan's base; nothing was changed or saved",
+    )?;
+    for (index, op) in ops.iter().enumerate() {
+        match adapter.apply(op, source).await {
+            Ok(()) => {}
+            Err(error) if uncertain(&error) => return Err(error),
+            Err(error) => {
+                return Err(ContractError::Stale(format!(
+                    "operation {index} no longer applies; nothing was saved: {error}"
+                )));
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// Saves only a verified result and confirms persistence by reopening.
+async fn finish(
+    adapter: &dyn EffectAdapter,
+    plan_id: Option<String>,
+    applied: Vec<OperationKey>,
+    discarded: Vec<OperationKey>,
+    verified: bool,
+    observed: &StateTree,
+) -> Result<ApplyReport> {
     let verified_state = observed.digest()?;
     if !verified {
         return Ok(ApplyReport {
-            plan_id: plan.plan_id.clone(),
+            plan_id,
             applied,
             discarded,
             verified: false,
@@ -942,14 +1044,33 @@ pub async fn apply(
             observed_state: verified_state,
         });
     }
-    let reopened = adapter.save_and_reopen().await?;
-    let reopened_state = reopened.digest()?;
+    let reopened = adapter.save_and_reopen().await?.digest()?;
     Ok(ApplyReport {
-        plan_id: plan.plan_id.clone(),
+        plan_id,
         applied,
         discarded,
         verified: true,
-        persisted: reopened_state == verified_state,
-        observed_state: reopened_state,
+        persisted: reopened == verified_state,
+        observed_state: reopened,
     })
+}
+
+/// Applies typed and bulk operations to `document` without a sealed plan: refuses
+/// unless the document reads as `expected_base`, saves only if the result reads as
+/// `expected_state`, and confirms persistence by reopening. Drivers whose apply command
+/// predates sealed plans keep their command shape on top of this.
+pub async fn apply_ops(
+    adapter: &dyn EffectAdapter,
+    document: &str,
+    source: &str,
+    ops: &[EffectOp],
+    expected_base: &Digest,
+    expected_state: &Digest,
+) -> Result<ApplyReport> {
+    let schema = adapter.schema().await?;
+    let refs: Vec<&EffectOp> = ops.iter().collect();
+    let applied = replay_ops(adapter, &schema, document, source, &refs, expected_base).await?;
+    let observed = adapter.state(&[]).await?;
+    let verified = observed.digest()? == *expected_state;
+    finish(adapter, None, applied, Vec::new(), verified, &observed).await
 }

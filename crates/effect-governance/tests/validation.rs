@@ -248,6 +248,8 @@ fn nodes_are_created_only_in_constructible_roots() {
         root: root.into(),
         key: "New".into(),
         kind: kind.into(),
+        constructor: None,
+        params: Default::default(),
     };
     assert_eq!(
         create("materials", "SpecialMaterial")
@@ -473,4 +475,41 @@ fn ops_round_trip_and_reject_unknown_fields() {
     assert!(strict_decode::<EffectOp>(smuggled).is_err());
     let generic_call = br#"{"op":"call","function":"bpy.ops.wm.quit"}"#;
     assert!(strict_decode::<EffectOp>(generic_call).is_err());
+}
+
+#[test]
+fn node_creation_takes_constructor_arguments() {
+    let mut schema = schema();
+    schema.roots[0].constructors[0].params = vec![ParamSchema {
+        id: "data".into(),
+        required: true,
+        value: None,
+        reference: Some("Image".into()),
+    }];
+    schema.validate().unwrap();
+    let create = |params: Vec<(&str, ParamValue)>| EffectOp::CreateNode {
+        root: "materials".into(),
+        key: "New".into(),
+        kind: "Material".into(),
+        constructor: Some("new".into()),
+        params: params.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+    };
+    invalid(create(vec![]).validate(&schema));
+    invalid(create(vec![("data", ParamValue::Value(json!("Img")))]).validate(&schema));
+    let with_data = create(vec![(
+        "data",
+        ParamValue::Reference(NodeAddress::document_node("images", "Img")),
+    )]);
+    assert_eq!(
+        with_data.validate(&schema).unwrap().as_str(),
+        "fixture:Material:create"
+    );
+    let unknown = EffectOp::CreateNode {
+        root: "materials".into(),
+        key: "New".into(),
+        kind: "Material".into(),
+        constructor: Some("from_file".into()),
+        params: Default::default(),
+    };
+    invalid(unknown.validate(&schema));
 }
