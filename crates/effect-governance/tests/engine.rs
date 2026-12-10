@@ -626,13 +626,59 @@ async fn opaque_evidence_names_the_differing_properties() {
     let adapter = adapter_with(&base, &target);
     let plan = plan(&adapter, BASE, TARGET).await.unwrap();
     assert_eq!(plan.opaque.len(), 1, "a dangling relation cannot be set");
-    let changes = plan.opaque[0]
+    let change = plan.opaque[0]
         .evidence
         .items
         .iter()
-        .find(|i| i.field == "changes")
+        .find(|i| i.field == "change")
         .and_then(|i| i.after.clone())
         .unwrap();
-    assert_eq!(changes[0]["aspect"], json!("relations"));
-    assert_eq!(changes[0]["sections"], json!(["link"]));
+    assert_eq!(change, json!("self Item relations: link"));
+}
+
+#[tokio::test]
+async fn declared_types_are_bound_to_the_observed_nodes() {
+    let mut parent = item("A", 0.0);
+    parent.items.insert("x".into(), item("A", 1.0));
+    let base = doc(vec![(ITEMS, "a", parent)]);
+    let adapter = adapter_with(&base, &base);
+    let base_state = state_of(&base).digest().unwrap();
+    let child = NodeAddress::document_node(ITEMS, "a").child([
+        PathSegment::Field("items".into()),
+        PathSegment::Member("x".into()),
+    ]);
+    // `Layer.weight` is a valid operation in isolation; the node is an `Item`.
+    let mislabeled = EffectOp::SetValue {
+        node: child,
+        node_type: LAYER.into(),
+        property: "weight".into(),
+        value: json!(1),
+    };
+    mislabeled.validate(&reference_schema()).unwrap();
+    let refused = apply_ops(
+        &adapter,
+        WORK,
+        TARGET,
+        &[mislabeled],
+        &base_state,
+        &base_state,
+    )
+    .await;
+    match refused {
+        Err(ContractError::Invalid(message)) => assert!(message.contains("not the declared")),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert_eq!(adapter.saves().unwrap(), 0);
+
+    let ghost = EffectOp::SetValue {
+        node: NodeAddress::document_node(ITEMS, "ghost"),
+        node_type: ITEM.into(),
+        property: "value".into(),
+        value: json!(1.0),
+    };
+    let unbound = apply_ops(&adapter, WORK, TARGET, &[ghost], &base_state, &base_state).await;
+    assert!(
+        matches!(unbound, Err(ContractError::Invalid(_))),
+        "{unbound:?}"
+    );
 }

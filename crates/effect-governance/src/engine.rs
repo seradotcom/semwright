@@ -8,7 +8,7 @@ use crate::{
     ApiSchema, CollectionRef, CollectionSchema, ContractError, Digest, EffectOp, EffectPlan,
     EffectTier, Evidence, EvidenceItem, MAX_EVIDENCE_ITEMS, MAX_PLAN_OPS, MemberId, NodeAddress,
     OpaqueChange, OperationKey, ParamValue, PathSegment, PlanCoverage, PlanDraft, Result,
-    StateNode, StateTree, canonical_digest, invalid,
+    StateNode, StateTree, bound_evidence_value, canonical_digest, check, identifier, invalid,
 };
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -594,28 +594,65 @@ fn sections(change: &NodeChange, current: &StateTree, goal: &StateTree) -> Vec<S
     }
 }
 
+/// One `change` item per residual change, as short text such as
+/// `.layers[0] Layer values: weight`, so the approval prompt shows where the
+/// subtree differs and which properties are involved.
 fn engine_evidence(
     changes: &[&NodeChange],
     current: &StateTree,
     goal: &StateTree,
 ) -> Vec<EvidenceItem> {
-    let listed: Vec<Value> = changes
+    changes
         .iter()
         .take(MAX_EVIDENCE_ITEMS / 2)
         .map(|c| {
-            let mut entry = json!({"at": describe(&c.address), "kind": c.kind, "aspect": c.aspect});
+            let mut text = format!(
+                "{} {} {}",
+                describe(&c.address),
+                c.kind,
+                json!(c.aspect).as_str().unwrap_or_default()
+            );
             let named = sections(c, current, goal);
             if !named.is_empty() {
-                entry["sections"] = json!(named);
+                text.push_str(": ");
+                text.push_str(&named.join(", "));
             }
-            entry
+            let (after, _) = bound_evidence_value(Value::String(text));
+            EvidenceItem {
+                field: "change".into(),
+                before: None,
+                after: Some(after),
+            }
         })
-        .collect();
-    vec![EvidenceItem {
-        field: "changes".into(),
-        before: None,
-        after: Some(Value::Array(listed)),
-    }]
+        .collect()
+}
+
+/// Keeps only adapter facts that fit the evidence contract. Returns whether anything
+/// was dropped or cut.
+fn bound_summary(items: Vec<EvidenceItem>) -> (Vec<EvidenceItem>, bool) {
+    let mut cut = false;
+    let mut kept = Vec::new();
+    for item in items {
+        if identifier(&item.field, "evidence field").is_err() {
+            cut = true;
+            continue;
+        }
+        let mut bound = |value: Option<Value>| {
+            value.map(|v| {
+                let (v, was_cut) = bound_evidence_value(v);
+                cut |= was_cut;
+                v
+            })
+        };
+        let before = bound(item.before);
+        let after = bound(item.after);
+        kept.push(EvidenceItem {
+            field: item.field,
+            before,
+            after,
+        });
+    }
+    (kept, cut)
 }
 
 fn merge_summaries(before: Vec<EvidenceItem>, after: Vec<EvidenceItem>) -> Vec<EvidenceItem> {
@@ -751,12 +788,12 @@ pub async fn plan(adapter: &dyn EffectAdapter, base: &str, target: &str) -> Resu
                 return Err(invalid("residual scope vanished from the goal state"));
             };
             let mut items = engine_evidence(changes, &residual_detail, &goal);
-            let summary = merge_summaries(
+            let (summary, cut) = bound_summary(merge_summaries(
                 before.remove(scope).unwrap_or_default(),
                 adapter.summarize(scope).await?,
-            );
+            ));
             let room = MAX_EVIDENCE_ITEMS - items.len();
-            let truncated = summary.len() > room || changes.len() > MAX_EVIDENCE_ITEMS / 2;
+            let truncated = cut || summary.len() > room || changes.len() > MAX_EVIDENCE_ITEMS / 2;
             items.extend(summary.into_iter().take(room));
             opaque.push(OpaqueChange {
                 op: EffectOp::AdoptSubtree {
@@ -948,6 +985,9 @@ pub async fn apply(
             whole |= matches!(change.op, EffectOp::AdoptDocument { .. });
         }
         observed = adapter.state(&[]).await?;
+        for change in &chosen {
+            check_adopted(&schema, &observed, &change.op)?;
+        }
         let after = node_digests(&observed)?;
         verified = if whole {
             observed.digest()? == plan.target_state
@@ -1010,6 +1050,8 @@ async fn replay_ops(
         expected_base,
         "the document no longer reads as the plan's base; nothing was changed or saved",
     )?;
+    initial.validate(schema)?;
+    bind_declared_types(&initial, ops)?;
     for (index, op) in ops.iter().enumerate() {
         match adapter.apply(op, source).await {
             Ok(()) => {}
@@ -1022,6 +1064,132 @@ async fn replay_ops(
         }
     }
     Ok(keys)
+}
+
+/// Checks every type an operation declares against the node it names. Validation and
+/// operation keys trust the declared type, so declaring a base type for a node whose
+/// kind is a sensitive subtype would otherwise pass. Nodes the base holds must match
+/// exactly; a node the base lacks is accepted only at or below content an earlier
+/// operation in the same list creates.
+fn bind_declared_types(base: &StateTree, ops: &[&EffectOp]) -> Result<()> {
+    // Created document nodes with their kind, and collection owners whose new members
+    // the base cannot show.
+    let mut created: Vec<(NodeAddress, Option<&str>)> = Vec::new();
+    for op in ops {
+        match op {
+            EffectOp::SetValue {
+                node, node_type, ..
+            }
+            | EffectOp::SetRelation {
+                node, node_type, ..
+            }
+            | EffectOp::WriteBulk {
+                node, node_type, ..
+            }
+            | EffectOp::AdoptSubtree {
+                node, node_type, ..
+            } => expect_kind(base, &created, node, node_type)?,
+            EffectOp::AddMember { collection, .. } => {
+                expect_kind(base, &created, &collection.owner, &collection.owner_type)?;
+                created.push((collection.owner.clone(), None));
+            }
+            EffectOp::RemoveMember { collection, .. } | EffectOp::MoveMember { collection, .. } => {
+                expect_kind(base, &created, &collection.owner, &collection.owner_type)?
+            }
+            EffectOp::CreateNode {
+                root, key, kind, ..
+            } => created.push((
+                NodeAddress::document_node(root.clone(), key.clone()),
+                Some(kind.as_str()),
+            )),
+            EffectOp::RemoveNode { root, key, kind } => expect_kind(
+                base,
+                &created,
+                &NodeAddress::document_node(root.clone(), key.clone()),
+                kind,
+            )?,
+            EffectOp::AdoptDocument { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn expect_kind(
+    base: &StateTree,
+    created: &[(NodeAddress, Option<&str>)],
+    node: &NodeAddress,
+    declared: &str,
+) -> Result<()> {
+    // A node created by an earlier operation replaces whatever the base held there.
+    if let Some(kind) = created
+        .iter()
+        .rev()
+        .find_map(|(address, kind)| kind.filter(|_| address == node))
+    {
+        return check(
+            kind == declared,
+            format!(
+                "{} is created as a {kind}, not the declared {declared}",
+                describe_node(node)
+            ),
+        );
+    }
+    if let Some(found) = base.find(node) {
+        return check(
+            found.kind == declared,
+            format!(
+                "{} is a {}, not the declared {declared}",
+                describe_node(node),
+                found.kind
+            ),
+        );
+    }
+    if created.iter().any(|(address, _)| node.is_below(address)) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{} is not in the observed base, so its declared type cannot be bound",
+        describe_node(node)
+    )))
+}
+
+fn describe_node(node: &NodeAddress) -> String {
+    format!("{}/{}{}", node.root, node.key, describe(node))
+}
+
+/// An adopted subtree must be of the declared kind, and must not hold sensitive
+/// content unless the adoption declared it, whatever the plan claimed.
+fn check_adopted(schema: &ApiSchema, observed: &StateTree, op: &EffectOp) -> Result<()> {
+    let EffectOp::AdoptSubtree {
+        node,
+        node_type,
+        sensitive,
+        ..
+    } = op
+    else {
+        return Ok(());
+    };
+    let found = observed.find(node).ok_or_else(|| {
+        invalid(format!(
+            "adopted {} cannot be read back; nothing was saved",
+            describe_node(node)
+        ))
+    })?;
+    check(
+        &found.kind == node_type,
+        format!(
+            "adopted {} is a {}, not the declared {node_type}; nothing was saved",
+            describe_node(node),
+            found.kind
+        ),
+    )?;
+    check(
+        *sensitive || !subtree_sensitive(schema, found),
+        format!(
+            "adopted {} holds sensitive content the adoption did not declare; nothing was saved",
+            describe_node(node)
+        ),
+    )
 }
 
 /// Saves only a verified result and confirms persistence by reopening.

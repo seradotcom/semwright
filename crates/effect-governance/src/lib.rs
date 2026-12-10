@@ -50,6 +50,9 @@ pub const MAX_ARRAY_ELEMENTS: usize = 4096;
 pub const MAX_BULK_BYTES: u64 = 1 << 34;
 /// Upper bound for evidence items attached to one opaque change.
 pub const MAX_EVIDENCE_ITEMS: usize = 64;
+/// Upper bound for the text of one evidence value. Evidence reaches approval prompts,
+/// so it stays short and scalar.
+pub const MAX_EVIDENCE_VALUE_BYTES: usize = 512;
 
 pub(crate) fn invalid(message: impl Into<String>) -> ContractError {
     ContractError::Invalid(message.into())
@@ -73,6 +76,17 @@ pub(crate) fn identifier(value: &str, what: &str) -> Result<()> {
                 .chars()
                 .any(|c| c.is_control() || matches!(c, ':' | '[' | ']')),
         format!("{what} must be a nonempty, bounded identifier without control or key delimiters"),
+    )
+}
+
+/// Type and member identifiers also reserve `.`, which joins them in operation keys:
+/// otherwise type `A.b` with member `c` and type `A` with member `b.c` would share the
+/// key `app:A.b.c:set`, and keys are policy and audit subjects.
+pub(crate) fn member_identifier(value: &str, what: &str) -> Result<()> {
+    identifier(value, what)?;
+    check(
+        !value.contains('.'),
+        format!("{what} must not contain the key separator `.`"),
     )
 }
 
