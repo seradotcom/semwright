@@ -9,11 +9,14 @@
 //! This crate is pure: no I/O, native APIs or execution authority. Canonical JSON and
 //! digests are shared with `semwright-semantic-composition`.
 
+mod engine;
 mod op;
 mod plan;
+pub mod reference;
 mod schema;
 mod state;
 
+pub use engine::*;
 pub use op::*;
 pub use plan::*;
 pub use schema::*;

@@ -3414,10 +3414,13 @@ dependencies = [
 name = "semwright-effect-governance"
 version = "1.0.0"
 dependencies = [
+ "async-trait",
+ "proptest",
  "schemars",
  "semwright-semantic-composition",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
