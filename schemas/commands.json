@@ -965,6 +965,319 @@
     ]
   },
   {
+    "name": "governed.blender.propose",
+    "version": "1.0",
+    "description": "Run the configured Blender MCP code tool on a shadow copy of a workspace .blend, then express its effect as typed changes plus declared opaque residue. The real file is not modified.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "blend": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 262144
+        }
+      },
+      "required": [
+        "blend",
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "blend": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "base_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "target_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "typed": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "opaque": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "fully_typed": {
+          "type": "boolean"
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "upstream_result": {},
+        "upstream_result_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "untrusted_content": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest",
+        "blend",
+        "base_sha256",
+        "target_sha256",
+        "typed",
+        "opaque",
+        "fully_typed",
+        "rounds",
+        "upstream_result",
+        "upstream_result_bytes",
+        "untrusted_content"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 900000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "governed.blender.apply",
+    "version": "1.0",
+    "description": "Replay a proposed plan's typed changes on the real .blend through the Blender driver; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "typed_only": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "blend": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "applied": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "persisted": {
+          "type": "boolean"
+        },
+        "dropped_opaque": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        }
+      },
+      "required": [
+        "plan_id",
+        "blend",
+        "applied",
+        "verified",
+        "persisted",
+        "dropped_opaque"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 900000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "governed.blender.adopt",
+    "version": "1.0",
+    "description": "Replace the real .blend with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "blend": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "adopted_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "opaque": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        }
+      },
+      "required": [
+        "plan_id",
+        "blend",
+        "adopted_sha256",
+        "verified",
+        "opaque"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "destructive",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 300000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "governed.blender.discard",
+    "version": "1.0",
+    "description": "Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the shadow directory.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "plan_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "discarded": {
+          "type": "boolean",
+          "const": true
+        },
+        "shadow_files_retained": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "plan_id",
+        "discarded",
+        "shadow_files_retained"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "mutating",
+    "idempotency": "idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "name": "app.list",
     "version": "1.0",
     "description": "Enumerate accessible applications; incomplete accessibility is reported.",

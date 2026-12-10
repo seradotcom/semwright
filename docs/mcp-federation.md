@@ -168,6 +168,44 @@ SDK cancellation mechanism. Broker timeouts also cancel the provider context.
 External tool error text is not copied into trusted error channels. Semwright reports a
 bounded generic backend failure and retains provenance/audit metadata.
 
+## Governed Blender code tools
+
+A Blender MCP that runs Python is imported as `privilege_sensitive`: approving it approves code,
+not effects. The owner can instead route a file-oriented code tool through the governed commands:
+
+```toml
+[governed_blender]
+tool = "<imported capability that runs code against a .blend path>"
+code_argument = "code"
+path_argument = "blend_file"
+denied_tools = ["<imported capability that runs code in a live session>"]
+root = "blender_workspace"          # filesystem grant whose path is the Blender driver workspace
+shadow_directory = "semwright-shadow"
+upstream_shadow_directory = "/workspace/shadow"
+```
+
+The upstream must mount `<root>/<shadow_directory>` writable at `upstream_shadow_directory` and
+have no other view of the workspace. The policy must grant `governed.blender`, the imported tool,
+`artifact.handoff` on `root`, and the Blender driver's effect commands.
+
+- `governed.blender.propose {blend, code}` copies the file into the shadow directory, runs the tool
+  on the copy, freezes the result and asks the Blender driver to reproduce it with typed changes
+  (`driver.blender.effect.plan`). It returns the typed changes, the opaque residue the replay could
+  not reproduce, and a single-use plan id and digest. The real file is not written.
+- `governed.blender.apply {plan_id, plan_digest, typed_only?}` checks that the real file still has
+  the bytes the plan started from (`Conflict` otherwise) and replays the typed changes with
+  `driver.blender.effect.apply`, which saves only when the result matches the planned state. A
+  plan with opaque changes is refused unless `typed_only` drops them explicitly.
+- `governed.blender.adopt {plan_id, plan_digest}` replaces the real file with the frozen shadow
+  result, opaque changes included, after the same base check, and reads the file back. It is
+  destructive and asks the operator with a summary of the plan.
+- `governed.blender.discard {plan_id}` forgets a plan. Shadow files are kept; the broker has no
+  delete primitive.
+
+Plans live in broker memory, belong to the session that proposed them and are consumed by the
+first apply or adopt, whatever its outcome. Each step is a nested broker call with its own policy,
+approval and audit. The tools listed in `denied_tools` are refused with no fallback.
+
 ## Current limits
 
 The first federation pass intentionally does not claim:

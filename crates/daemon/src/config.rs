@@ -29,6 +29,9 @@ pub struct Config {
     /// Trusted executables explicitly selected by the owner. Tool calls remain policy-gated.
     #[serde(default)]
     pub trusted_mcp_stdio_upstreams: Vec<StdioUpstreamConfig>,
+    /// Owner opt-in to govern a code-running Blender MCP tool through shadow copies.
+    #[serde(default)]
+    pub governed_blender: Option<semwright_core::governed::GovernedBlenderConfig>,
     #[serde(default)]
     pub plugins: Vec<PathBuf>,
     #[serde(default)]
@@ -65,6 +68,7 @@ impl Default for Config {
             browser: BrowserConfig::default(),
             blender_socket: None,
             trusted_mcp_stdio_upstreams: vec![],
+            governed_blender: None,
             plugins: vec![],
             drivers: vec![],
             driver_network: false,
@@ -244,6 +248,39 @@ slug = "fixture"
 program = "/usr/bin/true"
 sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 trust_everything = true
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn governed_blender_configuration_is_explicit_and_strict() {
+        let parsed: Config = toml::from_str(
+            r#"
+[governed_blender]
+tool = "mcp.blender.execute_blender_code_for_cli"
+code_argument = "code"
+path_argument = "blend_file"
+denied_tools = ["mcp.blender.execute_blender_code"]
+root = "blender_workspace"
+upstream_shadow_directory = "/workspace/shadow"
+"#,
+        )
+        .unwrap();
+        let governed = parsed.governed_blender.unwrap();
+        assert_eq!(governed.shadow_directory, "semwright-shadow");
+        assert!(governed.validate().is_ok());
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+[governed_blender]
+tool = "mcp.blender.run"
+code_argument = "code"
+path_argument = "blend_file"
+root = "blender_workspace"
+upstream_shadow_directory = "/workspace/shadow"
+apply_without_approval = true
 "#
             )
             .is_err()
