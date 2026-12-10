@@ -59,6 +59,8 @@ pub struct EffectPlan {
     pub app: AppIdentity,
     pub schema_digest: Digest,
     pub base_state: Digest,
+    /// State reached by replaying only the typed tier on a scratch copy.
+    pub typed_state: Digest,
     /// State reached by replaying the typed and bulk tiers on a scratch copy.
     pub replay_state: Digest,
     pub target_state: Digest,
@@ -76,6 +78,7 @@ pub struct PlanDraft {
     pub app: AppIdentity,
     pub schema_digest: Digest,
     pub base_state: Digest,
+    pub typed_state: Digest,
     pub replay_state: Digest,
     pub target_state: Digest,
     pub typed: Vec<EffectOp>,
@@ -91,6 +94,7 @@ struct PlanDigestView<'a> {
     app: &'a AppIdentity,
     schema_digest: &'a Digest,
     base_state: &'a Digest,
+    typed_state: &'a Digest,
     replay_state: &'a Digest,
     target_state: &'a Digest,
     typed: &'a [EffectOp],
@@ -117,6 +121,7 @@ impl EffectPlan {
             app: draft.app,
             schema_digest: draft.schema_digest,
             base_state: draft.base_state,
+            typed_state: draft.typed_state,
             replay_state: draft.replay_state,
             target_state: draft.target_state,
             typed: draft.typed,
@@ -143,6 +148,7 @@ impl EffectPlan {
             app: &self.app,
             schema_digest: &self.schema_digest,
             base_state: &self.base_state,
+            typed_state: &self.typed_state,
             replay_state: &self.replay_state,
             target_state: &self.target_state,
             typed: &self.typed,
@@ -165,6 +171,10 @@ impl EffectPlan {
         check(
             self.schema_digest == schema.digest()?,
             "plan was built against a different schema",
+        )?;
+        check(
+            !self.bulk.is_empty() || self.typed_state == self.replay_state,
+            "without bulk writes the typed and replay states must coincide",
         )?;
         check(
             self.typed.len() + self.bulk.len() + self.opaque.len() <= MAX_PLAN_OPS,

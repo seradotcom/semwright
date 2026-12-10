@@ -305,6 +305,7 @@ fn draft(schema: &ApiSchema) -> PlanDraft {
         app: schema.app.clone(),
         schema_digest: schema.digest().unwrap(),
         base_state: digest("base"),
+        typed_state: digest("target"),
         replay_state: digest("target"),
         target_state: digest("target"),
         typed: vec![
