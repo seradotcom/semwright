@@ -2056,3 +2056,59 @@ async fn route_plan_bounds_candidate_count() {
     let empty = f.call("route.plan", json!({"candidates":[]})).await;
     assert!(!empty.ok);
 }
+
+#[tokio::test]
+async fn executions_report_the_selected_route_and_fidelity_only_on_success() {
+    let f = RouteFixture::new(true, &[]);
+    let native = f.call("blender.object.list", json!({})).await;
+    assert!(native.ok, "{native:?}");
+    assert_eq!(native.execution.route_level, Some(1));
+    assert_eq!(
+        native.execution.fidelity,
+        Some(semwright_types::RouteFidelity::Exact)
+    );
+    let wire = serde_json::to_value(&native).unwrap();
+    assert_eq!(wire["execution"]["route_level"], 1);
+    assert_eq!(wire["execution"]["fidelity"], "exact");
+
+    let planned = f
+        .call(
+            "route.plan",
+            json!({"candidates":[{"command":"blender.object.list"}]}),
+        )
+        .await;
+    assert!(planned.ok, "{planned:?}");
+    assert_eq!(planned.execution.route_level, Some(0));
+    assert_eq!(
+        planned.execution.fidelity,
+        Some(semwright_types::RouteFidelity::Broker)
+    );
+
+    let unknown = f.call("example.missing.command", json!({})).await;
+    assert!(!unknown.ok);
+    assert_eq!(unknown.execution.route_level, None);
+    assert_eq!(unknown.execution.fidelity, None);
+    let wire = serde_json::to_value(&unknown).unwrap();
+    assert!(wire["execution"].get("route_level").is_none());
+
+    // No route is claimed for a native operation that never found a live backend.
+    let offline = RouteFixture::new(false, &[]);
+    let refused = offline.call("blender.object.list", json!({})).await;
+    assert!(!refused.ok);
+    assert_eq!(refused.execution.route_level, None);
+
+    // A request that selected a route but did not succeed (declined confirmation or a backend
+    // failure) names the selected route and claims no fidelity.
+    let unsuccessful = f
+        .call(
+            "blender.object.transform",
+            json!({"name":"Cube","location":[1,2,3]}),
+        )
+        .await;
+    assert!(!unsuccessful.ok, "{unsuccessful:?}");
+    assert_eq!(unsuccessful.execution.backend, "blender");
+    assert_eq!(unsuccessful.execution.route_level, Some(1));
+    assert_eq!(unsuccessful.execution.fidelity, None);
+    let wire = serde_json::to_value(&unsuccessful).unwrap();
+    assert!(wire["execution"].get("fidelity").is_none());
+}
