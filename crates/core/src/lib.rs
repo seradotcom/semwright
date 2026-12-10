@@ -11,7 +11,10 @@ use providers::{Invocation, ProviderCatalog, ProviderLease};
 use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
-use semwright_policy::{Policy, confirmation_summary};
+use semwright_policy::{
+    MAX_APPROVAL_SUMMARY_CHARS, Policy, confirmation_summary, displayed_summary_len,
+    reject_reserved_arguments,
+};
 use semwright_recipes::{Executor, Recipe};
 use semwright_registry::Registry;
 use semwright_types::*;
@@ -708,6 +711,10 @@ impl Broker {
             dynamic_provider,
         } = invocation?;
         let descriptor = &capability.descriptor;
+        if let Err(error) = reject_reserved_arguments(&request.args) {
+            audit.decision("deny");
+            return Err(error);
+        }
         capability.validate_input(&request.args)?;
         let native_ref_capable = capability.metadata.source == SourceKind::Builtin
             || dynamic_provider
@@ -902,6 +909,13 @@ impl Broker {
             } else {
                 confirmation_summary(&request.command, &request.args)
             };
+            if displayed_summary_len(&summary) > MAX_APPROVAL_SUMMARY_CHARS {
+                audit.decision("deny");
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "Request is too large for the operator to review in full; approval was not requested",
+                ));
+            }
             if !self
                 .approver
                 .approve(
