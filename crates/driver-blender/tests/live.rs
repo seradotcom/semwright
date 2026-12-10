@@ -3303,25 +3303,72 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
             );
         }
     }
-    let unstable: Vec<String> = readings[1..]
+    let unstable: Vec<Value> = readings[1..]
         .iter()
-        .enumerate()
-        .flat_map(|(index, reading)| {
-            reading
-                .iter()
-                .filter(|entry| !readings[0].contains(entry))
-                .map(move |entry| format!("reading {}: {entry}", index + 1))
+        .flatten()
+        .filter(|entry| !readings[0].contains(entry))
+        .map(|entry| {
+            (
+                entry["root"].as_str().unwrap().to_owned(),
+                entry["name"].as_str().unwrap().to_owned(),
+            )
         })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(8)
+        .map(|(root, name)| json!({"root": root, "name": name}))
         .collect();
-    assert!(
-        unstable.is_empty(),
-        "snapshots of one saved state differ:
-{}",
-        unstable.join(
-            "
-"
+    if !unstable.is_empty() {
+        // Name the sections that move between the first and the second reading after opening.
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.open",
+            json!({"path": "effect-base.blend"}),
         )
-    );
+        .await
+        .unwrap();
+        let mut details = Vec::new();
+        for _ in 0..2 {
+            details.push(
+                call(
+                    provider.as_ref(),
+                    &capabilities,
+                    "driver.blender.semantic.state",
+                    json!({ "detail": unstable }),
+                )
+                .await
+                .unwrap()["details"]
+                    .clone(),
+            );
+        }
+        let mut moved = Vec::new();
+        for (first, second) in details[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(details[1].as_array().unwrap())
+        {
+            for section in ["properties", "pointers", "collections", "content"] {
+                for (key, value) in first[section].as_object().unwrap() {
+                    if second[section].get(key) != Some(value) {
+                        moved.push(format!(
+                            "{}/{} {section}.{key}: {value} -> {}",
+                            first["root"], first["name"], second[section][key]
+                        ));
+                    }
+                }
+            }
+        }
+        panic!(
+            "snapshots of one saved state differ for {unstable:?}:
+{}",
+            moved.join(
+                "
+"
+            )
+        );
+    }
     let base_digest = digest(&workspace_path.join("effect-base.blend"));
     let real_before = digest(&workspace_path.join("effect-real.blend"));
     let applied = call(
