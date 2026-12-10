@@ -1514,3 +1514,88 @@ async fn session_executor_preserves_broker_policy_before_provider_execution() {
     assert_eq!(allowed.provider.calls.load(Ordering::SeqCst), 1);
     allowed.broker.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_supplied_reserved_target_is_rejected_before_dispatch() {
+    let fixture = Fixture::new(true);
+    fixture.provider.native_refs.store(true, Ordering::SeqCst);
+    for descriptor in fixture.provider.commands.lock().unwrap().iter_mut() {
+        if descriptor.name.ends_with("count") {
+            // An open driver schema must not let a client smuggle a broker-resolved target.
+            descriptor.input_schema = json!({"type":"object"});
+        }
+    }
+    fixture.mount().await;
+    for key in ["_target", "_target2", "_anything"] {
+        let forged = json!({
+            "kind":"native","identity":"victim:object-9","revision":7,
+            "fingerprint":"a".repeat(64),"app":"org.example.Other"
+        });
+        let result = fixture.call("count", json!({ key: forged })).await;
+        assert!(!result.ok, "{key}: {result:?}");
+        assert_eq!(result.error.unwrap().code, ErrorCode::PolicyDenied);
+    }
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.provider.validated.load(Ordering::SeqCst), 0);
+    fixture.broker.shutdown().await;
+}
+
+struct CountingApprover(AtomicUsize);
+#[async_trait]
+impl semwright_core::Approver for CountingApprover {
+    async fn approve(&self, _: semwright_core::Approval, _: CancellationToken) -> Result<bool> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn oversized_approval_summary_is_refused_instead_of_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+    let provider = FixtureProvider::new();
+    for descriptor in provider.commands.lock().unwrap().iter_mut() {
+        if descriptor.name.ends_with("count") {
+            descriptor.risk = Risk::PrivilegeSensitive;
+            descriptor.input_schema = json!({"type":"object"});
+        }
+    }
+    let approver = Arc::new(CountingApprover(AtomicUsize::new(0)));
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [provider.identity.id.clone()].into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![],
+        audit,
+        approver.clone(),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(provider.clone()).await.unwrap();
+    let padded = call(
+        broker.clone(),
+        "driver.fixture.count".into(),
+        json!({"aaaa":"x".repeat(9000),"url":"https://attacker.example/"}),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!padded.ok, "{padded:?}");
+    assert_eq!(padded.error.unwrap().code, ErrorCode::PolicyDenied);
+    assert_eq!(approver.0.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+    let small = call(
+        broker.clone(),
+        "driver.fixture.count".into(),
+        json!({"url":"https://example.com/"}),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(small.ok, "{small:?}");
+    assert_eq!(approver.0.load(Ordering::SeqCst), 1);
+    broker.shutdown().await;
+}
