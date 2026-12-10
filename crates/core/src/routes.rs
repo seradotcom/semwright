@@ -25,7 +25,7 @@ pub(super) enum RouteLevel {
     PixelInput,
 }
 impl RouteLevel {
-    fn rank(self) -> u8 {
+    pub(super) fn rank(self) -> u8 {
         match self {
             Self::Broker => 0,
             Self::Native => 1,
@@ -44,13 +44,13 @@ impl RouteLevel {
         }
     }
     /// What the caller can rely on when the route reports success.
-    fn fidelity(self) -> &'static str {
+    fn fidelity(self) -> RouteFidelity {
         match self {
-            Self::Broker => "broker",
-            Self::Native => "exact",
-            Self::AppApi => "structured",
-            Self::Accessibility => "semantic",
-            Self::PixelInput => "visual",
+            Self::Broker => RouteFidelity::Broker,
+            Self::Native => RouteFidelity::Exact,
+            Self::AppApi => RouteFidelity::Structured,
+            Self::Accessibility => RouteFidelity::Semantic,
+            Self::PixelInput => RouteFidelity::Visual,
         }
     }
     fn reason(self) -> &'static str {
@@ -70,9 +70,18 @@ impl RouteLevel {
     }
 }
 
+/// Shadow-governed commands drive an application's own MCP against a copy; the broker hosts
+/// the controller, but the route that produces the effect is the application's API.
+fn shadow_governed(command: &str) -> bool {
+    command.starts_with("governed.")
+}
+
 /// Classify from host-assigned facts only: the route the broker selected, the command family
 /// and the provider kind recorded by the composition root, never an upstream self-description.
 pub(super) fn route_level(command: &str, route: &str, source: SourceKind) -> RouteLevel {
+    if shadow_governed(command) {
+        return RouteLevel::AppApi;
+    }
     if route == "core" {
         return RouteLevel::Broker;
     }
@@ -88,6 +97,39 @@ pub(super) fn route_level(command: &str, route: &str, source: SourceKind) -> Rou
         _ if route == "chromium" => RouteLevel::AppApi,
         _ => RouteLevel::Native,
     }
+}
+
+/// Fidelity known before execution. A shadow-governed effect is only classified once its plan
+/// exists, so until then the weakest governed tranche is the honest bound.
+pub(super) fn planned_fidelity(command: &str, level: RouteLevel) -> RouteFidelity {
+    if shadow_governed(command) {
+        RouteFidelity::OpaqueAdopt
+    } else {
+        level.fidelity()
+    }
+}
+
+/// Fidelity of a route that ran. Governed controllers are broker-owned, so the tranche they
+/// report for the applied plan is trusted; anything else keeps the conservative bound.
+pub(super) fn executed_fidelity(
+    command: &str,
+    level: RouteLevel,
+    data: Option<&Value>,
+) -> RouteFidelity {
+    if !shadow_governed(command) {
+        return level.fidelity();
+    }
+    data.and_then(|data| data.get("route_fidelity"))
+        .and_then(|value| serde_json::from_value::<RouteFidelity>(value.clone()).ok())
+        .filter(|fidelity| {
+            matches!(
+                fidelity,
+                RouteFidelity::TypedAfterShadow
+                    | RouteFidelity::BulkAfterShadow
+                    | RouteFidelity::OpaqueAdopt
+            )
+        })
+        .unwrap_or(RouteFidelity::OpaqueAdopt)
 }
 
 struct PlannedCandidate {
@@ -241,6 +283,7 @@ impl Broker {
             None => self.provider(&route).map(|lease| lease.identity.id.clone()),
         };
         let level = route_level(command, &route, capability.metadata.source);
+        let fidelity = planned_fidelity(command, level);
         let policy_preview =
             self.catalog_policy_preview(&capability.descriptor, &capability.metadata);
         let denied = policy_preview["state"] == "deny";
@@ -256,7 +299,7 @@ impl Broker {
             "provider_id": provider_id,
             "route_level": level.rank(),
             "level": level.name(),
-            "fidelity": level.fidelity(),
+            "fidelity": fidelity,
             "status": status,
             "reason": reason,
             "risk": capability.descriptor.risk,
@@ -327,11 +370,55 @@ mod tests {
             RouteLevel::PixelInput,
         ];
         let fidelity: Vec<_> = ladder.iter().map(|level| level.fidelity()).collect();
-        assert_eq!(fidelity, ["exact", "structured", "semantic", "visual"]);
+        assert_eq!(
+            fidelity,
+            [
+                RouteFidelity::Exact,
+                RouteFidelity::Structured,
+                RouteFidelity::Semantic,
+                RouteFidelity::Visual
+            ]
+        );
         assert!(
             ladder
                 .windows(2)
                 .all(|pair| pair[0].rank() < pair[1].rank())
         );
+    }
+
+    #[test]
+    fn shadow_governed_routes_are_app_api_bounded_by_their_weakest_tranche() {
+        let level = route_level("governed.apply", "core", SourceKind::Builtin);
+        assert_eq!(level, RouteLevel::AppApi);
+        assert_eq!(
+            planned_fidelity("governed.apply", level),
+            RouteFidelity::OpaqueAdopt
+        );
+        let typed = json!({"route_fidelity":"typed_after_shadow"});
+        assert_eq!(
+            executed_fidelity("governed.apply", level, Some(&typed)),
+            RouteFidelity::TypedAfterShadow
+        );
+        // A governed controller cannot claim a ladder fidelity it did not earn.
+        let forged = json!({"route_fidelity":"exact"});
+        assert_eq!(
+            executed_fidelity("governed.apply", level, Some(&forged)),
+            RouteFidelity::OpaqueAdopt
+        );
+        // Ordinary routes ignore payload claims entirely.
+        let claim = json!({"route_fidelity":"exact"});
+        assert_eq!(
+            executed_fidelity("ui.invoke", RouteLevel::Accessibility, Some(&claim)),
+            RouteFidelity::Semantic
+        );
+        assert_eq!(
+            RouteFidelity::governed(0, 0),
+            RouteFidelity::TypedAfterShadow
+        );
+        assert_eq!(
+            RouteFidelity::governed(3, 0),
+            RouteFidelity::BulkAfterShadow
+        );
+        assert_eq!(RouteFidelity::governed(3, 1), RouteFidelity::OpaqueAdopt);
     }
 }
