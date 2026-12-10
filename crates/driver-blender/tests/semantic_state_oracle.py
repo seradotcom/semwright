@@ -1,0 +1,179 @@
+"""Real-Blender oracle for the effect-oriented semantic state snapshot.
+
+Run with: blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
+    --python crates/driver-blender/tests/semantic_state_oracle.py
+
+Scene construction below uses bpy directly because it is oracle setup, not driver behaviour. The
+assertions only read `SemanticStore.state`, the surface the driver exposes.
+"""
+import importlib.util
+import json
+import tempfile
+import time
+from pathlib import Path
+
+import bpy
+
+SEMANTIC = Path(__file__).resolve().parents[1] / "src" / "semantic.py"
+spec = importlib.util.spec_from_file_location("semwright_blender_semantic", SEMANTIC)
+semantic = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(semantic)
+
+workspace = Path(tempfile.mkdtemp(prefix="semwright-state-")).resolve(strict=True)
+store = semantic.SemanticStore(bpy, workspace)
+
+
+def snapshot(detail=None):
+    started = time.monotonic()
+    state = store.state(detail)
+    elapsed = time.monotonic() - started
+    encoded = json.dumps(state, separators=(",", ":"))
+    assert len(encoded.encode("utf-8")) < 1_048_576, "snapshot exceeds the driver frame budget"
+    print(f"snapshot ids={len(state['ids'])} bytes={len(encoded)} seconds={elapsed:.3f} complete={state['complete']}")
+    return state
+
+
+def index(state):
+    return {(entry["root"], entry["name"]): entry for entry in state["ids"]}
+
+
+def changed(before, after):
+    """Return {(root, name): {aspect,...}} plus added/removed identities."""
+    a, b = index(before), index(after)
+    out = {}
+    for key in a.keys() | b.keys():
+        if key not in a:
+            out[key] = {"added"}
+        elif key not in b:
+            out[key] = {"removed"}
+        else:
+            aspects = {aspect for aspect in ("values", "relations", "content") if a[key][aspect] != b[key][aspect]}
+            if aspects:
+                out[key] = aspects
+    return out
+
+
+# Deterministic baseline scene.
+for collection in (bpy.data.objects, bpy.data.meshes, bpy.data.materials, bpy.data.cameras, bpy.data.lights):
+    for item in list(collection):
+        collection.remove(item, do_unlink=True)
+mesh = bpy.data.meshes.new("Body")
+mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+mesh.update()
+body = bpy.data.objects.new("Body", mesh)
+anchor = bpy.data.objects.new("Anchor", None)
+scene = bpy.context.scene
+scene.collection.objects.link(body)
+scene.collection.objects.link(anchor)
+props = bpy.data.collections.new("Props")
+scene.collection.children.link(props)
+material = bpy.data.materials.new("Paint")
+material.use_nodes = True
+body.data.materials.append(material)
+
+base = snapshot()
+assert base["schema"] == "blender-semantic-state/v1"
+assert base["complete"], "baseline scene must be fully covered"
+assert all("ref" not in entry for entry in base["ids"]), "snapshot entries must not carry refs"
+assert changed(base, snapshot()) == {}, "two reads of the same state must be identical"
+
+# 1. Managed scalar edit is a values change on exactly one ID.
+body.location = (2.0, 0.0, 0.0)
+step = snapshot()
+assert changed(base, step) == {("objects", "Body"): {"values"}}, changed(base, step)
+detail = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
+assert detail["properties"]["location"] == [2.0, 0.0, 0.0], detail["properties"]["location"]
+assert "matrix_world" not in detail["properties"], "derived matrices are not settable values"
+assert "name" not in detail["properties"]
+
+# 2. Writable pointer to a persistent ID is a relation change.
+base = step
+body.parent = anchor
+step = snapshot()
+delta = changed(base, step)
+assert delta.get(("objects", "Body"), set()) >= {"relations"}, delta
+detail = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
+assert detail["pointers"]["parent"] == {"target": {"root": "objects", "name": "Anchor"}, "writable": True}, detail["pointers"]["parent"]
+assert detail["pointers"]["data"]["writable"] is False, "Object.data needs domain-specific semantics"
+
+# 3. Linking into a collection is a linkable relation change on the collection.
+base = snapshot()
+props.objects.link(anchor)
+step = snapshot()
+delta = changed(base, step)
+assert "relations" in delta.get(("collections", "Props"), set()), delta
+detail = snapshot([{"root": "collections", "name": "Props"}])["details"][0]
+assert detail["collections"]["objects"] == {"members": [{"root": "objects", "name": "Anchor"}], "linkable": True}, detail["collections"]
+
+# 4. Geometry edits are content changes on the mesh, never values.
+base = step
+body_before = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
+mesh.vertices[2].co = (1.0, 1.0, 0.5)
+step = snapshot()
+body_after = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
+moved = sorted(key for key in body_after["properties"] if body_before["properties"].get(key) != body_after["properties"][key])
+assert changed(base, step) == {("meshes", "Body"): {"content"}}, (changed(base, step), moved)
+detail = snapshot([{"root": "meshes", "name": "Body"}])["details"][0]
+assert "geometry" in detail["content"]
+
+# 5. Embedded node-tree edits are content changes on the material.
+base = step
+principled = next(node for node in material.node_tree.nodes if node.type == "BSDF_PRINCIPLED")
+principled.inputs["Roughness"].default_value = 0.125
+step = snapshot()
+assert changed(base, step) == {("materials", "Paint"): {"content"}}, changed(base, step)
+
+# 6. Additions and removals are identities, not digests.
+base = step
+bpy.data.materials.new("Extra")
+step = snapshot()
+assert changed(base, step) == {("materials", "Extra"): {"added"}}, changed(base, step)
+bpy.data.materials.remove(bpy.data.materials["Extra"])
+assert changed(base, snapshot()) == {}
+
+# 7. A saved file reloads to the same snapshot: digests are portable across files and sessions.
+before_save = snapshot()
+every = [{"root": entry["root"], "name": entry["name"]} for entry in before_save["ids"]]
+details_before = []
+for i in range(0, len(every), 8):
+    try:
+        details_before.append(store.state(every[i:i + 8])["details"])
+    except semantic.SemanticError as error:
+        raise AssertionError(f"listed datablocks must be expandable: {every[i:i + 8]} {error}") from error
+saved = workspace / "state.blend"
+bpy.ops.wm.save_as_mainfile(filepath=str(saved), check_existing=False)
+bpy.ops.wm.open_mainfile(filepath=str(saved), load_ui=False)
+reloaded_store = semantic.SemanticStore(bpy, workspace)
+reloaded = reloaded_store.state()
+delta = changed(before_save, reloaded)
+if delta:
+    flat_before = {(d["root"], d["name"]): d for batch in details_before for d in batch}
+    report = {}
+    for key, aspects in delta.items():
+        if key not in flat_before or aspects & {"added", "removed"}:
+            report[key] = sorted(aspects)
+            continue
+        after = reloaded_store.state([{"root": key[0], "name": key[1]}])["details"][0]
+        before = flat_before[key]
+        report[key] = {
+            field: sorted(k for k in set(before[field]) | set(after[field]) if before[field].get(k) != after[field].get(k))
+            for field in ("properties", "pointers", "collections", "content")
+        }
+    raise AssertionError(f"reload changed the snapshot: {delta} {report}")
+
+# 8. Detail requests are validated.
+for invalid in ([{"root": "texts", "name": "x"}], [{"root": "objects"}], [{"root": "objects", "name": "Body"}] * 2, [{"root": "objects", "name": f"o{i}"} for i in range(9)]):
+    try:
+        store.state(invalid)
+    except semantic.SemanticError as error:
+        assert error.code == "InvalidArgument", error.code
+    else:
+        raise AssertionError(f"invalid detail request accepted: {invalid}")
+try:
+    semantic.SemanticStore(bpy, workspace).state([{"root": "objects", "name": "Missing"}])
+except semantic.SemanticError as error:
+    assert error.code == "NotFound", error.code
+else:
+    raise AssertionError("missing datablock detail accepted")
+
+print("semantic state oracle passed")
