@@ -12,9 +12,10 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    MAX_APPROVAL_SUMMARY_CHARS, Policy, confirmation_summary, displayed_summary_len,
-    reject_reserved_arguments,
+    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
+    confirmation_summary, displayed_summary_len, reject_reserved_arguments,
 };
+pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
 use semwright_registry::Registry;
 use semwright_types::*;
@@ -35,15 +36,89 @@ pub struct Approval {
     pub summary: String,
     pub backend: String,
     pub risk: Risk,
+    /// Present only when policy allows this approval to be extended to a session grant.
+    pub grant_offer: Option<GrantOffer>,
+}
+/// The trusted operator's answer to one approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAnswer {
+    Declined,
+    /// This operation only.
+    Once,
+    /// This operation, plus a bounded session grant of the given scope. Ignored unless
+    /// the request carried a grant offer.
+    Session(GrantScope),
+}
+impl From<bool> for ApprovalAnswer {
+    fn from(approved: bool) -> Self {
+        if approved { Self::Once } else { Self::Declined }
+    }
 }
 #[async_trait]
 pub trait Approver: Send + Sync {
-    async fn approve(&self, approval: Approval, cancellation: CancellationToken) -> Result<bool>;
+    async fn approve(
+        &self,
+        approval: Approval,
+        cancellation: CancellationToken,
+    ) -> Result<ApprovalAnswer>;
+}
+/// Interpret one line typed on a trusted approval console. Anything other than an exact
+/// response bound to this request's challenge declines.
+pub fn parse_approval_answer(answer: &str, challenge: &str, offered: bool) -> ApprovalAnswer {
+    let Some((word, code)) = answer.split_once(' ') else {
+        return ApprovalAnswer::Declined;
+    };
+    if challenge.is_empty() || code != challenge {
+        return ApprovalAnswer::Declined;
+    }
+    match word {
+        "approve" => ApprovalAnswer::Once,
+        "session-command" if offered => ApprovalAnswer::Session(GrantScope::Command),
+        "session-provider" if offered => ApprovalAnswer::Session(GrantScope::Provider),
+        _ => ApprovalAnswer::Declined,
+    }
+}
+/// Operator instructions for one approval request, one entry per console line. Every
+/// interpolated value is broker-owned or escaped here.
+pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec<String> {
+    let mut lines = vec![format!("Type exactly: approve {challenge}")];
+    if let Some(offer) = offer {
+        let escape = |text: &str| {
+            text.chars()
+                .flat_map(char::escape_default)
+                .collect::<String>()
+        };
+        let app = offer
+            .app
+            .as_deref()
+            .map(|app| format!(" in application {}", escape(app)))
+            .unwrap_or_default();
+        lines.push("To stop being asked for similar changes in this session, type instead:".into());
+        lines.push(format!(
+            "  session-command {challenge}   (this command only)"
+        ));
+        lines.push(format!(
+            "  session-provider {challenge}  (any command of {}{app} at risk {:?} or lower)",
+            escape(&offer.provider),
+            offer.risk
+        ));
+        lines.push(format!(
+            "A session permission ends after {} operations, {} minutes, more than {} operations in a minute, repeated failures, an uncertain outcome or the end of the session.",
+            offer.max_operations,
+            offer.ttl_seconds.div_ceil(60),
+            offer.max_operations_per_minute
+        ));
+        lines.push(
+            "Destructive, secret, code-execution and privilege-sensitive actions always ask."
+                .into(),
+        );
+    }
+    lines
 }
 pub struct NoApprover;
 #[async_trait]
 impl Approver for NoApprover {
-    async fn approve(&self, _: Approval, _: CancellationToken) -> Result<bool> {
+    async fn approve(&self, _: Approval, _: CancellationToken) -> Result<ApprovalAnswer> {
         Err(Error::new(
             ErrorCode::ConsentRequired,
             "A trusted operator must approve this action in the broker's foreground console; no approval API is exposed",
@@ -67,6 +142,7 @@ pub struct Broker {
     references: StdMutex<RefStore>,
     audit: Arc<audit::Audit>,
     approver: Arc<dyn Approver>,
+    grants: StdMutex<GrantStore>,
     plugins: Option<Arc<Host>>,
     execution_gate: RwLock<()>,
     features: RwLock<Option<(u64, Instant, Vec<Feature>)>>,
@@ -115,9 +191,11 @@ impl Broker {
         let (sender, _) = broadcast::channel(256);
         let runtime_stop = CancellationToken::new();
         let catalog = ProviderCatalog::bootstrap(Registry::builtin()?, map, &runtime_stop);
+        let grants = StdMutex::new(GrantStore::new(policy.config().session_grants.clone()));
         let broker = Arc::new(Self {
             registry: StdRwLock::new(catalog),
             policy,
+            grants,
             references: StdMutex::new(RefStore::new(Duration::from_secs(60), 65536)),
             audit,
             approver,
@@ -156,6 +234,9 @@ impl Broker {
         }
         if let Ok(mut jobs) = self.jobs.lock() {
             jobs.revoke_session(session);
+        }
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.revoke_session(session);
         }
         if let Ok(mut workflows) = self.workflows.lock() {
             workflows.revoke_session(session);
@@ -657,6 +738,24 @@ impl Broker {
                 &mut audit,
             )
             .await;
+        if let Some(grant) = audit.grant_id()
+            && let Ok(mut grants) = self.grants.lock()
+            && let Some(reason) = grants.record_outcome(
+                &grant,
+                result.is_ok(),
+                result
+                    .as_ref()
+                    .err()
+                    .is_none_or(|error| error.outcome_known),
+            )
+        {
+            drop(grants);
+            self.event(
+                self.core_event("approval_grant_ended")
+                    .with_attribute("grant", json!(grant))
+                    .with_attribute("reason", json!(reason)),
+            );
+        }
         let result = match audit.finish(&result) {
             Ok(()) => result,
             Err(_) => Err(Error::new(
@@ -903,40 +1002,105 @@ impl Broker {
                 .validate_install(&manifest)?;
         }
         if needs_confirmation {
-            let summary = if request.command == "plugin.install" {
-                let m = &request.args["manifest"];
-                json!({"plugin":m["name"],"sha256":m["sha256"],"executable":m["executable"],"mounts":m["mounts"],"network":m["network"]}).to_string()
-            } else {
-                confirmation_summary(&request.command, &request.args)
+            // Grant identity comes only from broker-resolved values: the session, the provider
+            // lease selected above and the application the policy check just authorized.
+            // Only typed operations of a sandboxed driver are eligible. Builtin commands
+            // include raw input, generic UI automation, browser, filesystem and compound
+            // recipe/workflow execution, whose effect depends on free-form arguments or on
+            // whatever holds focus. Imported MCP tools and plugins are not eligible either.
+            let grant_eligible = capability.metadata.source == SourceKind::Driver;
+            let grant_request = grant_eligible.then(|| GrantRequest {
+                session,
+                provider: selected_provider
+                    .as_ref()
+                    .map_or(capability.metadata.provider.as_str(), |provider| {
+                        provider.identity.id.as_str()
+                    }),
+                generation: selected_provider
+                    .as_ref()
+                    .map(|provider| provider.generation),
+                app: self.application(request, reference.as_ref(), &capability.metadata),
+                command: descriptor.name.as_str(),
+                risk: descriptor.risk,
+            });
+            let grant_lock = || {
+                self.grants
+                    .lock()
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Grant lock poisoned"))
             };
-            if displayed_summary_len(&summary) > MAX_APPROVAL_SUMMARY_CHARS {
-                audit.decision("deny");
-                return Err(Error::new(
-                    ErrorCode::PolicyDenied,
-                    "Request is too large for the operator to review in full; approval was not requested",
-                ));
+            let authorization = match &grant_request {
+                Some(grant_request) => grant_lock()?.authorize(grant_request, Instant::now()),
+                None => Authorization::NotCovered,
+            };
+            if let Authorization::Covered(grant) = &authorization {
+                audit.grant(grant);
+                audit.decision("allow_under_grant");
+            } else {
+                if let Authorization::Escalated { grant, reason } = &authorization {
+                    self.event(
+                        self.core_event("approval_grant_ended")
+                            .with_attribute("grant", json!(grant))
+                            .with_attribute("reason", json!(reason)),
+                    );
+                }
+                let summary = if request.command == "plugin.install" {
+                    let m = &request.args["manifest"];
+                    json!({"plugin":m["name"],"sha256":m["sha256"],"executable":m["executable"],"mounts":m["mounts"],"network":m["network"]}).to_string()
+                } else {
+                    confirmation_summary(&request.command, &request.args)
+                };
+                if displayed_summary_len(&summary) > MAX_APPROVAL_SUMMARY_CHARS {
+                    audit.decision("deny");
+                    return Err(Error::new(
+                        ErrorCode::PolicyDenied,
+                        "Request is too large for the operator to review in full; approval was not requested",
+                    ));
+                }
+                let grant_offer = match &grant_request {
+                    Some(grant_request) => grant_lock()?.offer(grant_request),
+                    None => None,
+                };
+                let offered = grant_offer.is_some();
+                let answer = self
+                    .approver
+                    .approve(
+                        Approval {
+                            command: request.command.clone(),
+                            summary,
+                            backend: selected.clone(),
+                            risk: descriptor.risk,
+                            grant_offer,
+                        },
+                        cancellation.clone(),
+                    )
+                    .await?;
+                match answer {
+                    ApprovalAnswer::Declined => {
+                        return Err(Error::new(
+                            ErrorCode::PolicyDenied,
+                            "Operator declined or approval expired",
+                        ));
+                    }
+                    ApprovalAnswer::Once => {}
+                    ApprovalAnswer::Session(scope) => {
+                        if offered
+                            && let Some(grant_request) = &grant_request
+                            && let Some(grant) =
+                                grant_lock()?.issue(grant_request, scope, Instant::now())
+                        {
+                            audit.grant(&grant);
+                            self.event(
+                                self.core_event("approval_grant_issued")
+                                    .with_attribute("grant", json!(grant))
+                                    .with_attribute("scope", json!(scope))
+                                    .with_attribute("provider", json!(grant_request.provider))
+                                    .with_attribute("risk", json!(grant_request.risk)),
+                            );
+                        }
+                    }
+                }
+                audit.decision("allow_after_confirmation");
             }
-            if !self
-                .approver
-                .approve(
-                    Approval {
-                        command: request.command.clone(),
-                        summary,
-                        backend: selected.clone(),
-                        risk: descriptor.risk,
-                    },
-                    cancellation.clone(),
-                )
-                .await?
-            {
-                return Err(Error::new(
-                    ErrorCode::PolicyDenied,
-                    "Operator declined or approval expired",
-                ));
-            }
-        }
-        if needs_confirmation {
-            audit.decision("allow_after_confirmation");
         }
         let reference = if native_ref_capable {
             self.resolve_reference(session, &request.args)?
