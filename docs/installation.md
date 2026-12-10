@@ -18,7 +18,9 @@ irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/
 Read the script first if you prefer: it is short and does only this, in order:
 
 1. picks the release bundle for your OS and CPU from GitHub Releases (`SEMWRIGHT_VERSION` pins one);
-2. downloads `SHA256SUMS` and the bundle and **stops before extracting** if the hash differs;
+2. downloads `SHA256SUMS` and the bundle and **stops before extracting** if the hash differs. Both
+   come from the same release, so this is an integrity check (it catches a damaged or truncated
+   download), not proof of publisher identity;
 3. runs the bundle's own receipt-checked installer into the default per-user prefix. An existing
    install is upgraded only through its own uninstaller, which refuses if any installed file changed;
 4. runs `semwright setup`, which creates the observe-only config only when none exists;

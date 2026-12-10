@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/i
 irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 | iex
 ```
 
-This verifies, installs, runs setup and connects the AI apps it finds. Restart the app and you are
+This checks the download's integrity, installs, runs setup and connects the AI apps it finds. Restart the app and you are
 done: the connection starts the broker on demand. Claude Desktop users can instead double-click the
 `.mcpb` file from the release. See [one-command install](installation.md#one-command-install) for
 exactly what it does. The steps below are the manual path.

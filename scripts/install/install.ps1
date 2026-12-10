@@ -4,7 +4,8 @@
 #
 # What it does, in order, and nothing else:
 #   1. picks the release ZIP for this CPU from GitHub Releases;
-#   2. verifies it against the release SHA256SUMS before extracting anything;
+#   2. checks it against the release SHA256SUMS before extracting anything (integrity of
+#      the download, not proof of publisher identity);
 #   3. runs the bundle's own receipt-checked Install-Semwright.ps1 (per user, no admin);
 #   4. runs `semwright setup` (observe-only config, never overwrites);
 #   5. registers Semwright in the MCP clients it finds (`semwright connect --detected`).
@@ -69,7 +70,7 @@
             if (-not $Expected) { throw "$Asset is not listed in SHA256SUMS." }
             $Actual = (Get-FileHash -LiteralPath (Join-Path $Work $Asset) -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($Actual -ne $Expected) { throw "Checksum mismatch for $Asset; nothing was installed." }
-            Write-Host "Checksum verified ($Actual)."
+            Write-Host "Download integrity checked (SHA-256 $Actual)."
             $Extract = Join-Path $Work 'x'
             Expand-Archive -LiteralPath (Join-Path $Work $Asset) -DestinationPath $Extract
             $Bundle = @(Get-ChildItem -LiteralPath $Extract -Directory)[0].FullName

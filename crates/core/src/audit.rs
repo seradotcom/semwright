@@ -98,6 +98,10 @@ fn open(path: &Path) -> Result<File> {
     }
     Ok(file)
 }
+// The single-writer lock below is implemented for Unix (flock) and Windows
+// (LockFileEx). Any other target must add one before the broker can build.
+#[cfg(not(any(unix, target_os = "windows")))]
+compile_error!("audit writer lock is not implemented for this target");
 /// Take the single-writer lock for `directory`, or fail without touching the journal.
 fn writer_lock(directory: &Path) -> Result<File> {
     let path = directory.join("audit.lock");
