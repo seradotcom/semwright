@@ -335,8 +335,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap fontconfig xz-utils xvfb xauth libpipewire-0.3-dev
-          curl --fail --location --retry 3 --output /tmp/blender.tar.xz "$BLENDER_URL"
-          echo "$BLENDER_SHA256  /tmp/blender.tar.xz" | sha256sum --check -
+          bash scripts/ci/fetch-blender.sh "${BLENDER_URL#https://download.blender.org/release/}" "$BLENDER_SHA256" /tmp/blender.tar.xz
           sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
           rm -f /tmp/blender.tar.xz
           mkdir -p verification/native-ci
