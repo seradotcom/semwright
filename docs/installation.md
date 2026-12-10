@@ -233,7 +233,7 @@ sudo apt-get install --no-install-recommends -y git build-essential pkg-config c
 
 Install Rust through its official distribution and make Cargo available in your shell.
 `rust-toolchain.toml` pins **1.98.1**, including rustfmt and Clippy; the declared workspace MSRV is
-**1.88**. Network access is needed for an empty dependency cache. Preserve `Cargo.lock` and use
+**1.89**. Network access is needed for an empty dependency cache. Preserve `Cargo.lock` and use
 `--locked`; do not regenerate it to get past a failed build. Never run the daemon as root.
 
 ## Development quickstart
