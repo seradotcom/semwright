@@ -1,14 +1,15 @@
 use crate::{
     ApiSchema, AppIdentity, Digest, EFFECT_CONTRACT_VERSION, EffectOp, EffectTier,
-    MAX_EVIDENCE_ITEMS, MAX_PLAN_OPS, NodeAddress, OperationKey, Result, canonical_digest, check,
-    identifier, strict_decode,
+    MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_VALUE_BYTES, MAX_PLAN_OPS, NodeAddress, OperationKey, Result,
+    canonical_digest, check, identifier, strict_decode,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// One bounded fact about an opaque change, such as `vertices: 8 -> 5124`.
+/// One bounded fact about an opaque change, such as `vertices: 8 -> 5124`. Values are
+/// scalars or strings of at most [`MAX_EVIDENCE_VALUE_BYTES`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceItem {
@@ -59,6 +60,8 @@ pub struct EffectPlan {
     pub app: AppIdentity,
     pub schema_digest: Digest,
     pub base_state: Digest,
+    /// State reached by replaying only the typed tier on a scratch copy.
+    pub typed_state: Digest,
     /// State reached by replaying the typed and bulk tiers on a scratch copy.
     pub replay_state: Digest,
     pub target_state: Digest,
@@ -76,6 +79,7 @@ pub struct PlanDraft {
     pub app: AppIdentity,
     pub schema_digest: Digest,
     pub base_state: Digest,
+    pub typed_state: Digest,
     pub replay_state: Digest,
     pub target_state: Digest,
     pub typed: Vec<EffectOp>,
@@ -91,6 +95,7 @@ struct PlanDigestView<'a> {
     app: &'a AppIdentity,
     schema_digest: &'a Digest,
     base_state: &'a Digest,
+    typed_state: &'a Digest,
     replay_state: &'a Digest,
     target_state: &'a Digest,
     typed: &'a [EffectOp],
@@ -117,6 +122,7 @@ impl EffectPlan {
             app: draft.app,
             schema_digest: draft.schema_digest,
             base_state: draft.base_state,
+            typed_state: draft.typed_state,
             replay_state: draft.replay_state,
             target_state: draft.target_state,
             typed: draft.typed,
@@ -143,6 +149,7 @@ impl EffectPlan {
             app: &self.app,
             schema_digest: &self.schema_digest,
             base_state: &self.base_state,
+            typed_state: &self.typed_state,
             replay_state: &self.replay_state,
             target_state: &self.target_state,
             typed: &self.typed,
@@ -165,6 +172,10 @@ impl EffectPlan {
         check(
             self.schema_digest == schema.digest()?,
             "plan was built against a different schema",
+        )?;
+        check(
+            !self.bulk.is_empty() || self.typed_state == self.replay_state,
+            "without bulk writes the typed and replay states must coincide",
         )?;
         check(
             self.typed.len() + self.bulk.len() + self.opaque.len() <= MAX_PLAN_OPS,
@@ -194,8 +205,17 @@ impl EffectPlan {
                 change.evidence.items.len() <= MAX_EVIDENCE_ITEMS,
                 "opaque evidence exceeds item limit",
             )?;
+            if let Some(node) = &change.evidence.node {
+                node.validate()?;
+            }
             for item in &change.evidence.items {
                 identifier(&item.field, "evidence field")?;
+                for value in [&item.before, &item.after].into_iter().flatten() {
+                    check(
+                        bounded_evidence_value(value),
+                        format!("evidence {} must be a scalar or a short string", item.field),
+                    )?;
+                }
             }
         }
         let c = self.coverage;
@@ -257,4 +277,32 @@ impl EffectPlan {
             .map(|((tier, key), count)| ApprovalGroup { key, tier, count })
             .collect())
     }
+}
+
+fn bounded_evidence_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => text.len() <= MAX_EVIDENCE_VALUE_BYTES,
+        Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+/// Fits an adapter-supplied evidence value into the evidence bound: scalars pass,
+/// structures are rendered as compact JSON text, and text is cut at a character
+/// boundary. Returns whether anything was cut, so the plan can say it was truncated.
+pub fn bound_evidence_value(value: Value) -> (Value, bool) {
+    let text = match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => return (value, false),
+        Value::String(text) => text,
+        structured => structured.to_string(),
+    };
+    if text.len() <= MAX_EVIDENCE_VALUE_BYTES {
+        return (Value::String(text), false);
+    }
+    const ELLIPSIS: &str = "...";
+    let mut end = MAX_EVIDENCE_VALUE_BYTES - ELLIPSIS.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (Value::String(format!("{}{ELLIPSIS}", &text[..end])), true)
 }
