@@ -12,6 +12,15 @@
   verify the release checksum before extraction and reuse the receipt-checked bundle installers.
 - Added `scripts/release/build_mcpb.py` to build double-click Claude Desktop bundles (`.mcpb`) from a
   verified portable bundle.
+- Approval: an operator can extend one console approval of an ordinary mutation to a bounded
+  session permission (`session-command` / `session-provider`) instead of typing a challenge per
+  operation. Permissions are broker-memory only, bound to session, provider generation, application
+  and risk ceiling, limited by `[policy.session_grants]`, ended by budget, rate, failures or uncertain
+  outcomes, and recorded in the audit chain (`grant`, `allow_under_grant`). Destructive, secret,
+  code-execution and privilege-sensitive commands still ask every time.
+- Security: clear the December 2026 RustSec advisories (rmcp 3.13.0, serde_json 1.0.157, url 2.5.9,
+  quinn-proto 0.11.19, quinn-udp 0.5.16, rustix 1.1.6, rusqlite 0.41.1 with SQLite 3.54.1) and drop the
+  unmaintained chrono dependency. Raise the declared MSRV from Rust 1.88 to 1.89, required by rusqlite 0.41.
 
 ## 1.0.0
 

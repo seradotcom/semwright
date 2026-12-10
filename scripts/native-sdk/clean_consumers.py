@@ -42,7 +42,7 @@ class CleanConsumerTests(unittest.TestCase):
 name = "launchwright-sdk-probe"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [dependencies]
 semwright-native-sdk = {{ path = "{sdk}", default-features = false, features = ["graph"] }}
