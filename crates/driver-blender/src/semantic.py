@@ -3196,13 +3196,23 @@ def _id_target(value):
     return {"root": root, "name": _text(getattr(value, "name", ""), MAX_NAME)}
 
 
+# Texture space follows the geometry while `use_auto_texspace` is on and is only refreshed
+# lazily, so its stored value is not authored state in that mode.
+AUTO_TEXSPACE = {"texspace_location", "texspace_size"}
+
+
+def _derived(owner, identifier):
+    rna = getattr(owner, "bl_rna", None)
+    if (str(getattr(rna, "identifier", "")), identifier) in DERIVED_VALUES:
+        return True
+    return identifier in AUTO_TEXSPACE and bool(getattr(owner, "use_auto_texspace", False))
+
+
 def _value_property(owner, prop):
     """Properties that `semantic.property.set` can reproduce exactly from a snapshot value."""
     if _property_status(prop)[0] != "managed" or bool(getattr(prop, "is_enum_flag", False)):
         return False
-    rna = getattr(owner, "bl_rna", None)
-    owner_identifier = str(getattr(rna, "identifier", ""))
-    return (owner_identifier, str(getattr(prop, "identifier", ""))) not in DERIVED_VALUES
+    return not _derived(owner, str(getattr(prop, "identifier", "")))
 
 
 def _canonical(value):
@@ -3414,7 +3424,7 @@ class _StateReader:
                 if detail:
                     properties[identifier] = value
                 continue
-            if status == "managed" and (owner, identifier) in DERIVED_VALUES:
+            if status == "managed" and _derived(item, identifier):
                 continue
             if root == "meshes" and identifier in MESH_GEOMETRY:
                 continue
