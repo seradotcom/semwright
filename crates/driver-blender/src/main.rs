@@ -1402,8 +1402,9 @@ fn effect_capabilities() -> Vec<Capability> {
     let mut apply_input = schema(schemars::schema_for!(effect::EffectApplyInput));
     apply_input["properties"]["path"] = effect_path_schema();
     apply_input["properties"]["typed"]["maxItems"] = json!(effect::MAX_TYPED_CHANGES);
-    apply_input["properties"]["expected_state"] =
-        json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    for digest in ["expected_base", "expected_state"] {
+        apply_input["properties"][digest] = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    }
     let mut plan = semantic_descriptor(
         "driver.blender.effect.plan",
         "Replay the difference between two workspace .blend files as typed semantic changes and report what remains opaque; replaces the open document without saving",
@@ -1641,7 +1642,14 @@ async fn execute_effect(channel: &NativeSession<'_>, command: &str, args: Value)
                 ));
             }
             Ok(serde_json::to_value(
-                effect::apply(channel, &input.path, &input.typed, &input.expected_state).await?,
+                effect::apply(
+                    channel,
+                    &input.path,
+                    &input.typed,
+                    &input.expected_base,
+                    &input.expected_state,
+                )
+                .await?,
             )?)
         }
         _ => Err(Error::new(
@@ -2168,20 +2176,20 @@ mod tests {
         let change = json!({"op":"set_property","id":{"root":"objects","name":"Cube"},"property":"location","value":[1.0,0.0,0.0]});
         let expected = "a".repeat(64);
         assert!(apply_input.is_valid(
-            &json!({"path":"scene.blend","typed":[change.clone()],"expected_state":expected})
+            &json!({"path":"scene.blend","typed":[change.clone()],"expected_base":expected,"expected_state":expected})
         ));
         assert!(!apply_input.is_valid(
-            &json!({"path":"scene.blend","typed":[{"op":"run_script","source":"x"}],"expected_state":expected})
+            &json!({"path":"scene.blend","typed":[{"op":"run_script","source":"x"}],"expected_base":expected,"expected_state":expected})
         ));
         assert!(!apply_input.is_valid(
-            &json!({"path":"scene.blend","typed":[change.clone()],"expected_state":"short"})
+            &json!({"path":"scene.blend","typed":[change.clone()],"expected_base":expected,"expected_state":"short"})
         ));
         let oversized: Vec<Value> = (0..=effect::MAX_TYPED_CHANGES)
             .map(|_| change.clone())
             .collect();
         assert!(
             !apply_input.is_valid(
-                &json!({"path":"scene.blend","typed":oversized,"expected_state":expected})
+                &json!({"path":"scene.blend","typed":oversized,"expected_base":expected,"expected_state":expected})
             )
         );
     }

@@ -3271,13 +3271,64 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
             .any(|change| change["op"] == "create_datablock"
                 && change["id"]["name"] == "EffectPaint")
     );
+    // The base and the real file were saved from one state, so they must read alike, including on
+    // the first snapshot after opening; report any entry that does not before applying.
+    let mut readings = Vec::new();
+    for path in [
+        "effect-base.blend",
+        "effect-base.blend",
+        "effect-real.blend",
+    ] {
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.open",
+            json!({ "path": path }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            readings.push(
+                call(
+                    provider.as_ref(),
+                    &capabilities,
+                    "driver.blender.semantic.state",
+                    json!({}),
+                )
+                .await
+                .unwrap()["ids"]
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+            );
+        }
+    }
+    let unstable: Vec<String> = readings[1..]
+        .iter()
+        .enumerate()
+        .flat_map(|(index, reading)| {
+            reading
+                .iter()
+                .filter(|entry| !readings[0].contains(entry))
+                .map(move |entry| format!("reading {}: {entry}", index + 1))
+        })
+        .collect();
+    assert!(
+        unstable.is_empty(),
+        "snapshots of one saved state differ:
+{}",
+        unstable.join(
+            "
+"
+        )
+    );
     let base_digest = digest(&workspace_path.join("effect-base.blend"));
     let real_before = digest(&workspace_path.join("effect-real.blend"));
     let applied = call(
         provider.as_ref(),
         &capabilities,
         "driver.blender.effect.apply",
-        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_state":plan["replay_state"]}),
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_base":plan["base_state"],"expected_state":plan["replay_state"]}),
     )
     .await
     .unwrap();
@@ -3297,7 +3348,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         provider.as_ref(),
         &capabilities,
         "driver.blender.effect.apply",
-        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_state":plan["replay_state"]}),
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_base":plan["base_state"],"expected_state":plan["replay_state"]}),
     )
     .await
     .unwrap_err();

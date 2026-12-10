@@ -50,9 +50,9 @@ reports the typed changes, what remains opaque (geometry, node trees, modifiers,
 relations, rejected values, budget gaps), and digests of the replayed and target states. It
 replaces the session's open document and never writes a file (`mutating`).
 
-`apply` opens a workspace file, performs the typed changes, and compares the result with the
-plan's `replay_state` before saving. A change that no longer applies is a `Conflict` and nothing is
-saved; a digest mismatch returns `verified: false` without saving. After saving, the file is
+`apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the
+typed changes, and compares the result with the plan's `replay_state` before saving. A different
+base or a change that no longer applies is a `Conflict` and nothing is saved; a digest mismatch returns `verified: false` without saving. After saving, the file is
 reopened and `persisted` reports whether the saved state still matches (`destructive`).
 
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
