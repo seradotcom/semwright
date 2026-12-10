@@ -1833,7 +1833,7 @@ impl semwright_backend_api::Backend for RouteBlender {
     ) -> semwright_types::Result<Value> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match command {
-            "blender.object.list" => Ok(json!({"objects":[]})),
+            "blender.object.list" => Ok(json!({"objects":[],"truncated":false})),
             _ => Err(semwright_types::Error::new(
                 ErrorCode::Unsupported,
                 "Unsupported fixture operation",
