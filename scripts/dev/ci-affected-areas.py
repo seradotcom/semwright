@@ -136,7 +136,12 @@ def classify(paths: list[str], full: bool = False) -> dict[str, bool]:
         if common_host or path.startswith("crates/driver-libreoffice/"):
             out["native_libreoffice"] = True
 
-        if common_host or path.startswith("crates/driver-blender/") or path.startswith("adapters/blender/"):
+        if (
+            common_host
+            or path.startswith("crates/driver-blender/")
+            or path.startswith("adapters/blender/")
+            or path == "scripts/ci/fetch-blender.sh"
+        ):
             out["native_blender"] = True
             out["blender_semantic"] = True
 
