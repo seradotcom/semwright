@@ -153,6 +153,13 @@ async fn run(args: Args) -> Result<()> {
         protected.push(parent.to_path_buf());
     }
     config::confine_grants(&config, &protected)?;
+    #[cfg(unix)]
+    let home = std::env::var_os("HOME");
+    #[cfg(not(unix))]
+    let home = std::env::var_os("USERPROFILE");
+    if let Some(home) = home.filter(|value| !value.is_empty()) {
+        config::confine_sensitive_grants(&config, std::path::Path::new(&home))?;
+    }
     // Driver secret/tool authorities may be individual files. Generic filesystem,
     // browser-upload, artifact and plugin roots are directory-scoped and must not
     // attempt to open those file-backed grants as directories.

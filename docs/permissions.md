@@ -32,7 +32,10 @@ Some native window managers expose class identifiers rather than desktop-file ID
 
 Named filesystem grants use `[[policy.filesystem]]`, with `name`, canonical absolute
 `path`, `read` and `write`. Roots may not overlap daemon runtime, state, configuration,
-`/proc`, `/sys`, `/dev` or `/run`. A root must not be `/`. The Linux implementation uses
+`/proc`, `/sys`, `/dev` or `/run`. A root must not be `/`. Credential, autostart and PATH
+locations in the home directory (such as `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/autostart`,
+`~/.config/systemd`, `~/.local/bin` and shell startup files) cannot be granted as a whole, through
+an ancestor or for writing; a read-only grant of one file inside one remains possible. The Linux implementation uses
 FD-relative resolution and atomic writes; it does not merely compare string prefixes.
 See [security](security.md) for trusted-root and application-path limitations.
 
