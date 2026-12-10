@@ -1417,7 +1417,7 @@ fn effect_capabilities() -> Vec<Capability> {
     plan.tags.push("effect-replay".into());
     let mut apply = semantic_descriptor(
         "driver.blender.effect.apply",
-        "Apply a replayed typed plan to a workspace .blend file, verify the result before saving, and confirm it after reopening",
+        "Apply a replayed typed plan to a workspace .blend file, verify the result before saving, and confirm it after reopening; replaces the open document, and refuses files larger than the snapshot budget",
         apply_input,
         schema(schemars::schema_for!(effect::EffectApplyReport)),
         Risk::Destructive,
