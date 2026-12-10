@@ -55,8 +55,8 @@ You need an **MCP-compatible agent** and a **Linux, macOS or Windows computer**.
 
 | System | Run in a terminal |
 | --- | --- |
-| Linux / macOS | `curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.sh \| sh` |
-| Windows (PowerShell) | `irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 \| iex` |
+| Linux / macOS | `curl -fsSL https://semwright.com/install.sh \| sh` |
+| Windows (PowerShell) | `irm https://semwright.com/install.ps1 \| iex` |
 
 The installer downloads the release for your system, checks its SHA-256 against the release `SHA256SUMS`
 before extracting anything (an integrity check against damaged downloads, not proof of who published it),
@@ -168,7 +168,7 @@ For reusable procedures and project state, see [Recipes](docs/recipes.md), [Proj
 
 Setup starts with read-only permissions. Editing applications and other sensitive actions require explicit authority; an agent cannot approve its own sensitive request.
 
-The release's hosted package tests do not certify every interactive desktop or application version. macOS signing/notarization, physical Hyprland certification and unlocked Windows desktop certification have separate limits. See the [release notes](https://github.com/seradotcom/semwright/releases/tag/v1.0.0) for the published version's evidence and limits.
+The release's hosted package tests do not certify every interactive desktop or application version. macOS signing/notarization, physical Hyprland certification and unlocked Windows desktop certification have separate limits. See the [release notes](https://github.com/seradotcom/semwright/releases/latest) for the published version's evidence and limits.
 
 [Security policy and private reporting](SECURITY.md) · [Permissions](docs/permissions.md) · [Threat model](docs/security.md) · [Verification records](VERIFY.md)
 

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 1.1.0
+
+- Install with one command from `https://semwright.com/install.sh` (Linux and macOS) or
+  `https://semwright.com/install.ps1` (Windows). Both scripts are also release assets listed in
+  `SHA256SUMS`.
+- Releases include Claude Desktop bundles (`.mcpb`) for macOS and Windows, built only from the
+  certified portable packages after the distribution manifest verifies them.
+- The broker denies client arguments whose names begin with `_`, which are reserved for values it
+  resolves itself, and refuses an approval summary that does not fit the console instead of
+  truncating it. The Figma bridge starts on hosts without IPv6.
 - Project Graph asset routes (from the Godot 4.7.2 A/B findings):
   - The scoped-file observation ceiling is explicit and inclusive: `max_bytes` defaults to and may
     not exceed 4,194,304 bytes (4 MiB). A file one byte larger now fails with `ResourceExhausted`
@@ -16,7 +26,6 @@
     or is an `estimated` carry-over, reports the observed `content_digest`, the effective
     `observation_limit_bytes`, and the `next_action` (for example `project.asset.rebind` after an
     editor saves by atomic replacement).
-
 - One-step onboarding: `semwright-mcp --start-broker` starts the sibling broker on demand with the
   owner's configuration (observe-only when none exists) and recovers only a provably dead socket in
   the private runtime directory; policy is never widened.
