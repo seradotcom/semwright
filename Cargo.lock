@@ -3405,6 +3405,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "semwright-effect-governance"
+version = "1.0.0"
+dependencies = [
+ "schemars",
+ "semwright-semantic-composition",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "semwright-example-plugin"
 version = "1.0.0"
 dependencies = [
