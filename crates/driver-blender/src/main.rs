@@ -14,6 +14,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 mod authoring_runtime;
 
+use semwright_driver_blender::effect;
+
 const DRIVER_ID: &str = "blender";
 const DRIVER_SCOPE: &str = "driver:blender";
 const WORKSPACE_MOUNT: &str = "workspace";
@@ -1382,11 +1384,55 @@ fn semantic_capabilities() -> Vec<Capability> {
     ]
 }
 
+fn effect_path_schema() -> Value {
+    // The bridge enforces clean relative workspace paths; this keeps obviously absolute or
+    // non-.blend values out of the replay before any file is opened.
+    json!({"type":"string","minLength":7,"maxLength":4096,"pattern":"^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"})
+}
+
+/// Effect replay and verified apply. Both drive typed semantic mutations inside the sandboxed
+/// bridge; neither accepts code. `plan` replaces the session's open document but never writes a
+/// file; `apply` overwrites its target only after the in-memory result matches the plan.
+fn effect_capabilities() -> Vec<Capability> {
+    let schema =
+        |value: schemars::Schema| serde_json::to_value(value).unwrap_or_else(|_| json!(false));
+    let mut plan_input = schema(schemars::schema_for!(effect::EffectPlanInput));
+    plan_input["properties"]["base"] = effect_path_schema();
+    plan_input["properties"]["target"] = effect_path_schema();
+    let mut apply_input = schema(schemars::schema_for!(effect::EffectApplyInput));
+    apply_input["properties"]["path"] = effect_path_schema();
+    apply_input["properties"]["typed"]["maxItems"] = json!(effect::MAX_TYPED_CHANGES);
+    apply_input["properties"]["expected_state"] =
+        json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    let mut plan = semantic_descriptor(
+        "driver.blender.effect.plan",
+        "Replay the difference between two workspace .blend files as typed semantic changes and report what remains opaque; replaces the open document without saving",
+        plan_input,
+        schema(schemars::schema_for!(effect::EffectPlanReport)),
+        Risk::Mutating,
+        Idempotency::Idempotent,
+    );
+    plan.descriptor.timeout_ms = 600_000;
+    plan.tags.push("effect-replay".into());
+    let mut apply = semantic_descriptor(
+        "driver.blender.effect.apply",
+        "Apply a replayed typed plan to a workspace .blend file, verify the result before saving, and confirm it after reopening",
+        apply_input,
+        schema(schemars::schema_for!(effect::EffectApplyReport)),
+        Risk::Destructive,
+        Idempotency::NonIdempotent,
+    );
+    apply.descriptor.timeout_ms = 600_000;
+    apply.tags.push("effect-replay".into());
+    vec![plan, apply]
+}
+
 fn capabilities() -> Result<Vec<Capability>> {
     let mut values = curated_capabilities()?;
     values.extend(introspection_capabilities());
     values.extend(semantic_capabilities());
     values.extend(authoring_runtime::capabilities());
+    values.extend(effect_capabilities());
     Ok(values)
 }
 
@@ -1562,6 +1608,46 @@ impl NativeSession<'_> {
     }
     async fn close(&self) -> Result<()> {
         self.context.close_runtime_tool_session(self.session).await
+    }
+}
+
+#[async_trait]
+impl effect::EffectBridge for NativeSession<'_> {
+    async fn call(&self, command: &str, args: Value) -> Result<Value> {
+        self.context.check_cancelled()?;
+        let seconds = if command == "driver.blender.semantic.state" {
+            120
+        } else {
+            62
+        };
+        self.request(command, args, seconds).await
+    }
+}
+
+async fn execute_effect(channel: &NativeSession<'_>, command: &str, args: Value) -> Result<Value> {
+    match command {
+        "driver.blender.effect.plan" => {
+            let input: effect::EffectPlanInput = serde_json::from_value(args)?;
+            Ok(serde_json::to_value(
+                effect::plan(channel, &input.base, &input.target).await?,
+            )?)
+        }
+        "driver.blender.effect.apply" => {
+            let input: effect::EffectApplyInput = serde_json::from_value(args)?;
+            if input.typed.len() > effect::MAX_TYPED_CHANGES {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "Typed plan exceeds the bounded apply budget",
+                ));
+            }
+            Ok(serde_json::to_value(
+                effect::apply(channel, &input.path, &input.typed, &input.expected_state).await?,
+            )?)
+        }
+        _ => Err(Error::new(
+            ErrorCode::NotFound,
+            "Blender effect command is not registered",
+        )),
     }
 }
 
@@ -1788,14 +1874,22 @@ impl Driver for BlenderDriver {
             Self::validate_output(&capability, &value)?;
             return Ok(value);
         }
-        let result = Self::exchange(
-            &context,
-            &session,
-            command,
-            args,
-            capability.descriptor.timeout_ms,
-        )
-        .await;
+        let result = if command.starts_with("driver.blender.effect.") {
+            let channel = NativeSession {
+                context: &context,
+                session: &session,
+            };
+            execute_effect(&channel, command, args).await
+        } else {
+            Self::exchange(
+                &context,
+                &session,
+                command,
+                args,
+                capability.descriptor.timeout_ms,
+            )
+            .await
+        };
         let value = match result {
             Ok(value) => value,
             Err(error)
@@ -2050,6 +2144,46 @@ mod tests {
         let mut short_digest = snapshot;
         short_digest["ids"][0]["content"] = json!("abc");
         assert!(!output.is_valid(&short_digest));
+    }
+
+    #[test]
+    fn effect_commands_are_bounded_and_classified_by_their_file_effect() {
+        let plan = capability("driver.blender.effect.plan").unwrap();
+        assert_eq!(plan.descriptor.risk, Risk::Mutating);
+        let apply = capability("driver.blender.effect.apply").unwrap();
+        assert_eq!(apply.descriptor.risk, Risk::Destructive);
+        let plan_input = jsonschema::validator_for(&plan.descriptor.input_schema).unwrap();
+        assert!(
+            plan_input.is_valid(&json!({"base":"shadow/base.blend","target":"shadow/t.blend"}))
+        );
+        for invalid in [
+            json!({"base":"/etc/base.blend","target":"t.blend"}),
+            json!({"base":"base.txt","target":"t.blend"}),
+            json!({"base":"base.blend"}),
+            json!({"base":"base.blend","target":"t.blend","code":"import os"}),
+        ] {
+            assert!(!plan_input.is_valid(&invalid), "{invalid}");
+        }
+        let apply_input = jsonschema::validator_for(&apply.descriptor.input_schema).unwrap();
+        let change = json!({"op":"set_property","id":{"root":"objects","name":"Cube"},"property":"location","value":[1.0,0.0,0.0]});
+        let expected = "a".repeat(64);
+        assert!(apply_input.is_valid(
+            &json!({"path":"scene.blend","typed":[change.clone()],"expected_state":expected})
+        ));
+        assert!(!apply_input.is_valid(
+            &json!({"path":"scene.blend","typed":[{"op":"run_script","source":"x"}],"expected_state":expected})
+        ));
+        assert!(!apply_input.is_valid(
+            &json!({"path":"scene.blend","typed":[change.clone()],"expected_state":"short"})
+        ));
+        let oversized: Vec<Value> = (0..=effect::MAX_TYPED_CHANGES)
+            .map(|_| change.clone())
+            .collect();
+        assert!(
+            !apply_input.is_valid(
+                &json!({"path":"scene.blend","typed":oversized,"expected_state":expected})
+            )
+        );
     }
 
     #[test]

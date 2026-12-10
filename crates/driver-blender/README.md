@@ -41,6 +41,20 @@ fields are excluded because they are derived or differ between a file and its re
 `complete: false` means a traversal budget was reached and the snapshot cannot prove the absence
 of a change.
 
+`driver.blender.effect.plan` and `driver.blender.effect.apply` build on the snapshot to review a
+change by its effect. `plan` takes two workspace files, a base and a target produced elsewhere
+(for example by a script run against a copy), and replays the difference on an unsaved copy of the
+base using only typed semantic mutations: datablock and object creation, property and pointer
+sets, collection link/unlink and datablock removal. It repeats until the replay stops changing and
+reports the typed changes, what remains opaque (geometry, node trees, modifiers, read-only
+relations, rejected values, budget gaps), and digests of the replayed and target states. It
+replaces the session's open document and never writes a file (`mutating`).
+
+`apply` opens a workspace file, performs the typed changes, and compares the result with the
+plan's `replay_state` before saving. A change that no longer applies is a `Conflict` and nothing is
+saved; a digest mismatch returns `verified: false` without saving. After saving, the file is
+reopened and `persisted` reports whether the saved state still matches (`destructive`).
+
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
 
