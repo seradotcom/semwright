@@ -159,6 +159,16 @@ fn validate_client_peer(stream: &NamedPipeClient) -> Result<()> {
     semwright_platform_services::validate_windows_client_peer(stream).map(|_| ())
 }
 
+#[cfg(unix)]
+fn broker_endpoint_error(error: std::io::Error) -> Error {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => Error::unavailable(
+            "Broker endpoint unavailable; check that the broker started and the configured socket matches the client",
+        ),
+        _ => error.into(),
+    }
+}
+
 pub struct Client {
     pub stream: LocalClientStream,
     pub session: String,
@@ -167,7 +177,7 @@ impl Client {
     async fn open_local(path: &Path) -> Result<LocalClientStream> {
         #[cfg(unix)]
         {
-            let meta = std::fs::symlink_metadata(path)?;
+            let meta = std::fs::symlink_metadata(path).map_err(broker_endpoint_error)?;
             use std::os::unix::fs::FileTypeExt;
             if !meta.file_type().is_socket()
                 || meta.uid() != current_uid()
@@ -178,7 +188,9 @@ impl Client {
                     "Broker socket must be user-owned with mode 0600",
                 ));
             }
-            return UnixStream::connect(path).await.map_err(Into::into);
+            return UnixStream::connect(path)
+                .await
+                .map_err(broker_endpoint_error);
         }
         #[cfg(target_os = "windows")]
         {
@@ -557,6 +569,118 @@ pub async fn connect_persistent(socket: &Path, ticket: &Path) -> Result<Client> 
     save_ticket(ticket, &client.session)?;
     drop(lock_file);
     Ok(client)
+}
+
+#[cfg(all(test, unix))]
+mod unix_endpoint_tests {
+    use super::*;
+    use std::os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixListener,
+    };
+
+    #[tokio::test]
+    async fn missing_broker_endpoint_reports_actionable_unavailability() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("private-socket-name");
+        let error = Client::connect(&socket, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+        assert!(error.message.to_ascii_lowercase().contains("broker"));
+        assert!(error.message.to_ascii_lowercase().contains("config"));
+        assert!(!error.message.contains(socket.to_str().unwrap()));
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn stale_broker_socket_reports_actionable_unavailability() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("stale.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(listener);
+        let error = Client::connect(&socket, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+        assert!(error.message.to_ascii_lowercase().contains("broker"));
+        assert!(!error.message.contains(socket.to_str().unwrap()));
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn invalid_broker_endpoint_still_denies_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("not-a-socket");
+        std::fs::write(&path, b"not a broker").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = Client::connect(&path, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn broker_socket_with_unsafe_permissions_still_denies_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("unsafe.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = Client::connect(&socket, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn symlink_to_broker_socket_still_denies_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("broker.sock");
+        let alias = directory.path().join("alias.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&socket, &alias).unwrap();
+        let error = Client::connect(&alias, None).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+        assert!(error.outcome_known);
+    }
+
+    #[tokio::test]
+    async fn secure_live_peer_still_completes_the_broker_handshake() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("broker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let returned_session = session.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello: ClientMessage = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(
+                hello,
+                ClientMessage::Hello {
+                    version: PROTOCOL_VERSION,
+                    session: None
+                }
+            ));
+            write_frame(
+                &mut stream,
+                &ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    session: returned_session,
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let client = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            Client::connect(&socket, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(client.session, session);
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
