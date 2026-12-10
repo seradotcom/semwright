@@ -3260,6 +3260,13 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     .unwrap();
     eprintln!("effect plan: {plan}");
     assert_eq!(plan["fully_typed"], true, "{plan}");
+    assert_eq!(plan["coverage"]["snapshots_complete"], true, "{plan}");
+    assert!(
+        !plan["coverage"]["not_observed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(plan["replay_state"], plan["target_state"]);
     let typed = plan["typed"].as_array().unwrap();
     assert!(typed.iter().any(|change| change["op"] == "set_property"

@@ -674,6 +674,57 @@ pub struct EffectPlanReport {
     pub target_state: String,
     /// True only when the replay converged on the target with complete snapshots.
     pub fully_typed: bool,
+    pub coverage: EffectCoverage,
+}
+
+/// What the plan could and could not observe. A fully typed plan is a claim about the observed
+/// state only; this section names the rest so "everything ran" is never assumed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EffectCoverage {
+    /// Datablocks the target snapshot listed.
+    pub observed: usize,
+    /// True when every snapshot of the plan stayed within its traversal budgets.
+    pub snapshots_complete: bool,
+    /// Datablocks whose own reading hit a budget; changes inside them may be unseen.
+    pub incomplete: Vec<DatablockId>,
+    pub typed_operations: usize,
+    pub opaque_changes: usize,
+    /// Data the snapshot never reads by design, so changes to it are invisible to any plan.
+    pub not_observed: Vec<String>,
+}
+
+/// Kept in step with the exclusions in `semantic.py` (skipped properties and structs, runtime
+/// images, linked library data and derived values).
+pub const NOT_OBSERVED: &[&str] = &[
+    "image pixel buffers (Image.pixels)",
+    "runtime-only images (render result, compositing viewer)",
+    "datablocks linked from libraries",
+    "derived values (object matrices and dimensions, automatic texture space)",
+    "UI, window and dependency-graph state",
+];
+
+fn coverage(
+    goal: &StateSnapshot,
+    current: &StateSnapshot,
+    typed: usize,
+    opaque: usize,
+) -> EffectCoverage {
+    EffectCoverage {
+        observed: goal.ids.len(),
+        snapshots_complete: goal.complete && current.complete,
+        incomplete: goal
+            .ids
+            .iter()
+            .chain(&current.ids)
+            .filter(|entry| !entry.complete)
+            .map(StateEntry::id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        typed_operations: typed,
+        opaque_changes: opaque,
+        not_observed: NOT_OBSERVED.iter().map(|item| (*item).to_owned()).collect(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -855,6 +906,7 @@ pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result
     let delta = compare(&current, &goal)?;
     let details = read_state(bridge, &existing(&current, &delta.detail_requests())).await?;
     let opaque = residual(&delta, &details.details, &goal.details);
+    let coverage = coverage(&goal, &current, typed.len(), opaque.len());
     Ok(EffectPlanReport {
         base: base.into(),
         target: target.into(),
@@ -865,6 +917,7 @@ pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result
         fully_typed: opaque.is_empty(),
         typed,
         opaque,
+        coverage,
     })
 }
 
@@ -1576,6 +1629,11 @@ mod replay_tests {
             .unwrap();
         assert!(report.fully_typed, "{:?}", report.opaque);
         assert_eq!(report.replay_state, report.target_state);
+        assert!(report.coverage.snapshots_complete);
+        assert!(report.coverage.incomplete.is_empty());
+        assert_eq!(report.coverage.typed_operations, report.typed.len());
+        assert_eq!(report.coverage.opaque_changes, 0);
+        assert_eq!(report.coverage.not_observed.len(), NOT_OBSERVED.len());
         assert!(report.rounds >= 2, "new datablocks need a second round");
         assert!(report.typed.contains(&TypedChange::RemoveDatablock {
             id: id("materials", "Old")
@@ -1640,6 +1698,7 @@ mod replay_tests {
             .unwrap();
         assert!(!report.fully_typed);
         assert_ne!(report.replay_state, report.target_state);
+        assert_eq!(report.coverage.opaque_changes, report.opaque.len());
         let cube_content = OpaqueChange {
             id: Some(id("objects", "Cube")),
             kind: OpaqueKind::Content,
