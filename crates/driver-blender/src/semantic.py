@@ -3148,12 +3148,15 @@ ID_TYPE_ROOTS = {
     "SPEAKER": "speakers", "TEXTURE": "textures", "VOLUME": "volumes", "WORLD": "worlds",
 }
 
-# Derived from location/rotation/scale and parenting; setting them as independent values would
-# contradict the properties they are computed from.
+# Derived from other authored state: matrices from location/rotation/scale and parenting,
+# dimensions from the evaluated bounds of the object's data. Setting them as independent values
+# would contradict the properties they are computed from, and geometry edits would otherwise be
+# reported as object value changes.
 DERIVED_VALUES = {
     ("Object", "matrix_world"),
     ("Object", "matrix_local"),
     ("Object", "matrix_basis"),
+    ("Object", "dimensions"),
 }
 
 # Runtime-only flags that are not saved and would differ between a file and its reload.
