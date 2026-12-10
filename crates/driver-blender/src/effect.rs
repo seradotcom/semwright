@@ -1725,11 +1725,16 @@ mod replay_tests {
         assert_eq!(bridge.file("scene.blend"), base_doc());
         let calls = bridge.calls.lock().unwrap();
         assert!(!calls.contains(&"driver.blender.file.save".to_string()));
+        // Planning mutated its own replay document; only the calls made by apply matter here.
+        let opened = calls
+            .iter()
+            .rposition(|call| call == "driver.blender.file.open")
+            .unwrap();
         assert!(
-            !calls
+            calls[opened..]
                 .iter()
-                .any(|call| call.starts_with("driver.blender.semantic.")
-                    && call != "driver.blender.semantic.state"),
+                .all(|call| call == "driver.blender.file.open"
+                    || call == "driver.blender.semantic.state"),
             "no change is attempted on a truncated base: {calls:?}"
         );
         drop(calls);
