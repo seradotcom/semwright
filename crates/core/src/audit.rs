@@ -29,6 +29,9 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<InvocationProvenance>,
     pub decision: String,
+    /// Operator-issued session grant this operation created or ran under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
     pub ok: Option<bool>,
     pub error_code: Option<ErrorCode>,
     pub outcome_known: bool,
@@ -231,6 +234,7 @@ impl Audit {
             backend: "unselected".into(),
             provenance,
             decision: "not_evaluated".into(),
+            grant: None,
             ok: None,
             error_code: None,
             outcome_known: true,
@@ -275,6 +279,12 @@ impl Scope {
     }
     pub fn decision(&mut self, decision: &str) {
         self.record.decision = decision.into();
+    }
+    pub fn grant(&mut self, grant: &str) {
+        self.record.grant = Some(grant.into());
+    }
+    pub fn grant_id(&self) -> Option<String> {
+        self.record.grant.clone()
     }
     pub fn policy_decision(&self) -> &str {
         &self.record.decision

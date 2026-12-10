@@ -1,6 +1,8 @@
 //! Trusted human confirmation lives on the broker's own terminal, never on IPC/MCP.
 use async_trait::async_trait;
-use semwright_core::{Approval, Approver};
+use semwright_core::{
+    Approval, ApprovalAnswer, Approver, approval_instructions, parse_approval_answer,
+};
 use semwright_types::*;
 use std::{
     fs::{File, OpenOptions},
@@ -111,7 +113,11 @@ async fn line(fd: &AsyncFd<File>) -> Result<String> {
 }
 #[async_trait]
 impl Approver for Console {
-    async fn approve(&self, approval: Approval, cancellation: CancellationToken) -> Result<bool> {
+    async fn approve(
+        &self,
+        approval: Approval,
+        cancellation: CancellationToken,
+    ) -> Result<ApprovalAnswer> {
         let fd = terminal()?;
         let challenge = unique_id()[..12].to_owned();
         // Escape every non-ASCII/control character: application text cannot alter terminal state.
@@ -122,8 +128,12 @@ impl Approver for Console {
             .take(8192)
             .collect();
         let message = format!(
-            "\nSEMWRIGHT HUMAN APPROVAL\nCommand: {}\nBackend: {}\nRisk: {:?}\n{}\nBroker desktop I/O is locked while this question is pending.\nType exactly: approve {}\n> ",
-            approval.command, approval.backend, approval.risk, summary, challenge
+            "\nSEMWRIGHT HUMAN APPROVAL\nCommand: {}\nBackend: {}\nRisk: {:?}\n{}\nBroker desktop I/O is locked while this question is pending.\n{}\n> ",
+            approval.command,
+            approval.backend,
+            approval.risk,
+            summary,
+            approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\n")
         );
         write(&fd, message.as_bytes()).await?;
         let answer = tokio::select! {
@@ -133,16 +143,17 @@ impl Approver for Console {
         // SAFETY: flushing unread input on this controlling terminal prevents an expired response
         // from being interpreted as approval for a later, different operation.
         let _ = unsafe { libc::tcflush(fd.get_ref().as_raw_fd(), libc::TCIFLUSH) };
-        let granted = answer?.trim() == format!("approve {challenge}");
+        let answer =
+            parse_approval_answer(answer?.trim(), &challenge, approval.grant_offer.is_some());
         write(
             &fd,
-            if granted {
-                b"Approved once.\n"
-            } else {
-                b"Declined.\n"
+            match answer {
+                ApprovalAnswer::Once => b"Approved once.\n".as_slice(),
+                ApprovalAnswer::Session(_) => b"Approved; session permission recorded.\n",
+                ApprovalAnswer::Declined => b"Declined.\n",
             },
         )
         .await?;
-        Ok(granted)
+        Ok(answer)
     }
 }
