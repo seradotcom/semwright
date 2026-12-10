@@ -193,11 +193,12 @@ pub struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<InvocationProvenance>,
     pub dry_run: bool,
-    /// Level of the route that ran: 0 broker, 1 native, 2 application API, 3 accessibility,
-    /// 4 pixel input. Absent when no route was selected.
+    /// Level of the route the broker selected for this request: 0 broker, 1 native,
+    /// 2 application API, 3 accessibility, 4 pixel input. Present whenever a route was selected,
+    /// including requests later declined or failed; absent when none was selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_level: Option<u8>,
-    /// What a successful result of that route can be trusted to mean.
+    /// What this successful result can be trusted to mean. Present only when `ok` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fidelity: Option<RouteFidelity>,
 }

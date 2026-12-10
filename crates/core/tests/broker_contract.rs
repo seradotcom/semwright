@@ -2058,7 +2058,7 @@ async fn route_plan_bounds_candidate_count() {
 }
 
 #[tokio::test]
-async fn executions_report_the_route_level_and_fidelity_that_ran() {
+async fn executions_report_the_selected_route_and_fidelity_only_on_success() {
     let f = RouteFixture::new(true, &[]);
     let native = f.call("blender.object.list", json!({})).await;
     assert!(native.ok, "{native:?}");
@@ -2096,4 +2096,19 @@ async fn executions_report_the_route_level_and_fidelity_that_ran() {
     let refused = offline.call("blender.object.list", json!({})).await;
     assert!(!refused.ok);
     assert_eq!(refused.execution.route_level, None);
+
+    // A request that selected a route but did not succeed (declined confirmation or a backend
+    // failure) names the selected route and claims no fidelity.
+    let unsuccessful = f
+        .call(
+            "blender.object.transform",
+            json!({"name":"Cube","location":[1,2,3]}),
+        )
+        .await;
+    assert!(!unsuccessful.ok, "{unsuccessful:?}");
+    assert_eq!(unsuccessful.execution.backend, "blender");
+    assert_eq!(unsuccessful.execution.route_level, Some(1));
+    assert_eq!(unsuccessful.execution.fidelity, None);
+    let wire = serde_json::to_value(&unsuccessful).unwrap();
+    assert!(wire["execution"].get("fidelity").is_none());
 }
