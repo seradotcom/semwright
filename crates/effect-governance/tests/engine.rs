@@ -546,3 +546,93 @@ proptest! {
         prop_assert_eq!(adapter.document(WORK).unwrap().unwrap(), drifted);
     }
 }
+
+#[tokio::test]
+async fn apply_ops_verifies_without_a_sealed_plan() {
+    let base = doc(vec![(ITEMS, "a", item("A", 0.0))]);
+    let target = doc(vec![(ITEMS, "a", item("B", 50.0))]);
+    let adapter = adapter_with(&base, &target);
+    let plan = plan(&adapter, BASE, TARGET).await.unwrap();
+
+    let wrong = apply_ops(
+        &adapter,
+        WORK,
+        TARGET,
+        &plan.typed,
+        &plan.base_state,
+        &plan.base_state,
+    )
+    .await
+    .unwrap();
+    assert!(!wrong.verified && !wrong.persisted);
+    assert_eq!(adapter.saves().unwrap(), 0);
+
+    let report = apply_ops(
+        &adapter,
+        WORK,
+        TARGET,
+        &plan.typed,
+        &plan.base_state,
+        &plan.typed_state,
+    )
+    .await
+    .unwrap();
+    assert!(report.verified && report.persisted);
+    assert_eq!(report.plan_id, None);
+    assert_eq!(report.applied.len(), plan.typed.len());
+    assert_eq!(adapter.document(WORK).unwrap().unwrap(), target);
+
+    let drifted = apply_ops(
+        &adapter,
+        WORK,
+        TARGET,
+        &plan.typed,
+        &plan.base_state,
+        &plan.typed_state,
+    )
+    .await;
+    assert!(
+        matches!(drifted, Err(ContractError::Stale(_))),
+        "{drifted:?}"
+    );
+
+    let adoption = [EffectOp::AdoptDocument {
+        sha256: plan.target_state.clone(),
+    }];
+    let refused = apply_ops(
+        &adapter,
+        WORK,
+        TARGET,
+        &adoption,
+        &plan.target_state,
+        &plan.target_state,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(ContractError::Invalid(_))),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn opaque_evidence_names_the_differing_properties() {
+    let base = doc(vec![(ITEMS, "a", item("A", 0.0))]);
+    let mut linked = item("A", 0.0);
+    linked.relations.insert(
+        "link".into(),
+        Some(NodeAddress::document_node(ITEMS, "ghost")),
+    );
+    let target = doc(vec![(ITEMS, "a", linked)]);
+    let adapter = adapter_with(&base, &target);
+    let plan = plan(&adapter, BASE, TARGET).await.unwrap();
+    assert_eq!(plan.opaque.len(), 1, "a dangling relation cannot be set");
+    let changes = plan.opaque[0]
+        .evidence
+        .items
+        .iter()
+        .find(|i| i.field == "changes")
+        .and_then(|i| i.after.clone())
+        .unwrap();
+    assert_eq!(changes[0]["aspect"], json!("relations"));
+    assert_eq!(changes[0]["sections"], json!(["link"]));
+}
