@@ -7,9 +7,9 @@
 //! [`crate::EffectPlan`]; [`EffectPlan::opaque_records`] feeds the audit trail.
 
 use crate::{
-    ApiSchema, AppIdentity, ChangeAspect, ContractError, Digest, EffectAdapter, EffectOp,
-    EffectPlan, MemberId, MemberIdentity, NodeAddress, ParamValue, PathSegment, PropertyClass,
-    Result, StateNode, StateTree, ValueKind, ValueSpec, canonical_digest,
+    ApiSchema, AppIdentity, ChangeAspect, ConstructorSchema, ContractError, Digest, EffectAdapter,
+    EffectOp, EffectPlan, MemberId, MemberIdentity, NodeAddress, ParamValue, PathSegment,
+    PropertyClass, Result, StateNode, StateTree, ValueKind, ValueSpec, canonical_digest,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -352,6 +352,28 @@ fn sample_argument(spec: &ValueSpec) -> Option<Value> {
     distinct_scalar(spec, spec.kind, None)
 }
 
+/// Arguments for the required parameters of `ctor`, or the first parameter for which
+/// none is available.
+fn sample_arguments(
+    schema: &ApiSchema,
+    ctor: &ConstructorSchema,
+    nodes: &[&StateNode],
+) -> std::result::Result<BTreeMap<String, ParamValue>, String> {
+    let mut params = BTreeMap::new();
+    for param in ctor.params.iter().filter(|p| p.required) {
+        let argument = match (&param.value, &param.reference) {
+            (Some(spec), _) => sample_argument(spec).map(ParamValue::Value),
+            (None, Some(target)) => nodes
+                .iter()
+                .find(|n| schema.is_subtype(&n.kind, target))
+                .map(|n| ParamValue::Reference(n.address.clone())),
+            _ => None,
+        };
+        params.insert(param.id.clone(), argument.ok_or_else(|| param.id.clone())?);
+    }
+    Ok(params)
+}
+
 fn stop_if_uncertain(error: ContractError) -> Result<String> {
     match error {
         ContractError::Unknown(_) => Err(error),
@@ -454,32 +476,17 @@ pub async fn run_conformance(adapter: &dyn EffectAdapter, document: &str) -> Res
                     );
                     continue;
                 };
-                let mut params = BTreeMap::new();
-                let mut missing = None;
-                for param in ctor.params.iter().filter(|p| p.required) {
-                    let argument = match (&param.value, &param.reference) {
-                        (Some(spec), _) => sample_argument(spec).map(ParamValue::Value),
-                        (None, Some(target)) => nodes
-                            .iter()
-                            .find(|n| schema.is_subtype(&n.kind, target))
-                            .map(|n| ParamValue::Reference(n.address.clone())),
-                        _ => None,
-                    };
-                    match argument {
-                        Some(argument) => {
-                            params.insert(param.id.clone(), argument);
-                        }
-                        None => missing = Some(param.id.clone()),
+                let params = match sample_arguments(&schema, ctor, &nodes) {
+                    Ok(params) => params,
+                    Err(param) => {
+                        coverage.mark(
+                            &id,
+                            VerificationStatus::Unverified,
+                            Some(format!("no argument available for {param}")),
+                        );
+                        continue;
                     }
-                }
-                if let Some(param) = missing {
-                    coverage.mark(
-                        &id,
-                        VerificationStatus::Unverified,
-                        Some(format!("no argument available for {param}")),
-                    );
-                    continue;
-                }
+                };
                 let collection_ref = crate::CollectionRef {
                     owner: owner.address.clone(),
                     owner_type: owner.kind.clone(),
@@ -571,10 +578,23 @@ pub async fn run_conformance(adapter: &dyn EffectAdapter, document: &str) -> Res
             let id = format!("{}:{}", root.id, ctor.id);
             let key = format!("conformance_{}", root.id);
             let address = NodeAddress::document_node(root.id.clone(), key.clone());
+            let params = match sample_arguments(&schema, ctor, &nodes) {
+                Ok(params) => params,
+                Err(param) => {
+                    coverage.mark(
+                        &id,
+                        VerificationStatus::Unverified,
+                        Some(format!("no argument available for {param}")),
+                    );
+                    continue;
+                }
+            };
             let create = EffectOp::CreateNode {
                 root: root.id.clone(),
                 key: key.clone(),
                 kind: root.element_type.clone(),
+                constructor: Some(ctor.id.clone()),
+                params,
             };
             adapter.open_scratch(document).await?;
             if let Err(error) = adapter.apply(&create, document).await {
