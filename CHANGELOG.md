@@ -33,6 +33,8 @@
   take (native, application API, accessibility or pixel input), its fidelity, and why other
   candidates were rejected. It reuses execution route selection and never falls back automatically.
 - Expose `route.plan` as the `semwright_route_plan` MCP tool and `semwright route plan` CLI command.
+- Report `route_level` and `fidelity` in every execution envelope that selected a route. Shadow-governed
+  routes are level 2 with fidelity `typed_after_shadow`, `bulk_after_shadow` or `opaque_adopt`.
 
 ## 1.0.0
 

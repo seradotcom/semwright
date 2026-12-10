@@ -815,6 +815,27 @@ impl Broker {
         );
         envelope.execution.policy_decision = audit.policy_decision().into();
         envelope.execution.provenance = audit.provenance();
+        if let Some((_, metadata)) = &trace_context
+            && envelope.execution.backend != "unselected"
+            && metadata.source != SourceKind::Recipe
+        {
+            let level = routes::route_level(
+                &envelope.command,
+                &envelope.execution.backend,
+                metadata.source,
+            );
+            envelope.execution.route_level = Some(level.rank());
+            // Fidelity qualifies a success; a declined or failed request carries only its route.
+            if envelope.ok {
+                envelope.execution.fidelity = Some(routes::executed_fidelity(
+                    &envelope.command,
+                    &envelope.execution.backend,
+                    metadata.source,
+                    level,
+                    envelope.data.as_ref(),
+                ));
+            }
+        }
         envelope
     }
     async fn perform(
