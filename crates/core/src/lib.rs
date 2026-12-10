@@ -825,11 +825,16 @@ impl Broker {
                 metadata.source,
             );
             envelope.execution.route_level = Some(level.rank());
-            envelope.execution.fidelity = Some(routes::executed_fidelity(
-                &envelope.command,
-                level,
-                envelope.data.as_ref(),
-            ));
+            // Fidelity qualifies a success; a declined or failed request carries only its route.
+            if envelope.ok {
+                envelope.execution.fidelity = Some(routes::executed_fidelity(
+                    &envelope.command,
+                    &envelope.execution.backend,
+                    metadata.source,
+                    level,
+                    envelope.data.as_ref(),
+                ));
+            }
         }
         envelope
     }
