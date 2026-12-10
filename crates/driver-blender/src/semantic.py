@@ -3406,6 +3406,12 @@ class _StateReader:
         values, relations, content = _Hasher(), _Hasher(), _Hasher()
         walk = _Walk()
         properties, pointers, collections, sections = {}, {}, {}, {}
+        geometry = None
+        if root == "meshes":
+            # Bulk geometry reads settle lazily computed mesh state; reading them first keeps the
+            # first snapshot after opening a file equal to every later one.
+            geometry = _Hasher()
+            _mesh_geometry(geometry, item, walk)
         for prop in list(rna.properties)[:1024] if rna is not None else []:
             identifier = str(getattr(prop, "identifier", ""))
             if identifier in {"rna_type", "name"} or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
@@ -3460,9 +3466,7 @@ class _StateReader:
             content.add([identifier, digest])
             if detail:
                 sections[identifier] = digest
-        if root == "meshes":
-            geometry = _Hasher()
-            _mesh_geometry(geometry, item, walk)
+        if geometry is not None:
             content.add(["geometry", geometry.hex()])
             if detail:
                 sections["geometry"] = geometry.hex()
