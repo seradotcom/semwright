@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use semwright_backend_api::Provider;
-use semwright_core::{Approval, Approver, Broker, NoApprover, audit::Audit};
+use semwright_core::{Approval, ApprovalAnswer, Approver, Broker, NoApprover, audit::Audit};
 use semwright_federation::{ExternalMcpProvider, StdioUpstreamConfig, StdioUpstreamMount};
 use semwright_policy::{Policy, PolicyConfig};
 use semwright_registry::CatalogQuery;
@@ -20,10 +20,11 @@ use tokio_util::sync::CancellationToken;
 struct Approve;
 #[async_trait]
 impl Approver for Approve {
-    async fn approve(&self, approval: Approval, _: CancellationToken) -> Result<bool> {
+    async fn approve(&self, approval: Approval, _: CancellationToken) -> Result<ApprovalAnswer> {
         assert_eq!(approval.risk, Risk::PrivilegeSensitive);
         assert!(approval.backend.starts_with("external-mcp:"));
-        Ok(true)
+        assert!(approval.grant_offer.is_none());
+        Ok(ApprovalAnswer::Once)
     }
 }
 

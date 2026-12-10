@@ -38,7 +38,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      RUSTUP_TOOLCHAIN: "1.88.0"
+      RUSTUP_TOOLCHAIN: "1.89.0"
     steps:
       - checkout
       - run:
@@ -63,7 +63,7 @@ jobs:
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             fi
             source "$HOME/.cargo/env"
-            rustup toolchain install 1.88.0 --profile minimal
+            rustup toolchain install 1.89.0 --profile minimal
             if [ -s "$HOME/.nvm/nvm.sh" ]; then
               . "$HOME/.nvm/nvm.sh"
             else
@@ -74,7 +74,7 @@ jobs:
             nvm use 24.21.0
             {
               echo 'export PATH="$HOME/.cargo/bin:$PATH"'
-              echo 'export RUSTUP_TOOLCHAIN=1.88.0'
+              echo 'export RUSTUP_TOOLCHAIN=1.89.0'
               echo '. "$HOME/.nvm/nvm.sh"'
               echo 'nvm use 24.21.0 >/dev/null'
             } >> "$BASH_ENV"

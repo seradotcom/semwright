@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-163 built-in descriptors. A descriptor is not proof of live backend support.
+164 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -106,6 +106,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `plugin.doctor` | `desktop.observe` | read_only | 30000 ms | core |
 | `capabilities.search` | `desktop.observe` | read_only | 10000 ms | core |
 | `capabilities.describe` | `desktop.observe` | read_only | 10000 ms | core |
+| `route.plan` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.start` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.get` | `desktop.observe` | read_only | 10000 ms | core |
@@ -2795,6 +2796,46 @@ Idempotency: `read_only`. Dry run: `true`.
       "type": "string",
       "minLength": 1,
       "maxLength": 128
+    }
+  }
+}
+```
+
+## `route.plan`
+
+Plan, without executing, which route each caller-proposed candidate command would take: native operation (1), application API or MCP (2), accessibility element (3) or pixel input (4). Selects the lowest available, non-denied level and explains every rejection. Equivalence between candidates is asserted by the caller. Never falls back automatically; execution re-checks policy.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "candidates"
+  ],
+  "properties": {
+    "candidates": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "args": {
+            "type": "object"
+          }
+        }
+      }
     }
   }
 }

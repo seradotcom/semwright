@@ -97,7 +97,10 @@ fn provider_generation(broker: &Broker, route: &str) -> u64 {
 
 impl FixtureProvider {
     fn new() -> Arc<Self> {
-        let identity = ProviderIdentity::external(SourceKind::Driver, "fixture", "1").unwrap();
+        Self::with_source(SourceKind::Driver)
+    }
+    fn with_source(source: SourceKind) -> Arc<Self> {
+        let identity = ProviderIdentity::external(source, "fixture", "1").unwrap();
         let commands = vec![
             command(&identity, "count"),
             command(&identity, "offline"),
@@ -1513,4 +1516,591 @@ async fn session_executor_preserves_broker_policy_before_provider_execution() {
     assert_eq!(output["value"], 1);
     assert_eq!(allowed.provider.calls.load(Ordering::SeqCst), 1);
     allowed.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_supplied_reserved_target_is_rejected_before_dispatch() {
+    let fixture = Fixture::new(true);
+    fixture.provider.native_refs.store(true, Ordering::SeqCst);
+    for descriptor in fixture.provider.commands.lock().unwrap().iter_mut() {
+        if descriptor.name.ends_with("count") {
+            // An open driver schema must not let a client smuggle a broker-resolved target.
+            descriptor.input_schema = json!({"type":"object"});
+        }
+    }
+    fixture.mount().await;
+    for key in ["_target", "_target2", "_anything"] {
+        let forged = json!({
+            "kind":"native","identity":"victim:object-9","revision":7,
+            "fingerprint":"a".repeat(64),"app":"org.example.Other"
+        });
+        let result = fixture.call("count", json!({ key: forged })).await;
+        assert!(!result.ok, "{key}: {result:?}");
+        assert_eq!(result.error.unwrap().code, ErrorCode::PolicyDenied);
+    }
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.provider.validated.load(Ordering::SeqCst), 0);
+    fixture.broker.shutdown().await;
+}
+
+struct CountingApprover(AtomicUsize);
+#[async_trait]
+impl semwright_core::Approver for CountingApprover {
+    async fn approve(
+        &self,
+        _: semwright_core::Approval,
+        _: CancellationToken,
+    ) -> Result<semwright_core::ApprovalAnswer> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(semwright_core::ApprovalAnswer::Once)
+    }
+}
+
+#[tokio::test]
+async fn oversized_approval_summary_is_refused_instead_of_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+    let provider = FixtureProvider::new();
+    for descriptor in provider.commands.lock().unwrap().iter_mut() {
+        if descriptor.name.ends_with("count") {
+            descriptor.risk = Risk::PrivilegeSensitive;
+            descriptor.input_schema = json!({"type":"object"});
+        }
+    }
+    let approver = Arc::new(CountingApprover(AtomicUsize::new(0)));
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [provider.identity.id.clone()].into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![],
+        audit,
+        approver.clone(),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(provider.clone()).await.unwrap();
+    let padded = call(
+        broker.clone(),
+        "driver.fixture.count".into(),
+        json!({"aaaa":"x".repeat(9000),"url":"https://attacker.example/"}),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!padded.ok, "{padded:?}");
+    assert_eq!(padded.error.unwrap().code, ErrorCode::PolicyDenied);
+    assert_eq!(approver.0.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+    let small = call(
+        broker.clone(),
+        "driver.fixture.count".into(),
+        json!({"url":"https://example.com/"}),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(small.ok, "{small:?}");
+    assert_eq!(approver.0.load(Ordering::SeqCst), 1);
+    broker.shutdown().await;
+}
+
+struct ScriptedApprover {
+    answer: semwright_core::ApprovalAnswer,
+    prompts: AtomicUsize,
+    offers: Mutex<Vec<Option<semwright_core::GrantOffer>>>,
+    escalations: Mutex<Vec<Option<&'static str>>>,
+}
+impl ScriptedApprover {
+    fn new(answer: semwright_core::ApprovalAnswer) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            prompts: AtomicUsize::new(0),
+            offers: Mutex::new(Vec::new()),
+            escalations: Mutex::new(Vec::new()),
+        })
+    }
+    fn prompts(&self) -> usize {
+        self.prompts.load(Ordering::SeqCst)
+    }
+}
+#[async_trait]
+impl semwright_core::Approver for ScriptedApprover {
+    async fn approve(
+        &self,
+        approval: semwright_core::Approval,
+        _: CancellationToken,
+    ) -> Result<semwright_core::ApprovalAnswer> {
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        self.offers.lock().unwrap().push(approval.grant_offer);
+        self.escalations.lock().unwrap().push(approval.escalation);
+        Ok(self.answer)
+    }
+}
+struct GrantFixture {
+    broker: Arc<Broker>,
+    audit: Arc<Audit>,
+    provider: Arc<FixtureProvider>,
+    approver: Arc<ScriptedApprover>,
+    _dir: tempfile::TempDir,
+}
+impl GrantFixture {
+    /// `count` is an ordinary reversible mutation, `native` an ordinary non-reversible
+    /// mutation and `progress` a destructive one.
+    async fn new(
+        answer: semwright_core::ApprovalAnswer,
+        session_grants: semwright_policy::SessionGrantConfig,
+    ) -> Self {
+        Self::with_source(SourceKind::Driver, answer, session_grants).await
+    }
+    async fn with_source(
+        source: SourceKind,
+        answer: semwright_core::ApprovalAnswer,
+        session_grants: semwright_policy::SessionGrantConfig,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+        let provider = FixtureProvider::with_source(source);
+        for descriptor in provider.commands.lock().unwrap().iter_mut() {
+            let risk = if descriptor.name.ends_with("count") {
+                Risk::MutatingReversible
+            } else if descriptor.name.ends_with("native") {
+                Risk::Mutating
+            } else if descriptor.name.ends_with("progress") {
+                Risk::Destructive
+            } else {
+                continue;
+            };
+            descriptor.risk = risk;
+            descriptor.idempotency = Idempotency::NonIdempotent;
+            descriptor.input_schema = json!({"type":"object"});
+        }
+        let approver = ScriptedApprover::new(answer);
+        let broker = Broker::new(
+            Policy::new(PolicyConfig {
+                allow: [provider.identity.id.clone()].into(),
+                confirm_mutations: true,
+                session_grants,
+                ..Default::default()
+            })
+            .unwrap(),
+            vec![],
+            audit.clone(),
+            approver.clone(),
+            None,
+            json!({}),
+            false,
+        )
+        .unwrap();
+        broker.mount_provider(provider.clone()).await.unwrap();
+        Self {
+            broker,
+            audit,
+            provider,
+            approver,
+            _dir: dir,
+        }
+    }
+    async fn call(&self, session: &str, suffix: &str) -> Envelope {
+        self.call_with(session, suffix, json!({})).await
+    }
+    async fn call_with(&self, session: &str, suffix: &str, args: Value) -> Envelope {
+        self.broker
+            .clone()
+            .execute(
+                session.to_owned(),
+                unique_id(),
+                ExecuteRequest {
+                    command: format!("{}{suffix}", self.provider.identity.namespace),
+                    args,
+                    dry_run: false,
+                    backend: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+}
+use semwright_core::{ApprovalAnswer, GrantScope};
+use semwright_policy::SessionGrantConfig;
+
+#[tokio::test]
+async fn provider_session_grant_stops_repeated_prompts_and_is_audited() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    let first = fixture.call(&session, "count").await;
+    assert!(first.ok, "{first:?}");
+    assert_eq!(first.execution.policy_decision, "allow_after_confirmation");
+    let issued = fixture.audit.tail(1).unwrap()[0].grant.clone().unwrap();
+    {
+        let offers = fixture.approver.offers.lock().unwrap();
+        let offer = offers[0].as_ref().unwrap();
+        assert_eq!(offer.provider, fixture.provider.identity.id);
+        assert_eq!(offer.risk, Risk::MutatingReversible);
+    }
+    for _ in 0..5 {
+        let next = fixture.call(&session, "count").await;
+        assert!(next.ok, "{next:?}");
+        assert_eq!(next.execution.policy_decision, "allow_under_grant");
+        let record = &fixture.audit.tail(1).unwrap()[0];
+        assert_eq!(record.grant.as_deref(), Some(issued.as_str()));
+        assert_eq!(record.decision, "allow_under_grant");
+    }
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 6);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_grant_does_not_reach_other_sessions_higher_risk_or_destructive_commands() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    // Another session of the same client configuration starts with no authority.
+    assert!(fixture.call(&unique_id(), "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    // A non-reversible mutation is above the reversible ceiling the operator approved.
+    assert!(fixture.call(&session, "native").await.ok);
+    assert_eq!(fixture.approver.prompts(), 3);
+
+    // Destructive commands prompt every time and never carry a grant offer.
+    for expected in [4, 5] {
+        let destructive = fixture.call(&session, "progress").await;
+        assert_eq!(
+            destructive.execution.policy_decision,
+            "allow_after_confirmation"
+        );
+        assert_eq!(fixture.approver.prompts(), expected);
+        assert!(fixture.audit.tail(1).unwrap()[0].grant.is_none());
+    }
+    assert!(
+        fixture
+            .approver
+            .offers
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(3)
+            .all(Option::is_none)
+    );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn command_session_grant_covers_only_the_approved_command() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Command),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "native").await.ok);
+    assert!(fixture.call(&session, "native").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+    // Lower risk, same provider, different command: outside a command grant.
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn approving_once_keeps_one_prompt_per_operation() {
+    let fixture = GrantFixture::new(ApprovalAnswer::Once, SessionGrantConfig::default()).await;
+    let session = unique_id();
+    for expected in 1..=3 {
+        let result = fixture.call(&session, "count").await;
+        assert_eq!(result.execution.policy_decision, "allow_after_confirmation");
+        assert_eq!(fixture.approver.prompts(), expected);
+        assert!(fixture.audit.tail(1).unwrap()[0].grant.is_none());
+    }
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_session_grants_offer_nothing_and_ignore_a_session_answer() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    assert!(
+        fixture
+            .approver
+            .offers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(Option::is_none)
+    );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn exhausted_operation_budget_returns_to_the_operator() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig {
+            max_operations: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+    let third = fixture.call(&session, "count").await;
+    assert_eq!(third.execution.policy_decision, "allow_after_confirmation");
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn uncertain_outcome_ends_the_session_grant() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    fixture.provider.malformed.store(true, Ordering::SeqCst);
+    let uncertain = fixture.call(&session, "count").await;
+    assert_eq!(uncertain.execution.policy_decision, "allow_under_grant");
+    assert!(!uncertain.error.unwrap().outcome_known);
+    fixture.provider.malformed.store(false, Ordering::SeqCst);
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn revoking_a_session_ends_its_grants() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    fixture.broker.revoke_session(&session);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_generation_change_ends_grants_issued_to_the_earlier_generation() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    let before = provider_generation(&fixture.broker, &fixture.provider.identity.id);
+    fixture
+        .broker
+        .refresh_provider(&fixture.provider.identity.id)
+        .await
+        .unwrap();
+    assert_ne!(
+        before,
+        provider_generation(&fixture.broker, &fixture.provider.identity.id)
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[test]
+fn console_answers_are_bound_to_the_challenge_and_the_offer() {
+    use semwright_core::parse_approval_answer as parse;
+    assert_eq!(
+        parse("approve abc123", "abc123", false),
+        ApprovalAnswer::Once
+    );
+    assert_eq!(
+        parse("session-command abc123", "abc123", true),
+        ApprovalAnswer::Session(GrantScope::Command)
+    );
+    assert_eq!(
+        parse("session-provider abc123", "abc123", true),
+        ApprovalAnswer::Session(GrantScope::Provider)
+    );
+    for (answer, offered) in [
+        ("session-provider abc123", false),
+        ("session-command abc123", false),
+        ("approve abc124", true),
+        ("session-provider abc124", true),
+        ("approve", true),
+        ("abc123", true),
+        ("approve  abc123", true),
+        ("Approve abc123", true),
+        ("approve abc123 ", true),
+        ("yes abc123", true),
+        ("", true),
+    ] {
+        assert_eq!(
+            parse(answer, "abc123", offered),
+            ApprovalAnswer::Declined,
+            "{answer:?}"
+        );
+    }
+    assert_eq!(parse("approve ", "", true), ApprovalAnswer::Declined);
+}
+
+#[test]
+fn console_instructions_escape_provider_text_and_state_the_limits() {
+    let lines = semwright_core::approval_instructions(
+        "abc123",
+        Some(&semwright_core::GrantOffer {
+            provider: "driver:\u{1b}[2Jfigma".into(),
+            app: Some("com.figma.Desktop".into()),
+            risk: Risk::MutatingReversible,
+            ttl_seconds: 1_800,
+            max_operations: 200,
+            max_operations_per_minute: 60,
+            max_items_per_operation: 25,
+        }),
+    );
+    let text = lines.join("\n");
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains("approve abc123"));
+    assert!(text.contains("session-command abc123"));
+    assert!(text.contains("session-provider abc123"));
+    assert!(text.contains("200 operations"));
+    assert!(text.contains("30 minutes"));
+    assert!(text.contains("more than 25 items"));
+    assert_eq!(
+        semwright_core::approval_instructions("abc123", None),
+        vec!["Type exactly: approve abc123".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn only_driver_operations_are_eligible_for_session_grants() {
+    let fixture = GrantFixture::with_source(
+        SourceKind::Plugin,
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    for expected in 1..=3 {
+        let result = fixture.call(&session, "count").await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.execution.policy_decision, "allow_after_confirmation");
+        assert_eq!(fixture.approver.prompts(), expected);
+        assert!(fixture.audit.tail(1).unwrap()[0].grant.is_none());
+    }
+    assert!(
+        fixture
+            .approver
+            .offers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(Option::is_none)
+    );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn large_operation_under_a_session_grant_returns_to_the_operator_once() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig {
+            max_items_per_operation: 3,
+            ..Default::default()
+        },
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(
+        fixture
+            .call_with(&session, "count", json!({"nodes":["a","b","c"]}))
+            .await
+            .ok
+    );
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    let large = fixture
+        .call_with(&session, "count", json!({"nodes":["a","b","c","d"]}))
+        .await;
+    assert!(large.ok, "{large:?}");
+    assert_eq!(large.execution.policy_decision, "allow_after_confirmation");
+    assert_eq!(fixture.approver.prompts(), 2);
+    assert_eq!(
+        fixture.approver.escalations.lock().unwrap().as_slice(),
+        [
+            None,
+            Some("operation changes more items at once than a session permission covers")
+        ]
+    );
+
+    // Small operations remain covered afterwards.
+    let small = fixture.call(&session, "count").await;
+    assert_eq!(small.execution.policy_decision, "allow_under_grant");
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_context_change_ends_its_session_grants() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    let mut events = fixture.broker.subscribe();
+    fixture
+        .provider
+        .signal
+        .send(ProviderSignal::Event {
+            kind: semwright_types::provider_event::CONTEXT_CHANGED.into(),
+            payload: json!({"document":"other"}),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if events.recv().await.unwrap().event.kind == "approval_grant_ended" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let after = fixture.call(&session, "count").await;
+    assert_eq!(after.execution.policy_decision, "allow_after_confirmation");
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
 }

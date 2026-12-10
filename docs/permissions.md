@@ -32,17 +32,95 @@ Some native window managers expose class identifiers rather than desktop-file ID
 
 Named filesystem grants use `[[policy.filesystem]]`, with `name`, canonical absolute
 `path`, `read` and `write`. Roots may not overlap daemon runtime, state, configuration,
-`/proc`, `/sys`, `/dev` or `/run`. A root must not be `/`. The Linux implementation uses
+`/proc`, `/sys`, `/dev` or `/run`. A root must not be `/`. Credential, autostart and PATH
+locations in the home directory (such as `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/autostart`,
+`~/.config/systemd`, `~/.local/bin` and shell startup files) cannot be granted as a whole, through
+an ancestor or for writing; a read-only grant of one file inside one remains possible. The Linux implementation uses
 FD-relative resolution and atomic writes; it does not merely compare string prefixes.
 See [security](security.md) for trusted-root and application-path limitations.
 
 Risk classes `destructive`, `secret_access`, `code_execution` and `privilege_sensitive`
 always need human approval after capability checks. `confirm_mutations=true` adds a gate
 for ordinary mutations. Run the daemon **in the foreground** with `--approval-console`.
-The operator types the exact challenge on that terminal. Other broker I/O is blocked
+The operator types the exact challenge on that terminal, once per operation or once per
+session permission as described below. Other broker I/O is blocked
 while the prompt is active. No `confirmed:true`, `--yes`, MCP elicitation response or
 recipe input substitutes for this decision. A systemd user service has no approval
 console and returns `ConsentRequired`.
+
+## Session permissions for ordinary mutations
+
+Typing one challenge per edit does not scale to real work, and an operator who approves the
+same prompt a hundred times stops reading it. When `confirm_mutations=true`, the approval
+prompt for an ordinary mutation (`mutating_reversible` or `mutating`) of an installed driver
+therefore offers three answers on the same trusted console:
+
+| Answer | Effect |
+|---|---|
+| `approve <challenge>` | This operation only. |
+| `session-command <challenge>` | This operation, and later uses of the same command. |
+| `session-provider <challenge>` | This operation, and any command of the same provider at this risk or lower. |
+
+A session permission is a decision by the operator, never by the client. It exists only in
+broker memory and is bound to the broker session, the provider and its current generation,
+the resolved target application and the approved risk as a ceiling. A permission approved
+for a reversible edit does not cover a non-reversible one. It is not persisted, not
+transferable to another session, and not visible to or extendable by the wire protocol.
+
+Only typed driver operations are eligible. Builtin commands such as raw keyboard and pointer
+input, generic UI automation, browser control, filesystem writes, recipes and workflow replay
+keep one prompt per operation: their effect depends on free-form arguments or on whatever
+currently holds focus, so one approval says little about the next call. Imported MCP tools
+and plugins are not eligible either.
+
+The broker returns to the operator, with a fresh prompt, when any of these happens:
+
+- the command is `destructive`, `secret_access`, `code_execution` or `privilege_sensitive`.
+  These classes ask every time and never carry a session offer;
+- the request falls outside the permission: another session, provider, provider generation,
+  application, command (for `session-command`) or a higher risk;
+- the permission reaches `max_operations` or `ttl_seconds`;
+- more than `max_operations_per_minute` operations arrive within one minute;
+- one operation carries a collection larger than `max_items_per_operation` in its
+  arguments, for example a long list of node identifiers. The broker asks about that
+  operation and keeps the permission for the small ones that follow;
+- the provider reports that it now works on a different document, project or scene (the
+  `context.changed` provider event). The Figma driver emits it when a plugin session for
+  another document connects;
+- an operation ends with an uncertain outcome, or `max_consecutive_failures` operations
+  fail in a row;
+- the session ends or the broker restarts.
+
+These triggers are fixed broker rules. No model output, Skill text or client argument can
+relax them. Limits are owner configuration and are read only at startup:
+
+```toml
+[policy.session_grants]
+enabled = true                  # false: one prompt per operation, no session offer
+ttl_seconds = 1800              # 1..=28800
+max_operations = 200            # 1..=10000
+max_operations_per_minute = 60  # 1..=600
+max_consecutive_failures = 3    # 1..=100
+max_items_per_operation = 25    # 1..=10000
+```
+
+When a prompt appears for an operation that a permission would otherwise cover, the console
+states the reason on an `Asked because:` line.
+
+The size check counts the largest array or nested object anywhere in the validated
+arguments. It needs no provider cooperation and no knowledge of field names, so it applies
+equally to every driver. It is deliberately conservative: a long list that is not a list of
+targets also asks.
+
+Every audit record of an operation that created or used a session permission carries its
+`grant` identifier. The approving operation is recorded as `allow_after_confirmation` and
+later covered operations as `allow_under_grant`, so the full extent of one operator decision
+can be reconstructed from the audit chain. The same decision string is returned to the
+client in `execution.policy_decision`.
+
+Application scope, capability grants, filesystem roots and `policy.deny` are evaluated for
+every operation before a session permission is consulted. A session permission can only
+remove a repeated prompt; it cannot authorize anything that policy would deny.
 
 Portal permission is an additional boundary. Approving a broker action does not dismiss
 a compositor's chooser; approving a chooser does not grant every command in the broker.
