@@ -462,13 +462,12 @@ pub fn translate_round(
         } else if let Some((_, property)) = KIND_CREATE_ROOTS
             .iter()
             .find(|(root, _)| *root == id.root.as_str())
+            && let Some(Value::String(kind)) = after.properties.get(*property)
         {
-            if let Some(Value::String(kind)) = after.properties.get(*property) {
-                changes.push(TypedChange::CreateDatablock {
-                    id: id.clone(),
-                    kind: Some(kind.clone()),
-                });
-            }
+            changes.push(TypedChange::CreateDatablock {
+                id: id.clone(),
+                kind: Some(kind.clone()),
+            });
         }
     }
     for change in &delta.changed {
