@@ -961,12 +961,16 @@ impl Broker {
                                     summary,
                                     backend: selected.clone(),
                                     risk: descriptor.risk,
+                                    // Adoption replaces the user's file: always asked, never granted
+                                    // for the rest of the session.
+                                    grant_offer: None,
+                                    escalation: None,
                                 },
                                 cancellation.clone(),
                             )
                             .await;
                         drop(prompt_gate);
-                        if !approved? {
+                        if approved? == ApprovalAnswer::Declined {
                             return Err(Error::new(
                                 ErrorCode::PolicyDenied,
                                 "Operator declined or approval expired",
