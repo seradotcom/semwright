@@ -1395,7 +1395,7 @@ fn effect_path_schema() -> Value {
 /// file; `apply` overwrites its target only after the in-memory result matches the plan.
 fn effect_capabilities() -> Vec<Capability> {
     let schema =
-        |value: schemars::Schema| serde_json::to_value(value).unwrap_or_else(|_| json!(false));
+        |value: schemars::Schema| serde_json::to_value(value).unwrap_or(Value::Bool(false));
     let mut plan_input = schema(schemars::schema_for!(effect::EffectPlanInput));
     plan_input["properties"]["base"] = effect_path_schema();
     plan_input["properties"]["target"] = effect_path_schema();
