@@ -420,14 +420,13 @@ pub fn translate_typed(
             continue;
         };
         pending.sort_by_key(|(index, _)| *index);
-        let mut next = positional_count(current_parent, &collection);
-        for (index, op) in pending {
-            if index != next {
-                break;
-            }
-            creates.push(op);
-            next += 1;
-        }
+        let end = positional_count(current_parent, &collection);
+        let contiguous = pending
+            .into_iter()
+            .zip(end..)
+            .take_while(|((index, _), expected)| index == expected)
+            .map(|((_, op), _)| op);
+        creates.extend(contiguous);
     }
     for ((parent, collection), mut indices) in tail_removals {
         let Some(current_parent) = current.find(&parent) else {
