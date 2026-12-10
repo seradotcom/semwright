@@ -16,6 +16,21 @@ Application integrations have their own runtime requirements and evidence. Third
 
 > Download the matching bundle and `SHA256SUMS` from [Semwright v1.0.0](https://github.com/seradotcom/semwright/releases/tag/v1.0.0). Public downloads activate after the final release gates pass. Verify the checksum before extracting a bundle.
 
+## Fastest path: one command
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 | iex
+```
+
+This checks the download's integrity, installs, runs setup and connects the AI apps it finds. Restart the app and you are
+done: the connection starts the broker on demand. Claude Desktop users can instead double-click the
+`.mcpb` file from the release. See [one-command install](installation.md#one-command-install) for
+exactly what it does. The steps below are the manual path.
+
 ## 1. Install and run safe setup
 
 ### Linux portable bundle
@@ -120,7 +135,7 @@ Setup creates `mcp-client.json` with the exact installed `semwright-mcp` path:
 | Windows | `%APPDATA%\Semwright\config\mcp-client.json` |
 | macOS | `~/Library/Application Support/Semwright/config/mcp-client.json` |
 
-Copy that entry into the compatible MCP client you choose. The MCP frontend does not start the broker or broaden policy.
+Run `semwright connect --detected` to add it for you, or copy the entry into the MCP client you choose. With `--start-broker` (included in the generated entry) the MCP frontend starts the broker on demand with this config; it never broadens policy.
 
 ## What should I install?
 

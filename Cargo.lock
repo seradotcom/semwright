@@ -3494,6 +3494,7 @@ name = "semwright-mcp"
 version = "1.0.0"
 dependencies = [
  "clap",
+ "libc",
  "proptest",
  "rmcp",
  "semwright-backends",

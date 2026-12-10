@@ -47,6 +47,10 @@ struct State {
     tail: VecDeque<Record>,
 }
 pub struct Audit {
+    /// Exclusive OS lock held for the journal's lifetime. Two brokers that share a
+    /// state directory (for example on different sockets) would otherwise append
+    /// with independent sequence counters and fork the hash chain.
+    _writer_lock: File,
     path: PathBuf,
     max_bytes: u64,
     retention: usize,
@@ -94,6 +98,34 @@ fn open(path: &Path) -> Result<File> {
     }
     Ok(file)
 }
+// The single-writer lock below is implemented for Unix (flock) and Windows
+// (LockFileEx). Any other target must add one before the broker can build.
+#[cfg(not(any(unix, target_os = "windows")))]
+compile_error!("audit writer lock is not implemented for this target");
+/// Take the single-writer lock for `directory`, or fail without touching the journal.
+fn writer_lock(directory: &Path) -> Result<File> {
+    let path = directory.join("audit.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(&path)?;
+    #[cfg(unix)]
+    let locked = {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock only operates on this live owned descriptor. Closing releases it.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    };
+    #[cfg(target_os = "windows")]
+    let locked = semwright_platform_services::try_lock_session_file(&file)?;
+    if !locked {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Another Semwright broker is already writing this audit journal. Stop it, or give this broker its own state directory",
+        ));
+    }
+    Ok(file)
+}
 fn hash(record: &Record) -> Result<String> {
     let mut unsigned = record.clone();
     unsigned.hash.clear();
@@ -115,6 +147,7 @@ impl Audit {
         if !(65536..=67_108_864).contains(&max_bytes) || !(1..=16).contains(&retention) {
             return Err(Error::invalid("Audit rotation limits are out of range"));
         }
+        let writer_lock = writer_lock(directory)?;
         let path = directory.join("audit.jsonl");
         let file = open(&path)?;
         let meta = file.metadata()?;
@@ -156,6 +189,7 @@ impl Audit {
             tail.push_back(record);
         }
         Ok(Arc::new(Self {
+            _writer_lock: writer_lock,
             path,
             max_bytes,
             retention,
@@ -333,6 +367,17 @@ mod tests {
         let text = std::fs::read_to_string(d.path().join("audit/audit.jsonl")).unwrap();
         assert!(!text.contains("SECRET-TEST"));
         assert_eq!(a.tail(9).unwrap().len(), 2);
+    }
+    #[test]
+    fn second_writer_is_refused_until_the_first_closes() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("audit");
+        let first = Audit::open(&dir, 65536, 2).unwrap();
+        assert!(
+            matches!(Audit::open(&dir, 65536, 2), Err(error) if error.code == ErrorCode::Conflict)
+        );
+        drop(first);
+        assert!(Audit::open(&dir, 65536, 2).is_ok());
     }
     #[test]
     fn restart_verifies_chain() {
