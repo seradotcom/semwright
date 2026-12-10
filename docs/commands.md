@@ -21,8 +21,8 @@ for many backends at this stage; strengthening them is a release gate.
 | `recipe.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.validate` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.run` | `desktop.observe` | mutating | 300000 ms | core |
-| `governed.blender.propose` | `governed.blender` | mutating | 900000 ms | core |
-| `governed.blender.apply` | `governed.blender` | mutating | 900000 ms | core |
+| `governed.blender.propose` | `governed.blender` | mutating | 300000 ms | core |
+| `governed.blender.apply` | `governed.blender` | mutating | 300000 ms | core |
 | `governed.blender.adopt` | `governed.blender` | destructive | 300000 ms | core |
 | `governed.blender.discard` | `governed.blender` | mutating | 10000 ms | core |
 | `app.list` | `app.observe` | read_only | 10000 ms | atspi, macos, windows |
