@@ -1,0 +1,51 @@
+name: Effect governance contracts
+on:
+  pull_request:
+    paths:
+      - 'crates/effect-governance/**'
+      - 'crates/semantic-composition/**'
+      - '.github/workflows/effect-governance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: effect-governance-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: effect-governance-v1-${{ runner.os }}-rust1.98.1
+      - run: cargo fmt -p semwright-effect-governance -- --check
+      - run: cargo clippy --locked -p semwright-effect-governance --all-targets -- -D warnings
+      - run: cargo test --locked -p semwright-effect-governance --all-targets
+      - run: RUSTDOCFLAGS='-D warnings' cargo doc --locked -p semwright-effect-governance --no-deps
+      - name: Export contract JSON Schemas
+        run: |
+          mkdir -p verification/effect-governance
+          cargo run --locked -p semwright-effect-governance --example schemas > verification/effect-governance/schemas.json
+          python3 -c "import json,sys; json.load(open(sys.argv[1]))" verification/effect-governance/schemas.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: effect-governance-schemas-${{ github.sha }}
+          path: verification/effect-governance
+          retention-days: 7
+          if-no-files-found: error

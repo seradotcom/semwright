@@ -5,6 +5,7 @@ mod jobs;
 mod project_graph;
 pub use project_graph::RebuildCatalogSnapshot;
 mod providers;
+mod routes;
 mod workflows;
 use async_trait::async_trait;
 use providers::{Invocation, ProviderCatalog, ProviderLease};
@@ -1406,6 +1407,7 @@ impl Broker {
                     .await
             }
             "capabilities.describe" => self.catalog_describe(arg_str(args, "name")?).await,
+            "route.plan" => self.route_plan(session, args).await,
             "commands.search" => {
                 let registry = self
                     .registry

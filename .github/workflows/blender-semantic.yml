@@ -123,6 +123,7 @@ jobs:
             -p semwright-cli --bin semwright \
             -p semwright-daemon --bin semwrightd
           cargo test --locked -p semwright-driver-blender --bin semwright-blender-driver -- --nocapture
+          cargo test --locked -p semwright-driver-blender --lib effect:: -- --nocapture
       - name: Direct framed protocol probe
         run: |
           VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="semwright-driver-blender") | .version')
