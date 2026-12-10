@@ -268,6 +268,34 @@ class PublicationWorkflowTests(unittest.TestCase):
         self.assertNotIn('git commit', text)
         self.assertNotIn('security_review=true', text)
 
+    def test_mcpb_bundles_derive_only_from_certified_packages(self):
+        text = (ROOT / '.github/workflows/v1-distribution.yml').read_text()
+        job = text[text.index('\n  mcpb:'):]
+        for required in (
+            'needs: manifest',
+            'name: semwright-v1-distribution-manifest-${{ github.sha }}',
+            "awk -v n=\"$name\" '$2 == n {print $1}' distribution-manifest/SHA256SUMS",
+            'scripts/release/build_mcpb.py',
+            'test "$count" -eq 4',
+            'name: semwright-v1-mcpb-${{ github.sha }}',
+        ):
+            self.assertIn(required, job)
+
+    def test_published_extras_are_listed_in_release_checksums(self):
+        text = (ROOT / '.github/workflows/release.yml').read_text()
+        extras = text.index('Add Claude Desktop bundles and the one-command installers')
+        # Extras are added only after the certified packages pass their checksum check.
+        self.assertLess(text.index('(cd publish && sha256sum -c SHA256SUMS)'), extras)
+        step = text[extras:]
+        for required in (
+            "-name '*.mcpb'", 'test "${#extras[@]}" -eq 4',
+            'scripts/install/install.sh scripts/install/install.ps1',
+            'test ! -e "publish/$name"', '>> publish/SHA256SUMS',
+            '(cd publish && sha256sum -c SHA256SUMS)',
+        ):
+            self.assertIn(required, step)
+        self.assertLess(extras, text.index('gh release upload "$GITHUB_REF_NAME" publish/*'))
+
 
 if __name__ == '__main__':
     unittest.main()
