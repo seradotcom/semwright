@@ -1,5 +1,4 @@
 //! Official rmcp frontend: protocol negotiation stays in the SDK, authority in the broker.
-use chrono::{DateTime, SecondsFormat, Utc};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
@@ -134,12 +133,29 @@ impl Server {
     }
 }
 
+/// Formats Unix epoch milliseconds as an RFC 3339 UTC timestamp with millisecond
+/// precision. Values beyond year 9999 fall back to the epoch.
 fn iso_timestamp(milliseconds: u64) -> String {
-    i64::try_from(milliseconds)
-        .ok()
-        .and_then(DateTime::<Utc>::from_timestamp_millis)
-        .map(|value| value.to_rfc3339_opts(SecondsFormat::Millis, true))
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into())
+    const MAX_RFC3339_MS: u64 = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+    let milliseconds = if milliseconds > MAX_RFC3339_MS {
+        0
+    } else {
+        milliseconds
+    };
+    let millis = milliseconds % 1000;
+    let seconds = milliseconds / 1000;
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    // Civil-from-days (H. Hinnant), restricted to non-negative day counts.
+    let z = seconds / 86_400 + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 fn broker_task_error(envelope: &Envelope, message: &'static str) -> ErrorData {
@@ -510,6 +526,32 @@ impl ServerHandler for Server {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn iso_timestamp_matches_rfc3339_millis() {
+        assert_eq!(super::iso_timestamp(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            super::iso_timestamp(951_782_400_123),
+            "2000-02-29T00:00:00.123Z"
+        );
+        assert_eq!(
+            super::iso_timestamp(1_796_847_265_007),
+            "2026-12-09T20:14:25.007Z"
+        );
+        assert_eq!(
+            super::iso_timestamp(4_107_542_399_999),
+            "2100-02-28T23:59:59.999Z"
+        );
+        assert_eq!(
+            super::iso_timestamp(253_402_300_799_999),
+            "9999-12-31T23:59:59.999Z"
+        );
+        assert_eq!(
+            super::iso_timestamp(253_402_300_800_000),
+            "1970-01-01T00:00:00.000Z"
+        );
+        assert_eq!(super::iso_timestamp(u64::MAX), "1970-01-01T00:00:00.000Z");
+    }
+
     use super::*;
     #[test]
     fn discovery_is_small_typed_and_semwright_branded() {
