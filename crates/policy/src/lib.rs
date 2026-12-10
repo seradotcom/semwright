@@ -1,7 +1,11 @@
 //! Pure authorization decisions plus Linux descriptor-relative filesystem confinement.
 //! Caller-provided backend preferences and confirmation flags never grant authority.
 mod filesystem;
+mod grants;
 pub use filesystem::{Root, validate_relative_path};
+pub use grants::{
+    Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
+};
 use semwright_types::{CommandDescriptor, Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +47,9 @@ pub struct PolicyConfig {
     /// Extra classes may require confirmation; built-in dangerous classes cannot be removed.
     #[serde(default)]
     pub confirm_mutations: bool,
+    /// Limits for operator-issued session grants covering ordinary mutations.
+    #[serde(default)]
+    pub session_grants: SessionGrantConfig,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -85,6 +92,7 @@ impl Policy {
                 "This build deliberately exposes no unrestricted shell",
             ));
         }
+        config.session_grants.validate()?;
         let mut names = BTreeSet::new();
         for root in &config.filesystem {
             if root.name.is_empty()

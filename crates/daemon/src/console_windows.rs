@@ -1,6 +1,8 @@
 //! Human approval on the attached Windows console, with no approval channel over IPC.
 use async_trait::async_trait;
-use semwright_core::{Approval, Approver};
+use semwright_core::{
+    Approval, ApprovalAnswer, Approver, approval_instructions, parse_approval_answer,
+};
 use semwright_platform_services::ConsoleTerminal;
 use semwright_types::{Error, ErrorCode, Result, unique_id};
 use std::time::Duration;
@@ -74,7 +76,11 @@ async fn read_answer(
 
 #[async_trait]
 impl Approver for Console {
-    async fn approve(&self, approval: Approval, cancellation: CancellationToken) -> Result<bool> {
+    async fn approve(
+        &self,
+        approval: Approval,
+        cancellation: CancellationToken,
+    ) -> Result<ApprovalAnswer> {
         if cancellation.is_cancelled() {
             return Err(Error::new(
                 ErrorCode::Cancelled,
@@ -85,9 +91,12 @@ impl Approver for Console {
         terminal.0.flush()?;
         let challenge = unique_id()[..12].to_owned();
         terminal.0.write(&format!(
-            "\r\nSEMWRIGHT HUMAN APPROVAL\r\nCommand: {}\r\nBackend: {}\r\nRisk: {:?}\r\n{}\r\nBroker desktop I/O is locked while this question is pending.\r\nType exactly: approve {}\r\n> ",
-            escaped(&approval.command), escaped(&approval.backend), approval.risk,
-            escaped(&approval.summary), challenge,
+            "\r\nSEMWRIGHT HUMAN APPROVAL\r\nCommand: {}\r\nBackend: {}\r\nRisk: {:?}\r\n{}\r\nBroker desktop I/O is locked while this question is pending.\r\n{}\r\n> ",
+            escaped(&approval.command),
+            escaped(&approval.backend),
+            approval.risk,
+            escaped(&approval.summary),
+            approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\r\n"),
         ))?;
         let answer = tokio::time::timeout(
             Duration::from_secs(120),
@@ -106,13 +115,13 @@ impl Approver for Console {
                 "Approval request cancelled before dispatch",
             ));
         }
-        let granted = answer == format!("approve {challenge}");
-        terminal.0.write(if granted {
-            "Approved once.\r\n"
-        } else {
-            "Declined.\r\n"
+        let answer = parse_approval_answer(&answer, &challenge, approval.grant_offer.is_some());
+        terminal.0.write(match answer {
+            ApprovalAnswer::Once => "Approved once.\r\n",
+            ApprovalAnswer::Session(_) => "Approved; session permission recorded.\r\n",
+            ApprovalAnswer::Declined => "Declined.\r\n",
         })?;
-        Ok(granted)
+        Ok(answer)
     }
 }
 
