@@ -3,6 +3,73 @@
 Want the shortest path? Start with the **[three-step quick start](quickstart.md)**. This page is the
 complete reference for package selection, checksums, custom prefixes, source builds and removal.
 
+## One-command install
+
+```sh
+# Linux and macOS
+curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.sh | sh
+```
+
+```powershell
+# Windows PowerShell (normal, not elevated)
+irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 | iex
+```
+
+Read the script first if you prefer: it is short and does only this, in order:
+
+1. picks the release bundle for your OS and CPU from GitHub Releases (`SEMWRIGHT_VERSION` pins one);
+2. downloads `SHA256SUMS` and the bundle and **stops before extracting** if the hash differs. Both
+   come from the same release, so this is an integrity check (it catches a damaged or truncated
+   download), not proof of publisher identity;
+3. runs the bundle's own receipt-checked installer into the default per-user prefix. An existing
+   install is upgraded only through its own uninstaller, which refuses if any installed file changed;
+4. runs `semwright setup`, which creates the observe-only config only when none exists;
+5. runs `semwright connect --detected` (skip with `SEMWRIGHT_NO_CONNECT=1`).
+
+It never uses sudo or administrator rights, never edits PATH, shell profiles, the registry or
+services, and never changes the PowerShell execution policy. If your execution policy blocks the
+bundled installer script, the installer stops and tells you; it does not bypass it.
+
+### Connect AI apps: `semwright connect`
+
+`semwright connect` lists supported clients and whether each was found. `semwright connect
+claude-desktop cursor` (or `--detected`) adds one `semwright` entry that runs the installed
+`semwright-mcp --start-broker`. It is an explicit owner command that agents cannot call. It:
+
+- edits only the `semwright` entry and keeps every other server and setting;
+- writes a timestamped `*.semwright-backup-*` copy before changing an existing file, then replaces the
+  file atomically;
+- refuses symlinked files and files that are not plain JSON (for example JSONC with comments);
+- supports `--dry-run`, `--remove` and `--print` (show the entry to paste by hand).
+
+| Client | File |
+| --- | --- |
+| `claude-desktop` | `Claude/claude_desktop_config.json` in the app config directory |
+| `claude-code` | `~/.claude.json` (user scope) |
+| `cursor` | `~/.cursor/mcp.json` |
+| `vscode` | `Code/User/mcp.json` in the app config directory |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
+| `codex` | `~/.codex/config.toml` (`[mcp_servers.semwright]`) |
+| `gemini` | `~/.gemini/settings.json` |
+
+### Broker on demand
+
+With `--start-broker`, `semwright-mcp` starts the sibling `semwrightd` when no broker answers. It
+asks the sibling `semwright setup` for the exact broker command, accepts only the sibling daemon with
+`--config <absolute path>`, and starts it detached so it is shared by later sessions. Your existing
+`daemon.toml` is used unchanged; no approval console is attached, so sensitive actions still fail
+with `ConsentRequired` until you run an interactive broker. Broker output goes to
+`broker-autostart.log` in the private runtime directory. A socket left by a crashed broker is removed
+only when it is owned by you, sits in your private (0700) runtime directory and refuses connections;
+anything else is reported, not replaced. Without the flag, `semwright-mcp` behaves as before.
+
+### Claude Desktop bundle (`.mcpb`)
+
+`scripts/release/build_mcpb.py --bundle-dir <verified portable bundle> --platform darwin|win32|linux`
+produces `semwright-<version>-<system>.mcpb`: the checksum-verified bundle under `server/`, with
+Claude Desktop pointed at `server/bin/semwright-mcp --start-broker`. Double-clicking it installs
+Semwright in Claude Desktop with no terminal step.
+
 ## Install a release bundle
 
 The normal installation path is the [Semwright v1.0.0 public release](https://github.com/seradotcom/semwright/releases/tag/v1.0.0):

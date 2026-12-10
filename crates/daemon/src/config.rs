@@ -207,6 +207,61 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
+/// Locations where a write grant would hand an agent credentials, login-time code
+/// execution or a binary on the user's PATH. Relative to the user's home directory.
+const SENSITIVE_HOME_LOCATIONS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".netrc",
+    ".git-credentials",
+    ".config/autostart",
+    ".config/systemd",
+    ".config/environment.d",
+    ".config/gcloud",
+    ".config/gh",
+    ".local/bin",
+    ".local/share/applications",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+];
+
+/// Refuse grants that would expose credential, autostart or PATH locations under `home`.
+/// Write grants may neither sit inside nor contain such a location. Read grants may not
+/// cover a whole sensitive location or an ancestor of one; a read-only grant of a single
+/// file inside one (for example a driver key file) stays possible.
+pub fn confine_sensitive_grants(config: &Config, home: &Path) -> Result<()> {
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    for grant in &config.policy.filesystem {
+        let root = grant.path.as_path();
+        for location in SENSITIVE_HOME_LOCATIONS {
+            let sensitive = home.join(location);
+            // `contains` includes the location itself as well as every ancestor of it.
+            let contains = sensitive.starts_with(root);
+            let inside = root.starts_with(&sensitive);
+            let directory_inside = inside && !root.is_file();
+            if contains || directory_inside || (grant.write && inside) {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "Filesystem grant {:?} covers the sensitive location ~/{location}; grant a separate project directory instead",
+                        grant.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +394,46 @@ trust_driver_everything = true
         assert!(!opted.driver_nvidia_gpu);
         assert!(!opted.plugin_network);
         assert!(!opted.mcp_network);
+    }
+
+    fn grant(name: &str, path: &Path, write: bool) -> semwright_policy::FilesystemGrant {
+        semwright_policy::FilesystemGrant {
+            name: name.into(),
+            path: path.into(),
+            read: true,
+            write,
+        }
+    }
+
+    #[test]
+    fn sensitive_home_locations_cannot_be_granted() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        for directory in [".ssh", ".config/autostart", ".local/bin", "projects/demo"] {
+            std::fs::create_dir_all(home_path.join(directory)).unwrap();
+        }
+        std::fs::write(home_path.join(".ssh/driver_key"), "x").unwrap();
+        let check = |grant| {
+            let mut config = Config::default();
+            config.policy.filesystem.push(grant);
+            confine_sensitive_grants(&config, &home_path)
+        };
+        // Whole sensitive directories, their ancestors and any write inside are refused.
+        assert!(check(grant("ssh", &home_path.join(".ssh"), false)).is_err());
+        assert!(
+            check(grant(
+                "autostart",
+                &home_path.join(".config/autostart"),
+                true
+            ))
+            .is_err()
+        );
+        assert!(check(grant("local", &home_path.join(".local"), true)).is_err());
+        assert!(check(grant("key", &home_path.join(".ssh/driver_key"), true)).is_err());
+        // A read-only grant of one file inside, and ordinary project folders, stay allowed.
+        std::fs::create_dir_all(home_path.join(".ssh/nested")).unwrap();
+        assert!(check(grant("nested", &home_path.join(".ssh/nested"), false)).is_err());
+        assert!(check(grant("key", &home_path.join(".ssh/driver_key"), false)).is_ok());
+        assert!(check(grant("project", &home_path.join("projects/demo"), true)).is_ok());
     }
 }
