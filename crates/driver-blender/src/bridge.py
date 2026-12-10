@@ -374,6 +374,10 @@ def dispatch(command, args):
         if set(args) != {"root"}:
             raise CommandError("InvalidArgument", "Semantic type description requires root")
         return semantic.type_describe(args["root"])
+    if command == "driver.blender.semantic.state":
+        if not set(args).issubset({"detail"}):
+            raise CommandError("InvalidArgument", "Semantic state accepts only detail")
+        return semantic.state(args.get("detail"))
     if command == "driver.blender.semantic.objects":
         if not set(args).issubset({"root", "query", "limit", "offset"}) or "root" not in args:
             raise CommandError("InvalidArgument", "Semantic object listing requires root")

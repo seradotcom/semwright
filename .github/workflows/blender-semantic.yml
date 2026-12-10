@@ -108,8 +108,13 @@ jobs:
           PY
       - name: Bounded semantic security and adversarial refs
         run: |
-          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py
+          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py
           python3 crates/driver-blender/tests/semantic_security.py
+      - name: Effect snapshot oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1             --python crates/driver-blender/tests/semantic_state_oracle.py             2>&1 | tee verification/blender-semantic/semantic-state-oracle.log
+          grep -q "semantic state oracle passed" verification/blender-semantic/semantic-state-oracle.log
       - name: Build semantic driver and sandbox
         run: |
           cargo build --locked -p semwright-driver-blender \

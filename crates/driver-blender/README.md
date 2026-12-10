@@ -26,6 +26,21 @@ It also exposes bounded read-only introspection:
 - `driver.blender.introspect.types`
 - `driver.blender.introspect.addons`
 
+`driver.blender.semantic.state` returns a portable snapshot of the open file for comparing two
+states by effect. Every persistent datablock is identified by root and name (never by a
+generation-bound ref) and carries three SHA-256 digests:
+
+- `values`: generically managed scalar properties, the values `semantic.property.set` accepts;
+- `relations`: top-level pointers and collections whose targets are persistent datablocks;
+- `content`: everything else reachable through bounded RNA traversal, including mesh geometry
+  and embedded node trees, which have no generic typed mutation.
+
+Up to eight datablocks per call can be requested in `detail` to obtain their property values,
+relation targets (with writability) and per-property content digests. Read-only and runtime-only
+fields are excluded because they are derived or differ between a file and its reload.
+`complete: false` means a traversal budget was reached and the snapshot cannot prove the absence
+of a change.
+
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
 
