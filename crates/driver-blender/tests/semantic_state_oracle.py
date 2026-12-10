@@ -107,9 +107,12 @@ assert detail["collections"]["objects"] == {"members": [{"root": "objects", "nam
 
 # 4. Geometry edits are content changes on the mesh, never values.
 base = step
+body_before = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
 mesh.vertices[2].co = (1.0, 1.0, 0.5)
 step = snapshot()
-assert changed(base, step) == {("meshes", "Body"): {"content"}}, changed(base, step)
+body_after = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
+moved = sorted(key for key in body_after["properties"] if body_before["properties"].get(key) != body_after["properties"][key])
+assert changed(base, step) == {("meshes", "Body"): {"content"}}, (changed(base, step), moved)
 detail = snapshot([{"root": "meshes", "name": "Body"}])["details"][0]
 assert "geometry" in detail["content"]
 
@@ -130,12 +133,27 @@ assert changed(base, snapshot()) == {}
 
 # 7. A saved file reloads to the same snapshot: digests are portable across files and sessions.
 before_save = snapshot()
+every = [{"root": entry["root"], "name": entry["name"]} for entry in before_save["ids"]]
+details_before = [store.state(every[i:i + 8])["details"] for i in range(0, len(every), 8)]
 saved = workspace / "state.blend"
 bpy.ops.wm.save_as_mainfile(filepath=str(saved), check_existing=False)
 bpy.ops.wm.open_mainfile(filepath=str(saved), load_ui=False)
-reloaded = semantic.SemanticStore(bpy, workspace).state()
+reloaded_store = semantic.SemanticStore(bpy, workspace)
+reloaded = reloaded_store.state()
 delta = changed(before_save, reloaded)
-assert delta == {}, f"reload changed the snapshot: {delta}"
+if delta:
+    flat_before = {(d["root"], d["name"]): d for batch in details_before for d in batch}
+    report = {}
+    for key in delta:
+        if key not in flat_before:
+            continue
+        after = reloaded_store.state([{"root": key[0], "name": key[1]}])["details"][0]
+        before = flat_before[key]
+        report[key] = {
+            field: sorted(k for k in set(before[field]) | set(after[field]) if before[field].get(k) != after[field].get(k))
+            for field in ("properties", "pointers", "collections", "content")
+        }
+    raise AssertionError(f"reload changed the snapshot: {delta} {report}")
 
 # 8. Detail requests are validated.
 for invalid in ([{"root": "texts", "name": "x"}], [{"root": "objects"}], [{"root": "objects", "name": "Body"}] * 2, [{"root": "objects", "name": f"o{i}"} for i in range(9)]):
