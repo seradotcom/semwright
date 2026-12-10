@@ -303,6 +303,47 @@ fn semantic_descriptor(
     capability
 }
 
+/// Portable, effect-oriented snapshot of the open file. Entries carry root/name identities and
+/// digests instead of refs so that two files can be compared; details are bounded per call.
+fn semantic_state_capability(value: &Value) -> Capability {
+    let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    let name = json!({"type":"string","minLength":1,"maxLength":256});
+    let identity = json!({"type":"object","properties":{"root":semantic_root_schema(),"name":name.clone()},"required":["root","name"],"additionalProperties":false});
+    let target = json!({"anyOf":[{"type":"null"},{"const":"external"},identity.clone()]});
+    let property_id =
+        json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"});
+    let mut capability = semantic_descriptor(
+        "driver.blender.semantic.state",
+        "Read a portable digest snapshot of every persistent datablock in the open file, with typed values and ID relations for up to eight requested datablocks",
+        json!({"type":"object","properties":{
+            "detail":{"type":"array","maxItems":8,"items":identity.clone()}
+        },"additionalProperties":false}),
+        json!({"type":"object","properties":{
+            "schema":{"const":"blender-semantic-state/v1"},
+            "blender_version":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":99}},
+            "generation":{"type":"integer","minimum":1},
+            "complete":{"type":"boolean"},
+            "ids":{"type":"array","maxItems":1024,"items":{"type":"object","properties":{
+                "root":semantic_root_schema(),"name":name.clone(),"rna_type":{"type":"string","maxLength":256},
+                "values":digest.clone(),"relations":digest.clone(),"content":digest.clone(),"complete":{"type":"boolean"}
+            },"required":["root","name","rna_type","values","relations","content","complete"],"additionalProperties":false}},
+            "details":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
+                "root":semantic_root_schema(),"name":name,
+                "properties":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":value.clone()},
+                "pointers":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"target":target,"writable":{"type":"boolean"}},"required":["target","writable"],"additionalProperties":false}},
+                "collections":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"members":{"type":"array","maxItems":4096,"items":{"anyOf":[{"const":"external"},identity]}},"linkable":{"type":"boolean"}},"required":["members","linkable"],"additionalProperties":false}},
+                "content":{"type":"object","maxProperties":1025,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
+            },"required":["root","name","properties","pointers","collections","content"],"additionalProperties":false}}
+        },"required":["schema","blender_version","generation","complete","ids","details"],"additionalProperties":false}),
+        Risk::ReadOnly,
+        Idempotency::ReadOnly,
+    );
+    // Traversal is bounded by node and geometry budgets, not by wall time; large scenes need room.
+    capability.descriptor.timeout_ms = 120_000;
+    capability.tags.push("effect-snapshot".into());
+    capability
+}
+
 fn semantic_capabilities() -> Vec<Capability> {
     let property = semantic_property_descriptor_schema();
     let value = semantic_value_schema();
@@ -325,6 +366,7 @@ fn semantic_capabilities() -> Vec<Capability> {
             Risk::ReadOnly,
             Idempotency::ReadOnly,
         ),
+        semantic_state_capability(&value),
         semantic_descriptor(
             "driver.blender.semantic.types",
             "Search allowlisted persistent Blender RNA root types",
@@ -1964,6 +2006,50 @@ mod tests {
         assert_eq!(replace.descriptor.risk, Risk::Destructive);
         assert_eq!(replace.descriptor.idempotency, Idempotency::Idempotent);
         assert!(replace.descriptor.risk.sensitive());
+    }
+
+    #[test]
+    fn semantic_state_is_read_only_portable_and_bounded() {
+        let capability = capability("driver.blender.semantic.state").unwrap();
+        assert_eq!(capability.descriptor.risk, Risk::ReadOnly);
+        assert_eq!(capability.descriptor.idempotency, Idempotency::ReadOnly);
+        let input = jsonschema::validator_for(&capability.descriptor.input_schema).unwrap();
+        assert!(input.is_valid(&json!({})));
+        assert!(input.is_valid(&json!({"detail":[{"root":"objects","name":"Cube"}]})));
+        let nine: Vec<Value> = (0..9)
+            .map(|index| json!({"root":"objects","name":format!("Cube{index}")}))
+            .collect();
+        assert!(!input.is_valid(&json!({ "detail": nine })));
+        assert!(!input.is_valid(&json!({"detail":[{"root":"texts","name":"script"}]})));
+        assert!(!input.is_valid(&json!({"ref":"blender-rna/v1/objects/Q3ViZQ@1"})));
+
+        // Fixture shaped like a real snapshot; values are illustrative, not observed.
+        let digest = "a".repeat(64);
+        let snapshot = json!({
+            "schema":"blender-semantic-state/v1",
+            "blender_version":[4,5,14],
+            "generation":3,
+            "complete":true,
+            "ids":[{"root":"objects","name":"Cube","rna_type":"Object","values":digest,"relations":digest,"content":digest,"complete":true}],
+            "details":[{
+                "root":"objects","name":"Cube",
+                "properties":{"location":[1.0,0.0,0.0],"hide_render":false},
+                "pointers":{"parent":{"target":null,"writable":true},"data":{"target":{"root":"meshes","name":"Cube"},"writable":false},"library":{"target":"external","writable":false}},
+                "collections":{"users_collection":{"members":[{"root":"collections","name":"Collection"}],"linkable":false}},
+                "content":{"modifiers":digest,"material_slots":digest}
+            }]
+        });
+        let output = jsonschema::validator_for(&capability.descriptor.output_schema).unwrap();
+        assert!(output.is_valid(&snapshot));
+        let mut with_ref = snapshot.clone();
+        with_ref["ids"][0]["ref"] = json!("blender-rna/v1/objects/Q3ViZQ@3");
+        assert!(
+            !output.is_valid(&with_ref),
+            "generation-bound refs are not portable between files"
+        );
+        let mut short_digest = snapshot;
+        short_digest["ids"][0]["content"] = json!("abc");
+        assert!(!output.is_valid(&short_digest));
     }
 
     #[test]
