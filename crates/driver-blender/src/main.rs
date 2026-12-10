@@ -1413,7 +1413,7 @@ fn effect_capabilities() -> Vec<Capability> {
         Risk::Mutating,
         Idempotency::Idempotent,
     );
-    plan.descriptor.timeout_ms = 600_000;
+    plan.descriptor.timeout_ms = 300_000;
     plan.tags.push("effect-replay".into());
     let mut apply = semantic_descriptor(
         "driver.blender.effect.apply",
@@ -1423,7 +1423,7 @@ fn effect_capabilities() -> Vec<Capability> {
         Risk::Destructive,
         Idempotency::NonIdempotent,
     );
-    apply.descriptor.timeout_ms = 600_000;
+    apply.descriptor.timeout_ms = 300_000;
     apply.tags.push("effect-replay".into());
     vec![plan, apply]
 }
