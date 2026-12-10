@@ -14,7 +14,7 @@
   <a href="./Cargo.toml"><img alt="Rust" src="https://img.shields.io/badge/Rust-runtime-000000?logo=rust&logoColor=white"></a>
   <a href="./docs/installation.md"><img alt="Native bundles: Linux, macOS, Windows" src="https://img.shields.io/badge/native%20bundles-Linux%20%7C%20macOS%20%7C%20Windows-234ea2"></a>
   <a href="./docs/mcp.md"><img alt="MCP frontend" src="https://img.shields.io/badge/MCP-frontend-6f42c1"></a>
-  <a href="https://github.com/seradotcom/semwright/releases/tag/v1.0.0"><img alt="Version: 1.0.0" src="https://img.shields.io/badge/version-1.0.0-234ea2"></a>
+  <a href="https://github.com/seradotcom/semwright/releases/tag/v1.1.0"><img alt="Version: 1.1.0" src="https://img.shields.io/badge/version-1.1.0-234ea2"></a>
   <a href="./VERIFY.md"><img alt="Verification documented" src="https://img.shields.io/badge/verification-documented-2ea44f"></a>
 </p>
 

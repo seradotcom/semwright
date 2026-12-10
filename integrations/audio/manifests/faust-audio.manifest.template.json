@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "protocol": 4,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "semwright-development",
   "transport": "stdio_v1",
   "system_config": [],
