@@ -149,8 +149,9 @@ delta = changed(before_save, reloaded)
 if delta:
     flat_before = {(d["root"], d["name"]): d for batch in details_before for d in batch}
     report = {}
-    for key in delta:
-        if key not in flat_before:
+    for key, aspects in delta.items():
+        if key not in flat_before or aspects & {"added", "removed"}:
+            report[key] = sorted(aspects)
             continue
         after = reloaded_store.state([{"root": key[0], "name": key[1]}])["details"][0]
         before = flat_before[key]
