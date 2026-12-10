@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Security: clear the December 2026 RustSec advisories (rmcp 3.13.0, serde_json 1.0.157, url 2.5.9,
+  quinn-proto 0.11.19, quinn-udp 0.5.16, rustix 1.1.6, rusqlite 0.41.1 with SQLite 3.54.1) and drop the
+  unmaintained chrono dependency. Raise the declared MSRV from Rust 1.88 to 1.89, required by rusqlite 0.41.
+
 ## 1.0.0
 
 Public publication remains gated by genuine independent exact-SHA security review,
