@@ -496,7 +496,10 @@ proptest! {
             prop_assert!(plan.coverage.complete);
             prop_assert_eq!(&plan.replay_state, &plan.target_state);
         }
-        if !(state_of(&base).complete() && target_tree.complete()) {
+        // Anything the target hides cannot be claimed reproduced. An incomplete base
+        // node may still be removed exactly, so only the target side is required here;
+        // an incomplete base node that survives differs from the target and is adopted.
+        if !target_tree.complete() {
             prop_assert!(!plan.is_fully_typed());
         }
 
