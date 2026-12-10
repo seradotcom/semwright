@@ -32,6 +32,7 @@
 - Add `route.plan`, a read-only planner that reports which route each candidate command would
   take (native, application API, accessibility or pixel input), its fidelity, and why other
   candidates were rejected. It reuses execution route selection and never falls back automatically.
+- Expose `route.plan` as the `semwright_route_plan` MCP tool and `semwright route plan` CLI command.
 
 ## 1.0.0
 
