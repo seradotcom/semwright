@@ -57,7 +57,7 @@ After extracting the matching x86_64 or ARM64 ZIP:
 
 ```powershell
 .\Install-Semwright.ps1
-& "$env:LOCALAPPDATA\Semwright\bin\semwright.exe" setup
+& "$env:LOCALAPPDATA\Programs\Semwright\bin\semwright.exe" setup
 ```
 
 The installer is per-user and does not edit PATH, registry, services, or Windows security settings.
@@ -68,7 +68,7 @@ After extracting the Apple Silicon (`arm64`) or Intel (`x86_64`) archive:
 
 ```sh
 ./install.sh
-"$HOME/Library/Application Support/Semwright/bin/semwright" setup
+"$HOME/.local/share/semwright/bin/semwright" setup
 ```
 
 The portable archive is unsigned/unnotarized until signing infrastructure is explicitly established; the helpers never disable Gatekeeper, SIP, or TCC.
@@ -98,29 +98,29 @@ In another terminal:
 ### Windows
 
 ```powershell
-& "$env:LOCALAPPDATA\Semwright\bin\semwrightd.exe" `
+& "$env:LOCALAPPDATA\Programs\Semwright\bin\semwrightd.exe" `
   --config "$env:APPDATA\Semwright\config\daemon.toml"
 ```
 
 In another terminal:
 
 ```powershell
-& "$env:LOCALAPPDATA\Semwright\bin\semwright.exe" --json doctor
-& "$env:LOCALAPPDATA\Semwright\bin\semwright-inspect.exe"
+& "$env:LOCALAPPDATA\Programs\Semwright\bin\semwright.exe" --json doctor
+& "$env:LOCALAPPDATA\Programs\Semwright\bin\semwright-inspect.exe"
 ```
 
 ### macOS
 
 ```sh
-"$HOME/Library/Application Support/Semwright/bin/semwrightd" \
+"$HOME/.local/share/semwright/bin/semwrightd" \
   --config "$HOME/Library/Application Support/Semwright/config/daemon.toml"
 ```
 
 In another terminal:
 
 ```sh
-"$HOME/Library/Application Support/Semwright/bin/semwright" --json doctor
-"$HOME/Library/Application Support/Semwright/bin/semwright-inspect"
+"$HOME/.local/share/semwright/bin/semwright" --json doctor
+"$HOME/.local/share/semwright/bin/semwright-inspect"
 ```
 
 Start with the observe-only policy. Live desktop/application access may require explicit OS consent or Semwright grants; setup never fabricates those approvals.

@@ -6,7 +6,11 @@
 #   1. picks the release ZIP for this CPU from GitHub Releases;
 #   2. checks it against the release SHA256SUMS before extracting anything (integrity of
 #      the download, not proof of publisher identity);
-#   3. runs the bundle's own receipt-checked Install-Semwright.ps1 (per user, no admin);
+#   3. runs the bundle's own receipt-checked Install-Semwright.ps1 into
+#      %LOCALAPPDATA%\Programs\Semwright (per user, no admin). Program files stay apart from
+#      %LOCALAPPDATA%\Semwright, where the broker keeps its runtime, state and cache; a
+#      receipt-owned install left there by an earlier version is removed once the AI apps
+#      point at the new one, and its configuration, history and drivers are kept;
 #   4. runs `semwright setup` (observe-only config, never overwrites);
 #   5. registers Semwright in the MCP clients it finds (`semwright connect --detected`).
 #
@@ -43,11 +47,24 @@
     $Version = $Version.TrimStart('v')
     if ($Version -notmatch '^[0-9A-Za-z.+-]+$') { throw "Invalid version: $Version" }
 
-    $Prefix = Join-Path $env:LOCALAPPDATA 'Semwright'
+    # Program files only. %LOCALAPPDATA%\Semwright belongs to the broker (runtime, state, cache).
+    $Prefix = Join-Path $env:LOCALAPPDATA 'Programs\Semwright'
+    $Legacy = Join-Path $env:LOCALAPPDATA 'Semwright'
+    $LegacyInstalled = Test-Path -LiteralPath (Join-Path $Legacy '.semwright-install-receipt')
     $Cli = Join-Path $Prefix 'bin\semwright.exe'
     $Installed = $null
     if (Test-Path -LiteralPath $Cli) {
         $Installed = ((& $Cli --version) -split '\s+')[-1]
+    }
+
+    function Remove-ReceiptInstall([string]$Path) {
+        # Stop only this installation's own broker before removing its files.
+        $Daemon = Join-Path $Path 'bin\semwrightd.exe'
+        Get-Process -Name semwrightd -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $Daemon } | Stop-Process
+        Start-Sleep -Seconds 1
+        # Removes only unchanged receipt-owned files and refuses otherwise.
+        & (Join-Path $Path 'Uninstall-Semwright.ps1') | Out-Null
     }
 
     if ($Installed -eq $Version) {
@@ -78,21 +95,17 @@
             if (-not (Test-Path -LiteralPath $Installer)) { throw 'Unexpected bundle layout.' }
 
             if (Test-Path -LiteralPath $Prefix) {
-                $Uninstaller = Join-Path $Prefix 'Uninstall-Semwright.ps1'
-                if (-not (Test-Path -LiteralPath $Uninstaller)) {
+                if (-not (Test-Path -LiteralPath (Join-Path $Prefix 'Uninstall-Semwright.ps1'))) {
                     throw "$Prefix exists but is not a Semwright install; move it away and retry."
                 }
                 Write-Host "Upgrading from $(if ($Installed) { $Installed } else { 'an unknown version' })..."
-                # Stop only this installation's own broker before replacing its files.
-                $Daemon = Join-Path $Prefix 'bin\semwrightd.exe'
-                Get-Process -Name semwrightd -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Path -eq $Daemon } | Stop-Process
-                Start-Sleep -Seconds 1
-                # Removes only unchanged receipt-owned files and refuses otherwise.
-                & $Uninstaller | Out-Null
+                Remove-ReceiptInstall $Prefix
+                if (Test-Path -LiteralPath $Prefix) {
+                    throw "$Prefix still holds files that are not part of Semwright; move them away and retry."
+                }
             }
             try {
-                & $Installer | Out-Null
+                & $Installer -Prefix $Prefix | Out-Null
             } catch [System.Management.Automation.PSSecurityException] {
                 throw ("Windows blocked the bundled installer script because of your PowerShell execution policy. " +
                     "This installer does not change or bypass that policy. Allow local scripts for your user " +
@@ -121,6 +134,21 @@
         } else {
             Write-Host "Semwright $Version cannot edit MCP clients yet. Follow these steps:"
             & $Cli setup
+        }
+    }
+
+    if ($LegacyInstalled) {
+        # Only once the AI apps point at the new location; otherwise they would lose Semwright.
+        if ($Connected) {
+            try {
+                Remove-ReceiptInstall $Legacy
+                Write-Host "Removed the previous program files from $Legacy (configuration, history and drivers were kept)."
+            } catch {
+                Write-Warning "The previous install in $Legacy was left in place: $($_.Exception.Message)"
+            }
+        } else {
+            Write-Host "The previous install in $Legacy was kept because your AI apps may still use it."
+            Write-Host "Remove it later with: & `"$(Join-Path $Legacy 'Uninstall-Semwright.ps1')`""
         }
     }
 
