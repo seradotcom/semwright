@@ -97,6 +97,28 @@ fn schema_rejects_malformed_declarations() {
             Box::new(|s| s.types[0].properties[0].id = "rough:ness".into()),
         ),
         (
+            "key separator in a property id",
+            Box::new(|s| s.types[0].properties[0].id = "rough.ness".into()),
+        ),
+        (
+            "key separator in a collection id",
+            Box::new(|s| s.types[4].collections[0].id = "lay.ers".into()),
+        ),
+        (
+            "key separator in a nested id",
+            Box::new(|s| s.types[0].nested[0].id = "node.tree".into()),
+        ),
+        (
+            "fractional integer bound",
+            Box::new(|s| {
+                for p in &mut s.types[0].properties {
+                    if let (true, Some(v)) = (p.id == "users", p.value.as_mut()) {
+                        v.min = Some(0.5);
+                    }
+                }
+            }),
+        ),
+        (
             "positional root",
             Box::new(|s| s.roots[0].identity = MemberIdentity::Positional),
         ),
@@ -512,4 +534,97 @@ fn node_creation_takes_constructor_arguments() {
         params: Default::default(),
     };
     invalid(unknown.validate(&schema));
+}
+
+#[test]
+fn integer_ranges_compare_exactly_above_two_to_the_fifty_third() {
+    let mut schema = schema();
+    for ty in &mut schema.types {
+        for p in &mut ty.properties {
+            if let (true, Some(v)) = (p.id == "weight", p.value.as_mut()) {
+                v.max = Some(9_007_199_254_740_992.0);
+            }
+        }
+    }
+    schema.validate().unwrap();
+    let layer = mesh("Cube").child([PathSegment::Field("layers".into()), PathSegment::Index(0)]);
+    assert!(
+        set(
+            layer.clone(),
+            "Layer",
+            "weight",
+            json!(9_007_199_254_740_992_i64)
+        )
+        .validate(&schema)
+        .is_ok()
+    );
+    // As f64 this value rounds to the bound itself and would pass.
+    invalid(set(layer, "Layer", "weight", json!(9_007_199_254_740_993_i64)).validate(&schema));
+}
+
+#[test]
+fn type_ids_reserve_the_key_separator() {
+    // `A.b` with member `c` would share `app:A.b.c:set` with `A` and member `b.c`.
+    let mut s = schema();
+    let mut dotted = ty("Mesh.data");
+    dotted.properties = vec![property(
+        "c",
+        PropertyClass::Managed,
+        Some(value(ValueKind::Bool)),
+    )];
+    s.types.push(dotted);
+    assert!(s.validate().is_err());
+}
+
+#[test]
+fn sensitivity_reaches_through_nested_structures_collections_and_subtypes() {
+    let mut s = schema();
+    let plain = ty("Plain");
+    let mut secretive = ty("Secretive");
+    secretive.base = Some("Plain".into());
+    secretive.properties = vec![property(
+        "key",
+        PropertyClass::Sensitive,
+        Some(value(ValueKind::String)),
+    )];
+    let mut shelf = ty("Shelf");
+    shelf.nested = vec![NestedSchema {
+        id: "slot".into(),
+        element_type: "Plain".into(),
+    }];
+    let mut rack = ty("Rack");
+    rack.collections = vec![CollectionSchema {
+        id: "plains".into(),
+        element_type: "Plain".into(),
+        identity: MemberIdentity::Keyed,
+        constructors: vec![],
+        removable: false,
+        movable: false,
+    }];
+    let mut cabinet = ty("Cabinet");
+    cabinet.nested = vec![NestedSchema {
+        id: "rack".into(),
+        element_type: "Rack".into(),
+    }];
+    s.types.extend([plain, secretive, shelf, rack, cabinet]);
+    s.roots.push(root("cabinets", "Cabinet", false, false));
+    s.validate().unwrap();
+
+    // `Plain` names an observed node kind, so its subtypes do not count against it.
+    assert!(!s.holds_sensitive("Plain"));
+    assert!(s.holds_sensitive("Secretive"));
+    assert!(s.holds_sensitive("Shelf"));
+    assert!(s.holds_sensitive("Rack"));
+    assert!(s.holds_sensitive("Cabinet"));
+    assert!(s.holds_sensitive("Material"));
+    assert!(!s.holds_sensitive("Mesh"));
+
+    let adopt = |sensitive| EffectOp::AdoptSubtree {
+        node: NodeAddress::document_node("cabinets", "C"),
+        node_type: "Cabinet".into(),
+        sha256: digest("cabinet"),
+        sensitive,
+    };
+    invalid(adopt(false).validate(&s));
+    assert!(adopt(true).validate(&s).is_ok());
 }

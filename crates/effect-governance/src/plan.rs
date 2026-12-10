@@ -1,14 +1,15 @@
 use crate::{
     ApiSchema, AppIdentity, Digest, EFFECT_CONTRACT_VERSION, EffectOp, EffectTier,
-    MAX_EVIDENCE_ITEMS, MAX_PLAN_OPS, NodeAddress, OperationKey, Result, canonical_digest, check,
-    identifier, strict_decode,
+    MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_VALUE_BYTES, MAX_PLAN_OPS, NodeAddress, OperationKey, Result,
+    canonical_digest, check, identifier, strict_decode,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// One bounded fact about an opaque change, such as `vertices: 8 -> 5124`.
+/// One bounded fact about an opaque change, such as `vertices: 8 -> 5124`. Values are
+/// scalars or strings of at most [`MAX_EVIDENCE_VALUE_BYTES`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceItem {
@@ -204,8 +205,17 @@ impl EffectPlan {
                 change.evidence.items.len() <= MAX_EVIDENCE_ITEMS,
                 "opaque evidence exceeds item limit",
             )?;
+            if let Some(node) = &change.evidence.node {
+                node.validate()?;
+            }
             for item in &change.evidence.items {
                 identifier(&item.field, "evidence field")?;
+                for value in [&item.before, &item.after].into_iter().flatten() {
+                    check(
+                        bounded_evidence_value(value),
+                        format!("evidence {} must be a scalar or a short string", item.field),
+                    )?;
+                }
             }
         }
         let c = self.coverage;
@@ -267,4 +277,32 @@ impl EffectPlan {
             .map(|((tier, key), count)| ApprovalGroup { key, tier, count })
             .collect())
     }
+}
+
+fn bounded_evidence_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => text.len() <= MAX_EVIDENCE_VALUE_BYTES,
+        Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+/// Fits an adapter-supplied evidence value into the evidence bound: scalars pass,
+/// structures are rendered as compact JSON text, and text is cut at a character
+/// boundary. Returns whether anything was cut, so the plan can say it was truncated.
+pub fn bound_evidence_value(value: Value) -> (Value, bool) {
+    let text = match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => return (value, false),
+        Value::String(text) => text,
+        structured => structured.to_string(),
+    };
+    if text.len() <= MAX_EVIDENCE_VALUE_BYTES {
+        return (Value::String(text), false);
+    }
+    const ELLIPSIS: &str = "...";
+    let mut end = MAX_EVIDENCE_VALUE_BYTES - ELLIPSIS.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (Value::String(format!("{}{ELLIPSIS}", &text[..end])), true)
 }

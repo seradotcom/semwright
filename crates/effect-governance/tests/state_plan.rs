@@ -522,6 +522,45 @@ fn plan_rejects_oversized_evidence() {
 }
 
 #[test]
+fn plan_rejects_structured_or_long_evidence_values() {
+    let schema = schema();
+    let seal = |evidence: Evidence| {
+        let mut d = draft(&schema);
+        let mut change = adoption();
+        change.evidence = evidence;
+        d.opaque = vec![change];
+        d.coverage.opaque = 1;
+        EffectPlan::seal(d, &schema)
+    };
+    let fact = |after: serde_json::Value| Evidence {
+        node: Some(mesh("Cube")),
+        items: vec![EvidenceItem {
+            field: "vertices".into(),
+            before: None,
+            after: Some(after),
+        }],
+        truncated: false,
+    };
+    assert!(seal(fact(json!("short text"))).is_ok());
+    assert!(seal(fact(json!([1, 2, 3]))).is_err());
+    assert!(seal(fact(json!({"nested": true}))).is_err());
+    assert!(seal(fact(json!("x".repeat(MAX_EVIDENCE_VALUE_BYTES + 1)))).is_err());
+    let mut misplaced = fact(json!(1));
+    misplaced.node = Some(NodeAddress::document_node("meshes", ""));
+    assert!(seal(misplaced).is_err());
+}
+
+#[test]
+fn evidence_values_are_fitted_to_the_bound() {
+    assert_eq!(bound_evidence_value(json!(3)), (json!(3), false));
+    assert_eq!(bound_evidence_value(json!([1, 2])), (json!("[1,2]"), false));
+    let (cut, was_cut) = bound_evidence_value(json!("é".repeat(MAX_EVIDENCE_VALUE_BYTES)));
+    assert!(was_cut);
+    let text = cut.as_str().unwrap();
+    assert!(text.len() <= MAX_EVIDENCE_VALUE_BYTES && text.ends_with("..."));
+}
+
+#[test]
 fn json_schemas_exist_for_every_contract_type() {
     for (name, schema) in [
         ("ApiSchema", schemars::schema_for!(ApiSchema)),

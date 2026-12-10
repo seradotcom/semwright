@@ -481,6 +481,19 @@ fn check_array(
     }
 }
 
+/// Integer bounds are validated as integral and within 64 bits, so the cast is exact.
+fn integral_bound(bound: f64, at: &str) -> Result<i128> {
+    check(
+        bound.fract() == 0.0 && bound.abs() <= INTEGER_BOUND_LIMIT,
+        format!("{at}: integer bound must be integral and within 64 bits"),
+    )?;
+    Ok(bound as i128)
+}
+
+/// 2^64: every integral f64 up to it converts to i128 exactly, and every i64 or u64
+/// value lies within it.
+pub(crate) const INTEGER_BOUND_LIMIT: f64 = 18_446_744_073_709_551_616.0;
+
 fn check_scalar(spec: &ValueSpec, kind: ValueKind, value: &Value, at: &str) -> Result<()> {
     let number = match kind {
         ValueKind::Bool => {
@@ -490,8 +503,23 @@ fn check_scalar(spec: &ValueSpec, kind: ValueKind, value: &Value, at: &str) -> R
         ValueKind::Int => {
             let n = value
                 .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
                 .ok_or_else(|| invalid(format!("{at}: expected integer")))?;
-            Some(n as f64)
+            // Compared as integers: an f64 cannot tell neighbours apart above 2^53.
+            if let Some(min) = spec.min {
+                check(
+                    n >= integral_bound(min, at)?,
+                    format!("{at}: below minimum {min}"),
+                )?;
+            }
+            if let Some(max) = spec.max {
+                check(
+                    n <= integral_bound(max, at)?,
+                    format!("{at}: above maximum {max}"),
+                )?;
+            }
+            None
         }
         ValueKind::Float => Some(
             value
