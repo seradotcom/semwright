@@ -5,6 +5,7 @@ mod grants;
 pub use filesystem::{Root, validate_relative_path};
 pub use grants::{
     Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
+    argument_items,
 };
 use semwright_types::{CommandDescriptor, Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};

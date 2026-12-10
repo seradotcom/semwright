@@ -773,6 +773,9 @@ impl Broker {
                                 continue;
                             }
                         }
+                        if kind == semwright_types::provider_event::CONTEXT_CHANGED {
+                            broker.end_provider_grants(&route, "provider context changed");
+                        }
                         let _ = broker.ingest_provider_event(
                             &route,
                             &connection,
