@@ -3477,6 +3477,14 @@ class _StateReader:
         }
 
 
+# Images Blender regenerates for display and does not keep across a save and reload.
+RUNTIME_IMAGE_TYPES = {"RENDER_RESULT", "COMPOSITING"}
+
+
+def _runtime_only(root, item):
+    return root == "images" and str(getattr(item, "type", "")) in RUNTIME_IMAGE_TYPES
+
+
 def _state(store, detail_requests):
     reader = _StateReader(store)
     ids, complete = [], True
@@ -3487,6 +3495,8 @@ def _state(store, detail_requests):
         for item in sorted(list(source), key=lambda value: str(getattr(value, "name", ""))):
             if getattr(item, "library", None) is not None:
                 # Linked library data is owned by another file and is never an effect target.
+                continue
+            if _runtime_only(root, item):
                 continue
             if len(ids) >= STATE_MAX_IDS:
                 complete = False
@@ -3502,7 +3512,7 @@ def _state(store, detail_requests):
             (
                 candidate
                 for candidate in store._root(request["root"])
-                if getattr(candidate, "library", None) is None and _text(getattr(candidate, "name", ""), MAX_NAME) == request["name"]
+                if getattr(candidate, "library", None) is None and not _runtime_only(request["root"], candidate) and _text(getattr(candidate, "name", ""), MAX_NAME) == request["name"]
             ),
             None,
         )
