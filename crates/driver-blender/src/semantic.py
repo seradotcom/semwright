@@ -3496,9 +3496,18 @@ def _state(store, detail_requests):
             ids.append(entry)
     details = []
     for request in detail_requests:
-        item = store._root(request["root"]).get(request["name"])
+        # Match the enumeration above (local datablocks by exact name) instead of `get`, which
+        # resolves names differently for some roots and for library-qualified duplicates.
+        item = next(
+            (
+                candidate
+                for candidate in store._root(request["root"])
+                if getattr(candidate, "library", None) is None and _text(getattr(candidate, "name", ""), MAX_NAME) == request["name"]
+            ),
+            None,
+        )
         if item is None:
-            raise SemanticError("NotFound", "Requested Blender datablock does not exist")
+            raise SemanticError("NotFound", f"Requested {request['root']} datablock does not exist")
         details.append(reader.entry(request["root"], item, True))
     return {
         "schema": STATE_SCHEMA,

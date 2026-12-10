@@ -134,7 +134,12 @@ assert changed(base, snapshot()) == {}
 # 7. A saved file reloads to the same snapshot: digests are portable across files and sessions.
 before_save = snapshot()
 every = [{"root": entry["root"], "name": entry["name"]} for entry in before_save["ids"]]
-details_before = [store.state(every[i:i + 8])["details"] for i in range(0, len(every), 8)]
+details_before = []
+for i in range(0, len(every), 8):
+    try:
+        details_before.append(store.state(every[i:i + 8])["details"])
+    except semantic.SemanticError as error:
+        raise AssertionError(f"listed datablocks must be expandable: {every[i:i + 8]} {error}") from error
 saved = workspace / "state.blend"
 bpy.ops.wm.save_as_mainfile(filepath=str(saved), check_existing=False)
 bpy.ops.wm.open_mainfile(filepath=str(saved), load_ui=False)
