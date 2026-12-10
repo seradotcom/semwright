@@ -16,6 +16,13 @@ const RESERVED: &[&str] = &[
     "payload",
 ];
 
+/// Event kinds a provider emits for the broker itself rather than for subscribers.
+pub mod provider_event {
+    /// The provider now operates on a different document, project or scene than before.
+    /// Session permissions issued for the provider end when it is received.
+    pub const CONTEXT_CHANGED: &str = "context.changed";
+}
+
 pub mod semantic_ui_event {
     pub const BACKEND_INVALIDATED: &str = "semantic.backend.invalidated";
     pub const WINDOW_CHANGED: &str = "semantic.window.changed";

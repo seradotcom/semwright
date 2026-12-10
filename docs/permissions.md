@@ -78,6 +78,12 @@ The broker returns to the operator, with a fresh prompt, when any of these happe
   application, command (for `session-command`) or a higher risk;
 - the permission reaches `max_operations` or `ttl_seconds`;
 - more than `max_operations_per_minute` operations arrive within one minute;
+- one operation carries a collection larger than `max_items_per_operation` in its
+  arguments, for example a long list of node identifiers. The broker asks about that
+  operation and keeps the permission for the small ones that follow;
+- the provider reports that it now works on a different document, project or scene (the
+  `context.changed` provider event). The Figma driver emits it when a plugin session for
+  another document connects;
 - an operation ends with an uncertain outcome, or `max_consecutive_failures` operations
   fail in a row;
 - the session ends or the broker restarts.
@@ -92,7 +98,16 @@ ttl_seconds = 1800              # 1..=28800
 max_operations = 200            # 1..=10000
 max_operations_per_minute = 60  # 1..=600
 max_consecutive_failures = 3    # 1..=100
+max_items_per_operation = 25    # 1..=10000
 ```
+
+When a prompt appears for an operation that a permission would otherwise cover, the console
+states the reason on an `Asked because:` line.
+
+The size check counts the largest array or nested object anywhere in the validated
+arguments. It needs no provider cooperation and no knowledge of field names, so it applies
+equally to every driver. It is deliberately conservative: a long list that is not a list of
+targets also asks.
 
 Every audit record of an operation that created or used a session permission carries its
 `grant` identifier. The approving operation is recorded as `allow_after_confirmation` and
