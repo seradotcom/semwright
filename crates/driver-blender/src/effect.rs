@@ -1399,10 +1399,10 @@ mod replay_tests {
     impl EffectBridge for FakeBridge {
         async fn call(&self, command: &str, args: Value) -> Result<Value> {
             self.calls.lock().unwrap().push(command.into());
-            if let Some((failing, error)) = self.fail_on.lock().unwrap().clone() {
-                if failing == command {
-                    return Err(error);
-                }
+            if let Some((failing, error)) = self.fail_on.lock().unwrap().clone()
+                && failing == command
+            {
+                return Err(error);
             }
             let mut open = self.open.lock().unwrap();
             let target = |key: &str| -> Result<Option<DatablockId>> {
