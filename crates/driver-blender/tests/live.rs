@@ -3224,11 +3224,21 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     )
     .await
     .unwrap();
-    call(
+    let paint = call(
         provider.as_ref(),
         &capabilities,
         "driver.blender.semantic.datablock.create",
         json!({"root":"materials","name":"EffectPaint"}),
+    )
+    .await
+    .unwrap();
+    // Blender drops zero-user datablocks on save; the fake user keeps the new material in the
+    // target file and makes the replay reproduce a create followed by a property change.
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.property.set",
+        json!({"ref":paint["ref"],"property":"use_fake_user","value":true}),
     )
     .await
     .unwrap();
