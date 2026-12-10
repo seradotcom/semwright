@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-const MAPPINGS: [(&str, &str); 9] = [
+const MAPPINGS: [(&str, &str); 10] = [
     ("semwright_doctor", "doctor"),
     ("semwright_capabilities", "capabilities.list"),
     ("semwright_search_commands", "commands.search"),
@@ -31,6 +31,7 @@ const MAPPINGS: [(&str, &str); 9] = [
     ("semwright_audit_tail", "audit.tail"),
     ("capabilities_search", "capabilities.search"),
     ("capabilities_describe", "capabilities.describe"),
+    ("semwright_route_plan", "route.plan"),
 ];
 #[derive(Clone)]
 pub struct Server {
@@ -556,7 +557,7 @@ mod tests {
     #[test]
     fn discovery_is_small_typed_and_semwright_branded() {
         let list = tools().unwrap();
-        assert_eq!(list.len(), 11);
+        assert_eq!(list.len(), 12);
         assert!(
             list.iter()
                 .any(|tool| tool.name.as_ref() == "semwright_execute")
@@ -568,6 +569,10 @@ mod tests {
         assert!(
             list.iter()
                 .any(|tool| tool.name.as_ref() == "semwright_doctor")
+        );
+        assert!(
+            list.iter()
+                .any(|tool| tool.name.as_ref() == "semwright_route_plan")
         );
         assert!(!list.iter().any(|tool| tool.name.starts_with("computer_")));
         for tool in list {
