@@ -15,6 +15,9 @@
 - Security: clear the December 2026 RustSec advisories (rmcp 3.13.0, serde_json 1.0.157, url 2.5.9,
   quinn-proto 0.11.19, quinn-udp 0.5.16, rustix 1.1.6, rusqlite 0.41.1 with SQLite 3.54.1) and drop the
   unmaintained chrono dependency. Raise the declared MSRV from Rust 1.88 to 1.89, required by rusqlite 0.41.
+- Add `route.plan`, a read-only planner that reports which route each candidate command would
+  take (native, application API, accessibility or pixel input), its fidelity, and why other
+  candidates were rejected. It reuses execution route selection and never falls back automatically.
 
 ## 1.0.0
 

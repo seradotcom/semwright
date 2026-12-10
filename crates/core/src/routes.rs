@@ -1,0 +1,337 @@
+//! Up-front route planning across execution levels.
+//!
+//! A plan answers "which route would run, at what level, and why the others would not" before
+//! anything executes. It reuses `Broker::choose`, the same selection execution performs, so a
+//! plan cannot describe a route that execution would not take. Planning never executes,
+//! retries or escalates: moving to another level is a new, explicit request by the caller and
+//! is only legitimate when the failed route provably produced no effect.
+use super::*;
+
+/// Upper bound on caller-proposed alternatives; plans are explanations, not searches.
+const MAX_CANDIDATES: usize = 8;
+
+/// Execution level, from the most precise route to the least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteLevel {
+    /// Implemented by the broker itself; not an application route.
+    Broker,
+    /// Typed native operation of an application or the operating system.
+    Native,
+    /// Structured protocol owned by the application (its API, an MCP server, CDP).
+    AppApi,
+    /// Accessibility elements addressed through a live reference.
+    Accessibility,
+    /// Coordinates, synthesized input and screen pixels.
+    PixelInput,
+}
+impl RouteLevel {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Broker => 0,
+            Self::Native => 1,
+            Self::AppApi => 2,
+            Self::Accessibility => 3,
+            Self::PixelInput => 4,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Broker => "broker",
+            Self::Native => "native",
+            Self::AppApi => "app_api",
+            Self::Accessibility => "accessibility",
+            Self::PixelInput => "pixel_input",
+        }
+    }
+    /// What the caller can rely on when the route reports success.
+    fn fidelity(self) -> &'static str {
+        match self {
+            Self::Broker => "broker",
+            Self::Native => "exact",
+            Self::AppApi => "structured",
+            Self::Accessibility => "semantic",
+            Self::PixelInput => "visual",
+        }
+    }
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Broker => "Implemented by the broker; no application route is involved",
+            Self::Native => "Typed native operation; results come from the application's own state",
+            Self::AppApi => {
+                "Application-owned structured protocol; fidelity is bounded by that provider's contract"
+            }
+            Self::Accessibility => {
+                "Accessibility element bound to a live reference; the application's data model is not observed"
+            }
+            Self::PixelInput => {
+                "Synthesized input or pixels; the target is confirmed only by focus and observation"
+            }
+        }
+    }
+}
+
+/// Classify from host-assigned facts only: the route the broker selected, the command family
+/// and the provider kind recorded by the composition root, never an upstream self-description.
+pub(super) fn route_level(command: &str, route: &str, source: SourceKind) -> RouteLevel {
+    if route == "core" {
+        return RouteLevel::Broker;
+    }
+    match source {
+        SourceKind::ExternalMcp | SourceKind::Plugin => return RouteLevel::AppApi,
+        SourceKind::Driver => return RouteLevel::Native,
+        SourceKind::Builtin | SourceKind::Recipe => {}
+    }
+    let family = command.split('.').next().unwrap_or_default();
+    match family {
+        "ui" => RouteLevel::Accessibility,
+        "input" | "pointer" | "screen" | "portal" => RouteLevel::PixelInput,
+        _ if route == "chromium" => RouteLevel::AppApi,
+        _ => RouteLevel::Native,
+    }
+}
+
+struct PlannedCandidate {
+    row: Value,
+    level: Option<RouteLevel>,
+    eligible: bool,
+}
+
+impl Broker {
+    pub(super) async fn route_plan(&self, session: &str, args: &Value) -> Result<Value> {
+        let candidates = args["candidates"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("candidates must be an array"))?;
+        if candidates.is_empty() || candidates.len() > MAX_CANDIDATES {
+            return Err(Error::invalid(format!(
+                "Provide between 1 and {MAX_CANDIDATES} candidate commands"
+            )));
+        }
+        let mut planned = Vec::with_capacity(candidates.len());
+        for (index, candidate) in candidates.iter().enumerate() {
+            let command = candidate["command"]
+                .as_str()
+                .ok_or_else(|| Error::invalid("Each candidate needs a command name"))?;
+            let candidate_args = candidate.get("args").cloned().unwrap_or_else(empty_object);
+            planned.push(
+                self.plan_candidate(session, index, command, candidate_args)
+                    .await,
+            );
+        }
+        // Lowest level wins; ties keep the caller's order so the caller can express preference.
+        let winner = planned
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.eligible)
+            .min_by_key(|(index, candidate)| {
+                (candidate.level.map_or(u8::MAX, RouteLevel::rank), *index)
+            })
+            .map(|(index, _)| index);
+        let mut rows = Vec::with_capacity(planned.len());
+        for (index, candidate) in planned.into_iter().enumerate() {
+            let mut row = candidate.row;
+            if Some(index) == winner {
+                row["status"] = json!("selected");
+            }
+            rows.push(row);
+        }
+        let selected = winner.map(|index| rows[index].clone());
+        Ok(json!({
+            "schema_version": 1,
+            "selected": selected,
+            "candidates": rows,
+            "equivalence": "asserted_by_caller",
+            "escalation": {
+                "automatic": false,
+                "allowed_after": ["unavailable_before_dispatch", "unsupported_before_effect"],
+                "forbidden_after": [
+                    "policy_denied",
+                    "permission_denied",
+                    "stale_reference",
+                    "conflict",
+                    "cancelled",
+                    "outcome_unknown"
+                ],
+                "how": "Plan again without the failed candidate, then execute the new selection explicitly"
+            },
+            "execution_rechecks": true
+        }))
+    }
+
+    async fn plan_candidate(
+        &self,
+        session: &str,
+        index: usize,
+        command: &str,
+        args: Value,
+    ) -> PlannedCandidate {
+        let rejected = |status: &str, reason: String| PlannedCandidate {
+            row: json!({
+                "index": index,
+                "command": command,
+                "route": null,
+                "provider_id": null,
+                "route_level": null,
+                "level": null,
+                "fidelity": null,
+                "status": status,
+                "reason": reason,
+            }),
+            level: None,
+            eligible: false,
+        };
+        let invocation = match self.invocation(command) {
+            Ok(invocation) => invocation,
+            Err(error) if error.code == ErrorCode::NotFound => {
+                return rejected("unknown_command", error.message);
+            }
+            Err(error) => return rejected("unavailable", error.message),
+        };
+        let capability = &invocation.capability;
+        if capability.metadata.source == SourceKind::Recipe {
+            return rejected(
+                "unsupported",
+                "Promoted workflows span several routes; plan their steps individually".into(),
+            );
+        }
+        let native_ref_capable = capability.metadata.source == SourceKind::Builtin
+            || invocation
+                .dynamic_provider
+                .as_ref()
+                .is_some_and(|provider| provider.emits_native_refs());
+        let reference = if native_ref_capable {
+            match self.resolve_reference(session, &args) {
+                Ok(reference) => reference,
+                Err(error) if error.code == ErrorCode::StaleReference => {
+                    return rejected("stale_reference", error.message);
+                }
+                Err(error) => return rejected("invalid_reference", error.message),
+            }
+        } else {
+            None
+        };
+        let request = ExecuteRequest {
+            command: command.into(),
+            args,
+            dry_run: false,
+            backend: None,
+        };
+        let route = match self
+            .choose(
+                &capability.descriptor,
+                &request,
+                reference.as_ref(),
+                invocation.dynamic_provider.as_ref(),
+            )
+            .await
+        {
+            Ok(route) => route,
+            Err(error) => {
+                let status = match error.code {
+                    ErrorCode::Unsupported => "unsupported",
+                    ErrorCode::PolicyDenied | ErrorCode::PermissionDenied => "policy_denied",
+                    ErrorCode::StaleReference => "stale_reference",
+                    _ => "unavailable",
+                };
+                return rejected(status, error.message);
+            }
+        };
+        let provider_id = match &invocation.dynamic_provider {
+            Some(provider) => Some(provider.identity.id.clone()),
+            None if route == "core" => Some("semwright-core".to_owned()),
+            None => self.provider(&route).map(|lease| lease.identity.id.clone()),
+        };
+        let level = route_level(command, &route, capability.metadata.source);
+        let policy_preview =
+            self.catalog_policy_preview(&capability.descriptor, &capability.metadata);
+        let denied = policy_preview["state"] == "deny";
+        let (status, reason) = if denied {
+            ("policy_denied", policy_preview["reason"].clone())
+        } else {
+            ("eligible", json!(level.reason()))
+        };
+        let mut row = json!({
+            "index": index,
+            "command": command,
+            "route": route,
+            "provider_id": provider_id,
+            "route_level": level.rank(),
+            "level": level.name(),
+            "fidelity": level.fidelity(),
+            "status": status,
+            "reason": reason,
+            "risk": capability.descriptor.risk,
+            "policy_preview": policy_preview,
+        });
+        if route == "fake" {
+            row["fixture"] = json!(true);
+        }
+        PlannedCandidate {
+            row,
+            level: Some(level),
+            eligible: !denied,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_follow_the_route_ladder() {
+        let builtin = SourceKind::Builtin;
+        assert_eq!(
+            route_level("route.plan", "core", builtin),
+            RouteLevel::Broker
+        );
+        assert_eq!(
+            route_level("blender.object.transform", "blender", builtin),
+            RouteLevel::Native
+        );
+        assert_eq!(
+            route_level(
+                "external.blender.set_transform",
+                "external-mcp:blender",
+                SourceKind::ExternalMcp
+            ),
+            RouteLevel::AppApi
+        );
+        assert_eq!(
+            route_level("browser.dom.query", "chromium", builtin),
+            RouteLevel::AppApi
+        );
+        assert_eq!(
+            route_level("ui.invoke", "windows", builtin),
+            RouteLevel::Accessibility
+        );
+        assert_eq!(
+            route_level("pointer.click", "windows", builtin),
+            RouteLevel::PixelInput
+        );
+        assert_eq!(
+            route_level("screen.capture", "portal", builtin),
+            RouteLevel::PixelInput
+        );
+        assert_eq!(
+            route_level("window.move", "windows", builtin),
+            RouteLevel::Native
+        );
+    }
+
+    #[test]
+    fn fidelity_degrades_with_level() {
+        let ladder = [
+            RouteLevel::Native,
+            RouteLevel::AppApi,
+            RouteLevel::Accessibility,
+            RouteLevel::PixelInput,
+        ];
+        let fidelity: Vec<_> = ladder.iter().map(|level| level.fidelity()).collect();
+        assert_eq!(fidelity, ["exact", "structured", "semantic", "visual"]);
+        assert!(
+            ladder
+                .windows(2)
+                .all(|pair| pair[0].rank() < pair[1].rank())
+        );
+    }
+}
