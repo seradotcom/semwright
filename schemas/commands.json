@@ -10356,6 +10356,9 @@
                     "broker",
                     "exact",
                     "structured",
+                    "typed_after_shadow",
+                    "bulk_after_shadow",
+                    "opaque_adopt",
                     "semantic",
                     "visual",
                     null
@@ -10448,6 +10451,9 @@
                   "broker",
                   "exact",
                   "structured",
+                  "typed_after_shadow",
+                  "bulk_after_shadow",
+                  "opaque_adopt",
                   "semantic",
                   "visual",
                   null
