@@ -966,6 +966,23 @@
     ],
     "untrusted_metadata": false
   },
+  "route.plan": {
+    "aliases": [
+      "plan route",
+      "choose route"
+    ],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.0.0",
+    "tags": [
+      "route",
+      "plan",
+      "fidelity"
+    ],
+    "untrusted_metadata": false
+  },
   "screen.capture": {
     "aliases": [],
     "app": null,
