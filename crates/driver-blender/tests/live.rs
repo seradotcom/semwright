@@ -267,6 +267,32 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     assert_eq!(semantic_summary["blender_version"][1], 5);
     assert_eq!(semantic_summary["arbitrary_python"], false);
 
+    // The effect snapshot crosses the real sandboxed bridge and the driver's output-schema check.
+    let state = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.state",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state["schema"], "blender-semantic-state/v1");
+    let entries = state["ids"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|entry| entry.get("ref").is_none()));
+    let repeated = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.state",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state["ids"], repeated["ids"],
+        "an unchanged file must produce an identical snapshot"
+    );
+
     for (root, name, kind) in [
         ("brushes", "SemwrightBrush", None),
         ("linestyles", "SemwrightLineStyle", None),
