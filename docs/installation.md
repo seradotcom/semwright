@@ -7,15 +7,17 @@ complete reference for package selection, checksums, custom prefixes, source bui
 
 ```sh
 # Linux and macOS
-curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.sh | sh
+curl -fsSL https://semwright.com/install.sh | sh
 ```
 
 ```powershell
 # Windows PowerShell (normal, not elevated)
-irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 | iex
+irm https://semwright.com/install.ps1 | iex
 ```
 
-Read the script first if you prefer: it is short and does only this, in order:
+Read the script first if you prefer ([install.sh](https://semwright.com/install.sh),
+[install.ps1](https://semwright.com/install.ps1); the same files are attached to each release and
+listed in its `SHA256SUMS`). It is short and does only this, in order:
 
 1. picks the release bundle for your OS and CPU from GitHub Releases (`SEMWRIGHT_VERSION` pins one);
 2. downloads `SHA256SUMS` and the bundle and **stops before extracting** if the hash differs. Both
@@ -76,24 +78,30 @@ Semwright in Claude Desktop with no terminal step.
 
 ## Install a release bundle
 
-The normal installation path is the [Semwright v1.0.0 public release](https://github.com/seradotcom/semwright/releases/tag/v1.0.0):
+The normal installation path is the [Semwright v1.1.0 public release](https://github.com/seradotcom/semwright/releases/tag/v1.1.0):
 download the matching bundle and `SHA256SUMS`, verify, install, run `semwright setup`, then copy the
 printed MCP configuration into your client. No Rust build is required.
 
-The 1.0.0 source is prepared for final validation; these public download destinations activate
-only after independent security review and the final exact-SHA release gates pass.
+Each release's notes state its verification evidence and limits, including the status of
+independent security review.
 Build from source below remains a secondary contributor path.
 
 | Platform | Architecture | Public package |
 | --- | --- | --- |
-| Linux | x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-x86_64.tar.gz) · [amd64 deb](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright_1.0.0_amd64.deb) |
-| Linux | aarch64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-aarch64.tar.gz) · [arm64 deb](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright_1.0.0_arm64.deb) |
-| macOS | Intel x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-macos-x86_64.tar.gz) |
-| macOS | Apple Silicon arm64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-macos-arm64.tar.gz) |
-| Windows | x86_64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-windows-x86_64.zip) |
-| Windows | ARM64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-windows-arm64.zip) |
+| Linux | x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-x86_64.tar.gz) · [amd64 deb](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright_1.1.0_amd64.deb) |
+| Linux | aarch64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-aarch64.tar.gz) · [arm64 deb](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright_1.1.0_arm64.deb) |
+| macOS | Intel x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-x86_64.tar.gz) |
+| macOS | Apple Silicon arm64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-arm64.tar.gz) |
+| Windows | x86_64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-x86_64.zip) |
+| Windows | ARM64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-arm64.zip) |
 
-[Download SHA256SUMS](https://github.com/seradotcom/semwright/releases/download/v1.0.0/SHA256SUMS).
+[Download SHA256SUMS](https://github.com/seradotcom/semwright/releases/download/v1.1.0/SHA256SUMS).
+
+Claude Desktop bundles, built from the packages above:
+[macOS Apple Silicon](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-arm64.mcpb) ·
+[macOS Intel](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-x86_64.mcpb) ·
+[Windows x86_64](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-x86_64.mcpb) ·
+[Windows ARM64](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-arm64.mcpb).
 
 Each portable bundle contains all five commands (`semwright`, `semwrightd`, `semwright-mcp`,
 `semwright-inspect`, `semwright-sandbox`), required packaged macOS native libraries where applicable,
@@ -109,13 +117,13 @@ an operating-system or organization security policy.
 
 ### Linux — x86_64 or aarch64
 
-Choose the matching architecture; the examples below use 1.0.0:
+Choose the matching architecture; the examples below use 1.1.0:
 
 ```sh
-sha256sum semwright-1.0.0-x86_64.tar.gz
+sha256sum semwright-1.1.0-x86_64.tar.gz
 # Compare with the matching entry in the external SHA256SUMS.
-tar -xzf semwright-1.0.0-x86_64.tar.gz
-cd semwright-1.0.0-x86_64
+tar -xzf semwright-1.1.0-x86_64.tar.gz
+cd semwright-1.1.0-x86_64
 ./install.sh
 "$HOME/.local/share/semwright/bin/semwright" setup
 ```
@@ -128,7 +136,7 @@ baseline; other Linux distributions/library versions require separate compatibil
 On compatible Debian/Ubuntu systems, the matching `.deb` is an alternative:
 
 ```sh
-sudo apt install ./semwright_1.0.0_amd64.deb
+sudo apt install ./semwright_1.1.0_amd64.deb
 semwright --help
 # Later, to remove the package:
 sudo apt remove semwright
@@ -142,9 +150,9 @@ it does not enable a service or give the daemon root authority. Never run the da
 Check the ZIP's SHA-256 against the matching external manifest entry, then extract it:
 
 ```powershell
-Get-FileHash .\semwright-1.0.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\semwright-1.0.0-windows-x86_64.zip -DestinationPath .\semwright-release
-Set-Location .\semwright-release\semwright-1.0.0-windows-x86_64
+Get-FileHash .\semwright-1.1.0-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\semwright-1.1.0-windows-x86_64.zip -DestinationPath .\semwright-release
+Set-Location .\semwright-release\semwright-1.1.0-windows-x86_64
 .\Install-Semwright.ps1
 & "$env:LOCALAPPDATA\Programs\Semwright\bin\semwright.exe" setup
 ```
@@ -161,10 +169,10 @@ evaluation/distribution method. No reputation or signing claim is made.
 Use `macos-arm64` for Apple Silicon and `macos-x86_64` for Intel:
 
 ```sh
-shasum -a 256 semwright-1.0.0-macos-arm64.tar.gz
+shasum -a 256 semwright-1.1.0-macos-arm64.tar.gz
 # Compare with the matching entry in the external SHA256SUMS.
-tar -xzf semwright-1.0.0-macos-arm64.tar.gz
-cd semwright-1.0.0-macos-arm64
+tar -xzf semwright-1.1.0-macos-arm64.tar.gz
+cd semwright-1.1.0-macos-arm64
 ./install.sh
 "$HOME/.local/share/semwright/bin/semwright" setup
 ```
