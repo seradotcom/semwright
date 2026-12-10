@@ -1,6 +1,7 @@
 //! The single authorization and execution authority used by every frontend.
 pub mod audit;
 mod catalog;
+pub mod governed;
 mod jobs;
 mod project_graph;
 pub use project_graph::RebuildCatalogSnapshot;
@@ -73,6 +74,7 @@ pub struct Broker {
     jobs: StdMutex<jobs::JobStore>,
     workflows: StdMutex<semwright_workflow::WorkflowManager>,
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
+    governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
     environment: Value,
@@ -127,6 +129,7 @@ impl Broker {
             jobs: StdMutex::new(jobs::JobStore::default()),
             workflows: StdMutex::new(semwright_workflow::WorkflowManager::default()),
             project_graphs: StdMutex::new(None),
+            governed_blender: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
                 history: VecDeque::new(),
@@ -162,6 +165,46 @@ impl Broker {
         {
             project_graphs.revoke_session(session);
         }
+        if let Some(governed) = self.governed() {
+            governed.revoke_session(session);
+        }
+    }
+    /// Trusted host initialization from owner configuration; never reachable from a command.
+    pub fn configure_governed_blender(
+        &self,
+        config: governed::GovernedBlenderConfig,
+    ) -> Result<()> {
+        if !self
+            .policy
+            .config()
+            .filesystem
+            .iter()
+            .any(|root| root.name == config.root && root.read && root.write)
+        {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Governed Blender root must be a readable and writable filesystem grant",
+            ));
+        }
+        let service = Arc::new(governed::GovernedBlender::new(config)?);
+        let mut state = self
+            .governed_blender
+            .write()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Governed service lock poisoned"))?;
+        if state.is_some() {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Governed Blender service already configured",
+            ));
+        }
+        *state = Some(service);
+        Ok(())
+    }
+    fn governed(&self) -> Option<Arc<governed::GovernedBlender>> {
+        self.governed_blender
+            .read()
+            .ok()
+            .and_then(|state| state.as_ref().cloned())
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.broadcast.subscribe()
@@ -740,6 +783,84 @@ impl Broker {
         } else {
             "allow"
         });
+        if self
+            .governed()
+            .is_some_and(|governed| governed.denies(&request.command))
+        {
+            audit.decision("deny");
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "This upstream tool runs code in a live Blender session; use governed.blender.propose, which runs it on a shadow copy",
+            ));
+        }
+        // Governed commands only orchestrate nested broker calls, each with its own policy,
+        // approval and audit pass, so no gate is held across them.
+        if request.command.starts_with("governed.blender.") {
+            *selected = "core".into();
+            audit.backend(selected);
+            audit.executed_provider("semwright-core", None);
+            if request.dry_run {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Governed commands have no dry-run contract; propose is already side-effect free for the real file",
+                ));
+            }
+            let governed = self.governed().ok_or_else(|| {
+                Error::unavailable("Governed Blender is not configured by the owner")
+            })?;
+            let executor = self.session_executor(session);
+            let output = match request.command.as_str() {
+                "governed.blender.propose" => {
+                    governed
+                        .propose(&executor, session, &request.args, cancellation)
+                        .await?
+                }
+                "governed.blender.apply" => {
+                    governed
+                        .apply(&executor, session, &request.args, cancellation)
+                        .await?
+                }
+                "governed.blender.adopt" => {
+                    if needs_confirmation {
+                        let summary = governed.adoption_summary(session, &request.args)?;
+                        // Same rule as every prompt: broker I/O waits while the operator decides.
+                        let prompt_gate = tokio::select! {biased; _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")), guard=self.execution_gate.write()=>guard};
+                        let approved = self
+                            .approver
+                            .approve(
+                                Approval {
+                                    command: request.command.clone(),
+                                    summary,
+                                    backend: selected.clone(),
+                                    risk: descriptor.risk,
+                                },
+                                cancellation.clone(),
+                            )
+                            .await;
+                        drop(prompt_gate);
+                        if !approved? {
+                            return Err(Error::new(
+                                ErrorCode::PolicyDenied,
+                                "Operator declined or approval expired",
+                            ));
+                        }
+                        audit.decision("allow_after_confirmation");
+                    }
+                    governed
+                        .adopt(&executor, session, &request.args, cancellation)
+                        .await?
+                }
+                "governed.blender.discard" => governed.discard(session, &request.args)?,
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "Unknown governed command",
+                    ));
+                }
+            };
+            capability.validate_output(&output)?;
+            return Ok(output);
+        }
         // Job control must remain outside the execution gate: cancelling/observing a long
         // mutation cannot wait behind the mutation it controls. The nested target is executed
         // through Broker::execute again and therefore receives its own full policy/audit pass.
