@@ -7,7 +7,11 @@
 #   1. picks the release bundle for this OS/CPU from GitHub Releases;
 #   2. checks it against the release SHA256SUMS before extracting anything (integrity of
 #      the download, not proof of publisher identity);
-#   3. runs the bundle's own receipt-checked installer (per user, no sudo);
+#   3. runs the bundle's own receipt-checked installer into ~/.local/share/semwright
+#      (per user, no sudo). On macOS an install left by an earlier version in
+#      ~/Library/Application Support/Semwright, which is also the broker's state
+#      folder, is removed once the AI apps point at the new one; its configuration
+#      and history are kept;
 #   4. runs `semwright setup` (observe-only config, never overwrites);
 #   5. registers Semwright in the MCP clients it finds (`semwright connect --detected`).
 #
@@ -55,15 +59,20 @@ main() {
     aarch64 | arm64) cpu=arm64 ;;
     *) fail "unsupported CPU: $cpu" ;;
   esac
+  # Program files only, apart from the broker's runtime, state and configuration folders.
+  home=$(cd "$HOME" && pwd -P) || fail "HOME is not accessible."
+  prefix="$home/.local/share/semwright"
+  legacy=""
   case "$os" in
     Linux)
       [ "$cpu" = arm64 ] && cpu=aarch64
       suffix=$cpu
-      prefix="$HOME/.local/share/semwright"
       ;;
     Darwin)
       suffix="macos-$cpu"
-      prefix="$HOME/Library/Application Support/Semwright"
+      # Earlier versions installed into the folder the broker uses for state and configuration.
+      [ -f "$home/Library/Application Support/Semwright/.semwright-install-receipt" ] &&
+        legacy="$home/Library/Application Support/Semwright"
       ;;
     *) fail "unsupported OS: $os (on Windows use install.ps1)" ;;
   esac
@@ -80,6 +89,18 @@ main() {
   version=${version#v}
 
   bin="$prefix/bin"
+
+  # Stops only this installation's own broker, then removes only unchanged
+  # receipt-owned files (the uninstaller refuses otherwise).
+  remove_receipt_install() {
+    if command -v pgrep >/dev/null 2>&1; then
+      for pid in $(pgrep -u "$(id -u)" -f "^$1/bin/semwrightd( |\$)" 2>/dev/null || true); do
+        kill "$pid" 2>/dev/null || true
+      done
+      sleep 1
+    fi
+    bash "$1/uninstall.sh" >/dev/null
+  }
   installed=""
   if [ -x "$bin/semwright" ]; then
     installed=$("$bin/semwright" --version 2>/dev/null | awk '{print $NF}') || installed=""
@@ -108,17 +129,10 @@ main() {
     if [ -e "$prefix" ]; then
       [ -x "$prefix/uninstall.sh" ] || fail "$prefix exists but is not a Semwright install; move it away and retry."
       say "Upgrading from ${installed:-an unknown version}..."
-      # Stop only this installation's own broker before replacing its files.
-      if command -v pgrep >/dev/null 2>&1; then
-        for pid in $(pgrep -u "$(id -u)" -f "^$bin/semwrightd( |\$)" 2>/dev/null || true); do
-          kill "$pid" 2>/dev/null || true
-        done
-        sleep 1
-      fi
-      # The uninstaller removes only unchanged receipt-owned files and refuses otherwise.
-      bash "$prefix/uninstall.sh" >/dev/null || fail "the previous install was modified; review $prefix and retry."
+      remove_receipt_install "$prefix" || fail "the previous install was modified; review $prefix and retry."
+      [ ! -e "$prefix" ] || fail "$prefix still holds files that are not part of Semwright; move them away and retry."
     fi
-    bash "$bundle/install.sh" >/dev/null
+    bash "$bundle/install.sh" --prefix "$prefix" >/dev/null
     say "Installed in $prefix."
   fi
 
@@ -134,6 +148,20 @@ main() {
     else
       say "Semwright $version cannot edit MCP clients yet. Follow these steps:"
       "$bin/semwright" setup
+    fi
+  fi
+
+  if [ -n "$legacy" ]; then
+    # Only once the AI apps point at the new location; otherwise they would lose Semwright.
+    if [ "$connected" = yes ]; then
+      if remove_receipt_install "$legacy"; then
+        say "Removed the previous program files from $legacy (configuration and history were kept)."
+      else
+        say "The previous install in $legacy was modified, so it was left in place."
+      fi
+    else
+      say "The previous install in $legacy was kept because your AI apps may still use it."
+      say "Remove it later with: \"$legacy/uninstall.sh\""
     fi
   fi
 
