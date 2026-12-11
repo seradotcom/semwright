@@ -363,6 +363,24 @@ impl ProjectGraph {
         }
         self.assets.get(id).ok_or(GraphError::Denied)
     }
+    /// The live (not tombstoned) logical asset whose locator is exactly `locator`, if any.
+    /// Route-level registration uses it so a retried register cannot mint a duplicate identity.
+    pub fn live_asset_at(
+        &self,
+        access: &ProjectAccess,
+        locator: &DurableLocator,
+    ) -> Result<Option<LogicalAssetId>> {
+        self.access(access, false)?;
+        Ok(self
+            .assets
+            .iter()
+            .find(|(id, state)| {
+                access.sees(id)
+                    && !state.tombstoned
+                    && state.asset.locator.as_ref() == Some(locator)
+            })
+            .map(|(id, _)| id.clone()))
+    }
     pub fn register(&mut self, access: &ProjectAccess, asset: Asset) -> Result<()> {
         self.access(access, true)?;
         if !access.sees(&asset.id) {
