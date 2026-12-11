@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-160 built-in descriptors. A descriptor is not proof of live backend support.
+164 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -21,6 +21,10 @@ for many backends at this stage; strengthening them is a release gate.
 | `recipe.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.validate` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.run` | `desktop.observe` | mutating | 300000 ms | core |
+| `governed.blender.propose` | `governed.blender` | mutating | 300000 ms | core |
+| `governed.blender.apply` | `governed.blender` | mutating | 300000 ms | core |
+| `governed.blender.adopt` | `governed.blender` | destructive | 300000 ms | core |
+| `governed.blender.discard` | `governed.blender` | mutating | 10000 ms | core |
 | `app.list` | `app.observe` | read_only | 10000 ms | atspi, macos, windows |
 | `app.launch` | `app.launch` | code_execution | 10000 ms | system |
 | `app.close` | `app.close`, `window.manage` | destructive | 10000 ms | sway, hyprland, gnome, kwin, x11 |
@@ -365,6 +369,115 @@ Idempotency: `non_idempotent`. Dry run: `true`.
   },
   "required": [
     "recipe"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.propose`
+
+Run the configured Blender MCP code tool on a shadow copy of a workspace .blend, then express its effect as typed changes plus declared opaque residue. The real file is not modified.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "blend": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 262144
+    }
+  },
+  "required": [
+    "blend",
+    "code"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.apply`
+
+Replay a proposed plan's typed changes on the real .blend through the Blender driver; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "typed_only": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "plan_id",
+    "plan_digest"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.adopt`
+
+Replace the real .blend with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "plan_id",
+    "plan_digest"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.discard`
+
+Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the shadow directory.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    }
+  },
+  "required": [
+    "plan_id"
   ],
   "additionalProperties": false
 }

@@ -927,6 +927,62 @@
     ],
     "untrusted_metadata": false
   },
+  "governed.blender.adopt": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.0.0",
+    "tags": [
+      "blender",
+      "governed",
+      "adopt"
+    ],
+    "untrusted_metadata": false
+  },
+  "governed.blender.apply": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.0.0",
+    "tags": [
+      "blender",
+      "governed",
+      "apply"
+    ],
+    "untrusted_metadata": false
+  },
+  "governed.blender.discard": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.0.0",
+    "tags": [
+      "blender",
+      "governed",
+      "discard"
+    ],
+    "untrusted_metadata": false
+  },
+  "governed.blender.propose": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.0.0",
+    "tags": [
+      "blender",
+      "governed",
+      "propose"
+    ],
+    "untrusted_metadata": false
+  },
   "recipe.list": {
     "aliases": [],
     "app": null,
