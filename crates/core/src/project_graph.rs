@@ -12,6 +12,10 @@ use std::{
 };
 const MAX_OPEN_PROJECTS: usize = 8;
 const MAX_STORED_PROJECTS: usize = 32;
+/// Explicit per-request ceiling for a bounded scoped-file observation (4 MiB, inclusive).
+/// It mirrors the `max_bytes` maximum in `schemas/commands.json`; a file larger than the
+/// effective limit is rejected loudly instead of being recorded as an opaque failed probe.
+const MAX_OBSERVATION_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectBoundary {
@@ -32,10 +36,12 @@ fn graph_error(error: g::GraphError) -> Error {
             ErrorCode::Conflict,
             "Project snapshot or resource binding changed; reconcile explicitly",
         ),
-        g::GraphError::Limit(_) => (
-            ErrorCode::ResourceExhausted,
-            "Project graph operation exceeded its declared budget",
-        ),
+        g::GraphError::Limit(detail) => {
+            return Error::new(
+                ErrorCode::ResourceExhausted,
+                format!("Project graph operation exceeded its declared budget: {detail}"),
+            );
+        }
         g::GraphError::Cancelled => (ErrorCode::Cancelled, "Project operation cancelled"),
         g::GraphError::Invalid(_) | g::GraphError::Contract(_) => (
             ErrorCode::InvalidArgument,
@@ -289,32 +295,42 @@ impl ProjectGraphs {
             .map_err(graph_error)?;
         let result = match command {
             "project.asset.register" => {
+                let limit = byte_limit(args)?;
+                let locator = g::DurableLocator::ScopedFile {
+                    root: root_name.into(),
+                    relative_path: arg_str(args, "path")?.into(),
+                };
+                // A late or repeated register for a path that already has a live logical
+                // identity must not mint a second identity for the same file.
+                if let Some(existing) = store
+                    .graph()
+                    .map_err(graph_error)?
+                    .live_asset_at(&full, &locator)
+                    .map_err(graph_error)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "Path is already registered as {}; reconcile or rebind that identity instead of registering it again",
+                            existing.as_str()
+                        ),
+                    ));
+                }
                 let asset = g::Asset {
                     id: g::LogicalAssetId::new(),
                     label: arg_str(args, "label")?.into(),
                     resource_type: arg_str(args, "resource_type")?.into(),
-                    locator: Some(g::DurableLocator::ScopedFile {
-                        root: root_name.into(),
-                        relative_path: arg_str(args, "path")?.into(),
-                    }),
+                    locator: Some(locator),
                 };
-                let view = store
+                let (view, observed) = store
                     .transact(&full, |graph| {
                         graph.register(&full, asset.clone())?;
-                        reconcile(
-                            graph,
-                            &full,
-                            context,
-                            &owner,
-                            root,
-                            &asset.id,
-                            byte_limit(args),
-                            true,
-                        )?;
-                        graph.inspect(&full, &asset.id)
+                        let observed =
+                            reconcile(graph, &full, context, &owner, root, &asset.id, limit, true)?;
+                        Ok((graph.inspect(&full, &asset.id)?, observed))
                     })
                     .map_err(graph_error)?;
-                serde_json::to_value(view)?
+                asset_result(view, observed, limit)?
             }
             "project.asset.inspect" => serde_json::to_value(
                 store
@@ -337,6 +353,7 @@ impl ProjectGraphs {
             "project.asset.rename" => {
                 let asset = asset_id(args)?;
                 let label = arg_str(args, "label")?.to_owned();
+                expect_revision(store.graph().map_err(graph_error)?, &scoped, &asset, args)?;
                 store
                     .transact(&scoped, |graph| {
                         graph.rename(&scoped, &asset, label)?;
@@ -347,25 +364,20 @@ impl ProjectGraphs {
             }
             "project.asset.reconcile" => {
                 let asset = asset_id(args)?;
-                let view = store
+                let limit = byte_limit(args)?;
+                expect_revision(store.graph().map_err(graph_error)?, &scoped, &asset, args)?;
+                let (view, observed) = store
                     .transact(&scoped, |graph| {
-                        reconcile(
-                            graph,
-                            &scoped,
-                            context,
-                            &owner,
-                            root,
-                            &asset,
-                            byte_limit(args),
-                            false,
-                        )?;
-                        graph.inspect(&scoped, &asset)
+                        let observed =
+                            reconcile(graph, &scoped, context, &owner, root, &asset, limit, false)?;
+                        Ok((graph.inspect(&scoped, &asset)?, observed))
                     })
                     .map_err(graph_error)?;
-                serde_json::to_value(view)?
+                asset_result(view, observed, limit)?
             }
             "project.asset.rebind" => {
                 let asset = asset_id(args)?;
+                let limit = byte_limit(args)?;
                 let generation = args["expected_generation"]
                     .as_u64()
                     .ok_or_else(|| Error::invalid("Binding generation required"))?;
@@ -374,26 +386,20 @@ impl ProjectGraphs {
                     relative_path: arg_str(args, "path")?.into(),
                 };
                 let reason = arg_str(args, "reason")?.into();
-                let view = store
+                expect_revision(store.graph().map_err(graph_error)?, &scoped, &asset, args)?;
+                let (view, observed) = store
                     .transact(&scoped, |graph| {
                         graph.rebind(&scoped, &asset, generation, locator, reason)?;
-                        reconcile(
-                            graph,
-                            &scoped,
-                            context,
-                            &owner,
-                            root,
-                            &asset,
-                            byte_limit(args),
-                            true,
-                        )?;
-                        graph.inspect(&scoped, &asset)
+                        let observed =
+                            reconcile(graph, &scoped, context, &owner, root, &asset, limit, true)?;
+                        Ok((graph.inspect(&scoped, &asset)?, observed))
                     })
                     .map_err(graph_error)?;
-                serde_json::to_value(view)?
+                asset_result(view, observed, limit)?
             }
             "project.asset.tombstone" => {
                 let asset = asset_id(args)?;
+                expect_revision(store.graph().map_err(graph_error)?, &scoped, &asset, args)?;
                 store
                     .transact(&scoped, |graph| graph.tombstone(&scoped, &asset))
                     .map_err(graph_error)?;
@@ -519,8 +525,122 @@ impl ProjectGraphs {
         Ok(json!({"project":id,"graph_schema":1,"result":result}))
     }
 }
-fn byte_limit(args: &Value) -> usize {
-    args["max_bytes"].as_u64().unwrap_or(4 * 1024 * 1024) as usize
+/// Effective observation ceiling for this request. Absent means the explicit 4 MiB default;
+/// anything outside `1..=MAX_OBSERVATION_BYTES` is rejected rather than silently clamped.
+fn byte_limit(args: &Value) -> Result<usize> {
+    match args.get("max_bytes") {
+        None | Some(Value::Null) => Ok(MAX_OBSERVATION_BYTES),
+        Some(value) => match value.as_u64() {
+            Some(bytes) if (1..=MAX_OBSERVATION_BYTES as u64).contains(&bytes) => {
+                Ok(bytes as usize)
+            }
+            _ => Err(Error::invalid(format!(
+                "max_bytes must be an integer between 1 and {MAX_OBSERVATION_BYTES} (4 MiB)"
+            ))),
+        },
+    }
+}
+/// If-Match style destination precondition. `expected_revision` is optional; when present it
+/// must equal the asset's current latest revision (`null` means "no revision observed yet"),
+/// so a late retry cannot apply on top of state it never saw.
+fn expect_revision(
+    graph: &g::ProjectGraph,
+    access: &g::ProjectAccess,
+    asset: &g::LogicalAssetId,
+    args: &Value,
+) -> Result<()> {
+    let Some(expected) = args.get("expected_revision") else {
+        return Ok(());
+    };
+    let expected = match expected {
+        Value::Null => None,
+        Value::String(value) => Some(g::AssetRevision::parse(value.clone()).map_err(graph_error)?),
+        _ => {
+            return Err(Error::invalid(
+                "expected_revision must be a revision id or null",
+            ));
+        }
+    };
+    let current = graph
+        .inspect(access, asset)
+        .map_err(graph_error)?
+        .latest_revision;
+    if current != expected {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            format!(
+                "Precondition failed: asset is at revision {} but the request expected {}; inspect and retry explicitly",
+                current.as_ref().map_or("none", |r| r.as_str()),
+                expected.as_ref().map_or("none", |r| r.as_str()),
+            ),
+        ));
+    }
+    Ok(())
+}
+/// What this request's bounded observation established about the bound file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observation {
+    /// Exact bytes were read now and admitted as the latest revision.
+    Accepted,
+    /// The path now resolves to a different file instance (e.g. an atomic save-by-replace).
+    InstanceReplaced,
+    /// No instance is bound yet and this route may not bind one implicitly.
+    Unbound,
+    /// The probe did not yield bytes; the latest revision (if any) is not confirmed.
+    Probe(g::ProbeOutcome),
+}
+impl Observation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "observed",
+            Self::InstanceReplaced => "instance_replaced",
+            Self::Unbound => "unbound",
+            Self::Probe(g::ProbeOutcome::Present) => "present",
+            Self::Probe(g::ProbeOutcome::ConclusiveNotFound) => "not_found",
+            Self::Probe(g::ProbeOutcome::Denied) => "denied",
+            Self::Probe(g::ProbeOutcome::Offline) => "offline",
+            Self::Probe(g::ProbeOutcome::Ambiguous) => "ambiguous",
+            Self::Probe(g::ProbeOutcome::Failed) => "failed",
+        }
+    }
+    fn next_action(self) -> Option<&'static str> {
+        match self {
+            Self::Accepted => None,
+            Self::InstanceReplaced
+            | Self::Unbound
+            | Self::Probe(g::ProbeOutcome::ConclusiveNotFound) => Some("project.asset.rebind"),
+            Self::Probe(_) => Some("project.asset.reconcile"),
+        }
+    }
+}
+/// Adds an explicit `contract` block that separates the stable logical identity from the
+/// content revision, and states whether that revision was observed by this request or is an
+/// estimate carried over from an earlier observation.
+fn asset_result(
+    view: g::AssetView,
+    (observed, content): (Observation, Option<Digest>),
+    limit: usize,
+) -> Result<Value> {
+    let basis = match (&view.latest_revision, observed) {
+        (None, _) => "none",
+        (Some(_), Observation::Accepted) => "observed",
+        (Some(_), _) => "estimated",
+    };
+    let contract = json!({
+        "identity": &view.asset.id,
+        "binding_generation": view.binding_generation,
+        "revision": &view.latest_revision,
+        "revision_basis": basis,
+        "content_digest": content,
+        "observation": observed.label(),
+        "observation_limit_bytes": limit,
+        "next_action": observed.next_action(),
+    });
+    let mut value = serde_json::to_value(view)?;
+    if let Value::Object(map) = &mut value {
+        map.insert("contract".into(), contract);
+    }
+    Ok(value)
 }
 fn reconcile(
     graph: &mut g::ProjectGraph,
@@ -531,7 +651,7 @@ fn reconcile(
     id: &g::LogicalAssetId,
     limit: usize,
     explicit_binding: bool,
-) -> g::Result<()> {
+) -> g::Result<(Observation, Option<Digest>)> {
     if context.cancellation.is_cancelled() {
         return Err(g::GraphError::Cancelled);
     }
@@ -557,6 +677,11 @@ fn reconcile(
     }
     let observation = match observed {
         Ok(value) => value,
+        Err(error) if error.code == ErrorCode::ResourceExhausted => {
+            return Err(g::GraphError::Limit(
+                "scoped file exceeds the effective max_bytes observation limit (at most 4194304 bytes)",
+            ));
+        }
         Err(error) => {
             let outcome = match error.code {
                 ErrorCode::NotFound => g::ProbeOutcome::ConclusiveNotFound,
@@ -567,21 +692,27 @@ fn reconcile(
                 ErrorCode::Conflict | ErrorCode::Unsupported => g::ProbeOutcome::Ambiguous,
                 _ => g::ProbeOutcome::Failed,
             };
-            return graph.record_probe(access, id, outcome);
+            graph.record_probe(access, id, outcome)?;
+            return Ok((Observation::Probe(outcome), None));
         }
     };
     let instance = Digest::of_bytes(observation.instance_identity.as_bytes());
     match graph.bound_instance(access, id)? {
         Some(bound) if bound != instance => {
-            return graph.record_probe(access, id, g::ProbeOutcome::Ambiguous);
+            graph.record_probe(access, id, g::ProbeOutcome::Ambiguous)?;
+            return Ok((Observation::InstanceReplaced, None));
         }
         None if explicit_binding => {
             graph.bind_instance(access, id, view.binding_generation, instance)?
         }
-        None => return graph.record_probe(access, id, g::ProbeOutcome::Ambiguous),
+        None => {
+            graph.record_probe(access, id, g::ProbeOutcome::Ambiguous)?;
+            return Ok((Observation::Unbound, None));
+        }
         _ => (),
     }
     let digest = Digest::of_bytes(&observation.bytes);
+    let content = digest.clone();
     let resource = c::ResourceKey {
         provider: "core".into(),
         resource: id.as_str().into(),
@@ -642,7 +773,8 @@ fn reconcile(
         view.binding_generation,
         candidate,
     )?;
-    graph.accept_revision(access, admitted)
+    graph.accept_revision(access, admitted)?;
+    Ok((Observation::Accepted, Some(content)))
 }
 fn prospective_canonical_directory(directory: &Path) -> Result<PathBuf> {
     if !directory.is_absolute() {

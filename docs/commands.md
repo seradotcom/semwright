@@ -4370,7 +4370,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.register`
 
-Register one logical file asset and immediately reconcile its bounded current observation.
+Register one logical file asset and immediately reconcile its bounded current observation. A path that already has a live identity is rejected with Conflict instead of creating a duplicate.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -4406,7 +4406,8 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
     }
   },
   "required": [
@@ -4480,6 +4481,14 @@ Idempotency: `non_idempotent`. Dry run: `false`.
       "type": "string",
       "minLength": 1,
       "maxLength": 256
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4518,7 +4527,16 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4570,7 +4588,16 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4607,6 +4634,14 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "asset": {
       "type": "string",
       "pattern": "^asset_[0-9a-f]{32}$"
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [

@@ -55,6 +55,12 @@ class CiAffectedAreasTests(unittest.TestCase):
         self.assertTrue(areas["runtime_tools"])
         self.assertFalse(areas["native_blender"])
 
+    def test_blender_download_change_runs_both_blender_gates(self):
+        areas = MODULE.classify(["scripts/ci/fetch-blender.sh"])
+        self.assertTrue(areas["native_blender"])
+        self.assertTrue(areas["blender_semantic"])
+        self.assertFalse(areas["native_figma"])
+
     def test_full_forces_every_area(self):
         areas = MODULE.classify([], full=True)
         self.assertTrue(all(areas.values()))

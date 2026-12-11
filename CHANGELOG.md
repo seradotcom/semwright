@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Project Graph asset routes (from the Godot 4.7.2 A/B findings):
+  - The scoped-file observation ceiling is explicit and inclusive: `max_bytes` defaults to and may
+    not exceed 4,194,304 bytes (4 MiB). A file one byte larger now fails with `ResourceExhausted`
+    and records nothing, instead of registering an asset with an opaque failed probe.
+  - `project.asset.register` refuses a path that already has a live logical identity (`Conflict`,
+    naming the existing asset), so a retried register can no longer create a duplicate record.
+  - `reconcile`, `rename`, `rebind` and `tombstone` accept an optional `expected_revision`
+    (If-Match; `null` = nothing observed yet). A stale precondition fails with `Conflict` and
+    changes nothing, which protects writes against late retries.
+  - `register`, `reconcile` and `rebind` results carry a `contract` block that separates the stable
+    `identity` from the content `revision`, says whether that revision was `observed` by this request
+    or is an `estimated` carry-over, reports the observed `content_digest`, the effective
+    `observation_limit_bytes`, and the `next_action` (for example `project.asset.rebind` after an
+    editor saves by atomic replacement).
+
 - One-step onboarding: `semwright-mcp --start-broker` starts the sibling broker on demand with the
   owner's configuration (observe-only when none exists) and recovers only a provably dead socket in
   the private runtime directory; policy is never widened.
@@ -32,6 +47,9 @@
 - Add `route.plan`, a read-only planner that reports which route each candidate command would
   take (native, application API, accessibility or pixel input), its fidelity, and why other
   candidates were rejected. It reuses execution route selection and never falls back automatically.
+- Expose `route.plan` as the `semwright_route_plan` MCP tool and `semwright route plan` CLI command.
+- Report `route_level` and `fidelity` in every execution envelope that selected a route. Shadow-governed
+  routes are level 2 with fidelity `typed_after_shadow`, `bulk_after_shadow` or `opaque_adopt`.
 
 ## 1.0.0
 
