@@ -168,6 +168,55 @@ SDK cancellation mechanism. Broker timeouts also cancel the provider context.
 External tool error text is not copied into trusted error channels. Semwright reports a
 bounded generic backend failure and retains provenance/audit metadata.
 
+## Governed Blender code tools
+
+A Blender MCP that runs Python is imported as `privilege_sensitive`: approving it approves code,
+not effects. The owner can instead route a file-oriented code tool through the governed commands:
+
+```toml
+[governed_blender]
+tool = "<imported capability that runs code against a .blend path>"
+code_argument = "code"
+path_argument = "blend_file"
+denied_tools = ["<imported capability that runs code in a live session>"]
+root = "blender_workspace"          # filesystem grant whose path is the Blender driver workspace
+shadow_directory = "semwright-shadow"
+frozen_directory = "semwright-frozen"
+upstream_shadow_directory = "/workspace/shadow"
+```
+
+The upstream must mount `<root>/<shadow_directory>` writable at `upstream_shadow_directory` and
+have no other view of the workspace; in particular it must not see `<root>/<frozen_directory>`.
+The shadow directory holds only each plan's working copy. The pristine base, the frozen result,
+digest checks and read-backs live in the frozen directory, so a script cannot rewrite what its
+effect is compared with. The policy must grant `governed.blender`, the imported tool,
+`artifact.handoff` on `root`, and the Blender driver's effect commands.
+
+- `governed.blender.propose {blend, code}` copies the file into the frozen and shadow directories,
+  runs the tool on the shadow copy, freezes the result and asks the Blender driver to reproduce it
+  with typed changes (`driver.blender.effect.plan`). Both plan inputs are checked against their
+  pinned digests afterwards, and the proposal fails with `Conflict` if either changed. It returns
+  the typed changes, the opaque residue the replay could not reproduce, and a single-use plan id
+  and digest. The real file is not written.
+- `governed.blender.apply {plan_id, plan_digest, typed_only?}` checks that the real file still has
+  the bytes the plan started from (`Conflict` otherwise) and replays the typed changes with
+  `driver.blender.effect.apply`, which saves only when the result matches the planned state. A
+  plan with opaque changes is refused unless `typed_only` drops them explicitly.
+- `governed.blender.adopt {plan_id, plan_digest}` replaces the real file with the frozen shadow
+  result, opaque changes included, after the same base check, and reads the file back. It is
+  destructive and asks the operator with a summary of the plan that lists the opaque entries
+  (up to 32, with the total count).
+- `governed.blender.discard {plan_id}` forgets a plan. Shadow and frozen files are kept, about
+  three copies of the `.blend` per proposal plus one per check; the broker has no delete
+  primitive, so the owner removes old plan directories by hand when no plan is open.
+
+Plans live in broker memory, belong to the session that proposed them and are consumed by the
+first apply or adopt, whatever its outcome. Each step is a nested broker call with its own policy,
+approval and audit. At most 64 plans are open at once, and at most 16 per session. The tools listed
+in `denied_tools` are refused with no fallback. The governed `tool` itself stays callable under
+ordinary policy: granting it without confirmation lets a session run code in the shadow mount
+outside a proposal, so keep it on confirmation or leave it ungranted.
+
 ## Current limits
 
 The first federation pass intentionally does not claim:
