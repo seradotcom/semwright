@@ -3204,5 +3204,207 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     let blend = std::fs::read(workspace_path.join("scene.blend")).unwrap();
     assert!(blend.starts_with(b"BLENDER"));
 
+    // Effect replay: a target produced outside the plan is reproduced on a third file through
+    // typed changes only, verified before saving and confirmed after reopening.
+    for path in ["effect-base.blend", "effect-real.blend"] {
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.save",
+            json!({ "path": path }),
+        )
+        .await
+        .unwrap();
+    }
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.object.transform",
+        json!({"name":"SemwrightCube","location":[5.0,0.0,0.0]}),
+    )
+    .await
+    .unwrap();
+    let paint = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.datablock.create",
+        json!({"root":"materials","name":"EffectPaint"}),
+    )
+    .await
+    .unwrap();
+    // Blender drops zero-user datablocks on save; the fake user keeps the new material in the
+    // target file and makes the replay reproduce a create followed by a property change.
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.property.set",
+        json!({"ref":paint["ref"],"property":"use_fake_user","value":true}),
+    )
+    .await
+    .unwrap();
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.file.save",
+        json!({"path":"effect-target.blend"}),
+    )
+    .await
+    .unwrap();
+    let plan = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.plan",
+        json!({"base":"effect-base.blend","target":"effect-target.blend"}),
+    )
+    .await
+    .unwrap();
+    eprintln!("effect plan: {plan}");
+    assert_eq!(plan["fully_typed"], true, "{plan}");
+    assert_eq!(plan["replay_state"], plan["target_state"]);
+    let typed = plan["typed"].as_array().unwrap();
+    assert!(typed.iter().any(|change| change["op"] == "set_property"
+        && change["id"]["name"] == "SemwrightCube"
+        && change["property"] == "location"));
+    assert!(
+        typed
+            .iter()
+            .any(|change| change["op"] == "create_datablock"
+                && change["id"]["name"] == "EffectPaint")
+    );
+    // The base and the real file were saved from one state, so they must read alike, including on
+    // the first snapshot after opening; report any entry that does not before applying.
+    let mut readings = Vec::new();
+    for path in [
+        "effect-base.blend",
+        "effect-base.blend",
+        "effect-real.blend",
+    ] {
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.open",
+            json!({ "path": path }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            readings.push(
+                call(
+                    provider.as_ref(),
+                    &capabilities,
+                    "driver.blender.semantic.state",
+                    json!({}),
+                )
+                .await
+                .unwrap()["ids"]
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+            );
+        }
+    }
+    let unstable: Vec<Value> = readings[1..]
+        .iter()
+        .flatten()
+        .filter(|entry| !readings[0].contains(entry))
+        .map(|entry| {
+            (
+                entry["root"].as_str().unwrap().to_owned(),
+                entry["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(8)
+        .map(|(root, name)| json!({"root": root, "name": name}))
+        .collect();
+    if !unstable.is_empty() {
+        // Name the sections that move between the first and the second reading after opening.
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.open",
+            json!({"path": "effect-base.blend"}),
+        )
+        .await
+        .unwrap();
+        let mut details = Vec::new();
+        for _ in 0..2 {
+            details.push(
+                call(
+                    provider.as_ref(),
+                    &capabilities,
+                    "driver.blender.semantic.state",
+                    json!({ "detail": unstable }),
+                )
+                .await
+                .unwrap()["details"]
+                    .clone(),
+            );
+        }
+        let mut moved = Vec::new();
+        for (first, second) in details[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(details[1].as_array().unwrap())
+        {
+            for section in ["properties", "pointers", "collections", "content"] {
+                for (key, value) in first[section].as_object().unwrap() {
+                    if second[section].get(key) != Some(value) {
+                        moved.push(format!(
+                            "{}/{} {section}.{key}: {value} -> {}",
+                            first["root"], first["name"], second[section][key]
+                        ));
+                    }
+                }
+            }
+        }
+        panic!(
+            "snapshots of one saved state differ for {unstable:?}:
+{}",
+            moved.join(
+                "
+"
+            )
+        );
+    }
+    let base_digest = digest(&workspace_path.join("effect-base.blend"));
+    let real_before = digest(&workspace_path.join("effect-real.blend"));
+    let applied = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.apply",
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_base":plan["base_state"],"expected_state":plan["replay_state"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["verified"], true, "{applied}");
+    assert_eq!(applied["persisted"], true, "{applied}");
+    assert_ne!(
+        digest(&workspace_path.join("effect-real.blend")),
+        real_before
+    );
+    assert_eq!(
+        digest(&workspace_path.join("effect-base.blend")),
+        base_digest,
+        "planning never writes its inputs"
+    );
+    let real_after = digest(&workspace_path.join("effect-real.blend"));
+    let repeated = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.apply",
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_base":plan["base_state"],"expected_state":plan["replay_state"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(repeated.code, semwright_types::ErrorCode::Conflict);
+    assert_eq!(
+        digest(&workspace_path.join("effect-real.blend")),
+        real_after,
+        "a plan that no longer applies saves nothing"
+    );
+
     Provider::shutdown(provider.as_ref()).await.unwrap();
 }
