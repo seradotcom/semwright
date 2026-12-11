@@ -29,6 +29,12 @@
 - Added one-command installers (`scripts/install/install.sh`, `scripts/install/install.ps1`) that
   check the release checksum (download integrity) before extraction and reuse the receipt-checked
   bundle installers.
+- Windows and macOS installs now default to a program folder separate from the broker's state:
+  `%LOCALAPPDATA%\Programs\Semwright` on Windows and `~/.local/share/semwright` on macOS (Linux is
+  unchanged). The previous defaults shared a folder with the broker's runtime, state and (on macOS)
+  configuration, so uninstalling kept that folder and every later install refused it. The one-command
+  installers move an earlier receipt-owned install out of the old folder once the AI apps point at
+  the new one, keeping configuration and history.
 - Added `scripts/release/build_mcpb.py` to build double-click Claude Desktop bundles (`.mcpb`) from a
   verified portable bundle.
 - Approval: an operator can extend one console approval of an ordinary mutation to a bounded

@@ -21,8 +21,12 @@ Read the script first if you prefer: it is short and does only this, in order:
 2. downloads `SHA256SUMS` and the bundle and **stops before extracting** if the hash differs. Both
    come from the same release, so this is an integrity check (it catches a damaged or truncated
    download), not proof of publisher identity;
-3. runs the bundle's own receipt-checked installer into the default per-user prefix. An existing
-   install is upgraded only through its own uninstaller, which refuses if any installed file changed;
+3. runs the bundle's own receipt-checked installer into `~/.local/share/semwright` (Linux, macOS)
+   or `%LOCALAPPDATA%\Programs\Semwright` (Windows). Program files stay apart from the folders where
+   the broker keeps its state and configuration. An existing install is upgraded only through its own
+   uninstaller, which refuses if any installed file changed. An install left by an earlier version
+   in `%LOCALAPPDATA%\Semwright` or `~/Library/Application Support/Semwright` is removed the same way
+   once your AI apps point at the new location; its configuration and history are kept;
 4. runs `semwright setup`, which creates the observe-only config only when none exists;
 5. runs `semwright connect --detected` (skip with `SEMWRIGHT_NO_CONNECT=1`).
 
@@ -142,10 +146,10 @@ Get-FileHash .\semwright-1.0.0-windows-x86_64.zip -Algorithm SHA256
 Expand-Archive .\semwright-1.0.0-windows-x86_64.zip -DestinationPath .\semwright-release
 Set-Location .\semwright-release\semwright-1.0.0-windows-x86_64
 .\Install-Semwright.ps1
-& "$env:LOCALAPPDATA\Semwright\bin\semwright.exe" setup
+& "$env:LOCALAPPDATA\Programs\Semwright\bin\semwright.exe" setup
 ```
 
-Use the `windows-arm64` ZIP for ARM64. Installation defaults to `%LOCALAPPDATA%\Semwright`,
+Use the `windows-arm64` ZIP for ARM64. Installation defaults to `%LOCALAPPDATA%\Programs\Semwright`,
 requires no administrator rights, and accepts `-Prefix` for another new directory under your user
 profile. It never edits PATH, registry, services or security settings. These are unsigned portable
 ZIPs, not MSI/MSIX or Authenticode-signed applications. SmartScreen and script execution policy are
@@ -162,10 +166,10 @@ shasum -a 256 semwright-1.0.0-macos-arm64.tar.gz
 tar -xzf semwright-1.0.0-macos-arm64.tar.gz
 cd semwright-1.0.0-macos-arm64
 ./install.sh
-"$HOME/Library/Application Support/Semwright/bin/semwright" setup
+"$HOME/.local/share/semwright/bin/semwright" setup
 ```
 
-The default prefix is `$HOME/Library/Application Support/Semwright`; `--prefix` selects another new
+The default prefix is `$HOME/.local/share/semwright`; `--prefix` selects another new
 directory under HOME. Native runtime libraries remain beside the commands in the packaged layout.
 These are unsigned/unnotarized archives, not notarized apps or TCC-certified deployments. Helpers do
 not remove quarantine, disable Gatekeeper/SIP, change TCC databases or grant consent.
@@ -194,15 +198,13 @@ authority escalation.
 Use the installed helper, or the extracted helper with the same explicit prefix:
 
 ```sh
-# Linux default:
+# Linux and macOS default:
 "$HOME/.local/share/semwright/uninstall.sh"
-# macOS default:
-"$HOME/Library/Application Support/Semwright/uninstall.sh"
 ```
 
 ```powershell
 # Windows default:
-& "$env:LOCALAPPDATA\Semwright\Uninstall-Semwright.ps1"
+& "$env:LOCALAPPDATA\Programs\Semwright\Uninstall-Semwright.ps1"
 ```
 
 Stop any broker you started before uninstalling. Installation refuses every existing destination,
