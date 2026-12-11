@@ -121,16 +121,28 @@
     & $Cli setup | Out-Null
     Write-Host 'Created the observe-only configuration (existing files were kept).'
 
-    $CanConnect = $false
-    & $Cli connect --help *> $null
-    if ($LASTEXITCODE -eq 0) { $CanConnect = $true }
+    # Windows PowerShell 5.1 turns any stderr line of a native command into a terminating
+    # error under 'Stop', even when it is redirected. Judge these calls by exit code only.
+    function Invoke-Cli([string[]]$Arguments, [switch]$Quiet) {
+        $Previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            # Out-Host keeps the CLI's output out of this function's return value.
+            if ($Quiet) { & $Cli @Arguments *> $null } else { & $Cli @Arguments | Out-Host }
+            return ($LASTEXITCODE -eq 0)
+        } finally {
+            $ErrorActionPreference = $Previous
+        }
+    }
+
+    # Older releases have no `connect`.
+    $CanConnect = Invoke-Cli @('connect', '--help') -Quiet
     $Connected = $false
     if ($env:SEMWRIGHT_NO_CONNECT -ne '1') {
         if ($CanConnect) {
             Write-Host ''
             Write-Host 'Connecting the AI apps found on this computer:'
-            & $Cli connect --detected
-            $Connected = ($LASTEXITCODE -eq 0)
+            $Connected = Invoke-Cli @('connect', '--detected')
         } else {
             Write-Host "Semwright $Version cannot edit MCP clients yet. Follow these steps:"
             & $Cli setup
