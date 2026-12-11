@@ -6,8 +6,8 @@ negotiation, framing, cancellation reception and the MCP Tasks wire contract; Se
 requests back to its session-scoped broker jobs.
 
 The always-visible surface remains deliberately small: doctor/capability discovery, command
-search/describe, snapshot/find/audit, `capabilities_search`, `capabilities_describe`, and two
-execution gateways. `semwright_execute` is synchronous. `semwright_execute_task` is explicit
+search/describe, snapshot/find/audit, `capabilities_search`, `capabilities_describe`,
+`semwright_route_plan`, and two execution gateways. `semwright_execute` is synchronous. `semwright_execute_task` is explicit
 asynchronous execution and is usable only by clients that negotiated
 `io.modelcontextprotocol/tasks`. Both validate again inside broker policy. Risk annotations are
 informational and do not substitute for authorization.
@@ -34,3 +34,11 @@ adds an outstanding input request. Search/describe/execute remains the deliberat
 The read-only inspector and CLI use the same registry, errors and policy.
 
 The compatible catalog additions are `capabilities_search` and `capabilities_describe`. See [capability discovery](capabilities.md).
+
+`semwright_route_plan` (CLI: `semwright route plan CMD...` or `--candidates-json`) takes the
+candidate commands an agent considers equivalent for one intent and reports, without executing,
+the route each would take: level 1 native operation, 2 application API or MCP, 3 accessibility
+element, 4 pixel input; its fidelity (`exact`, `structured`, `semantic`, `visual`); and why every
+other candidate was rejected. It uses the same route selection as execution, picks the lowest
+available non-denied level, and never falls back: escalating is a new explicit request, legitimate
+only after an unavailable or unsupported result known to have had no effect.

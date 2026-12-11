@@ -193,6 +193,49 @@ pub struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<InvocationProvenance>,
     pub dry_run: bool,
+    /// Level of the route the broker selected for this request: 0 broker, 1 native,
+    /// 2 application API, 3 accessibility, 4 pixel input. Present whenever a route was selected,
+    /// including requests later declined or failed; absent when none was selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_level: Option<u8>,
+    /// What this successful result can be trusted to mean. Present only when `ok` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<RouteFidelity>,
+}
+/// Strength of the evidence behind a route's success, from the route ladder and, for
+/// shadow-governed application routes, from the worst tranche of the approved effect plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteFidelity {
+    /// Implemented by the broker; no application route is involved.
+    Broker,
+    /// Typed native operation read back from the application's own state.
+    Exact,
+    /// Application-owned structured protocol, bounded by that provider's contract.
+    Structured,
+    /// Shadow-governed effect replayed entirely through typed operations.
+    TypedAfterShadow,
+    /// Shadow-governed effect that also needed digest-verified bulk channels.
+    BulkAfterShadow,
+    /// Shadow-governed effect that kept content no typed operation reproduces.
+    OpaqueAdopt,
+    /// Accessibility element bound to a live reference; the data model is not observed.
+    Semantic,
+    /// Synthesized input or pixels; the target is confirmed only by focus and observation.
+    Visual,
+}
+impl RouteFidelity {
+    /// Fidelity of a shadow-governed plan is its weakest tranche: any adopted opaque content
+    /// dominates bulk channels, which dominate typed operations.
+    pub fn governed(bulk_changes: usize, opaque_changes: usize) -> Self {
+        if opaque_changes > 0 {
+            Self::OpaqueAdopt
+        } else if bulk_changes > 0 {
+            Self::BulkAfterShadow
+        } else {
+            Self::TypedAfterShadow
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Envelope {
@@ -239,6 +282,8 @@ impl Envelope {
                 fallbacks_attempted: vec![],
                 provenance: None,
                 dry_run,
+                route_level: None,
+                fidelity: None,
             },
         }
     }
