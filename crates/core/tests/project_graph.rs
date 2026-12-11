@@ -607,3 +607,304 @@ async fn project_gc_collects_only_private_history_free_state_and_keeps_user_file
     assert_eq!(collected["result"]["user_files_deleted"], false);
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"user-owned");
 }
+
+/// Creates a project and returns its id.
+#[cfg(target_os = "linux")]
+async fn create_project(broker: &Arc<Broker>, session: &str) -> String {
+    let created = call(
+        broker,
+        session,
+        "project.create",
+        json!({"root":"workspace"}),
+    )
+    .await;
+    assert!(created.ok, "{created:?}");
+    created.data.unwrap()["project"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn register_args(project: &str, path: &str) -> Value {
+    json!({
+        "root":"workspace",
+        "project":project,
+        "label":path,
+        "resource_type":"fixture",
+        "path":path
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn live_asset_count(broker: &Arc<Broker>, session: &str, project: &str) -> usize {
+    let listed = call(
+        broker,
+        session,
+        "project.query",
+        json!({"root":"workspace","project":project,"limit":50}),
+    )
+    .await;
+    assert!(listed.ok, "{listed:?}");
+    listed.data.unwrap()["result"]["items"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+/// A/B finding: the observation ceiling was implicit and an oversized file was recorded as an
+/// opaque failed probe. The 4 MiB ceiling is now inclusive, stated in the response, and a file one
+/// byte larger is rejected without creating any project state.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn observation_limit_is_explicit_inclusive_and_fails_loudly_one_byte_over() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("exact.bin"), vec![7u8; LIMIT]).unwrap();
+    std::fs::write(root.join("over.bin"), vec![7u8; LIMIT + 1]).unwrap();
+    let broker = broker(&root, &state, "audit-limit", "os-user-v1:fixture:limit");
+    let session = unique_id();
+    let project = create_project(&broker, &session).await;
+
+    let exact = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        register_args(&project, "exact.bin"),
+    )
+    .await;
+    assert!(exact.ok, "{exact:?}");
+    let contract = exact.data.unwrap()["result"]["contract"].clone();
+    assert_eq!(contract["observation_limit_bytes"], json!(LIMIT));
+    assert_eq!(contract["observation"], "observed");
+    assert_eq!(contract["revision_basis"], "observed");
+    assert!(contract["content_digest"].is_string(), "{contract}");
+
+    let over = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        register_args(&project, "over.bin"),
+    )
+    .await;
+    let error = over.error.expect("one byte over the ceiling must fail");
+    assert_eq!(error.code, ErrorCode::ResourceExhausted, "{error:?}");
+    assert!(error.message.contains("max_bytes"), "{error:?}");
+    assert_eq!(live_asset_count(&broker, &session, &project).await, 1);
+
+    let mut too_high = register_args(&project, "over.bin");
+    too_high["max_bytes"] = json!(LIMIT + 1);
+    let rejected = call(&broker, &session, "project.asset.register", too_high).await;
+    assert!(!rejected.ok, "{rejected:?}");
+    assert_eq!(live_asset_count(&broker, &session, &project).await, 1);
+}
+
+/// A/B finding: a retried register minted a second logical identity for the same file.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn retried_register_does_not_duplicate_the_logical_identity() {
+    let (_temp, root, state) = fixture();
+    std::fs::write(root.join("scene.tscn"), b"[gd_scene format=3]\n").unwrap();
+    let broker = broker(&root, &state, "audit-dup", "os-user-v1:fixture:dup");
+    let session = unique_id();
+    let project = create_project(&broker, &session).await;
+
+    let first = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        register_args(&project, "scene.tscn"),
+    )
+    .await;
+    assert!(first.ok, "{first:?}");
+    let identity = first.data.unwrap()["result"]["contract"]["identity"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let retry = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        register_args(&project, "scene.tscn"),
+    )
+    .await;
+    let error = retry
+        .error
+        .expect("retry must not create a second identity");
+    assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+    assert!(error.message.contains(&identity), "{error:?}");
+    assert_eq!(live_asset_count(&broker, &session, &project).await, 1);
+
+    // After an explicit tombstone the path may be registered again as a new identity.
+    let tombstoned = call(
+        &broker,
+        &session,
+        "project.asset.tombstone",
+        json!({"root":"workspace","project":project,"asset":identity}),
+    )
+    .await;
+    assert!(tombstoned.ok, "{tombstoned:?}");
+    let again = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        register_args(&project, "scene.tscn"),
+    )
+    .await;
+    assert!(again.ok, "{again:?}");
+    assert_ne!(
+        again.data.unwrap()["result"]["contract"]["identity"],
+        json!(identity)
+    );
+}
+
+/// A/B finding: after an editor saves by atomic replacement, reconcile silently went ambiguous.
+/// The response now says the instance was replaced, that the revision shown is an estimate, and
+/// that an explicit rebind is the next step. Identity survives the rebind; the revision changes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replacement_is_reported_explicitly_and_rebind_keeps_identity() {
+    let (_temp, root, state) = fixture();
+    let path = root.join("level.tscn");
+    std::fs::write(&path, b"v1").unwrap();
+    let broker = broker(&root, &state, "audit-replace", "os-user-v1:fixture:replace");
+    let session = unique_id();
+    let project = create_project(&broker, &session).await;
+
+    let registered = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        register_args(&project, "level.tscn"),
+    )
+    .await;
+    assert!(registered.ok, "{registered:?}");
+    let first = registered.data.unwrap()["result"]["contract"].clone();
+    let identity = first["identity"].as_str().unwrap().to_owned();
+
+    // Save-by-replace, as Godot and most editors do: write a sibling, then rename over.
+    std::fs::write(root.join(".level.tscn.tmp"), b"v2").unwrap();
+    std::fs::rename(root.join(".level.tscn.tmp"), &path).unwrap();
+
+    let reconciled = call(
+        &broker,
+        &session,
+        "project.asset.reconcile",
+        json!({"root":"workspace","project":project,"asset":identity}),
+    )
+    .await;
+    assert!(reconciled.ok, "{reconciled:?}");
+    let contract = reconciled.data.unwrap()["result"]["contract"].clone();
+    assert_eq!(contract["observation"], "instance_replaced", "{contract}");
+    assert_eq!(contract["revision_basis"], "estimated", "{contract}");
+    assert_eq!(
+        contract["next_action"], "project.asset.rebind",
+        "{contract}"
+    );
+    assert_eq!(contract["revision"], first["revision"], "{contract}");
+    assert!(contract["content_digest"].is_null(), "{contract}");
+
+    let rebound = call(
+        &broker,
+        &session,
+        "project.asset.rebind",
+        json!({
+            "root":"workspace",
+            "project":project,
+            "asset":identity,
+            "path":"level.tscn",
+            "expected_generation":contract["binding_generation"],
+            "expected_revision":contract["revision"],
+            "reason":"editor saved by atomic replacement"
+        }),
+    )
+    .await;
+    assert!(rebound.ok, "{rebound:?}");
+    let after = rebound.data.unwrap()["result"]["contract"].clone();
+    assert_eq!(after["identity"], json!(identity));
+    assert_eq!(after["observation"], "observed");
+    assert_ne!(after["revision"], first["revision"]);
+    assert_ne!(after["content_digest"], first["content_digest"]);
+}
+
+/// A/B finding: there was no destination precondition, so a late retry could apply on top of
+/// state it never saw. `expected_revision` now behaves like If-Match.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn expected_revision_rejects_late_retries_without_changing_state() {
+    let (_temp, root, state) = fixture();
+    let path = root.join("material.tres");
+    std::fs::write(&path, b"albedo=red").unwrap();
+    let broker = broker(&root, &state, "audit-ifmatch", "os-user-v1:fixture:ifmatch");
+    let session = unique_id();
+    let project = create_project(&broker, &session).await;
+
+    let registered = call(
+        &broker,
+        &session,
+        "project.asset.register",
+        register_args(&project, "material.tres"),
+    )
+    .await;
+    assert!(registered.ok, "{registered:?}");
+    let original = registered.data.unwrap()["result"]["contract"].clone();
+    let asset = original["identity"].as_str().unwrap().to_owned();
+
+    // In-place edit keeps the file instance, so reconcile observes a new revision.
+    std::fs::write(&path, b"albedo=blue").unwrap();
+    let fresh = call(
+        &broker,
+        &session,
+        "project.asset.reconcile",
+        json!({"root":"workspace","project":project,"asset":asset,"expected_revision":original["revision"]}),
+    )
+    .await;
+    assert!(fresh.ok, "{fresh:?}");
+    let current = fresh.data.unwrap()["result"]["contract"].clone();
+    assert_eq!(current["observation"], "observed", "{current}");
+    assert_ne!(current["revision"], original["revision"]);
+
+    // The late retry still carries the old precondition and must not apply.
+    for (command, extra) in [
+        ("project.asset.reconcile", json!({})),
+        ("project.asset.rename", json!({"label":"late"})),
+        ("project.asset.tombstone", json!({})),
+    ] {
+        let mut args = json!({
+            "root":"workspace",
+            "project":project,
+            "asset":asset,
+            "expected_revision":original["revision"]
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        let late = call(&broker, &session, command, args).await;
+        let error = late.error.expect("stale precondition must fail");
+        assert_eq!(error.code, ErrorCode::Conflict, "{command}: {error:?}");
+        assert!(error.message.contains("Precondition failed"), "{error:?}");
+    }
+    // `null` means "nothing observed yet", which is also stale here.
+    let null_expected = call(
+        &broker,
+        &session,
+        "project.asset.reconcile",
+        json!({"root":"workspace","project":project,"asset":asset,"expected_revision":null}),
+    )
+    .await;
+    assert_eq!(null_expected.error.unwrap().code, ErrorCode::Conflict);
+
+    let inspected = call(
+        &broker,
+        &session,
+        "project.asset.inspect",
+        json!({"root":"workspace","project":project,"asset":asset}),
+    )
+    .await;
+    assert!(inspected.ok, "{inspected:?}");
+    let view = inspected.data.unwrap()["result"].clone();
+    assert_eq!(view["latest_revision"], current["revision"]);
+    assert_eq!(view["tombstoned"], false);
+    assert_eq!(view["asset"]["label"], "material.tres");
+}
