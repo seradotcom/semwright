@@ -23,6 +23,14 @@ There is intentionally no `project.receipt.admit` or `project.rebuild.execute` c
 
 The additive `ScopedRoot::observe_file` API and Linux implementation are separately committed product primitives. Unsupported hosts retain the default Unsupported implementation. Linux tests use disposable files and prove only bounded instance observation; they are not Broker or Blender/Godot/AV E2E.
 
+### Asset route contract (identity, revision, limits, preconditions)
+- **Identity vs revision.** `asset_…` is the stable logical identity and survives `rebind`. `rev_…` is a content revision minted for each admitted observation, so it changes even when bytes repeat; compare `contract.content_digest` for content equality. `register`, `reconcile` and `rebind` return a `contract` block with `identity`, `binding_generation`, `revision`, `revision_basis`, `content_digest`, `observation`, `observation_limit_bytes` and `next_action`.
+- **Observed vs estimated.** `revision_basis = observed` means this request read exact bytes and admitted them. `estimated` means the revision shown is the last accepted one and was not confirmed now (for example `observation = instance_replaced`, `offline`, `denied`); `none` means nothing has been observed.
+- **Replacement needs an explicit rebind.** Editors such as Godot save by writing a sibling and renaming it over the original, which creates a new file instance. Reconcile never adopts the new instance implicitly; it reports `observation = instance_replaced` and `next_action = project.asset.rebind`.
+- **Explicit limit.** The scoped-file observation ceiling is inclusive: `max_bytes` defaults to and may not exceed 4,194,304 bytes (4 MiB). A larger file fails with `ResourceExhausted` and the transaction records nothing.
+- **No duplicate identities.** `project.asset.register` rejects a path that already has a live (non-tombstoned) identity with `Conflict` and names it; tombstone first to register the path as a new identity.
+- **If-Match.** `reconcile`, `rename`, `rebind` and `tombstone` accept `expected_revision` (`null` = nothing observed yet). A mismatch fails with `Conflict` before any state changes, so a late retry cannot apply on top of state it never saw.
+
 ## Host sequence
 The daemon selects protected owner/project storage outside application grants and derives the durable owner from the authenticated OS user. Each request still carries its fresh Broker session and current policy/grant fingerprint. Opening a project verifies the private owner/project header plus the exact resolved configured root boundary. Query visibility is intersected before names/counts are produced. Native resources still require stable Godot/Blender resolver/projection contracts; paths or matching names are not native identity.
 
