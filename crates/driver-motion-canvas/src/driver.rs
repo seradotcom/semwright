@@ -1890,7 +1890,7 @@ mod tests {
         let manifest_bytes = include_bytes!("../driver.manifest.example.json");
         assert_eq!(
             crate::security::sha256(manifest_bytes),
-            "0bf90f749aaf961b8e876cf2bdafb282a32ed60e745a2cbb61ba85d3b78c830b"
+            "cd9a6ea28c18ba27e19e04bcc429ec15d132f78a71d3acc51c92d66c179d0e2f"
         );
         let manifest: semwright_driver_sdk::Manifest =
             serde_json::from_slice(manifest_bytes).unwrap();
