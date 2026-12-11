@@ -325,6 +325,7 @@ upstream_shadow_directory = "/workspace/shadow"
         .unwrap();
         let governed = parsed.governed_blender.unwrap();
         assert_eq!(governed.shadow_directory, "semwright-shadow");
+        assert_eq!(governed.frozen_directory, "semwright-frozen");
         assert!(governed.validate().is_ok());
         assert!(
             toml::from_str::<Config>(
