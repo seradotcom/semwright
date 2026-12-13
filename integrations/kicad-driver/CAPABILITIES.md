@@ -1,8 +1,8 @@
-# Capabilities curadas
+# Curated capabilities
 
-Catálogo máximo: 23; sólo lectura: 19. Sólo `status` declara dry_run=true, porque no realiza IPC ni efectos. Cada schema completo y digest está en `fixtures/golden/`; esta tabla no sustituye los schemas.
+Maximum catalog: 23; read-only: 19. Only `status` declares dry_run=true, because it performs no IPC and has no effects. Every full schema and digest is in `fixtures/golden/`; this table does not replace the schemas.
 
-| Nombre | Riesgo / idempotencia | Semántica |
+| Name | Risk / idempotency | Semantics |
 |---|---|---|
 | `driver.kicad.board.items.list` | `read_only` / `read_only` | List a bounded projection of one supported top-level PCB object type, with session-local references. |
 | `driver.kicad.board.summary` | `read_only` / `read_only` | Count the curated top-level footprint, track, via and zone types. This is not a DRC or complete design inventory. |
@@ -28,6 +28,6 @@ Catálogo máximo: 23; sólo lectura: 19. Sólo `status` declara dry_run=true, p
 | `driver.kicad.vias.list` | `read_only` / `read_only` | List vias with board positions and nets, without flattening their pad stacks. |
 | `driver.kicad.zones.list` | `read_only` / `read_only` | List zone identities and labels; polygon geometry is deliberately not projected. |
 
-Todos los descriptors requieren `driver:kicad`, enrutan exclusivamente a ese backend y tienen timeout 25,000 ms. Mutaciones requieren además `kicad.modify`, aprobación interactiva y allowlist local de documento. Namespace, aliases, tags y object_types están acotados por el contrato observado.
+Every descriptor requires `driver:kicad`, routes exclusively to that backend and has a 25,000 ms timeout. Mutations additionally require `kicad.modify`, interactive approval and a local document allowlist. Namespace, aliases, tags and object_types are bounded by the observed contract.
 
-No hay eventos, jobs, cancelación cooperativa, export, save, schematic, raw transport ni ejecución de shell/Python. El rechazo operation-level de versiones/builds se conserva; no se hace fallback a kicad-cli.
+There are no events, jobs, cooperative cancellation, export, save, schematic, raw transport or shell/Python execution. Operation-level rejection of versions/builds is preserved; there is no fallback to kicad-cli.
