@@ -68,8 +68,9 @@ pub fn escaped(text: &str) -> String {
     out
 }
 
-/// The heading and body shown in the window. Every interpolated value is broker-owned or escaped.
-pub fn question(approval: &Approval) -> (String, String) {
+/// The heading and the description of the action, shared by the window and client questions.
+/// Every interpolated value is broker-owned or escaped.
+pub fn describe(approval: &Approval) -> (String, String) {
     let heading = format!("Allow {}?", escaped(&approval.command));
     let mut body = format!(
         "An agent asked Semwright to run this action.\n\nCommand: {}\nApplication: {}\nRisk: {:?}\n\n{}",
@@ -81,6 +82,12 @@ pub fn question(approval: &Approval) -> (String, String) {
     if let Some(reason) = approval.escalation {
         body.push_str(&format!("\n\nAsked because: {reason}"));
     }
+    (heading, body)
+}
+
+/// The heading and body shown in the window.
+pub fn question(approval: &Approval) -> (String, String) {
+    let (heading, mut body) = describe(approval);
     if let Some(offer) = &approval.grant_offer {
         body.push_str("\n\n");
         body.push_str(&session_note(offer));
@@ -367,6 +374,8 @@ mod tests {
 
     fn approval(offer: Option<GrantOffer>) -> Approval {
         Approval {
+            session: String::new(),
+            request_id: String::new(),
             command: "driver.figma.frame.delete".into(),
             summary: "Delete frame \u{202e}gnp.exe\nApprove once".into(),
             backend: "driver:figma".into(),
