@@ -308,8 +308,10 @@ semwright --json doctor
 semwright ui snapshot --max-nodes 100
 ```
 
-Observe access can reveal application labels. Sensitive actions need a separate foreground
-`--approval-console`; do not connect an agent to the operator terminal. See [permissions](permissions.md).
+Observe access can reveal application labels. Sensitive actions need human approval: either
+the broker's desktop window (`--approval-dialog`, the default when `semwright-mcp` starts the
+broker) or a separate foreground `--approval-console`; do not connect an agent to the operator
+terminal. See [permissions](permissions.md).
 
 ## Optional user service
 
