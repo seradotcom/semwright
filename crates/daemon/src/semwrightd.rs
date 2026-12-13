@@ -2,6 +2,8 @@ mod recovery;
 
 use clap::Parser;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
+use semwright_daemon::approval_dialog::DesktopDialog;
+use semwright_daemon::client_questions::{ClientQuestions, RoutedApprover};
 use semwright_daemon::console::Console;
 use semwright_daemon::{config, server};
 use semwright_driver_host::DriverProvider;
@@ -34,8 +36,12 @@ struct Args {
     #[arg(long)]
     fake: bool,
     /// Ask the human on this process's controlling terminal. No agent approval endpoint exists.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "approval_dialog")]
     approval_console: bool,
+    /// Ask the human in a broker-owned desktop window. No agent approval endpoint exists.
+    /// When this host cannot show the window, approvals stay unavailable (fail closed).
+    #[arg(long)]
+    approval_dialog: bool,
     #[arg(long,default_value="pretty",value_parser=["pretty","json"])]
     log_format: String,
 }
@@ -203,8 +209,21 @@ async fn run(args: Args) -> Result<()> {
             config.plugin_network,
         )?))
     };
+    let mut questions = None;
     let approver: Arc<dyn Approver> = if args.approval_console {
         Arc::new(Console)
+    } else if args.approval_dialog {
+        let window: Arc<dyn Approver> = match DesktopDialog::validate() {
+            Ok(()) => Arc::new(DesktopDialog),
+            Err(error) => {
+                tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
+                Arc::new(NoApprover)
+            }
+        };
+        // Clients that support it answer ordinary questions; everything else uses the window.
+        let routed = Arc::new(ClientQuestions::default());
+        questions = Some(routed.clone());
+        Arc::new(RoutedApprover::new(routed, window))
     } else {
         Arc::new(NoApprover)
     };
@@ -313,7 +332,7 @@ async fn run(args: Args) -> Result<()> {
         fake = args.fake,
         "broker ready; authorization defaults deny side effects"
     );
-    let result = server::serve(&socket, broker, stop.clone()).await;
+    let result = server::serve_with_questions(&socket, broker, questions, stop.clone()).await;
     stop.cancel();
     for task in recovery_tasks {
         task.abort();
