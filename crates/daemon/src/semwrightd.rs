@@ -2,6 +2,7 @@ mod recovery;
 
 use clap::Parser;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
+use semwright_daemon::approval_dialog::DesktopDialog;
 use semwright_daemon::console::Console;
 use semwright_daemon::{config, server};
 use semwright_driver_host::DriverProvider;
@@ -34,8 +35,12 @@ struct Args {
     #[arg(long)]
     fake: bool,
     /// Ask the human on this process's controlling terminal. No agent approval endpoint exists.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "approval_dialog")]
     approval_console: bool,
+    /// Ask the human in a broker-owned desktop window. No agent approval endpoint exists.
+    /// When this host cannot show the window, approvals stay unavailable (fail closed).
+    #[arg(long)]
+    approval_dialog: bool,
     #[arg(long,default_value="pretty",value_parser=["pretty","json"])]
     log_format: String,
 }
@@ -205,6 +210,14 @@ async fn run(args: Args) -> Result<()> {
     };
     let approver: Arc<dyn Approver> = if args.approval_console {
         Arc::new(Console)
+    } else if args.approval_dialog {
+        match DesktopDialog::validate() {
+            Ok(()) => Arc::new(DesktopDialog),
+            Err(error) => {
+                tracing::warn!(%error, "approval window unavailable; actions that need approval will be refused");
+                Arc::new(NoApprover)
+            }
+        }
     } else {
         Arc::new(NoApprover)
     };

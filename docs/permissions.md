@@ -41,19 +41,32 @@ See [security](security.md) for trusted-root and application-path limitations.
 
 Risk classes `destructive`, `secret_access`, `code_execution` and `privilege_sensitive`
 always need human approval after capability checks. `confirm_mutations=true` adds a gate
-for ordinary mutations. Run the daemon **in the foreground** with `--approval-console`.
-The operator types the exact challenge on that terminal, once per operation or once per
-session permission as described below. Other broker I/O is blocked
-while the prompt is active. No `confirmed:true`, `--yes`, MCP elicitation response or
-recipe input substitutes for this decision. A systemd user service has no approval
-console and returns `ConsentRequired`.
+for ordinary mutations. The broker asks the person at the desktop in one of two ways:
+
+- `--approval-dialog`: a broker-owned desktop window with the buttons **Approve once**,
+  **Approve for this session** (only when a session permission is offered) and **Decline**.
+  Windows uses a task dialog, macOS `osascript`, and Linux `zenity` from `/usr/bin` in a
+  graphical session. Closing the window, Escape, or no answer within two minutes declines.
+  **Approve for this session** issues the narrowest permission, `session-command`. A broker
+  started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
+  (no graphical session, no `zenity`), the broker still starts and every approval is refused.
+- `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
+  its terminal. This mode also offers `session-provider`.
+
+Either way, the question and the answer stay inside the broker process. Other broker I/O,
+including Semwright's own desktop input, is blocked while the question is open, so an agent
+cannot use Semwright to answer it. No `confirmed:true`, `--yes`, MCP elicitation response or
+recipe input substitutes for this decision. A tool outside Semwright that controls the same
+desktop could still press the window's buttons; use the console mode when that matters. A
+systemd user service has no approval console and returns `ConsentRequired`.
 
 ## Session permissions for ordinary mutations
 
 Typing one challenge per edit does not scale to real work, and an operator who approves the
 same prompt a hundred times stops reading it. When `confirm_mutations=true`, the approval
 prompt for an ordinary mutation (`mutating_reversible` or `mutating`) of an installed driver
-therefore offers three answers on the same trusted console:
+therefore offers three answers on the same trusted console (the approval window offers the
+first two as **Approve once** and **Approve for this session**):
 
 | Answer | Effect |
 |---|---|
