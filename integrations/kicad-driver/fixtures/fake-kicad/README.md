@@ -1,7 +1,7 @@
-# Fake IPC independiente
+# Independent IPC fake
 
-`server.py` usa stdlib Python, un socket Unix temporal y bytes protobuf. Implementa SP IPC/REQ-REP v0 y las respuestas curadas, commits staged, selección y fallos controlados. No usa el parser Go ni abre archivos de proyecto. La biblioteca Google Protobuf valida por separado un fixture de envelope/version.
+`server.py` uses the Python stdlib, a temporary Unix socket and protobuf bytes. It implements SP IPC/REQ-REP v0 and the curated responses, staged commits, selection and controlled failures. It does not use the Go parser or open project files. The Google Protobuf library separately validates an envelope/version fixture.
 
-El fake soporta estados normal/busy/hang/drop/oversized/malformed/wrong_id/reject_item/apply_then_drop. Tests controlan cambio de token, documento, eliminación/reuso y reemplazo del socket. Los únicos tokens incluidos son constantes explícitamente sintéticas. No son credenciales KiCad.
+The fake supports the states normal/busy/hang/drop/oversized/malformed/wrong_id/reject_item/apply_then_drop. Tests control token change, document, deletion/reuse and socket replacement. The only tokens included are explicitly synthetic constants. They are not KiCad credentials.
 
-Esta implementación **no es libnng ni KiCad**. Un pass verifica el contrato implementado y sus pruebas negativas, no la compatibilidad de un editor real.
+This implementation **is neither libnng nor KiCad**. A pass verifies the implemented contract and its negative tests, not compatibility with a real editor.

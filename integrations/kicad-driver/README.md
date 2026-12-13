@@ -1,41 +1,41 @@
 # Semwright — KiCad driver reference pack
 
-**Estado: el cliente Rust, el núcleo Go/C ABI y sus pruebas forman parte del workspace y
-compilan con el SDK actual. La interoperabilidad con KiCad real continúa pendiente.**
+**Status: the Rust client, the Go/C ABI core and their tests are part of the workspace and
+build with the current SDK. Interoperability with real KiCad is still pending.**
 
-Esta integración conserva su frontera y licencia GPL-3.0-or-later dentro de
-`integrations/kicad-driver`; no forma parte del código core MIT/Apache.
+This integration keeps its own boundary and GPL-3.0-or-later license inside
+`integrations/kicad-driver`; it is not part of the MIT/Apache core code.
 
-## Qué contiene realmente
+## What it actually contains
 
-`driver/` implementa el trait y `serve` del `semwright-driver-sdk` del workspace.
-`kicad-ipc/` enlaza en build time el núcleo Go mediante C ABI. `native/internal/core`
-implementa operaciones semánticas, catálogos, seguridad, referencias y commits;
-`native/internal/wire` implementa el subconjunto acotado de protobuf y SP IPC/REQ-REP.
-El driver de producción no ejecuta Python, shell ni helpers en tiempo de ejecución.
+`driver/` implements the trait and `serve` of the workspace `semwright-driver-sdk`.
+`kicad-ipc/` links the Go core at build time through a C ABI. `native/internal/core`
+implements semantic operations, catalogs, security, references and commits;
+`native/internal/wire` implements the bounded subset of protobuf and SP IPC/REQ-REP.
+The production driver runs no Python, shell or helpers at run time.
 
-El fake Python sólo pertenece a las pruebas de interoperabilidad y no se distribuye como parte
-del ejecutable. Pasar ese fake no equivale a demostrar compatibilidad con KiCad o libnng reales.
+The Python fake belongs only to the interoperability tests and is not shipped as part of
+the executable. Passing that fake does not demonstrate compatibility with real KiCad or libnng.
 
-## Resultado verificable
+## Verifiable result
 
-| Componente | Resultado de esta entrega |
+| Component | Result of this delivery |
 |---|---|
-| Núcleo nativo y referencia ELF | Compilados y ejecutados |
-| Unit tests Go | 35 aprobados; además 6 funciones fuzz con sus seeds |
-| Python | 45 aprobados: 33 integración/fake/C ABI y 12 contratos/goldens/negativos |
-| Race detector Go / go vet / gofmt | Aprobados en el paquete de procedencia; CI vuelve a ejecutar los tests nativos |
-| Fuzzing Go | 6 targets, 209,967 ejecuciones observadas, sin crashes encontrados |
-| Cobertura de caja negra | 79.5% de sentencias Go instrumentadas; no incluye Rust ni el entrypoint C ABI |
-| Cliente Rust / Cargo / Clippy | Integrado y ejecutado con el lock del workspace |
-| Semwright Host real / sandbox real | Cubierto en CI contra el fake IPC independiente |
-| KiCad real / libnng real | PENDIENTES; no estaban instalados |
+| Native core and ELF reference | Built and run |
+| Go unit tests | 35 passed; plus 6 fuzz functions with their seeds |
+| Python | 45 passed: 33 integration/fake/C ABI and 12 contracts/goldens/negatives |
+| Go race detector / go vet / gofmt | Passed in the provenance package; CI reruns the native tests |
+| Go fuzzing | 6 targets, 209,967 observed executions, no crashes found |
+| Black-box coverage | 79.5% of instrumented Go statements; excludes Rust and the C ABI entry point |
+| Rust client / Cargo / Clippy | Integrated and run with the workspace lock |
+| Real Semwright Host / real sandbox | Covered in CI against the independent IPC fake |
+| Real KiCad / real libnng | PENDING; they were not installed |
 
-La capa funcional ofrece **23 capabilities** cuando conecta a una versión estable admitida y el propietario habilita mutaciones; **19** en modo sólo lectura. Una versión desconocida conectada recibe 5 operaciones diagnósticas; sin conexión, 3. El catálogo permanece congelado durante la vida del proceso.
+The functional layer offers **23 capabilities** when it connects to a supported stable version and the owner enables mutations; **19** in read-only mode. A connected unknown version gets 5 diagnostic operations; with no connection, 3. The catalog stays frozen for the life of the process.
 
-## Reproducir sin tocar Semwright
+## Reproduce without touching Semwright
 
-Requisitos de las pruebas nativas: Linux, Go 1.23+, C compiler, Python con `jsonschema` y `protobuf`. Las versiones ejecutadas fueron Go 1.23.2, GCC 14.2.0 y Python 3.13.5. No hay dependencias externas de módulos Go.
+Native test requirements: Linux, Go 1.23+, a C compiler, Python with `jsonschema` and `protobuf`. The versions used were Go 1.23.2, GCC 14.2.0 and Python 3.13.5. There are no external Go module dependencies.
 
 ```bash
 python3 -m pip install -r tests/requirements.txt
@@ -43,9 +43,9 @@ LOG_DIR=/tmp/kicad-native-logs scripts/verify-native.sh
 SECONDS_PER_TARGET=3 scripts/fuzz-smoke.sh
 ```
 
-Todas las conexiones de esas pruebas son a fixtures creados dentro de directorios temporales privados. No buscan proyectos KiCad existentes. `scripts/verify-native.sh` elimina sus ejecutables temporales.
+Every connection in those tests goes to fixtures created inside private temporary directories. They do not look for existing KiCad projects. `scripts/verify-native.sh` removes its temporary executables.
 
-Para compilar y probar la integración:
+To build and test the integration:
 
 ```bash
 cargo test --locked -p kicad-ipc -p semwright-kicad-driver
@@ -53,20 +53,20 @@ cargo clippy --locked -p kicad-ipc -p semwright-kicad-driver --all-targets -- -D
 cargo build --locked --release -p semwright-kicad-driver
 ```
 
-La integración utiliza el `Cargo.lock` resuelto del workspace. No conserva ni acepta la semilla
-de lock provisional del paquete original.
+The integration uses the workspace's resolved `Cargo.lock`. It neither keeps nor accepts the
+original package's provisional lock seed.
 
-## Lecturas esenciales
+## Essential reading
 
-[SECURITY.md](SECURITY.md) enumera límites y riesgos residuales;
-[COMPATIBILITY.md](COMPATIBILITY.md) documenta las versiones estudiadas y
-[CAPABILITIES.md](CAPABILITIES.md) describe la superficie curada. La prueba con KiCad real
-continúa siendo un gate pendiente y no se sustituye con el servidor fake.
+[SECURITY.md](SECURITY.md) lists limits and residual risks;
+[COMPATIBILITY.md](COMPATIBILITY.md) documents the versions studied and
+[CAPABILITIES.md](CAPABILITIES.md) describes the curated surface. Testing with real KiCad
+remains a pending gate and is not replaced by the fake server.
 
-No se exponen movimiento/rotación de footprints, eliminación, ejecución arbitraria, guardado, exportación ni schematic IPC. Sí existen movimiento acotado de track/via y selección. Mover pistas o vías puede romper conectividad eléctrica: no se ejecuta DRC ni se garantiza un diseño eléctricamente válido.
+Footprint move/rotation, deletion, arbitrary execution, save, export and schematic IPC are not exposed. Bounded track/via moves and selection are. Moving tracks or vias can break electrical connectivity: no DRC runs and an electrically valid design is not guaranteed.
 
-## Distribución y licencia
+## Distribution and license
 
-Este subárbol permanece **GPL-3.0-or-later** y no se relicencia bajo MIT/Apache. Véase
-[LICENSES/NOTICE.md](LICENSES/NOTICE.md). No se incluyen binarios, sockets, cachés ni
-credenciales; el driver se compila desde fuentes y se fija por SHA-256 en el manifiesto owner.
+This subtree remains **GPL-3.0-or-later** and is not relicensed under MIT/Apache. See
+[LICENSES/NOTICE.md](LICENSES/NOTICE.md). No binaries, sockets, caches or credentials are
+included; the driver is built from source and pinned by SHA-256 in the owner manifest.
