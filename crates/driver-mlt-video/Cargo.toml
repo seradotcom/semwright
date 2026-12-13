@@ -38,7 +38,7 @@ async-trait.workspace = true
 libc.workspace = true
 semwright-audio-domain.workspace = true
 semwright-driver-sdk.workspace = true
-semwright-driver-motion-canvas = { path = "../driver-motion-canvas" }
+semwright-driver-motion-canvas = { path = "../driver-motion-canvas", version = "=1.1.0" }
 semwright-types.workspace = true
 semwright-video-domain.workspace = true
 serde_json.workspace = true

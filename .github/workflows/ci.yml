@@ -116,7 +116,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      RUSTUP_TOOLCHAIN: '1.88.0'
+      RUSTUP_TOOLCHAIN: '1.89.0'
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -134,7 +134,7 @@ jobs:
           set +e
           (
             set -euo pipefail
-            test "$RUSTUP_TOOLCHAIN" = '1.88.0'
+            test "$RUSTUP_TOOLCHAIN" = '1.89.0'
             {
               date -u +'%Y-%m-%dT%H:%M:%SZ'
               printf 'repository=%s\nsource_sha=%s\nrun_id=%s\nrun_attempt=%s\njob=%s\n' \
@@ -145,11 +145,11 @@ jobs:
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
             sha256sum .github/workflows/ci.yml rust-toolchain.toml Cargo.lock > "$evidence/source-files.sha256"
             rustup show active-toolchain | tee "$evidence/active-toolchain.stdout.log"
-            grep -Eq '^1\.88\.0-x86_64-unknown-linux-gnu([[:space:]]|$)' "$evidence/active-toolchain.stdout.log"
+            grep -Eq '^1\.89\.0-x86_64-unknown-linux-gnu([[:space:]]|$)' "$evidence/active-toolchain.stdout.log"
             for tool in rustc cargo; do
               command -v "$tool"
               selected=$(rustup which "$tool")
-              expected=$(rustup which --toolchain 1.88.0 "$tool")
+              expected=$(rustup which --toolchain 1.89.0 "$tool")
               physical=$(readlink -e "$selected")
               test "$physical" = "$(readlink -e "$expected")"
               test -f "$physical"
@@ -161,9 +161,9 @@ jobs:
               cmp "$evidence/$tool-active.stdout.log" "$evidence/$tool-physical.stdout.log"
               cat "$evidence/$tool-active.stdout.log"
             done
-            grep -Fx 'release: 1.88.0' "$evidence/rustc-active.stdout.log"
+            grep -Fx 'release: 1.89.0' "$evidence/rustc-active.stdout.log"
             grep -Fx 'host: x86_64-unknown-linux-gnu' "$evidence/rustc-active.stdout.log"
-            grep -Eq '^cargo 1\.88\.0[[:space:]]' "$evidence/cargo-active.stdout.log"
+            grep -Eq '^cargo 1\.89\.0[[:space:]]' "$evidence/cargo-active.stdout.log"
             sha256sum -c "$evidence/tool-binaries.sha256"
           ) > "$evidence/stdout.original.log" 2> "$evidence/stderr.original.log"
           status=$?

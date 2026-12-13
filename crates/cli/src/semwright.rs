@@ -323,7 +323,7 @@ fn setup_result_with_data_root(
         std::fs::create_dir_all(parent)?;
     }
     if !selected && !data_config && !cli.dry_run {
-        semwright_platform_services::private_directory(&config_dir)?;
+        semwright_platform_services::private_directory(config_dir)?;
     }
 
     let config = config_dir.join("daemon.toml");

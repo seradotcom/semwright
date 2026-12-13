@@ -42,6 +42,8 @@
   },
   "runtime_lock": {
     "file": "../../integrations/motion-canvas/runtime/package-lock.json",
-    "sha256": "ad80a11a188c70ea8bd28e1fd194d871e9f22479d20c29bb0ead0406dde890b8"
+    "sha256": "47a141493beca9d80bbf50bb8729e46233048fad490bd5f8f92e965ec228d3a2",
+    "rendered_with_sha256": "ad80a11a188c70ea8bd28e1fd194d871e9f22479d20c29bb0ead0406dde890b8",
+    "note": "The runtime lock was updated for dependency security fixes after the film was rendered; rendered_with_sha256 is the lock used for the published render."
   }
 }
