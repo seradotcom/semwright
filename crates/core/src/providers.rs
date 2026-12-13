@@ -1,5 +1,6 @@
 //! The registry and provider leases commit together. No catalog lock crosses an await.
 use super::*;
+use crate::provider_mounts::MountBindings;
 use semwright_backend_api::{NativeProvider, Provider, ProviderSignal};
 use semwright_registry::{CapabilitySnapshot, Metadata};
 use std::ops::{Deref, DerefMut};
@@ -22,11 +23,17 @@ impl DerefMut for ProviderCatalog {
 }
 pub(super) struct ProviderLease {
     pub provider: Arc<dyn Provider>,
+    pub host_driver: Option<Arc<semwright_driver_host::DriverProvider>>,
     pub identity: ProviderIdentity,
     pub generation: u64,
     pub connection: String,
     pub lifetime: CancellationToken,
     pub epoch: CancellationToken,
+    pub binding_epoch: CancellationToken,
+    pub operation_gate: Arc<crate::operation_permits::OperationGate>,
+    pub native_read_scope_required: bool,
+    pub workspace_mounts: Result<MountBindings>,
+    pub profile_observation: Option<Arc<semwright_driver_host::HostProfileObservation>>,
 }
 impl Deref for ProviderLease {
     type Target = dyn Provider;
@@ -94,11 +101,20 @@ impl ProviderCatalog {
                 name,
                 Arc::new(ProviderLease {
                     provider,
+                    host_driver: None,
                     identity,
                     generation: 0,
                     connection: unique_id(),
                     lifetime,
+                    binding_epoch: epoch.child_token(),
+                    operation_gate: Arc::new(crate::operation_permits::OperationGate::default()),
+                    native_read_scope_required: false,
                     epoch,
+                    profile_observation: None,
+                    workspace_mounts: Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "This provider was not registered by DriverHost",
+                    )),
                 }),
             );
         }
@@ -207,6 +223,50 @@ impl Broker {
     }
     /// Owner-loaded bootstrap only. This is not an unauthenticated wire registration API.
     pub async fn mount_provider(self: &Arc<Self>, provider: Arc<dyn Provider>) -> Result<u64> {
+        self.mount_provider_with_workspace(
+            provider,
+            Err(Error::new(
+                ErrorCode::Unsupported,
+                "This provider was not registered by DriverHost",
+            )),
+        )
+        .await
+    }
+    /// Owner bootstrap only. The concrete DriverProvider cannot be deserialized or supplied
+    /// by an external provider; its captured bindings belong to this same Arc instance.
+    pub async fn mount_driver_provider(
+        self: &Arc<Self>,
+        provider: Arc<semwright_driver_host::DriverProvider>,
+    ) -> Result<u64> {
+        let bindings = provider.workspace_mount_bindings();
+        let profile = provider.profile_observation();
+        self.mount_provider_with_workspace_and_profile(
+            provider.clone(),
+            bindings,
+            profile,
+            Some(provider),
+        )
+        .await
+    }
+    pub(super) async fn mount_provider_with_workspace(
+        self: &Arc<Self>,
+        provider: Arc<dyn Provider>,
+        workspace_mounts: Result<MountBindings>,
+    ) -> Result<u64> {
+        self.mount_provider_with_workspace_and_profile(provider, workspace_mounts, None, None)
+            .await
+    }
+    async fn mount_provider_with_workspace_and_profile(
+        self: &Arc<Self>,
+        provider: Arc<dyn Provider>,
+        workspace_mounts: Result<MountBindings>,
+        profile_observation: Option<Arc<semwright_driver_host::HostProfileObservation>>,
+        host_driver: Option<Arc<semwright_driver_host::DriverProvider>>,
+    ) -> Result<u64> {
+        let workspace_mounts = workspace_mounts.and_then(|bindings| {
+            self.validate_owner_workspace_bindings(&bindings)
+                .map(|()| bindings)
+        });
         if self.fake {
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
@@ -227,6 +287,8 @@ impl Broker {
         let signals = provider.events();
         let closed = provider.closed();
         let rows = Self::provider_catalog(&provider, &identity).await?;
+        let native_read_scope_required =
+            crate::native_reads::validate_provider_contract(&self.policy, &identity, &rows, false)?;
         let mut candidate = self
             .registry
             .read()
@@ -258,13 +320,20 @@ impl Broker {
             )
         })??;
         let lifetime = self.runtime_stop.child_token();
+        let epoch = lifetime.child_token();
         let lease = Arc::new(ProviderLease {
             provider,
+            host_driver,
             identity: identity.clone(),
             generation: candidate.revision(),
             connection: unique_id(),
-            epoch: lifetime.child_token(),
+            binding_epoch: epoch.child_token(),
+            operation_gate: Arc::new(crate::operation_permits::OperationGate::default()),
+            native_read_scope_required,
+            epoch,
             lifetime,
+            workspace_mounts,
+            profile_observation,
         });
         if !lease.active() {
             return Err(Error::unavailable(
@@ -319,6 +388,48 @@ impl Broker {
         previous: &Arc<dyn Provider>,
         replacement: Arc<dyn Provider>,
     ) -> Result<u64> {
+        self.replace_disconnected_provider_with(
+            previous,
+            replacement,
+            Err(Error::new(
+                ErrorCode::Unsupported,
+                "This provider was not registered by DriverHost",
+            )),
+            None,
+            None,
+        )
+        .await
+    }
+    /// Driver-host recovery keeps the replacement's own captured workspace bindings and
+    /// profile observation; nothing is carried over from the closed generation.
+    pub async fn replace_disconnected_driver_provider(
+        self: &Arc<Self>,
+        previous: &Arc<dyn Provider>,
+        replacement: Arc<semwright_driver_host::DriverProvider>,
+    ) -> Result<u64> {
+        let bindings = replacement.workspace_mount_bindings();
+        let profile = replacement.profile_observation();
+        self.replace_disconnected_provider_with(
+            previous,
+            replacement.clone(),
+            bindings,
+            profile,
+            Some(replacement),
+        )
+        .await
+    }
+    async fn replace_disconnected_provider_with(
+        self: &Arc<Self>,
+        previous: &Arc<dyn Provider>,
+        replacement: Arc<dyn Provider>,
+        workspace_mounts: Result<MountBindings>,
+        profile_observation: Option<Arc<semwright_driver_host::HostProfileObservation>>,
+        host_driver: Option<Arc<semwright_driver_host::DriverProvider>>,
+    ) -> Result<u64> {
+        let workspace_mounts = workspace_mounts.and_then(|bindings| {
+            self.validate_owner_workspace_bindings(&bindings)
+                .map(|()| bindings)
+        });
         if self.fake || self.runtime_stop.is_cancelled() {
             return Err(Error::unavailable("Provider recovery is unavailable"));
         }
@@ -345,6 +456,8 @@ impl Broker {
             return Err(Error::unavailable("Replacement driver already exited"));
         }
         let rows = Self::provider_catalog(&replacement, &identity).await?;
+        let native_read_scope_required =
+            crate::native_reads::validate_provider_contract(&self.policy, &identity, &rows, false)?;
         let mut candidate = self
             .registry
             .read()
@@ -359,13 +472,22 @@ impl Broker {
         let expected = candidate.revision();
         candidate.replace_provider_catalog(&identity, rows, expected, true)?;
         let lifetime = self.runtime_stop.child_token();
+        let epoch = lifetime.child_token();
+        // A recovered generation starts with a fresh operation gate and binding epoch:
+        // permits and bindings of the closed process are never inherited.
         let lease = Arc::new(ProviderLease {
             provider: replacement,
+            host_driver,
             identity: identity.clone(),
             generation: candidate.revision(),
             connection: unique_id(),
-            epoch: lifetime.child_token(),
+            binding_epoch: epoch.child_token(),
+            operation_gate: Arc::new(crate::operation_permits::OperationGate::default()),
+            native_read_scope_required,
+            epoch,
             lifetime,
+            workspace_mounts,
+            profile_observation,
         });
         if !lease.active() {
             return Err(Error::unavailable(
@@ -456,6 +578,7 @@ impl Broker {
                 "Native provider lifecycle is owned by the broker",
             ));
         }
+        lease.operation_gate.close()?;
         let previous = catalog.revision();
         let revision = catalog.touch(previous)?;
         lease.epoch.cancel();
@@ -504,6 +627,18 @@ impl Broker {
                 "Provider lease changed during refresh",
             ));
         }
+        let native_read_scope_required = match crate::native_reads::validate_provider_contract(
+            &self.policy,
+            &lease.identity,
+            &rows,
+            lease.native_read_scope_required,
+        ) {
+            Ok(required) => required,
+            Err(error) => {
+                let _ = self.invalidate_connection(id, connection);
+                return Err(error);
+            }
+        };
         let expected = candidate.revision();
         let identity = lease.identity.clone();
         let validated = tokio::task::spawn_blocking(move || -> Result<ProviderCatalog> {
@@ -524,19 +659,57 @@ impl Broker {
                 return Err(error);
             }
         };
+        {
+            let catalog = self
+                .registry
+                .write()
+                .map_err(|_| Error::new(ErrorCode::Internal, "Catalog lock poisoned"))?;
+            if catalog.revision() != expected
+                || !catalog
+                    .providers
+                    .get(id)
+                    .is_some_and(|p| Arc::ptr_eq(p, &lease))
+                || !lease.active()
+            {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Provider lease changed before owner-operation drain",
+                ));
+            }
+            lease.operation_gate.close()?;
+        }
+        // Never await while holding locks; only admitted owner commits are drained.
+        tokio::time::timeout(Duration::from_secs(5), lease.operation_gate.wait_drained())
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "Provider refresh is blocked by an undrained owner operation",
+                )
+                .uncertain()
+            })??;
+        let epoch = lease.lifetime.child_token();
         let updated = Arc::new(ProviderLease {
             provider: lease.provider.clone(),
+            host_driver: lease.host_driver.clone(),
             identity: lease.identity.clone(),
             generation: candidate.revision(),
             connection: lease.connection.clone(),
             lifetime: lease.lifetime.clone(),
-            epoch: lease.lifetime.child_token(),
+            binding_epoch: epoch.child_token(),
+            operation_gate: Arc::new(crate::operation_permits::OperationGate::default()),
+            native_read_scope_required,
+            epoch,
+            workspace_mounts: lease.workspace_mounts.clone(),
+            profile_observation: lease.profile_observation.clone(),
         });
         if !updated.active() {
             return Err(Error::unavailable("Provider is no longer connected"));
         }
         candidate.providers.insert(id.into(), updated.clone());
         let revision = candidate.revision();
+        #[cfg(test)]
+        lease.operation_gate.refresh_publish_checkpoint().await;
         {
             let mut catalog = self
                 .registry
@@ -547,6 +720,8 @@ impl Broker {
                     .providers
                     .get(id)
                     .is_some_and(|p| Arc::ptr_eq(p, &lease))
+                || !lease.active()
+                || !updated.active()
             {
                 return Err(Error::new(
                     ErrorCode::Conflict,
@@ -554,6 +729,9 @@ impl Broker {
                 ));
             }
             *catalog = candidate;
+            // Bound operations cannot retain an old admission after ANY generation change.
+            // Preserve the existing optional invalidation semantics for unbound operations.
+            lease.binding_epoch.cancel();
         }
         if invalidate_previous_epoch {
             lease.epoch.cancel();
@@ -562,8 +740,20 @@ impl Broker {
         Ok(revision)
     }
     pub async fn remove_provider(&self, id: &str) -> Result<u64> {
-        let (lease, revision) = {
-            let mut catalog = self
+        self.remove_provider_with_expected_lease(id, None, false)
+            .await
+    }
+
+    /// The bound-release path must never remove a different generation that
+    /// replaced the original authenticated lease between lookup and shutdown.
+    pub(super) async fn remove_provider_with_expected_lease(
+        &self,
+        id: &str,
+        expected: Option<&Arc<ProviderLease>>,
+        drain_first: bool,
+    ) -> Result<u64> {
+        let lease = {
+            let catalog = self
                 .registry
                 .write()
                 .map_err(|_| Error::new(ErrorCode::Internal, "Catalog lock poisoned"))?;
@@ -572,21 +762,88 @@ impl Broker {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Provider not found"))?;
-            let previous = catalog.revision();
-            let revision = catalog.remove_provider_catalog(&lease.identity, previous)?;
-            lease.lifetime.cancel();
-            catalog.providers.remove(id);
-            (lease, revision)
+            if expected.is_some_and(|original| !Arc::ptr_eq(original, &lease)) {
+                return Err(Error::new(
+                    ErrorCode::StaleReference,
+                    "Provider release refers to a replaced generation",
+                ));
+            }
+            lease.operation_gate.close()?;
+            if !drain_first {
+                lease.lifetime.cancel();
+            }
+            lease
         };
-        self.provider_lifecycle("provider.removed", &lease, revision);
-        tokio::time::timeout(Duration::from_secs(5), lease.shutdown())
+        if drain_first {
+            // No new bound owner operations may enter. Wait for the original
+            // callbacks before sending even a cooperative shutdown request.
+            // On timeout remain fail-closed: the provider stays registered,
+            // its operation gate is sealed, and no false close is reported.
+            tokio::time::timeout(Duration::from_secs(5), lease.operation_gate.wait_drained())
+                .await
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Timeout,
+                        "Provider bound release still has admitted owner operations",
+                    )
+                    .uncertain()
+                })??;
+            lease.lifetime.cancel();
+            // Protocol v9 shutdown may spend three seconds on the original
+            // acknowledgement and four more observing actual child exit.
+            // The outer owner deadline must outlive both nested physical
+            // observations; timing out at five seconds would cancel a valid
+            // cooperative close and report UNKNOWN unnecessarily.
+            tokio::time::timeout(Duration::from_secs(8), lease.shutdown())
+                .await
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Timeout,
+                        "Provider bound release has no confirmed driver shutdown",
+                    )
+                    .uncertain()
+                })??;
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(lease.shutdown(), lease.operation_gate.wait_drained())?;
+                Ok::<(), Error>(())
+            })
             .await
             .map_err(|_| {
                 Error::new(
                     ErrorCode::Timeout,
-                    "Provider was removed but shutdown timed out",
+                    "Provider removal is pending unconfirmed owner-operation closure",
                 )
+                .uncertain()
             })??;
+        }
+        let revision = {
+            let mut catalog = self
+                .registry
+                .write()
+                .map_err(|_| Error::new(ErrorCode::Internal, "Catalog lock poisoned"))?;
+            if !catalog
+                .providers
+                .get(id)
+                .is_some_and(|p| Arc::ptr_eq(p, &lease))
+            {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Provider lease changed during removal",
+                ));
+            }
+            if !lease.operation_gate.drained()? {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Provider still has an admitted owner operation",
+                ));
+            }
+            let previous = catalog.revision();
+            let revision = catalog.remove_provider_catalog(&lease.identity, previous)?;
+            catalog.providers.remove(id);
+            revision
+        };
+        self.provider_lifecycle("provider.removed", &lease, revision);
         Ok(revision)
     }
     pub(super) fn start_builtin_provider_watchers(self: &Arc<Self>) -> Result<()> {
@@ -641,16 +898,30 @@ impl Broker {
                 .cloned()
                 .filter(|provider| provider.connection == connection && provider.active())
                 .ok_or_else(|| Error::new(ErrorCode::Conflict, "Provider connection changed"))?;
+            previous.operation_gate.close()?;
+            if !previous.operation_gate.drained()? {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Provider generation still has an admitted owner operation",
+                ));
+            }
             let mut candidate = catalog.clone();
             let expected = candidate.revision();
             let revision = candidate.touch(expected)?;
+            let epoch = previous.lifetime.child_token();
             let updated = Arc::new(ProviderLease {
                 provider: previous.provider.clone(),
+                host_driver: previous.host_driver.clone(),
                 identity: previous.identity.clone(),
                 generation: revision,
                 connection: previous.connection.clone(),
                 lifetime: previous.lifetime.clone(),
-                epoch: previous.lifetime.child_token(),
+                binding_epoch: epoch.child_token(),
+                operation_gate: Arc::new(crate::operation_permits::OperationGate::default()),
+                native_read_scope_required: previous.native_read_scope_required,
+                epoch,
+                workspace_mounts: previous.workspace_mounts.clone(),
+                profile_observation: previous.profile_observation.clone(),
             });
             if !updated.active() {
                 return Err(Error::unavailable("Provider is no longer connected"));
@@ -659,6 +930,7 @@ impl Broker {
                 .providers
                 .insert(route.to_owned(), updated.clone());
             *catalog = candidate;
+            previous.binding_epoch.cancel();
             (previous, updated, revision)
         };
         previous.epoch.cancel();

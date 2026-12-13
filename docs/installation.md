@@ -196,6 +196,58 @@ non-authorizing onboarding:
 The command is intentionally idempotent and **never overwrites** existing config/snippet files. Use
 `semwright --dry-run --json setup` to inspect the proposed paths without writing anything.
 
+Normal setup requires the daemon, MCP server, inspector and sandbox executables beside the CLI. If
+any are missing, it identifies them and stops before writing configuration. Dry-run still reports
+the missing components without creating files. This presence check does not verify binary identity.
+
+To select a different configuration location, use `semwright setup --config-dir <absolute-path>`.
+The selected directory must already exist and be owner-private; setup refuses symbolic-link or
+reparse-point ancestors and does not change the directory's existing permissions. On Windows it
+also checks directory ancestry and existing setup files before writing. Dry-run may show a proposed
+nonexistent path without creating it. This option selects configuration only: it does not move broker
+state or session tickets, so it is not by itself an all-on-one-volume runtime profile.
+
+On Windows, the daemon reads owner configuration and referenced driver or plugin manifests only
+from private, non-reparse directories and single-link files with trusted owner and ACLs. The
+verified file is read through the same handle; a public or writable-by-others owner file is
+refused rather than silently changing its ACL. Keep these files in an owner-private location.
+
+On Windows, an owner can select the broker's data root by setting `SEMWRIGHT_DATA_DIR` to an
+existing absolute owner-private directory before starting Semwright. Runtime, state, config and
+cache are separate children of that root. Existing child directories must already be private;
+Semwright refuses unsafe roots or children rather than changing their ACLs or falling back to
+Known Folders. For new children Semwright requests protected owner/SYSTEM ACLs at creation and
+validates them before use. All related processes must receive the same setting.
+`semwright config paths` initializes and reports the selected children. `setup` selects the root's
+`config` child unless `--config-dir` is supplied, and includes the selected root in newly generated
+MCP snippets. Existing snippets are never overwritten; check their environment before copying them.
+When a snippet already exists, setup reports `requires_environment_review` and prompts you to
+verify `SEMWRIGHT_DATA_DIR`; it does not validate or modify that snippet. Dry-run does not create
+children. This setting does not relocate Windows AppContainer profile TEMP or establish
+persistent-session or peer-attestation guarantees.
+
+Windows broker connections require a live process handle supplied to the client by a trusted
+launcher. A PID or a handle value copied from another process is not sufficient. The optional
+`scripts/windows/launch-mcp-with-broker.py` helper forwards an already-provided broker handle to
+`semwright-mcp` without consuming MCP stdio or starting a broker. It requires Python on Windows
+and an upstream trusted supervisor that owns and passes the actual process handle; it does not
+establish executable provenance or provide that supervisor. Clients without the handoff fail closed.
+
+An optional source-tree helper, `scripts/windows/supervise-mcp-broker.py`, can start one explicitly
+selected broker and hand its process handle to the MCP helper. It requires Python, an existing
+private `SEMWRIGHT_DATA_DIR`, explicit trusted executable paths and an explicit local pipe name.
+It refuses a pipe that already exists and serializes cooperating supervisors for that name; it
+does not attach to or stop a pre-existing broker. Windows daemons reserve their first pipe instance
+before initializing their data and retain it through startup. Older or unrelated binaries need not
+follow that ordering, and the supervisor lock is not a universal single-instance guarantee. The
+helper owns the broker and its descendants for its lifetime; stopping them does not roll back any
+dispatched effect.
+These helpers are not yet integrated into the portable package or an installed client profile.
+
+The daemon rejects filesystem grants that overlap the selected data root, including its ancestors
+and descendants, using canonical path comparisons. Keep project grants in a separate directory;
+equivalence through drive remapping or mapped-network aliases is not qualified by this check.
+
 It does not edit PATH, install/start a service, modify Claude/ChatGPT/Codex/other MCP clients, grant
 broker policy, change TCC/portal settings, or approve sensitive operations. Those boundaries remain
 explicit owner/OS actions. This keeps one simple setup command without turning onboarding into an

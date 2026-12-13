@@ -235,8 +235,12 @@ pub fn create_owner_only_server(name: &str) -> Result<OwnedPipe> {
 }
 
 use std::{
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions,
@@ -606,4 +610,99 @@ pub fn validate_tokio_client_peer(pipe: &NamedPipeClient) -> Result<u32> {
         ));
     }
     Ok(pid)
+}
+
+const BROKER_HANDLE_ENV: &str = "SEMWRIGHT_BROKER_PROCESS_HANDLE";
+static BROKER_AUTHORITY: OnceLock<Result<OwnedHandle>> = OnceLock::new();
+
+fn broker_authority() -> Result<&'static OwnedHandle> {
+    match BROKER_AUTHORITY.get_or_init(|| {
+        use windows::Win32::{
+            Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle},
+            Storage::FileSystem::SYNCHRONIZE,
+            System::Threading::{GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+
+        let text = std::env::var(BROKER_HANDLE_ENV).map_err(|_| {
+            Error::new(
+                ErrorCode::PermissionDenied,
+                "Broker process authority is required from a trusted launcher",
+            )
+        })?;
+        let value = usize::from_str_radix(&text, 16).map_err(|_| {
+            Error::new(
+                ErrorCode::PermissionDenied,
+                "Broker process handle is invalid",
+            )
+        })?;
+        if value == 0 || value == usize::MAX || value == usize::MAX - 1 {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "Broker process handle is invalid",
+            ));
+        }
+        // The launcher supplies a real handle in this process, not a PID. Duplicate it
+        // once so later environment changes or handle closure cannot retarget authority.
+        let mut duplicate = HANDLE::default();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle requiring no cleanup.
+        let current = unsafe { GetCurrentProcess() };
+        // SAFETY: current is a valid pseudo-handle; the source value is checked by
+        // DuplicateHandle, and duplicate is writable output owned by this process.
+        unsafe {
+            DuplicateHandle(
+                current,
+                HANDLE(value as *mut std::ffi::c_void),
+                current,
+                &mut duplicate,
+                PROCESS_QUERY_LIMITED_INFORMATION.0 | SYNCHRONIZE.0,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+        }
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::PermissionDenied,
+                "Broker process authority could not be retained",
+            )
+        })?;
+        // SAFETY: DuplicateHandle returned an owned, non-inheritable handle.
+        Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+fn live_broker_pid(authority: &OwnedHandle) -> Result<u32> {
+    use windows::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        System::Threading::{GetProcessId, WaitForSingleObject},
+    };
+    let handle = HANDLE(authority.as_raw_handle());
+    // SAFETY: authority owns a live duplicated handle for this synchronous query.
+    let pid = unsafe { GetProcessId(handle) };
+    // SAFETY: authority owns a live duplicated handle with SYNCHRONIZE access.
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    if pid == 0 || wait != WAIT_TIMEOUT {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "Broker process authority is invalid or no longer live",
+        ));
+    }
+    Ok(pid)
+}
+
+/// Compare a connected pipe with a process handle supplied by a trusted launcher.
+/// This does not establish the launcher's trust or protect against process compromise.
+pub fn validate_tokio_broker_peer(pipe: &NamedPipeClient) -> Result<()> {
+    let authority = broker_authority()?;
+    let expected = live_broker_pid(authority)?;
+    let peer = validate_tokio_client_peer(pipe)?;
+    if peer != expected || live_broker_pid(authority)? != expected {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "Named Pipe server is not the retained broker process",
+        ));
+    }
+    Ok(())
 }

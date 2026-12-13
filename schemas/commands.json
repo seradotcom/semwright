@@ -19892,6 +19892,303 @@
     ]
   },
   {
+    "name": "project.asset.native_origin",
+    "version": "1.0",
+    "description": "Corroborate the selected saved Motionwright master against its original Broker mux in the same authenticated session. Returns unknown when the bounded audit lacks proof.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "receipt_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "root",
+        "binding_ref",
+        "resource",
+        "generation",
+        "revision",
+        "receipt_id"
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "graph_schema",
+        "result"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "pattern": "^prj_[0-9a-f]{32}$"
+        },
+        "graph_schema": {
+          "const": 1
+        },
+        "result": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "const": "unknown"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state",
+                "receipt_id",
+                "source_revision",
+                "source_projection_sha256",
+                "artifact_sha256"
+              ],
+              "properties": {
+                "state": {
+                  "const": "mux_verified"
+                },
+                "receipt_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "source_revision": {
+                  "type": "string",
+                  "maxLength": 16,
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "source_projection_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "artifact_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "sealed_tools_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "description": "Driver and tool executable identities observed by Host for this mux."
+                },
+                "media_inputs": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["video_sha256", "audio_sha256"],
+                  "properties": {
+                    "video_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "audio_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "requires": [
+      "filesystem.read:root"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 45000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "project.asset.reconcile_native",
+    "version": "1.0",
+    "description": "Observe and retain the selected saved Motionwright revision under an owner-authorized provider binding.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "root",
+        "binding_ref",
+        "resource",
+        "generation",
+        "revision"
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "graph_schema",
+        "result"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "pattern": "^prj_[0-9a-f]{32}$"
+        },
+        "graph_schema": {
+          "const": 1
+        },
+        "result": {
+          "type": "object"
+        }
+      }
+    },
+    "requires": [
+      "filesystem.read:root",
+      "project.manage"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 45000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "project.asset.record_native_master",
+    "version": "1.0",
+    "description": "Record the saved master and its two input revisions from an already verified owner mux in one Project Graph transaction.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "receipt_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "root",
+        "binding_ref",
+        "resource",
+        "generation",
+        "revision",
+        "receipt_id"
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "graph_schema",
+        "result"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "pattern": "^prj_[0-9a-f]{32}$"
+        },
+        "graph_schema": {
+          "const": 1
+        },
+        "result": {
+          "type": "object"
+        }
+      }
+    },
+    "requires": [
+      "filesystem.read:root",
+      "project.manage"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 45000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "name": "project.asset.rebind",
     "version": "1.0",
     "description": "Explicitly bind an existing logical asset to a replacement scoped file generation and reconcile it.",
@@ -20619,12 +20916,59 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 256
+        },
+        "native": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "resource": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "stable_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "dependency_causes": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "provider",
+            "resource",
+            "stable_id"
+          ]
         }
       },
       "required": [
-        "root",
-        "project",
-        "asset"
+        "root"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "project",
+            "asset"
+          ],
+          "properties": {
+            "native": false
+          }
+        },
+        {
+          "required": [
+            "native"
+          ],
+          "properties": {
+            "project": false,
+            "asset": false
+          }
+        }
       ]
     },
     "output_schema": {
@@ -20784,6 +21128,766 @@
     "idempotency": "non_idempotent",
     "timeout_ms": 10000,
     "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "providers.release_bound",
+    "version": "1.0",
+    "description": "Release an exact active provider generation bound by the same authenticated session mount. Reject a missing, expired, foreign or changed binding. Drain admitted operations and await actual ProviderLease shutdown; never infer child process closure or media success from this receipt.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "provider",
+        "root",
+        "binding_ref"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "connection": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "provider_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "catalog_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lease_shutdown_completed": {
+          "const": true
+        },
+        "native_process_closure_inferred": {
+          "const": false
+        }
+      },
+      "required": [
+        "provider",
+        "connection",
+        "provider_generation",
+        "binding_ref",
+        "catalog_revision",
+        "lease_shutdown_completed",
+        "native_process_closure_inferred"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "providers.release_bound"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 15000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "providers.mount.observe",
+    "version": "1.0",
+    "description": "Observe the actual DriverHost workspace instance and issue a short-lived session binding. Optional media-ro-output-rw pairs bind both native directory instances on the same live provider lease. Supplying binding_ref instead revalidates that exact original admission without renewing its TTL; provider/root must match and new pair/profile selectors are forbidden. Paths, flags and identities are facts, not local filesystem capabilities or project ACLs.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "profile": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "name": {
+              "const": "voice-alignment"
+            },
+            "require_execution": {
+              "type": "boolean",
+              "description": "Require the original Host to admit execution before returning an analysis-input reference."
+            }
+          },
+          "required": [
+            "version",
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        "pair": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "name": {
+              "const": "media-ro-output-rw"
+            }
+          },
+          "required": [
+            "version",
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "provider",
+        "root"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "binding_ref",
+              "profile"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "binding_ref",
+              "pair"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "pair"
+            ]
+          },
+          "then": {
+            "properties": {
+              "root": {
+                "const": "media"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "connection": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "provider_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mount": {
+          "type": "object",
+          "properties": {
+            "root": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "read": {
+              "type": "boolean"
+            },
+            "write": {
+              "type": "boolean"
+            },
+            "execute": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "root",
+            "path",
+            "read",
+            "write",
+            "execute"
+          ],
+          "additionalProperties": false
+        },
+        "admission_ttl_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "voice_execution": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "capsule_sha256",
+            "descriptor_sha256",
+            "provider_version",
+            "capability_version",
+            "catalog_revision"
+          ],
+          "properties": {
+            "command": {
+              "const": "driver.audio-analysis.voice.align"
+            },
+            "capsule_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "descriptor_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "provider_version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "capability_version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "catalog_revision": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "profile": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "name": {
+              "const": "voice-alignment"
+            },
+            "state": {
+              "const": "unavailable"
+            },
+            "capsule_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "scope": {
+              "type": "object",
+              "properties": {
+                "root": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "required": [
+                "root"
+              ],
+              "additionalProperties": false
+            },
+            "manifest": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "const": "observed"
+                },
+                "basis": {
+                  "const": "retained-input"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1048576
+                }
+              },
+              "required": [
+                "state",
+                "basis",
+                "sha256",
+                "bytes"
+              ],
+              "additionalProperties": false
+            },
+            "driver": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "const": "observed"
+                },
+                "basis": {
+                  "const": "verified-input"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "state",
+                "basis",
+                "sha256",
+                "bytes"
+              ],
+              "additionalProperties": false
+            },
+            "launcher": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "const": "observed"
+                },
+                "basis": {
+                  "const": "verified-input"
+                },
+                "name": {
+                  "const": "audio-alignment-launcher"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "state",
+                "basis",
+                "name",
+                "sha256"
+              ],
+              "additionalProperties": false
+            },
+            "execution": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "const": "not-observed"
+                },
+                "admission": {
+                  "const": "blocked"
+                }
+              },
+              "required": [
+                "state",
+                "admission"
+              ],
+              "additionalProperties": false
+            },
+            "unavailable": {
+              "const": [
+                "runtime-resources",
+                "model-resources",
+                "tool-child-linkage"
+              ]
+            }
+          },
+          "required": [
+            "version",
+            "name",
+            "state",
+            "capsule_sha256",
+            "scope",
+            "manifest",
+            "driver",
+            "launcher",
+            "execution",
+            "unavailable"
+          ],
+          "additionalProperties": false
+        },
+        "pair": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "name": {
+              "const": "media-ro-output-rw"
+            },
+            "media": {
+              "type": "object",
+              "properties": {
+                "root": {
+                  "const": "media"
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "read": {
+                  "const": true
+                },
+                "write": {
+                  "const": false
+                },
+                "execute": {
+                  "const": false
+                },
+                "instance_identity": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "root",
+                "path",
+                "read",
+                "write",
+                "execute",
+                "instance_identity"
+              ],
+              "additionalProperties": false
+            },
+            "output": {
+              "type": "object",
+              "properties": {
+                "root": {
+                  "const": "output"
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "read": {
+                  "const": true
+                },
+                "write": {
+                  "const": true
+                },
+                "execute": {
+                  "const": false
+                },
+                "instance_identity": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "root",
+                "path",
+                "read",
+                "write",
+                "execute",
+                "instance_identity"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "version",
+            "name",
+            "media",
+            "output"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "binding_ref",
+        "provider",
+        "connection",
+        "provider_generation",
+        "mount",
+        "admission_ttl_ms"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "profile",
+              "voice_execution"
+            ]
+          },
+          {
+            "required": [
+              "pair",
+              "voice_execution"
+            ]
+          }
+        ]
+      },
+      "additionalProperties": false
+    },
+    "requires": [
+      "filesystem.read"
+    ],
+    "risk": "read_only",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "providers.execute_bound",
+    "version": "1.0",
+    "description": "Execute one original direct DriverHost command against an opaque live mount binding. Original policy, confirmation, audit, uncertainty and non-retry semantics remain authoritative. Paired admissions revalidate both original roots and return their completion evidence. A known completed result may have expired or closing admission; that evidence grants no later local capture or adoption authority and is not an uninterrupted reservation.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "request": {
+          "type": "object",
+          "required": [
+            "command"
+          ],
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "args": {
+              "type": "object",
+              "maxProperties": 128
+            },
+            "dry_run": {
+              "type": "boolean"
+            },
+            "backend": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "binding_ref",
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "binding_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "result": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": true
+        },
+        "admission_current": {
+          "type": "boolean"
+        },
+        "admission_state": {
+          "enum": [
+            "current",
+            "expired",
+            "closing"
+          ]
+        },
+        "pair": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "name": {
+              "const": "media-ro-output-rw"
+            },
+            "media": {
+              "type": "object",
+              "properties": {
+                "root": {
+                  "const": "media"
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "read": {
+                  "const": true
+                },
+                "write": {
+                  "const": false
+                },
+                "execute": {
+                  "const": false
+                },
+                "instance_identity": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "root",
+                "path",
+                "read",
+                "write",
+                "execute",
+                "instance_identity"
+              ],
+              "additionalProperties": false
+            },
+            "output": {
+              "type": "object",
+              "properties": {
+                "root": {
+                  "const": "output"
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "read": {
+                  "const": true
+                },
+                "write": {
+                  "const": true
+                },
+                "execute": {
+                  "const": false
+                },
+                "instance_identity": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "root",
+                "path",
+                "read",
+                "write",
+                "execute",
+                "instance_identity"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "version",
+            "name",
+            "media",
+            "output"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "binding_ref",
+        "result",
+        "admission_current",
+        "admission_state"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "admission_state": {
+                "const": "closing"
+              }
+            },
+            "required": [
+              "admission_state"
+            ]
+          },
+          "then": {
+            "required": [
+              "pair"
+            ],
+            "properties": {
+              "admission_current": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "requires": [
+      "providers.execute_bound"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 300000,
+    "dry_run": true,
     "interactive_consent": false,
     "backends": [
       "core"

@@ -478,14 +478,36 @@ pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) ->
 }
 
 #[cfg(target_os = "windows")]
+pub struct WindowsEndpointReservation {
+    path: std::path::PathBuf,
+    listener: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(target_os = "windows")]
+pub fn reserve_windows_endpoint(path: &Path) -> Result<WindowsEndpointReservation> {
+    Ok(WindowsEndpointReservation {
+        path: path.to_path_buf(),
+        listener: semwright_platform_services::windows_pipe_server(path, true)?,
+    })
+}
+
+#[cfg(target_os = "windows")]
 pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) -> Result<()> {
+    let reservation = reserve_windows_endpoint(path)?;
+    serve_reserved_windows_endpoint(reservation, broker, stop).await
+}
+
+#[cfg(target_os = "windows")]
+pub async fn serve_reserved_windows_endpoint(
+    reservation: WindowsEndpointReservation,
+    broker: Arc<Broker>,
+    stop: CancellationToken,
+) -> Result<()> {
     let sessions = Arc::new(Sessions::default());
     let connections = Arc::new(Semaphore::new(64));
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
-    let mut first = true;
-    let mut listener = semwright_platform_services::windows_pipe_server(path, first)?;
-    first = false;
+    let WindowsEndpointReservation { path, mut listener } = reservation;
     let mut accept_errors = AcceptErrors::default();
 
     loop {
@@ -495,16 +517,16 @@ pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) ->
             connected=listener.connect()=>{
                 if let Err(error) = connected {
                     accept_errors.failure(error, &stop).await?;
-                    listener = semwright_platform_services::windows_pipe_server(path, first)?;
+                    listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                     continue;
                 }
                 accept_errors.success();
                 if semwright_platform_services::validate_windows_server_peer(&listener).is_err() {
-                    listener = semwright_platform_services::windows_pipe_server(path, first)?;
+                    listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                     continue;
                 }
                 let connected = listener;
-                listener = semwright_platform_services::windows_pipe_server(path, first)?;
+                listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
                 let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();
                 handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs).await;});
