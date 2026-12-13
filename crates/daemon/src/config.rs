@@ -500,7 +500,9 @@ trust_driver_everything = true
         assert_eq!(parse("").unwrap().max_sessions, 32);
         assert_eq!(parse("max_sessions = 64").unwrap().max_sessions, 64);
         for value in [0, 3, 129, 4096] {
-            let error = parse(&format!("max_sessions = {value}")).unwrap_err();
+            let Err(error) = parse(&format!("max_sessions = {value}")) else {
+                panic!("max_sessions = {value} was accepted");
+            };
             assert_eq!(error.code, ErrorCode::InvalidArgument);
             assert!(error.message.contains("max_sessions"));
         }
