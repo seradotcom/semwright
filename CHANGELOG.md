@@ -6,10 +6,14 @@
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
   bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
-  When the window cannot be shown, approvals are refused as before.
+  When the window cannot be shown, only ordinary changes a client approves in its own form can
+  run; everything else is refused.
 - MCP clients that support form elicitation can approve one ordinary change at a time (Approve once,
   Decline, or Open the Semwright window). Session permissions and destructive, secret,
   code-execution and privilege-sensitive actions are still asked only in the broker's window.
+  A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
+  operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
+  other risk.
 
 ## 1.1.0
 

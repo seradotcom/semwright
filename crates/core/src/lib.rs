@@ -52,6 +52,10 @@ pub enum ApprovalAnswer {
     Declined,
     /// This operation only.
     Once,
+    /// This operation only, approved in the requesting client's own form. A client can answer
+    /// a form automatically, so this answer counts only for ordinary changes and is recorded
+    /// apart from an operator's approval.
+    ClientOnce,
     /// This operation, plus a bounded session grant of the given scope. Ignored unless
     /// the request carried a grant offer.
     Session(GrantScope),
@@ -996,7 +1000,11 @@ impl Broker {
                             )
                             .await;
                         drop(prompt_gate);
-                        if approved? == ApprovalAnswer::Declined {
+                        // Adoption replaces the user's file, so only the operator may approve it.
+                        if matches!(
+                            approved?,
+                            ApprovalAnswer::Declined | ApprovalAnswer::ClientOnce
+                        ) {
                             return Err(Error::new(
                                 ErrorCode::PolicyDenied,
                                 "Operator declined or approval expired",
@@ -1261,6 +1269,8 @@ impl Broker {
                         cancellation.clone(),
                     )
                     .await?;
+                let client_may_approve =
+                    matches!(descriptor.risk, Risk::MutatingReversible | Risk::Mutating);
                 match answer {
                     ApprovalAnswer::Declined => {
                         return Err(Error::new(
@@ -1268,7 +1278,13 @@ impl Broker {
                             "Operator declined or approval expired",
                         ));
                     }
-                    ApprovalAnswer::Once => {}
+                    ApprovalAnswer::ClientOnce if !client_may_approve => {
+                        return Err(Error::new(
+                            ErrorCode::PolicyDenied,
+                            "Only the operator can approve this action",
+                        ));
+                    }
+                    ApprovalAnswer::Once | ApprovalAnswer::ClientOnce => {}
                     ApprovalAnswer::Session(scope) => {
                         if offered
                             && let Some(grant_request) = &grant_request
@@ -1286,7 +1302,11 @@ impl Broker {
                         }
                     }
                 }
-                audit.decision("allow_after_confirmation");
+                audit.decision(if answer == ApprovalAnswer::ClientOnce {
+                    "allow_after_client_confirmation"
+                } else {
+                    "allow_after_confirmation"
+                });
             }
         }
         let reference = if native_ref_capable {
