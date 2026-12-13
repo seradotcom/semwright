@@ -901,8 +901,10 @@ mod tests {
     #[test]
     fn idle_expiry_spares_sessions_with_unfinished_jobs() {
         let owner = FakeOwner::default();
-        let mut sessions = Sessions::default();
-        sessions.idle_expiry = Duration::ZERO;
+        let sessions = Sessions {
+            idle_expiry: Duration::ZERO,
+            ..Sessions::default()
+        };
         let working = sessions.handshake(None, &owner).unwrap();
         owner.live_jobs.lock().unwrap().insert(working.clone());
         sessions.detach(&working);
