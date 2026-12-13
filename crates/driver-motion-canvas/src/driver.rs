@@ -1935,7 +1935,7 @@ mod tests {
         let composed_digest = semwright_driver_sdk::capabilities_digest(&catalog).unwrap();
         assert_eq!(
             composed_digest,
-            "ae8554dc3a98c30ac1309314f7d0103788d75041b8ce4375392b5d1915fc6508"
+            "727a625a9c0417b07185d097b2309fd5993e3f7bdeee2107bcf3f36a84792704"
         );
         let observed_doctor = catalog
             .iter()

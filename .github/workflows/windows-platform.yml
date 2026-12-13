@@ -86,22 +86,26 @@ jobs:
       - name: Verify exact source
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           expected = os.environ["EXPECTED_SHA"]
           actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
+          PY
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
       - name: Install Linux media development libraries
         if: runner.os == 'Linux'
+        shell: bash
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev
       - name: Run setup contracts
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           count = 26 if os.environ["RUNNER_OS"] == "Windows" else 13
           command = ["cargo", "test", "--locked", "-p", "semwright-cli", "--bin", "semwright",
@@ -112,10 +116,12 @@ jobs:
           pattern = rf"^test result: ok\. {count} passed; 0 failed; 0 ignored;"
           if result.returncode or len(re.findall(pattern, result.stdout, re.MULTILINE)) != 1:
               raise SystemExit("Unexpected setup test result or count")
+          PY
       - name: Run affected Windows scope and ACL regressions
         if: runner.os == 'Windows'
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import re, subprocess
           tests = [
               "filesystem::tests::rejects_windows_ambiguous_components",
@@ -132,6 +138,7 @@ jobs:
               print(result.stdout, flush=True)
               if result.returncode or len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
                   raise SystemExit("Expected exactly one passing Windows path test: " + test)
+          PY
 
   windows-scope-contracts:
     if: ${{ github.event_name == 'workflow_dispatch' && ((inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only) || (inputs.windows_acl_mask_only && !inputs.windows_scope_contracts_only)) && !inputs.setup_contracts_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only && !inputs.windows_data_root_only && !inputs.windows_share_probe_only }}
@@ -144,21 +151,24 @@ jobs:
       - name: Verify exact source
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           expected = os.environ["EXPECTED_SHA"]
           actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
+          PY
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
       - name: Run exact Windows scoped-path contract
         env:
           SCOPED_PATH_TEST: ${{ inputs.windows_scope_contracts_only }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           test = ("filesystem::tests::rejects_superscript_device_aliases_without_rejecting_other_names"
                   if os.environ["SCOPED_PATH_TEST"] == "true"
@@ -170,6 +180,7 @@ jobs:
           print(result.stdout, flush=True)
           if result.returncode or len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
               raise SystemExit("Expected exactly one passing Windows path test")
+          PY
 
   windows-setup-diagnostic:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_setup_diagnostic_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_owner_config_only && !inputs.windows_data_root_only && !inputs.windows_share_probe_only }}
@@ -184,19 +195,22 @@ jobs:
       - name: Verify exact source
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           expected = os.environ["EXPECTED_SHA"]
           actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
+          PY
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
       - name: Observe runner temporary-directory ancestry
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import pathlib, subprocess, tempfile
           path = pathlib.Path(tempfile.gettempdir())
           for directory in [path, *path.parents]:
@@ -205,7 +219,9 @@ jobs:
               print(result.stdout, flush=True)
               if result.returncode:
                   raise SystemExit("Runner ACL observation failed")
+          PY
       - name: Run selected-directory positive diagnostic
+        shell: bash
         run: >-
           cargo test --locked -p semwright-cli --bin semwright
           setup_tests::setup_selected_private_directory_preserves_existing_files -- --exact --nocapture
@@ -221,19 +237,22 @@ jobs:
       - name: Verify exact source
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           expected = os.environ["EXPECTED_SHA"]
           actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
+          PY
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
       - name: Run owner-config ACL contract
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import re, subprocess
           suites = [
               ("owner config", 4, ["cargo", "test", "--locked", "-p", "semwright-daemon", "--lib",
@@ -253,6 +272,7 @@ jobs:
                   failures.append(name)
           if failures:
               raise SystemExit("Unexpected failure or count in: " + ", ".join(failures))
+          PY
 
   windows-data-root:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_data_root_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only && !inputs.windows_share_probe_only }}
@@ -265,19 +285,22 @@ jobs:
       - name: Verify exact source
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           expected = os.environ["EXPECTED_SHA"]
           actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
+          PY
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
       - name: Run Windows data-root contracts
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import re, subprocess
           base = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys", "--lib"]
           suites = [
@@ -309,6 +332,7 @@ jobs:
                   failures.append(name)
           if failures:
               raise SystemExit("Unexpected failure or count in: " + ", ".join(failures))
+          PY
 
   linux-workspace-regression:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_data_root_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only && !inputs.windows_share_probe_only }}
@@ -321,15 +345,18 @@ jobs:
       - name: Verify exact source
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
+        shell: bash
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
       - name: Install Linux media development libraries
+        shell: bash
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev
       - name: Run Unix workspace and daemon regressions
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import re, subprocess
           tests = [
               ("--lib", "config::tests::unix_workspace_canonical_preflight_keeps_link_denial"),
@@ -344,6 +371,7 @@ jobs:
               print(result.stdout, flush=True)
               if result.returncode or len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.MULTILINE)) != 1:
                   raise SystemExit("Expected exactly one passing Unix regression: " + test)
+          PY
 
   windows-share-access-probe:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_share_probe_only && !inputs.setup_contracts_only && !inputs.windows_scope_contracts_only && !inputs.windows_acl_mask_only && !inputs.windows_setup_diagnostic_only && !inputs.windows_owner_config_only && !inputs.windows_data_root_only }}
@@ -356,19 +384,22 @@ jobs:
       - name: Verify exact source
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import os, re, subprocess
           expected = os.environ["EXPECTED_SHA"]
           actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
+          PY
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.98.1
       - name: Probe share access and broker identity
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import re, subprocess
           base = ["cargo", "test", "--locked", "-p", "semwright-platform-windows-sys", "--test"]
           suites = [
@@ -389,13 +420,16 @@ jobs:
                   failures.append(name)
           if failures:
               raise SystemExit("Unexpected failure or count in: " + ", ".join(failures))
+          PY
 
       - name: Build MCP and broker for stdio handoff
         id: build_handoff
+        shell: bash
         run: cargo build --locked -p semwright-daemon --bin semwrightd -p semwright-mcp --bin semwright-mcp
       - name: Run Windows MCP handle handoff
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import re, subprocess, sys
           result = subprocess.run([sys.executable, "-m", "unittest", "-v",
                                    "tests.python.test_windows_mcp_handle_handoff"],
@@ -404,10 +438,12 @@ jobs:
           print(result.stdout, flush=True)
           if result.returncode or len(re.findall(r"^Ran 7 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
               raise SystemExit("Expected seven passing MCP stdio handle-handoff contracts")
+          PY
       - name: Run Windows broker supervisor contracts
         if: ${{ !cancelled() && steps.build_handoff.outcome == 'success' }}
-        shell: python
+        shell: bash
         run: |
+          python - <<'PY'
           import re, subprocess, sys
           result = subprocess.run([sys.executable, "-m", "unittest", "-v",
                                    "tests.python.test_windows_broker_supervisor"],
@@ -416,6 +452,7 @@ jobs:
           print(result.stdout, flush=True)
           if result.returncode or len(re.findall(r"^Ran 7 tests? in ", result.stdout, re.MULTILINE)) != 1 or not re.search(r"^OK$", result.stdout, re.MULTILINE):
               raise SystemExit("Expected seven passing broker supervisor contracts")
+          PY
 
   windows-native:
     if: ${{ inputs.setup_contracts_only != true && inputs.windows_scope_contracts_only != true && inputs.windows_acl_mask_only != true && inputs.windows_setup_diagnostic_only != true && inputs.windows_owner_config_only != true && inputs.windows_data_root_only != true && inputs.windows_share_probe_only != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}

@@ -1,4 +1,3 @@
-mod recovery;
 #[cfg(feature = "private-driver-startup-stderr")]
 mod driver_startup_stderr_custody;
 #[cfg(feature = "private-host-stdin-custody")]
@@ -8,6 +7,7 @@ mod host_stdin_custody;
     feature = "private-driver-startup-stderr"
 ))]
 mod private_custody;
+mod recovery;
 use clap::Parser;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
 use semwright_daemon::console::Console;
@@ -460,8 +460,7 @@ async fn run(args: Args) -> Result<()> {
             "broker ready; authorization defaults deny side effects"
         );
         #[cfg(target_os = "windows")]
-        let result =
-            server::serve_reserved_windows_endpoint(endpoint, broker, stop.clone()).await;
+        let result = server::serve_reserved_windows_endpoint(endpoint, broker, stop.clone()).await;
         #[cfg(not(target_os = "windows"))]
         let result = server::serve(&socket, broker, stop.clone()).await;
         stop.cancel();

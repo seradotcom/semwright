@@ -1689,8 +1689,15 @@ impl NativeSession<'_> {
     }
 }
 
+/// Effect plan/apply bridge. Effect commands keep their own per-call bounds and do
+/// not share the composition deadline used by managed authoring.
+struct EffectSession<'a> {
+    context: &'a DriverExecutionContext,
+    session: &'a RuntimeToolSession,
+}
+
 #[async_trait]
-impl effect::EffectBridge for NativeSession<'_> {
+impl effect::EffectBridge for EffectSession<'_> {
     async fn call(&self, command: &str, args: Value) -> Result<Value> {
         self.context.check_cancelled()?;
         let seconds = if command == "driver.blender.semantic.state" {
@@ -1698,11 +1705,18 @@ impl effect::EffectBridge for NativeSession<'_> {
         } else {
             62
         };
-        self.request(command, args, seconds).await
+        BlenderDriver::exchange(
+            self.context,
+            self.session,
+            command,
+            args,
+            seconds.saturating_mul(1000),
+        )
+        .await
     }
 }
 
-async fn execute_effect(channel: &NativeSession<'_>, command: &str, args: Value) -> Result<Value> {
+async fn execute_effect(channel: &EffectSession<'_>, command: &str, args: Value) -> Result<Value> {
     match command {
         "driver.blender.effect.plan" => {
             let input: effect::EffectPlanInput = serde_json::from_value(args)?;
@@ -1999,7 +2013,7 @@ impl Driver for BlenderDriver {
             return Ok(value);
         }
         let result = if command.starts_with("driver.blender.effect.") {
-            let channel = NativeSession {
+            let channel = EffectSession {
                 context: &context,
                 session: &session,
             };

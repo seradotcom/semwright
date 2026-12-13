@@ -380,14 +380,16 @@ impl ProjectGraphs {
                         .contains(semwright_types::NATIVE_RESOURCE_READ_REQUIREMENT)
                 })
                 .flat_map(|provider| {
-                    provider.resources.iter().filter_map(|mapping| {
-                        (mapping.root == root_name && mapping.project == id.as_str()).then(|| {
-                            c::ResourceKey {
-                                provider: provider.provider.clone(),
-                                resource: mapping.resource.clone(),
-                            }
+                    provider
+                        .resources
+                        .iter()
+                        .filter(|mapping| {
+                            mapping.root == root_name && mapping.project == id.as_str()
                         })
-                    })
+                        .map(|mapping| c::ResourceKey {
+                            provider: provider.provider.clone(),
+                            resource: mapping.resource.clone(),
+                        })
                 })
                 .collect();
             graph.provenance_scope(&full, root_name, &native_resources)
