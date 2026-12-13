@@ -53,7 +53,15 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
 - `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
   its terminal. This mode also offers `session-provider`.
 
-Either way, the question and the answer stay inside the broker process. Other broker I/O,
+In `--approval-dialog` mode, an MCP client that supports form elicitation is asked first about
+ordinary changes (`mutating_reversible` and `mutating`) to its own requests. It shows **Approve
+once**, **Decline** and **Open the Semwright window**. A client's answer cannot be attributed to a
+person (a client can answer forms with a hook or an automatic mode), so it can approve only that
+single operation. Session permissions, and every `destructive`, `secret_access`,
+`code_execution` or `privilege_sensitive` action, are asked only in the broker's window. A client
+that cannot show the form, or fails to, falls back to the window; a dismissed form declines.
+
+Apart from those single ordinary approvals, the question and the answer stay inside the broker process. Other broker I/O,
 including Semwright's own desktop input, is blocked while the question is open, so an agent
 cannot use Semwright to answer it. No `confirmed:true`, `--yes`, MCP elicitation response or
 recipe input substitutes for this decision. A tool outside Semwright that controls the same
