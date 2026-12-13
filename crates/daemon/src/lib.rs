@@ -1,4 +1,6 @@
 //! Owner configuration, local IPC service and trusted operator console.
+pub mod approval_dialog;
+pub mod client_questions;
 pub mod config;
 #[cfg(unix)]
 pub mod console;
