@@ -58,6 +58,44 @@ impl State {
         )
     }
 }
+
+/// Optional original Host custody, independent of the native state/error.
+#[derive(Clone, Debug)]
+pub enum NativeHostCustody {
+    Retained(Artifact),
+    Unretained(Error),
+}
+impl NativeHostCustody {
+    pub fn json(&self) -> Value {
+        match self {
+            Self::Retained(file) => obj([
+                ("state", "retained".into()),
+                ("artifact", file.json()),
+                ("error", Value::Null),
+            ]),
+            Self::Unretained(error) => obj([
+                (
+                    "state",
+                    (if error.outcome_known {
+                        "failed_known"
+                    } else {
+                        "outcome_unknown"
+                    })
+                    .into(),
+                ),
+                ("artifact", Value::Null),
+                (
+                    "error",
+                    obj([
+                        ("code", error.code.into()),
+                        ("outcome_known", error.outcome_known.into()),
+                    ]),
+                ),
+            ]),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct JobSnapshot {
     pub id: String,
@@ -70,12 +108,16 @@ pub struct JobSnapshot {
     pub completed_at: Option<u64>,
     pub artifact: Option<Artifact>,
     pub media: Option<MediaInfo>,
+    pub native_input: Option<Artifact>,
+    pub native_input_sources: Vec<Artifact>,
+    pub color_observation: Option<Artifact>,
+    pub native_host_custody: Option<NativeHostCustody>,
     pub error: Option<Error>,
     pub cancellation_requested: bool,
 }
 impl JobSnapshot {
     pub fn json(&self) -> Value {
-        obj([
+        let mut value = obj([
             ("job", self.id.clone().into()),
             ("project_revision", self.revision.clone().into()),
             ("profile", self.profile.clone().into()),
@@ -100,11 +142,31 @@ impl JobSnapshot {
                 self.media.as_ref().map_or(Value::Null, MediaInfo::json),
             ),
             (
+                "native_input",
+                self.native_input
+                    .as_ref()
+                    .map_or(Value::Null, Artifact::json),
+            ),
+            (
+                "native_input_sources",
+                array(self.native_input_sources.iter().map(Artifact::json)),
+            ),
+            (
+                "color_observation",
+                self.color_observation
+                    .as_ref()
+                    .map_or(Value::Null, Artifact::json),
+            ),
+            (
                 "error",
                 self.error.as_ref().map_or(Value::Null, Error::json),
             ),
             ("cancellation_requested", self.cancellation_requested.into()),
-        ])
+        ]);
+        if let (Value::Object(fields), Some(custody)) = (&mut value, &self.native_host_custody) {
+            fields.insert("native_host_custody".into(), custody.json());
+        }
+        value
     }
 }
 struct Job {
@@ -221,6 +283,10 @@ impl Jobs {
             completed_at: None,
             artifact: None,
             media: None,
+            native_input: None,
+            native_input_sources: vec![],
+            color_observation: None,
+            native_host_custody: None,
             error: None,
             cancellation_requested: false,
         };
@@ -255,10 +321,13 @@ impl Jobs {
             if let Ok(mut s) = shared_worker.lock() {
                 s.completed_at = Some(now());
                 match result {
-                    Ok((artifact, media)) => {
+                    Ok(result) => {
                         s.state = State::Succeeded;
-                        s.artifact = Some(artifact);
-                        s.media = Some(media);
+                        s.artifact = Some(result.artifact);
+                        s.media = Some(result.media);
+                        s.native_input = result.native_input;
+                        s.native_input_sources = result.native_input_sources;
+                        s.color_observation = result.color_observation;
                     }
                     Err(error) => {
                         s.state = if error.code == "Cancelled" {
@@ -592,6 +661,14 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
         Ok(())
     }
 }
+pub struct RenderedOutput {
+    pub artifact: Artifact,
+    pub media: MediaInfo,
+    pub native_input: Option<Artifact>,
+    pub native_input_sources: Vec<Artifact>,
+    pub color_observation: Option<Artifact>,
+}
+
 pub(crate) fn render_sync_pinned(
     runtime: &Runtime,
     project: Project,
@@ -602,7 +679,7 @@ pub(crate) fn render_sync_pinned(
     cancel: &AtomicBool,
     expected_sha256: &BTreeMap<String, String>,
     artifact_limit: u64,
-) -> Result<(Artifact, MediaInfo)> {
+) -> Result<RenderedOutput> {
     render_impl(
         runtime,
         project,
@@ -613,7 +690,7 @@ pub(crate) fn render_sync_pinned(
         cancel,
         Some(expected_sha256),
         artifact_limit,
-        || {},
+        |_| {},
     )
 }
 
@@ -626,7 +703,7 @@ fn render_worker(
     roots: &BTreeMap<String, Arc<Root>>,
     cancel: &AtomicBool,
     snapshot: &Arc<Mutex<JobSnapshot>>,
-) -> Result<(Artifact, MediaInfo)> {
+) -> Result<RenderedOutput> {
     render_impl(
         runtime,
         project,
@@ -637,7 +714,7 @@ fn render_worker(
         cancel,
         None,
         MAX_ARTIFACT_BYTES,
-        || {
+        |_| {
             if let Ok(mut state) = snapshot.lock() {
                 state.state = State::Running;
             }
@@ -645,7 +722,7 @@ fn render_worker(
     )
 }
 
-fn render_impl<F: FnOnce()>(
+fn render_impl<F: FnOnce(&Path)>(
     runtime: &Runtime,
     mut p: Project,
     sequence: &str,
@@ -656,13 +733,27 @@ fn render_impl<F: FnOnce()>(
     expected_sha256: Option<&BTreeMap<String, String>>,
     artifact_limit: u64,
     on_running: F,
-) -> Result<(Artifact, MediaInfo)> {
+) -> Result<RenderedOutput> {
     if artifact_limit == 0 || artifact_limit > MAX_ARTIFACT_BYTES {
         return Err(Error::limit("Render artifact limit is outside bounds"));
     }
     check_cancel(cancel)?;
     let seq = p.sequence(sequence)?.clone();
     let (asset_ids, groups) = required(&p, &seq)?;
+    let selected = crate::runtime::complete_observation_profile(profile);
+    let output_root = roots
+        .get("output")
+        .ok_or_else(|| Error::new("Unavailable", "Output mount disappeared"))?;
+    if selected.is_some() {
+        crate::color::preflight_observation_output(
+            output_root,
+            output,
+            profile.width.unwrap_or(p.profile.width),
+            profile.height.unwrap_or(p.profile.height),
+            seq.duration(),
+            true,
+        )?;
+    }
     if let Some(pins) = expected_sha256 {
         let required_pins = asset_ids
             .iter()
@@ -691,145 +782,475 @@ fn render_impl<F: FnOnce()>(
             "Runtime lacks a required MLT service or codec",
         ));
     }
-    let inputs = PrivateDir::new(Path::new("/tmp"))?;
-    let work = PrivateDir::new(Path::new("/tmp"))?;
-    let mut staged = BTreeMap::new();
-    let mut total = 0;
-    for id in &asset_ids {
-        check_cancel(cancel)?;
-        let a = &p.assets[id];
-        if matches!(a.resource, Resource::Color(_)) {
-            continue;
-        }
-        let (root, path) = media_location(&p, a)?;
-        let mount = roots
-            .get(&root)
-            .ok_or_else(|| Error::new("PermissionDenied", "Media mount absent"))?;
-        let mut source = mount.read_file(&path, MAX_MEDIA_BYTES)?;
-        let name = format!("asset-{}.bin", &sha256(id.as_bytes())[..24]);
-        let mut destination = inputs.create(&name)?;
-        let mut staged_hash = Sha256::new();
-        let mut buf = [0; 65536];
-        let mut size = 0;
-        loop {
-            check_cancel(cancel)?;
-            let n = source.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            size += n as u64;
-            total += n as u64;
-            if size > MAX_MEDIA_BYTES || total > MAX_JOB_INPUT_BYTES {
-                return Err(Error::limit("Staged media exceeds job input budget"));
-            }
-            staged_hash.update(&buf[..n]);
-            destination.write_all(&buf[..n])?;
-        }
-        if let Some(expected) = expected_sha256.and_then(|pins| pins.get(id))
-            && staged_hash.finish() != *expected
-        {
-            return Err(Error::new(
-                "StaleReference",
-                "Staged media bytes changed after the AV plan was prepared",
-            ));
-        }
-        destination.sync_all()?;
-        drop(destination);
-        inputs.seal(&name)?;
-        let info = runtime.probe(inputs.path(), work.path(), &name, cancel)?;
-        if !info.video && !info.audio {
-            return Err(Error::unsupported(
-                "Staged file is not recognized audio/video/image media",
-            ));
-        }
-        if a.kind != "image" {
-            let capacity = info
-                .frame_capacity(p.profile.fps)?
-                .ok_or_else(|| Error::unsupported("Staged media has no measurable duration"))?;
-            let required_end = seq
-                .tracks
-                .iter()
-                .flat_map(|t| &t.lanes)
-                .flat_map(|l| &l.clips)
-                .filter(|c| &c.asset == id)
-                .map(|c| c.source.end.0)
-                .max()
-                .unwrap_or(0);
-            if required_end > capacity {
-                return Err(Error::new(
-                    "Conflict",
-                    "Staged media is shorter than the planned source range",
-                ));
-            }
-        }
-        staged.insert(id.clone(), runtime.input_reference(inputs.path(), &name));
-    }
-    p.sequences = vec![seq];
-    p.assets.retain(|id, _| asset_ids.contains(id));
-    if let Some(width) = profile.width {
-        p.profile.width = width;
-    }
-    if let Some(height) = profile.height {
-        p.profile.height = height;
-    }
-    let mut document = adapters::write_normal_form(&p, Some(&staged))?;
-    bound_staged_decoder_threads(&mut document);
-    let xml = crate::xml::serialize(&document)?;
-    let mut f = inputs.create("project.mlt")?;
-    f.write_all(xml.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    inputs.seal("project.mlt")?;
-    check_cancel(cancel)?;
-    on_running();
-    runtime.render(inputs.path(), work.path(), profile, cancel)?;
-    check_cancel(cancel)?;
-    let media = runtime.validate_output(
-        work.path(),
-        profile,
-        &p.profile,
-        p.sequences[0].duration(),
-        cancel,
-    )?;
-    check_cancel(cancel)?;
-    let source = Root::open(work.path(), true, false)?
-        .read_file(&format!("partial.{}", profile.extension), artifact_limit)?;
-    struct CancelReader<'a> {
-        file: File,
-        cancel: &'a AtomicBool,
-    }
-    impl Read for CancelReader<'_> {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "cancelled",
-                ));
-            }
-            self.file.read(b)
-        }
-    }
-    let output_root = roots
-        .get("output")
-        .ok_or_else(|| Error::new("Unavailable", "Output mount disappeared"))?;
-    let artifact = match output_root.publish(
-        "output",
-        output,
-        CancelReader {
-            file: source,
-            cancel,
-        },
-        artifact_limit,
-    ) {
-        Ok(a) => a,
-        Err(e) => {
-            check_cancel(cancel)?;
-            return Err(e);
-        }
+    let input_probe_roster = asset_ids
+        .iter()
+        .filter(|id| !matches!(p.assets[id.as_str()].resource, Resource::Color(_)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let (mut inputs, mut work) = if selected.is_some() {
+        output_root.create_original_workspaces(output)?
+    } else {
+        (
+            PrivateDir::new(Path::new("/tmp"))?,
+            PrivateDir::new(Path::new("/tmp"))?,
+        )
     };
-    // Publication is the success linearization point. A cancellation arriving after it does not
-    // delete a validated final artifact or relabel success as cancelled.
-    Ok((artifact, media))
+    let work_root = work.owned_root(true, true)?;
+    let input_root = inputs.owned_root(true, false)?;
+    let mut raw_originals = if selected.is_some() {
+        Some(crate::originals::VideoOriginals::new(
+            output_root,
+            &work_root,
+            output,
+            (
+                profile.width.unwrap_or(p.profile.width),
+                profile.height.unwrap_or(p.profile.height),
+            ),
+            seq.duration(),
+            &format!("partial.{}", profile.extension),
+            crate::originals::VideoOriginalKind::NativeRender,
+            input_probe_roster.len(),
+        )?)
+    } else {
+        None
+    };
+    if let Some(raw) = &mut raw_originals {
+        let mut input_members = input_probe_roster
+            .iter()
+            .map(|id| {
+                (
+                    format!("asset-{}.bin", &sha256(id.as_bytes())[..24]),
+                    MAX_MEDIA_BYTES,
+                )
+            })
+            .collect::<Vec<_>>();
+        input_members.push(("project.mlt".to_owned(), crate::xml::MAX_XML as u64));
+        raw.declare_workspaces(&inputs, &work, &input_members)?;
+    }
+    if selected.is_some() {
+        let budget = crate::color::observation_budget(
+            profile.width.unwrap_or(p.profile.width),
+            profile.height.unwrap_or(p.profile.height),
+            seq.duration(),
+        )?;
+        let required = raw_originals
+            .as_ref()
+            .map_or(budget.peak_free_bytes, |raw| raw.required_free_bytes);
+        // declare_workspaces includes the same existing two-XML allowance,
+        // plus its own bounded pre-effect receipt on this output filesystem.
+        if work_root.available_bytes_for("decoded-000000.png")? < required {
+            return Err(Error::limit(
+                "Native scratch lacks complete observation free-space budget",
+            ));
+        }
+    }
+    let mut source_sha256: Option<String> = None;
+    let mut process_originals_complete = true;
+    let mut process_secondary_errors = Vec::new();
+    let original = (|| -> Result<RenderedOutput> {
+        let mut native_staged_sources = Vec::new();
+        let mut probe_slot = 0usize;
+        let mut staged = BTreeMap::new();
+        let mut total = 0;
+        for id in &asset_ids {
+            check_cancel(cancel)?;
+            let a = &p.assets[id];
+            if matches!(a.resource, Resource::Color(_)) {
+                continue;
+            }
+            let (root, path) = media_location(&p, a)?;
+            let mount = roots
+                .get(&root)
+                .ok_or_else(|| Error::new("PermissionDenied", "Media mount absent"))?;
+            let mut source = mount.read_file(&path, MAX_MEDIA_BYTES)?;
+            let name = format!("asset-{}.bin", &sha256(id.as_bytes())[..24]);
+            let mut destination = inputs.create(&name)?;
+            let mut staged_hash = Sha256::new();
+            let mut buf = [0; 65536];
+            let mut size = 0;
+            loop {
+                check_cancel(cancel)?;
+                let n = source.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                size += n as u64;
+                total += n as u64;
+                if size > MAX_MEDIA_BYTES || total > MAX_JOB_INPUT_BYTES {
+                    return Err(Error::limit("Staged media exceeds job input budget"));
+                }
+                staged_hash.update(&buf[..n]);
+                destination.write_all(&buf[..n])?;
+            }
+            let staged_sha256 = staged_hash.finish();
+            if let Some(expected) = expected_sha256.and_then(|pins| pins.get(id))
+                && staged_sha256 != *expected
+            {
+                return Err(Error::new(
+                    "StaleReference",
+                    "Staged media bytes changed after the AV plan was prepared",
+                ));
+            }
+            if selected.is_some() {
+                native_staged_sources.push((
+                    Artifact {
+                        root: root.clone(),
+                        path: path.clone(),
+                        sha256: staged_sha256.clone(),
+                        bytes: size,
+                    },
+                    name.clone(),
+                ));
+            }
+            destination.sync_all()?;
+            drop(destination);
+            inputs.seal(&name)?;
+            if input_probe_roster.get(probe_slot) != Some(id) {
+                return Err(Error::new(
+                    "Internal",
+                    "Actual staged probe differs from its original ordered roster",
+                ));
+            }
+            let probe_custody = if selected.is_some() {
+                Some(crate::runtime::Ffv1ProcessCustody::for_input_probe(
+                    output_root,
+                    output,
+                    &staged_sha256,
+                    probe_slot,
+                    &work_root,
+                )?)
+            } else {
+                None
+            };
+            let probe = runtime.probe_observed(
+                inputs.path(),
+                work.path(),
+                &name,
+                cancel,
+                probe_custody.as_ref(),
+            );
+            let probe = if let Some(custody) = &probe_custody {
+                let result = custody.complete(probe);
+                process_originals_complete &= custody.original_capture_complete();
+                if let Some(report) = custody.secondary_report() {
+                    process_secondary_errors.push(report);
+                }
+                result
+            } else {
+                probe
+            };
+            probe_slot += 1;
+            let info = probe?;
+            if !info.video && !info.audio {
+                return Err(Error::unsupported(
+                    "Staged file is not recognized audio/video/image media",
+                ));
+            }
+            if a.kind != "image" {
+                let capacity = info
+                    .frame_capacity(p.profile.fps)?
+                    .ok_or_else(|| Error::unsupported("Staged media has no measurable duration"))?;
+                let required_end = seq
+                    .tracks
+                    .iter()
+                    .flat_map(|t| &t.lanes)
+                    .flat_map(|l| &l.clips)
+                    .filter(|c| &c.asset == id)
+                    .map(|c| c.source.end.0)
+                    .max()
+                    .unwrap_or(0);
+                if required_end > capacity {
+                    return Err(Error::new(
+                        "Conflict",
+                        "Staged media is shorter than the planned source range",
+                    ));
+                }
+            }
+            staged.insert(id.clone(), runtime.input_reference(inputs.path(), &name));
+        }
+        if probe_slot != input_probe_roster.len() {
+            return Err(Error::new(
+                "Internal",
+                "Original input-probe roster was not completely consumed",
+            ));
+        }
+        let native_sources = native_staged_sources
+            .iter()
+            .map(|(source, _)| source.clone())
+            .collect::<Vec<_>>();
+        p.sequences = vec![seq];
+        p.assets.retain(|id, _| asset_ids.contains(id));
+        if let Some(width) = profile.width {
+            p.profile.width = width;
+        }
+        if let Some(height) = profile.height {
+            p.profile.height = height;
+        }
+        let mut document = adapters::write_normal_form(&p, Some(&staged))?;
+        bound_staged_decoder_threads(&mut document);
+        let xml = crate::xml::serialize(&document)?;
+        let mut f = inputs.create("project.mlt")?;
+        f.write_all(xml.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        inputs.seal("project.mlt")?;
+        let native_before = if selected.is_some() {
+            Some(input_root.read("project.mlt", crate::xml::MAX_XML)?)
+        } else {
+            None
+        };
+        let native_identity = native_before
+            .as_ref()
+            .map(|bytes| (sha256(bytes), bytes.len() as u64));
+        let verify_native_inputs = || -> Result<()> {
+            if let Some((digest, bytes)) = &native_identity {
+                crate::color::verify_staged_native_inputs(
+                    &input_root,
+                    digest,
+                    *bytes,
+                    &native_staged_sources,
+                )?;
+            }
+            Ok(())
+        };
+        source_sha256 = native_identity.as_ref().map(|(digest, _)| digest.clone());
+        let custody = if let Some(source) = source_sha256.as_deref() {
+            Some(crate::runtime::Ffv1ProcessCustody::with_owned_work(
+                output_root,
+                output,
+                source,
+                crate::originals::VideoOriginalKind::NativeRender,
+                &work_root,
+            )?)
+        } else {
+            None
+        };
+        let mut native_input = None;
+        let original = (|| -> Result<RenderedOutput> {
+            check_cancel(cancel)?;
+            if let Some(before) = &native_before {
+                let retained = output_root.publish_verified(
+                    "output",
+                    &format!("{output}.native-input.mlt"),
+                    before.as_slice(),
+                    crate::xml::MAX_XML as u64,
+                    &sha256(before),
+                    before.len() as u64,
+                )?;
+                if output_root.digest(&retained.path, crate::xml::MAX_XML as u64)?
+                    != retained.sha256
+                {
+                    return Err(Error::new(
+                        "StaleReference",
+                        "Actual native XML original readback changed before render",
+                    ));
+                }
+                native_input = Some(retained);
+            }
+            let deadline = Instant::now() + runtime.timeout;
+            on_running(inputs.path());
+            verify_native_inputs()?;
+            if profile.id == "av-h264-aac" {
+                // Only the existing av.mux source-pinned recipe can request
+                // this closed internal profile. Retain the older SDK's
+                // complete native stdin/stdout/stderr/exit and source custody.
+                if expected_sha256.is_none()
+                    || asset_ids.len() != 2
+                    || !asset_ids.contains("av-video")
+                    || !asset_ids.contains("av-audio")
+                    || profile.video_codec != Some("libx264")
+                    || profile.audio_codec != Some("aac")
+                    || profile.container != "mp4"
+                    || p.profile.audio_channels != 2
+                {
+                    return Err(Error::new(
+                        "PermissionDenied",
+                        "Native AV mux requires exactly two source-pinned video/audio assets",
+                    ));
+                }
+                runtime.mux_verified_av_observed(
+                    inputs.path(),
+                    work.path(),
+                    p.sequences[0].duration(),
+                    cancel,
+                    deadline,
+                    custody.as_ref(),
+                )?;
+            } else {
+                runtime.render_observed(
+                    inputs.path(),
+                    work.path(),
+                    profile,
+                    cancel,
+                    deadline,
+                    custody.as_ref(),
+                )?;
+            }
+            check_cancel(cancel)?;
+            verify_native_inputs()?;
+            let validated = runtime.validate_output_observed(
+                work.path(),
+                profile,
+                &p.profile,
+                p.sequences[0].duration(),
+                cancel,
+                deadline,
+                custody.as_ref(),
+            )?;
+            let media = validated.media;
+            let mut color_observation = None;
+            if let Some(observed) = &validated.observation {
+                let before = native_before
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid("Original native input bytes missing"))?;
+                let after = input_root.read("project.mlt", crate::xml::MAX_XML)?;
+                if after != *before {
+                    return Err(Error::new(
+                        "StaleReference",
+                        "Actual native XML changed during render",
+                    ));
+                }
+                let retained = native_input.as_ref().ok_or_else(|| {
+                    Error::invalid("Original native XML was not retained before render")
+                })?;
+                if retained.sha256 != sha256(&after) || retained.bytes != after.len() as u64 {
+                    return Err(Error::new(
+                        "StaleReference",
+                        "Retained native XML differs from actual rendered input",
+                    ));
+                }
+                if output_root.digest(&retained.path, crate::xml::MAX_XML as u64)?
+                    != retained.sha256
+                {
+                    return Err(Error::new(
+                        "StaleReference",
+                        "Actual native XML retention changed",
+                    ));
+                }
+                // The exact native MLT plan remains retained for review,
+                // but typed AV mux does not execute that XML. Bind its visual
+                // observation to the actually consumed original FFV1 source
+                // while native_input_sources retains BOTH original digests.
+                let source_binding = if profile.id == "av-h264-aac" {
+                    let video_pin = expected_sha256
+                        .and_then(|pins| pins.get("av-video"))
+                        .ok_or_else(|| Error::invalid("Native AV video pin missing"))?;
+                    let video = native_sources
+                        .iter()
+                        .find(|source| &source.sha256 == video_pin)
+                        .ok_or_else(|| {
+                            Error::new(
+                                "StaleReference",
+                                "Native AV video source is not the retained original",
+                            )
+                        })?;
+                    serde_json::json!({
+                        "source_kind":"verified_ffv1_video_source_bytes",
+                        "root":video.root,"path":video.path,
+                        "sha256":video.sha256,"bytes":video.bytes,"source_first_frame":0,
+                    })
+                } else {
+                    serde_json::json!({
+                        "source_kind":"mlt_render_project_bytes","root":"output","path":retained.path,
+                        "sha256":retained.sha256,"bytes":retained.bytes,"source_first_frame":0,
+                    })
+                };
+                verify_native_inputs()?;
+                color_observation = Some(crate::color::publish_observation(
+                    observed,
+                    &work_root,
+                    output_root,
+                    output,
+                    source_binding,
+                    Some(&native_sources),
+                    (p.profile.width, p.profile.height),
+                    p.profile.fps.num,
+                    p.profile.fps.den,
+                    cancel,
+                )?);
+            }
+            check_cancel(cancel)?;
+            let source =
+                work_root.read_file(&format!("partial.{}", profile.extension), artifact_limit)?;
+            struct CancelReader<'a> {
+                file: File,
+                cancel: &'a AtomicBool,
+            }
+            impl Read for CancelReader<'_> {
+                fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "cancelled",
+                        ));
+                    }
+                    self.file.read(b)
+                }
+            }
+            let reader = CancelReader {
+                file: source,
+                cancel,
+            };
+            let publication = if let Some(observed) = &validated.observation {
+                output_root.publish_verified(
+                    "output",
+                    output,
+                    reader,
+                    artifact_limit,
+                    &observed.video_sha256,
+                    observed.video_bytes,
+                )
+            } else {
+                output_root.publish("output", output, reader, artifact_limit)
+            };
+            let artifact = match publication {
+                Ok(a) => a,
+                Err(e) => {
+                    if !e.outcome_known {
+                        return Err(e);
+                    }
+                    check_cancel(cancel)?;
+                    return Err(e);
+                }
+            };
+            // Publication is the success linearization point. A cancellation arriving after it does not
+            // delete a validated final artifact or relabel success as cancelled.
+            if validated.observation.is_some() {
+                crate::color::verify_published_video(output_root, &artifact)?;
+            }
+            Ok(RenderedOutput {
+                artifact,
+                media,
+                native_input,
+                native_input_sources: native_sources,
+                color_observation,
+            })
+        })();
+        if let Some(custody) = &custody {
+            let result = custody.complete(original);
+            process_originals_complete &= custody.original_capture_complete();
+            if let Some(report) = custody.secondary_report() {
+                process_secondary_errors.push(report);
+            }
+            result
+        } else {
+            original
+        }
+    })();
+    if let Some(raw) = raw_originals {
+        raw.finish(
+            original,
+            source_sha256.as_deref(),
+            process_originals_complete,
+            &process_secondary_errors,
+            &mut inputs,
+            &mut work,
+            &input_root,
+            &work_root,
+        )
+    } else {
+        original
+    }
 }
 
 #[cfg(test)]
@@ -1036,5 +1457,180 @@ mod native_memory_tests {
                 .is_err()
         );
         assert!(prepare_render_document(project, "missing", &profile, &BTreeMap::new()).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "test-tools"))]
+mod native_staging_closure_tests {
+    use super::*;
+    use crate::model::{Clip, Profile, Resource, Timeline, Track};
+    use crate::time::FrameRange;
+    use std::cell::Cell;
+
+    const ORIGINAL: &[u8] = b"original-native-media";
+
+    fn staged_render(tamper: impl FnOnce(&Path)) -> Error {
+        let (runtime, _tools) = crate::runtime::native_closure_test_tools::runtime();
+        let media = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        std::fs::write(media.path().join("fixture.mkv"), ORIGINAL).unwrap();
+        let roots = BTreeMap::from([
+            (
+                "media".into(),
+                Arc::new(Root::open(media.path(), true, false).unwrap()),
+            ),
+            (
+                "output".into(),
+                Arc::new(Root::open(output.path(), true, true).unwrap()),
+            ),
+        ]);
+        let mut project = Project::new(Profile {
+            width: 160,
+            height: 90,
+            ..Profile::default()
+        })
+        .unwrap();
+        project.assets.insert(
+            "a".into(),
+            MediaAsset {
+                id: "a".into(),
+                name: "source".into(),
+                kind: "video".into(),
+                resource: Resource::Scoped {
+                    root: "media".into(),
+                    path: "fixture.mkv".into(),
+                },
+                frames: Some(50),
+                service: "avformat".into(),
+                original: None,
+                proxy: None,
+                opaque: false,
+            },
+        );
+        project.sequences[0].tracks.push(Track {
+            id: "video".into(),
+            name: "video".into(),
+            kind: "av".into(),
+            muted: false,
+            hidden: false,
+            lanes: vec![Timeline {
+                id: "lane_video".into(),
+                clips: vec![Clip {
+                    id: "first".into(),
+                    name: "first".into(),
+                    asset: "a".into(),
+                    start: 0,
+                    source: FrameRange::new(0, 50).unwrap(),
+                    effects: vec![],
+                    binding: None,
+                    speed: (1, 1),
+                }],
+            }],
+            effects: vec![],
+            opaque: false,
+        });
+        project.validate().unwrap();
+        let entered = Cell::new(false);
+        let result = render_impl(
+            &runtime,
+            project,
+            "sequence0",
+            &RenderProfile::get("lossless-video-only").unwrap(),
+            "result.mkv",
+            &roots,
+            &AtomicBool::new(false),
+            Some(&BTreeMap::from([("a".into(), sha256(ORIGINAL))])),
+            MAX_ARTIFACT_BYTES,
+            |inputs| {
+                entered.set(true);
+                let xml = std::fs::read(inputs.join("project.mlt")).unwrap();
+                let staged = inputs.join(format!("asset-{}.bin", &sha256(b"a")[..24]));
+                assert_eq!(std::fs::read(&staged).unwrap(), ORIGINAL);
+                tamper(&staged);
+                assert_eq!(std::fs::read(inputs.join("project.mlt")).unwrap(), xml);
+            },
+        );
+        assert!(
+            entered.get(),
+            "fixture must reach the actual staged render boundary"
+        );
+        let error = result
+            .err()
+            .expect("fixture does not produce an accepted native render");
+        let output_root = &roots["output"];
+        // Failure must publish no accepted video, while preserving the raw
+        // originals and their primary error for inspection.
+        assert!(!output_root.exists("result.mkv").unwrap());
+        for directory in [
+            "result.mkv.raw-original-inputs",
+            "result.mkv.raw-original-work",
+        ] {
+            assert!(
+                std::fs::symlink_metadata(output.path().join(directory))
+                    .unwrap()
+                    .file_type()
+                    .is_dir()
+            );
+        }
+        let retained_xml = output_root
+            .read("result.mkv.native-input.mlt", crate::xml::MAX_XML)
+            .unwrap();
+        assert_eq!(
+            output_root
+                .read(
+                    "result.mkv.raw-original-inputs/project.mlt",
+                    crate::xml::MAX_XML,
+                )
+                .unwrap(),
+            retained_xml
+        );
+        let originals: serde_json::Value = serde_json::from_slice(
+            &output_root
+                .read("result.mkv.raw-originals.json", crate::color::REPORT_LIMIT)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            originals["schema"],
+            "semwright.native-video-raw-originals/1"
+        );
+        assert_eq!(originals["output_path"], "result.mkv");
+        assert_eq!(originals["source_sha256"], sha256(&retained_xml));
+        assert_eq!(originals["original_operation_succeeded"], false);
+        assert_eq!(originals["original_error"]["code"], error.code);
+        assert_eq!(originals["original_error"]["message"], error.message);
+        assert_eq!(
+            originals["original_error"]["outcome_known"],
+            error.outcome_known
+        );
+        assert_eq!(originals["raw_members_complete"], true);
+        assert_eq!(originals["process_originals_complete"], true);
+        assert!(
+            originals["process_secondary_errors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(originals["native_execution_retried"], false);
+        assert_eq!(originals["physical_acceptance"], false);
+        error
+    }
+
+    #[test]
+    fn unchanged_staging_reaches_the_native_process() {
+        // fake-melt rejects the absolute Host render argv. This control proves
+        // staging completed, without pretending the fixture is a video encoder.
+        assert_eq!(staged_render(|_| {}).code, "BackendFailed");
+    }
+
+    #[test]
+    fn replaced_staged_media_is_rejected_with_identical_xml() {
+        let error = staged_render(|path| {
+            let replacement = b"tampered-native-media";
+            assert_eq!(replacement.len(), ORIGINAL.len());
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, replacement).unwrap();
+        });
+        assert_eq!(error.code, "StaleReference");
     }
 }
