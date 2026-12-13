@@ -11,8 +11,8 @@ use windows_sys::Win32::{
             TDF_CALLBACK_TIMER, TDM_CLICK_BUTTON, TDN_CREATED, TDN_TIMER,
         },
         WindowsAndMessaging::{
-            HWND_TOPMOST, IDCANCEL, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
-            SetWindowPos,
+            HWND_TOPMOST, IDCANCEL, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
+            SetForegroundWindow, SetWindowPos, ShowWindow,
         },
     },
 };
@@ -49,8 +49,11 @@ unsafe extern "system" fn callback(
     let watch = unsafe { &*(data as *const Watch<'_>) };
     if notification == TDN_CREATED as u32 {
         // A broker started by an MCP client has no window of its own; keep the question visible.
+        // A launcher that started the broker hidden (SW_HIDE in its startup info) would otherwise
+        // hide this first window too, leaving a question nobody can see until it times out.
         // SAFETY: `hwnd` is the live dialog window passed to this notification.
         unsafe {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             SetForegroundWindow(hwnd);
         }
