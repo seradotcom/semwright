@@ -241,6 +241,14 @@ impl Broker {
             .describe(command)?
             .clone())
     }
+    /// Whether the session owns queued or running jobs. A poisoned lock reports live work so
+    /// callers never revoke a session they could not inspect.
+    pub fn session_has_live_jobs(&self, session: &str) -> bool {
+        match self.jobs.lock() {
+            Ok(jobs) => jobs.has_live(session),
+            Err(_) => true,
+        }
+    }
     pub fn revoke_session(&self, session: &str) {
         if let Ok(mut store) = self.references.lock() {
             store.revoke_session(session);

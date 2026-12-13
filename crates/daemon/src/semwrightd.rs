@@ -95,6 +95,7 @@ async fn run(args: Args) -> Result<()> {
         None => default_endpoint(if args.fake { "fake" } else { "broker" })?,
     };
     let config = config::load(args.config.as_deref())?;
+    let max_sessions = config.max_sessions;
     let upstream_registry_path = if args.fake && args.mcp_upstreams.is_none() {
         None
     } else {
@@ -332,7 +333,8 @@ async fn run(args: Args) -> Result<()> {
         fake = args.fake,
         "broker ready; authorization defaults deny side effects"
     );
-    let result = server::serve_with_questions(&socket, broker, questions, stop.clone()).await;
+    let result =
+        server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions).await;
     stop.cancel();
     for task in recovery_tasks {
         task.abort();
