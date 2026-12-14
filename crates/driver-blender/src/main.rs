@@ -1700,7 +1700,7 @@ struct EffectSession<'a> {
 impl effect::EffectBridge for EffectSession<'_> {
     async fn call(&self, command: &str, args: Value) -> Result<Value> {
         self.context.check_cancelled()?;
-        let seconds = if command == "driver.blender.semantic.state" {
+        let seconds: u64 = if command == "driver.blender.semantic.state" {
             120
         } else {
             62

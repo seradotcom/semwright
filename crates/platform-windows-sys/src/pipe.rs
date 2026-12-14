@@ -237,10 +237,10 @@ pub fn create_owner_only_server(name: &str) -> Result<OwnedPipe> {
 use std::{
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     },
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions,
@@ -613,64 +613,90 @@ pub fn validate_tokio_client_peer(pipe: &NamedPipeClient) -> Result<u32> {
 }
 
 const BROKER_HANDLE_ENV: &str = "SEMWRIGHT_BROKER_PROCESS_HANDLE";
-static BROKER_AUTHORITY: OnceLock<Result<OwnedHandle>> = OnceLock::new();
+static LAUNCHER_AUTHORITY: OnceLock<Option<Result<OwnedHandle>>> = OnceLock::new();
+static SPAWNED_BROKER: Mutex<Option<OwnedHandle>> = Mutex::new(None);
 
-fn broker_authority() -> Result<&'static OwnedHandle> {
-    match BROKER_AUTHORITY.get_or_init(|| {
-        use windows::Win32::{
-            Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle},
-            Storage::FileSystem::SYNCHRONIZE,
-            System::Threading::{GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-        };
+/// Duplicate a process handle so later closure of the source, or environment
+/// changes, cannot retarget the retained broker authority.
+fn retain_process_handle(source: HANDLE) -> Result<OwnedHandle> {
+    use windows::Win32::{
+        Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle},
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    let mut duplicate = HANDLE::default();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle requiring no cleanup.
+    let current = unsafe { GetCurrentProcess() };
+    // SAFETY: current is a valid pseudo-handle; the source value is checked by
+    // DuplicateHandle, and duplicate is writable output owned by this process.
+    unsafe {
+        DuplicateHandle(
+            current,
+            source,
+            current,
+            &mut duplicate,
+            PROCESS_QUERY_LIMITED_INFORMATION.0 | SYNCHRONIZE.0,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::PermissionDenied,
+            "Broker process authority could not be retained",
+        )
+    })?;
+    // SAFETY: DuplicateHandle returned an owned, non-inheritable handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
+}
 
-        let text = std::env::var(BROKER_HANDLE_ENV).map_err(|_| {
-            Error::new(
-                ErrorCode::PermissionDenied,
-                "Broker process authority is required from a trusted launcher",
-            )
-        })?;
-        let value = usize::from_str_radix(&text, 16).map_err(|_| {
-            Error::new(
+/// Authority handed over by a trusted launcher, if one was supplied. A present but
+/// unusable value fails closed instead of falling back to the weaker check.
+fn launcher_authority() -> Option<Result<&'static OwnedHandle>> {
+    let state = LAUNCHER_AUTHORITY.get_or_init(|| {
+        let text = std::env::var(BROKER_HANDLE_ENV).ok()?;
+        let parsed = usize::from_str_radix(&text, 16)
+            .ok()
+            .filter(|value| *value != 0 && *value != usize::MAX && *value != usize::MAX - 1);
+        Some(match parsed {
+            Some(value) => retain_process_handle(HANDLE(value as *mut std::ffi::c_void)),
+            None => Err(Error::new(
                 ErrorCode::PermissionDenied,
                 "Broker process handle is invalid",
-            )
-        })?;
-        if value == 0 || value == usize::MAX || value == usize::MAX - 1 {
-            return Err(Error::new(
-                ErrorCode::PermissionDenied,
-                "Broker process handle is invalid",
-            ));
-        }
-        // The launcher supplies a real handle in this process, not a PID. Duplicate it
-        // once so later environment changes or handle closure cannot retarget authority.
-        let mut duplicate = HANDLE::default();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle requiring no cleanup.
-        let current = unsafe { GetCurrentProcess() };
-        // SAFETY: current is a valid pseudo-handle; the source value is checked by
-        // DuplicateHandle, and duplicate is writable output owned by this process.
-        unsafe {
-            DuplicateHandle(
-                current,
-                HANDLE(value as *mut std::ffi::c_void),
-                current,
-                &mut duplicate,
-                PROCESS_QUERY_LIMITED_INFORMATION.0 | SYNCHRONIZE.0,
-                false,
-                DUPLICATE_HANDLE_OPTIONS(0),
-            )
-        }
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::PermissionDenied,
-                "Broker process authority could not be retained",
-            )
-        })?;
-        // SAFETY: DuplicateHandle returned an owned, non-inheritable handle.
-        Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
-    }) {
+            )),
+        })
+    });
+    state.as_ref().map(|result| match result {
         Ok(handle) => Ok(handle),
         Err(error) => Err(error.clone()),
+    })
+}
+
+/// Record the broker process this process just spawned, so later connections are
+/// bound to that exact process while it lives.
+pub fn retain_spawned_broker(process: RawHandle) -> Result<()> {
+    let handle = retain_process_handle(HANDLE(process))?;
+    live_broker_pid(&handle)?;
+    let mut spawned = SPAWNED_BROKER.lock().map_err(|_| {
+        Error::new(
+            ErrorCode::BackendFailed,
+            "Broker process authority state is unavailable",
+        )
+    })?;
+    *spawned = Some(handle);
+    Ok(())
+}
+
+fn require_retained_broker(pipe: &NamedPipeClient, authority: &OwnedHandle) -> Result<()> {
+    let expected = live_broker_pid(authority)?;
+    let peer = validate_tokio_client_peer(pipe)?;
+    if peer != expected || live_broker_pid(authority)? != expected {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "Named Pipe server is not the retained broker process",
+        ));
     }
+    Ok(())
 }
 
 fn live_broker_pid(authority: &OwnedHandle) -> Result<u32> {
@@ -692,17 +718,30 @@ fn live_broker_pid(authority: &OwnedHandle) -> Result<u32> {
     Ok(pid)
 }
 
-/// Compare a connected pipe with a process handle supplied by a trusted launcher.
-/// This does not establish the launcher's trust or protect against process compromise.
+/// Validate the broker behind a connected pipe.
+///
+/// A process handle from a trusted launcher, or from the broker this process
+/// spawned, binds the connection to that exact process. Without either, the
+/// server must run as the same user in the same session, which is the baseline
+/// check. None of these establish the launcher's trust or protect against
+/// process compromise.
 pub fn validate_tokio_broker_peer(pipe: &NamedPipeClient) -> Result<()> {
-    let authority = broker_authority()?;
-    let expected = live_broker_pid(authority)?;
-    let peer = validate_tokio_client_peer(pipe)?;
-    if peer != expected || live_broker_pid(authority)? != expected {
-        return Err(Error::new(
-            ErrorCode::PermissionDenied,
-            "Named Pipe server is not the retained broker process",
-        ));
+    if let Some(authority) = launcher_authority() {
+        return require_retained_broker(pipe, authority?);
     }
-    Ok(())
+    let mut spawned = SPAWNED_BROKER.lock().map_err(|_| {
+        Error::new(
+            ErrorCode::BackendFailed,
+            "Broker process authority state is unavailable",
+        )
+    })?;
+    if let Some(authority) = spawned.as_ref() {
+        if live_broker_pid(authority).is_ok() {
+            return require_retained_broker(pipe, authority);
+        }
+        // The spawned broker has exited; its handle can no longer name the live
+        // broker, so later connections use the baseline check.
+        *spawned = None;
+    }
+    validate_tokio_client_peer(pipe).map(|_| ())
 }
