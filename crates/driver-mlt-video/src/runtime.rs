@@ -2251,8 +2251,10 @@ fn close_frame_readback(
     Ok(roster)
 }
 
-/// Complete per-frame digest stream: header plus one bounded line per frame.
+/// Complete per-frame digest list: header plus one bounded line per frame.
 pub const FRAME_DIGEST_STREAM: usize = 8 * 1024 * 1024;
+/// Work-directory file that receives the `framehash` digest list.
+pub const FRAME_DIGEST_FILE: &str = "frame-digests.framehash";
 
 /// Parses FFmpeg `framehash` (format version 2, SHA256) for exactly one
 /// rawvideo RGBA stream. Every frame must carry the full packed frame size.
@@ -3412,7 +3414,7 @@ impl Runtime {
                 "framehash".into(),
                 "-hash".into(),
                 "sha256".into(),
-                "pipe:1".into(),
+                self.work_path(work, FRAME_DIGEST_FILE).into_os_string(),
                 "-map".into(),
                 "[png]".into(),
                 "-c:v".into(),
@@ -3436,17 +3438,21 @@ impl Runtime {
                 work,
                 remaining_color_budget(deadline)?,
             )?;
-            let decoded = run_checked_ffv1_original(
+            // The digest list is a work file, not stdout: the decode stage keeps
+            // the same process limits and custody stream originals as schema 1/2.
+            // Its bytes fit the existing 64 MiB peak reserve.
+            run_checked_ffv1_original(
                 custody,
                 "decode",
                 &spec,
                 cancel,
-                FRAME_DIGEST_STREAM,
-                FRAME_DIGEST_STREAM,
-                budget.png_bytes_upper_bound,
+                RETAIN_LOG,
+                TOTAL_LOG,
+                budget.png_bytes_upper_bound.max(FRAME_DIGEST_STREAM as u64),
             )?;
+            let digests = root.read(FRAME_DIGEST_FILE, FRAME_DIGEST_STREAM)?;
             let frame_rgba_sha256 =
-                parse_frame_digests(&decoded.stdout, frame_count, budget.rgba_bytes_per_frame)?;
+                parse_frame_digests(&digests, frame_count, budget.rgba_bytes_per_frame)?;
             if root.exists(&format!("sample-{:06}.png", sample_indices.len()))? {
                 return Err(Error::new(
                     "BackendFailed",
@@ -5041,6 +5047,48 @@ pub(crate) mod native_closure_test_tools {
             "{name}: {frames} frames, report {} bytes, retained PNG {} bytes",
             report.len(),
             observed.retained_png_bytes
+        );
+    }
+
+    #[test]
+    #[ignore = "requires real FFmpeg/ffprobe in SEMWRIGHT_TEST_FFMPEG/SEMWRIGHT_TEST_FFPROBE"]
+    fn real_motion_frames_encode_keeps_process_custody_for_eighteen_second_1080p_films() {
+        let (runtime, _tools) = real_decoder_runtime();
+        let inputs = PrivateDir::new(Path::new("/tmp")).unwrap();
+        let status = std::process::Command::new(&runtime.ffmpeg.path)
+            .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=1920x1080:r=30:d=18")
+            .args(["-frames:v", "540", "-pix_fmt", "rgba", "-start_number", "0"])
+            .arg(inputs.path().join("%06d.png"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let work = PrivateDir::new(Path::new("/tmp")).unwrap();
+        let output = PrivateDir::new(Path::new("/tmp")).unwrap();
+        let output_root = crate::fs::Root::open(output.path(), true, true).unwrap();
+        let pin = "a".repeat(64);
+        let custody = Ffv1ProcessCustody::new(&output_root, "film.mkv", &pin).unwrap();
+        let encoded = runtime.encode_frames_observed(
+            inputs.path(),
+            work.path(),
+            0,
+            540,
+            30,
+            1,
+            1920,
+            1080,
+            &AtomicBool::new(false),
+            Some(&custody),
+        );
+        let encoded = custody.complete(encoded).unwrap();
+        assert_eq!(encoded.observation.frame_rgba_sha256.len(), 540);
+        assert_eq!(encoded.observation.samples.len(), 16);
+        // The decode stage keeps the schema-1/2 stream originals: no stdout.
+        assert!(
+            output_root
+                .read("film.mkv.ffv1-decode.stdout.original.bin", 16_384)
+                .unwrap()
+                .is_empty()
         );
     }
 
