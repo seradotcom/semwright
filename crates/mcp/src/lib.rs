@@ -245,7 +245,7 @@ impl Server {
             let envelope = server
                 .forward_asking(request, running, ClientForm::InputRequired(sender.clone()))
                 .await;
-            let _ = sender.send(CallEvent::Finished(envelope)).await;
+            let _ = sender.send(CallEvent::Finished(Box::new(envelope))).await;
         });
         self.next_round(tool, arguments, events, cancel, ct).await
     }
@@ -366,7 +366,7 @@ enum ClientForm {
 /// What a request running in the background reports to the tool call waiting for it.
 enum CallEvent {
     Question(ApprovalQuestion, oneshot::Sender<ClientDecision>),
-    Finished(Envelope),
+    Finished(Box<Envelope>),
 }
 
 /// A tool call that returned `input_required` and waits for the client's retry. The entry
