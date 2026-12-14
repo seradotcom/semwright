@@ -222,6 +222,13 @@ impl JobStore {
         Ok((entry.snapshot.clone(), changed))
     }
 
+    /// Queued or running jobs keep their session alive: revoking it would cancel them.
+    pub fn has_live(&self, owner: &str) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.owner == owner && !entry.snapshot.state.terminal())
+    }
+
     pub fn revoke_session(&mut self, owner: &str) -> usize {
         let ids: Vec<String> = self
             .entries
@@ -470,5 +477,20 @@ mod tests {
             ErrorCode::NotFound
         );
         assert_eq!(jobs.get("session-b", &b.id).unwrap().id, b.id);
+    }
+
+    #[test]
+    fn only_unfinished_jobs_keep_a_session_live() {
+        let mut jobs = JobStore::default();
+        assert!(!jobs.has_live("session-a"));
+        let job = jobs
+            .reserve("session-a", "fixture.read", CancellationToken::new())
+            .unwrap();
+        assert!(jobs.has_live("session-a"));
+        assert!(!jobs.has_live("session-b"));
+        jobs.mark_running(&job.id).unwrap();
+        assert!(jobs.has_live("session-a"));
+        jobs.finish(&job.id, envelope(true)).unwrap();
+        assert!(!jobs.has_live("session-a"));
     }
 }

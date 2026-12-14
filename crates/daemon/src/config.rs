@@ -55,6 +55,13 @@ pub struct Config {
     pub audit_max_bytes: u64,
     #[serde(default = "retention")]
     pub audit_retention: usize,
+    /// Concurrently retained IPC sessions. Connected sessions and sessions with unfinished
+    /// work are never evicted, so raising this only helps many simultaneous clients.
+    #[serde(default = "max_sessions")]
+    pub max_sessions: usize,
+}
+fn max_sessions() -> usize {
+    crate::server::DEFAULT_MAX_SESSIONS
 }
 fn audit_bytes() -> u64 {
     8 * 1024 * 1024
@@ -80,6 +87,7 @@ impl Default for Config {
             mcp_network: false,
             audit_max_bytes: audit_bytes(),
             audit_retention: retention(),
+            max_sessions: max_sessions(),
         }
     }
 }
@@ -119,10 +127,22 @@ pub fn owner_text(path: &Path, max: usize) -> Result<String> {
 }
 pub fn load(path: Option<&Path>) -> Result<Config> {
     match path {
-        Some(path) => toml::from_str(&owner_text(path, 1_048_576)?)
-            .map_err(|_| Error::invalid("Invalid owner configuration; unknown keys are rejected")),
+        Some(path) => parse(&owner_text(path, 1_048_576)?),
         None => Ok(Config::default()),
     }
+}
+fn parse(text: &str) -> Result<Config> {
+    let config: Config = toml::from_str(text)
+        .map_err(|_| Error::invalid("Invalid owner configuration; unknown keys are rejected"))?;
+    let range = crate::server::MIN_MAX_SESSIONS..=crate::server::MAX_MAX_SESSIONS;
+    if !range.contains(&config.max_sessions) {
+        return Err(Error::invalid(format!(
+            "max_sessions must be between {} and {}",
+            range.start(),
+            range.end()
+        )));
+    }
+    Ok(config)
 }
 /// Parsed manifest and exact UTF-8 bytes from one bounded owner-controlled read.
 /// This is source custody, not a Host profile observation or execution authority.
@@ -741,5 +761,18 @@ trust_driver_everything = true
         assert!(check(grant("nested", &home_path.join(".ssh/nested"), false)).is_err());
         assert!(check(grant("key", &home_path.join(".ssh/driver_key"), false)).is_ok());
         assert!(check(grant("project", &home_path.join("projects/demo"), true)).is_ok());
+    }
+
+    #[test]
+    fn max_sessions_defaults_and_is_bounded() {
+        assert_eq!(parse("").unwrap().max_sessions, 32);
+        assert_eq!(parse("max_sessions = 64").unwrap().max_sessions, 64);
+        for value in [0, 3, 129, 4096] {
+            let Err(error) = parse(&format!("max_sessions = {value}")) else {
+                panic!("max_sessions = {value} was accepted");
+            };
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(error.message.contains("max_sessions"));
+        }
     }
 }
