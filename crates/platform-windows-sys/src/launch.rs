@@ -328,10 +328,10 @@ fn sid_matches(sid: PSID, expected: &[u8]) -> bool {
 }
 
 /// Access bits that only trusted principals may hold on a pinned executable (and, for private
-/// data, that also must not leak its contents). Composite masks such as `FILE_GENERIC_WRITE` and
-/// `FILE_GENERIC_READ` are deliberately not used: they include `READ_CONTROL` and `SYNCHRONIZE`,
-/// which every ordinary read-and-execute grant (`0x1200a9`, e.g. BUILTIN\Users on Program Files)
-/// also carries, and would make every installed application look writable by Users.
+/// data, any read access as well). The write side deliberately avoids `FILE_GENERIC_WRITE`: it
+/// includes `READ_CONTROL` and `SYNCHRONIZE`, which every ordinary read-and-execute grant
+/// (`0x1200a9`, e.g. BUILTIN\Users on Program Files) also carries, and would make every
+/// installed application look writable by Users.
 fn restricted_file_rights(private_data: bool) -> u32 {
     let mutation = FILE_WRITE_DATA.0
         | FILE_APPEND_DATA.0
@@ -342,7 +342,9 @@ fn restricted_file_rights(private_data: bool) -> u32 {
         | WRITE_OWNER.0
         | GENERIC_WRITE.0
         | GENERIC_ALL.0;
-    let confidential = FILE_READ_DATA.0 | GENERIC_READ.0 | GENERIC_ALL.0;
+    // Private data stays as strict as before: any read grant, including the composite
+    // FILE_GENERIC_READ (attributes, extended attributes, security descriptor), is refused.
+    let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
     if private_data {
         mutation | confidential
     } else {
