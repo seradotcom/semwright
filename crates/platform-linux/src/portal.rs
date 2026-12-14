@@ -1732,6 +1732,83 @@ impl Portal {
         )
     }
 }
+impl Portal {
+    /// Recognizes text in a portal screenshot and returns it as named elements.
+    async fn read_elements(&self, ctx: &Context, args: &Value) -> Result<Value> {
+        use semwright_screen_text::{ReadOptions, build_elements, raster::Raster, tesseract};
+        let options = ReadOptions::from_args(args)?;
+        if args.get("ref").is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Capturing a window by reference is not available through the screenshot portal; omit ref and choose the window in the portal dialog",
+            ));
+        }
+        let program = tesseract::executable().ok_or_else(|| {
+            Error::unavailable(
+                "Text recognition needs Tesseract; install the tesseract-ocr package",
+            )
+        })?;
+        let keep_image = args
+            .get("keep_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (path, caller_owned) = match args.get("capture").and_then(Value::as_str) {
+            Some(given) => (
+                semwright_screen_text::owned_capture_path(
+                    &self.artifacts,
+                    given,
+                    &["capture-", "stream-"],
+                )?,
+                true,
+            ),
+            None => {
+                let captured = self.capture(ctx).await?;
+                let path = captured["artifact"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| Error::new(ErrorCode::Internal, "Capture path missing"))?;
+                (path, false)
+            }
+        };
+        let read_path = path.clone();
+        let raster = tokio::task::spawn_blocking(move || Raster::from_png_file(&read_path))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Image decoder stopped unexpectedly"))??;
+        let cleanup = |path: PathBuf| async move {
+            if !caller_owned && !keep_image {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        };
+        if let Err(error) = ctx.check_cancelled() {
+            cleanup(path).await;
+            return Err(error);
+        }
+        let recognition = tokio::select! {
+            result = tesseract::recognize(&program, &raster, &options.languages, Duration::from_secs(60)) => result,
+            _ = ctx.cancellation.cancelled() => Err(Error::new(ErrorCode::Cancelled, "Text recognition cancelled")),
+        };
+        let recognition = match recognition {
+            Ok(recognition) => recognition,
+            Err(error) => {
+                cleanup(path).await;
+                return Err(error);
+            }
+        };
+        let mut result = build_elements(&recognition, Some(&raster), &options);
+        if caller_owned || keep_image {
+            result["capture"] = json!({"artifact": path});
+        } else {
+            cleanup(path).await;
+        }
+        result["scope"] = json!(if caller_owned {
+            "caller_supplied_capture"
+        } else {
+            "user_selected_by_portal"
+        });
+        Ok(result)
+    }
+}
+
 enum RequestBody {
     Options(Options),
     Session(OwnedObjectPath, Options),
@@ -1801,6 +1878,7 @@ impl Backend for Portal {
                 | "pointer.click"
                 | "pointer.scroll"
                 | "screen.capture"
+                | "screen.read_elements"
                 | "screen.stream_info"
                 | "screen.stream.start"
                 | "screen.stream.capture"
@@ -1814,6 +1892,7 @@ impl Backend for Portal {
         Some(
             match command {
                 "screen.capture" => "screen.capture",
+                "screen.read_elements" => "screen.read_elements",
                 "clipboard.read" | "clipboard.write" => "clipboard.portal",
                 "screen.stream_info"
                 | "screen.stream.start"
@@ -1857,6 +1936,24 @@ impl Backend for Portal {
                     "Screenshot portal version {screenshot}; distinct from RemoteDesktop availability"
                 ),
                 remediation: "A user-facing screenshot chooser is required".into(),
+            },
+            Feature {
+                backend: self.name().into(),
+                capability: "screen.read_elements".into(),
+                status: match (screenshot > 0, semwright_screen_text::tesseract::executable()) {
+                    (true, Some(_)) => CapabilityStatus::SupportedWithConsent,
+                    _ => CapabilityStatus::Unavailable,
+                },
+                reason: if semwright_screen_text::tesseract::executable().is_none() {
+                    "Text recognition uses Tesseract, which is not installed".into()
+                } else {
+                    format!(
+                        "Tesseract recognizes text in screenshot portal captures (portal version {screenshot}); results are inferred from pixels"
+                    )
+                },
+                remediation:
+                    "Install the tesseract-ocr package (and tesseract language data for non-English text)"
+                        .into(),
             },
             Feature {
                 backend: self.name().into(),
@@ -1914,6 +2011,7 @@ impl Backend for Portal {
             "clipboard.read" => self.clipboard_read(ctx, args).await,
             "clipboard.write" => self.clipboard_write(ctx, args).await,
             "screen.capture" => self.capture(ctx).await,
+            "screen.read_elements" => self.read_elements(ctx, args).await,
             "screen.stream_info" => Ok(self.screencast_info(&ctx.session).await),
             "screen.stream.start" => self.start_screencast(ctx, args).await,
             "screen.stream.capture" => self.capture_screencast_frame(ctx, args).await,

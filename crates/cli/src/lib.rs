@@ -444,6 +444,25 @@ pub enum Portal {
 #[derive(Subcommand, Debug)]
 pub enum Screen {
     Capture,
+    /// Recognize text on screen (OCR) and list it as named elements with click points.
+    ReadElements {
+        /// Only return elements whose text matches.
+        #[arg(long)]
+        query: Option<String>,
+        /// Require the whole element text to match the query.
+        #[arg(long)]
+        exact: bool,
+        /// Reuse an image returned earlier by `screen capture`.
+        #[arg(long)]
+        capture: Option<String>,
+        /// Language tag to recognize (repeatable), for example en-US or es-MX.
+        #[arg(long = "language")]
+        languages: Vec<String>,
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f64,
+        #[arg(long, default_value_t = 200)]
+        max_elements: u64,
+    },
     StreamInfo,
     StreamStart {
         #[arg(long, default_value = "any")]
@@ -1182,6 +1201,28 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
         },
         Command::Screen { command } => match command {
             Screen::Capture => ("screen.capture".into(), json!({})),
+            Screen::ReadElements {
+                query,
+                exact,
+                capture,
+                languages,
+                min_confidence,
+                max_elements,
+            } => {
+                let mut args =
+                    json!({"min_confidence": min_confidence, "max_elements": max_elements});
+                if let Some(query) = query {
+                    args["query"] = json!(query);
+                    args["match"] = json!(if *exact { "exact" } else { "contains" });
+                }
+                if let Some(capture) = capture {
+                    args["capture"] = json!(capture);
+                }
+                if !languages.is_empty() {
+                    args["languages"] = json!(languages);
+                }
+                ("screen.read_elements".into(), args)
+            }
             Screen::StreamInfo => ("screen.stream_info".into(), json!({})),
             Screen::StreamStart {
                 source,
