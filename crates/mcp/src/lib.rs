@@ -4,10 +4,12 @@ use rmcp::{
     ErrorData, Peer, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-        ClientCapabilities, CreateTaskResult, DetailedTask, ElicitRequestParams, ElicitationAction,
-        ElicitationSchema, EnumSchema, GetTaskParams, GetTaskResult, Implementation, JsonObject,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Task,
-        TaskPayload, TaskStatus, Tool, ToolAnnotations, UpdateTaskParams,
+        ClientCapabilities, CreateTaskResult, DetailedTask, ElicitRequest, ElicitRequestParams,
+        ElicitResult, ElicitationAction, ElicitationSchema, EnumSchema, GetTaskParams,
+        GetTaskResult, Implementation, InputRequest, InputRequests, InputRequiredResult,
+        InputResponses, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+        ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, Tool, ToolAnnotations,
+        UpdateTaskParams,
     },
     service::{ElicitationMode, RequestContext},
 };
@@ -17,11 +19,12 @@ use semwright_types::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 const MAPPINGS: [(&str, &str); 10] = [
     ("semwright_doctor", "doctor"),
@@ -42,6 +45,7 @@ pub struct Server {
     session: Arc<Mutex<Option<String>>>,
     tools: Arc<Vec<Tool>>,
     autostart: Option<Arc<autostart::Autostart>>,
+    waiting: Arc<std::sync::Mutex<HashMap<String, WaitingCall>>>,
 }
 impl Server {
     pub fn new(socket: PathBuf, ticket: Option<PathBuf>) -> Result<Self> {
@@ -51,6 +55,7 @@ impl Server {
             session: Arc::new(Mutex::new(None)),
             tools: Arc::new(tools()?),
             autostart: None,
+            waiting: Arc::default(),
         })
     }
     /// Start the owner's broker on demand (see [`autostart`]). Policy is unchanged.
@@ -121,15 +126,15 @@ impl Server {
         Ok(client)
     }
     async fn forward(&self, request: ExecuteRequest, ct: CancellationToken) -> Envelope {
-        self.forward_asking(request, ct, None).await
+        self.forward_asking(request, ct, ClientForm::None).await
     }
-    /// Forward one request. When `peer` can show a form, the broker may put ordinary approval
-    /// questions for this request to it; see [`ask_client`].
+    /// Forward one request. When the client can show a form, the broker may put ordinary
+    /// approval questions for this request to it; see [`ask_client`] and [`ClientForm`].
     async fn forward_asking(
         &self,
         request: ExecuteRequest,
         ct: CancellationToken,
-        peer: Option<&Peer<RoleServer>>,
+        form: ClientForm,
     ) -> Envelope {
         let id = unique_id();
         let start = Instant::now();
@@ -173,11 +178,17 @@ impl Server {
                 );
             }
         };
-        let peer = peer.filter(|peer| {
-            peer.supported_elicitation_modes()
-                .contains(&ElicitationMode::Form)
-        });
-        if peer.is_some()
+        let form = match form {
+            ClientForm::Request(peer)
+                if !peer
+                    .supported_elicitation_modes()
+                    .contains(&ElicitationMode::Form) =>
+            {
+                ClientForm::None
+            }
+            form => form,
+        };
+        if !matches!(form, ClientForm::None)
             && let Err(error) = client.accept_approval_questions().await
         {
             return Envelope::finish(
@@ -190,11 +201,14 @@ impl Server {
             );
         }
         let answer = |question: ApprovalQuestion| {
-            let peer = peer.cloned();
+            let form = form.clone();
             async move {
-                match peer {
-                    Some(peer) => ask_client(&peer, question).await,
-                    None => ClientDecision::Decline,
+                match form {
+                    ClientForm::Request(peer) => ask_client(&peer, question).await,
+                    ClientForm::InputRequired(events) => {
+                        ask_through_input_required(&events, question).await
+                    }
+                    ClientForm::None => ClientDecision::Decline,
                 }
             }
         };
@@ -213,6 +227,226 @@ impl Server {
             )
         })
     }
+    /// First round of a call whose approval questions travel in `input_required` results.
+    /// The request runs in the background so it can outlive this round.
+    async fn start(
+        &self,
+        request: ExecuteRequest,
+        tool: String,
+        arguments: Option<JsonObject>,
+        ct: CancellationToken,
+    ) -> std::result::Result<CallToolResponse, ErrorData> {
+        self.forget_expired();
+        let (sender, events) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let server = self.clone();
+        let running = cancel.clone();
+        tokio::spawn(async move {
+            let envelope = server
+                .forward_asking(request, running, ClientForm::InputRequired(sender.clone()))
+                .await;
+            let _ = sender.send(CallEvent::Finished(envelope)).await;
+        });
+        self.next_round(tool, arguments, events, cancel, ct).await
+    }
+    /// A retry that carries the client's answer. An unknown or expired handle never runs the
+    /// request again: the first round may already have dispatched it.
+    async fn resume(
+        &self,
+        handle: &str,
+        tool: &str,
+        arguments: Option<JsonObject>,
+        responses: Option<InputResponses>,
+        ct: CancellationToken,
+    ) -> std::result::Result<CallToolResponse, ErrorData> {
+        self.forget_expired();
+        let waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(handle);
+        let Some(waiting) = waiting else {
+            return Ok(expired_retry().into());
+        };
+        if waiting.tool != tool || waiting.arguments != arguments {
+            // A retry for a different call must not answer this question.
+            waiting.cancel.cancel();
+            return Ok(expired_retry().into());
+        }
+        let _ = waiting.answer.send(input_decision(responses.as_ref()));
+        self.next_round(
+            waiting.tool,
+            waiting.arguments,
+            waiting.events,
+            waiting.cancel,
+            ct,
+        )
+        .await
+    }
+    /// Wait for the request's next question or its result.
+    async fn next_round(
+        &self,
+        tool: String,
+        arguments: Option<JsonObject>,
+        mut events: mpsc::Receiver<CallEvent>,
+        cancel: CancellationToken,
+        ct: CancellationToken,
+    ) -> std::result::Result<CallToolResponse, ErrorData> {
+        loop {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                _ = ct.cancelled(), if !cancel.is_cancelled() => {
+                    cancel.cancel();
+                    continue;
+                }
+            };
+            let (question, answer) = match event {
+                Some(CallEvent::Finished(envelope)) => return Ok(envelope_result(&envelope).into()),
+                Some(CallEvent::Question(question, answer)) => (question, answer),
+                None => {
+                    return Err(ErrorData::internal_error(
+                        "Semwright request ended without a result",
+                        None,
+                    ));
+                }
+            };
+            // A cancelled call asks nothing more; the request is already stopping.
+            if cancel.is_cancelled() {
+                let _ = answer.send(ClientDecision::Decline);
+                continue;
+            }
+            let Some(form) = approval_form(&question) else {
+                let _ = answer.send(ClientDecision::UseWindow);
+                continue;
+            };
+            let handle = unique_id();
+            let mut requests = InputRequests::new();
+            requests.insert(
+                APPROVAL_INPUT.into(),
+                InputRequest::Elicitation(ElicitRequest::new(form)),
+            );
+            self.waiting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    handle.clone(),
+                    WaitingCall {
+                        tool,
+                        arguments,
+                        events,
+                        answer,
+                        cancel,
+                        since: Instant::now(),
+                    },
+                );
+            return Ok(InputRequiredResult::new(Some(requests), Some(handle)).into());
+        }
+    }
+    /// Drop calls whose client never came back. A pending question then goes to the window.
+    fn forget_expired(&self) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, waiting| waiting.since.elapsed() < RETRY_WINDOW);
+    }
+}
+
+/// How an approval question for one request can reach the MCP client.
+#[derive(Clone)]
+enum ClientForm {
+    /// The client cannot show a form; the broker uses its own window.
+    None,
+    /// Protocol 2025-11-25 and earlier: the server sends `elicitation/create` itself.
+    Request(Peer<RoleServer>),
+    /// Protocol 2026-07-28 and later: servers may not send requests, so the question goes back
+    /// in an `input_required` result and the answer arrives with the client's retry.
+    InputRequired(mpsc::Sender<CallEvent>),
+}
+
+/// What a request running in the background reports to the tool call waiting for it.
+enum CallEvent {
+    Question(ApprovalQuestion, oneshot::Sender<ClientDecision>),
+    Finished(Envelope),
+}
+
+/// A tool call that returned `input_required` and waits for the client's retry. The entry
+/// is the only state; `requestState` is an unguessable handle to it, never trusted data.
+struct WaitingCall {
+    tool: String,
+    arguments: Option<JsonObject>,
+    events: mpsc::Receiver<CallEvent>,
+    answer: oneshot::Sender<ClientDecision>,
+    cancel: CancellationToken,
+    since: Instant,
+}
+
+/// The retry must arrive within this time; Claude keeps `requestState` for four minutes.
+const RETRY_WINDOW: Duration = Duration::from_secs(240);
+/// Key of the approval form inside `inputRequests` and `inputResponses`.
+const APPROVAL_INPUT: &str = "approval";
+
+/// Hand a question to the waiting tool call and wait for the client's retry. A client that
+/// does not come back in time, or a call that ended, hands the question to the window.
+async fn ask_through_input_required(
+    events: &mpsc::Sender<CallEvent>,
+    question: ApprovalQuestion,
+) -> ClientDecision {
+    let (answer, decision) = oneshot::channel();
+    if events
+        .send(CallEvent::Question(question, answer))
+        .await
+        .is_err()
+    {
+        return ClientDecision::UseWindow;
+    }
+    match tokio::time::timeout(CLIENT_ANSWER_TIMEOUT, decision).await {
+        Ok(Ok(decision)) => decision,
+        _ => ClientDecision::UseWindow,
+    }
+}
+
+fn approval_form(question: &ApprovalQuestion) -> Option<ElicitRequestParams> {
+    let schema = ElicitationSchema::builder()
+        .required_enum_schema(
+            "decision",
+            EnumSchema::builder(vec![
+                APPROVE_ONCE.into(),
+                DECLINE.into(),
+                OPEN_WINDOW.into(),
+            ])
+            .build(),
+        )
+        .title(question.heading.clone())
+        .build()
+        .ok()?;
+    Some(ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: format!("{}\n\n{}", question.heading, question.body),
+        requested_schema: schema,
+    })
+}
+
+/// The client's answer in a retry. Anything but an explicit approve-once choice declines.
+fn input_decision(responses: Option<&InputResponses>) -> ClientDecision {
+    let Some(result) = responses
+        .and_then(|responses| responses.get(APPROVAL_INPUT))
+        .and_then(|value| serde_json::from_value::<ElicitResult>(value.clone()).ok())
+    else {
+        return ClientDecision::Decline;
+    };
+    client_decision(&result.action, result.content.as_ref())
+}
+
+/// Whether this call can carry an approval question in an `input_required` result.
+fn answers_input_required(context: &RequestContext<RoleServer>) -> bool {
+    let modern = context
+        .protocol_version()
+        .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+    let form = context
+        .client_capabilities()
+        .and_then(|capabilities| capabilities.elicitation)
+        .is_some_and(|elicitation| elicitation.form.is_some() || elicitation.url.is_none());
+    modern && form
 }
 
 /// Choices shown by the client. Approving here allows one ordinary action only; the broker
@@ -226,25 +460,8 @@ const CLIENT_ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
 /// Put one approval question to the MCP client as a form. A client that cannot show it, or
 /// fails, hands the question to the broker's window; a dismissed form declines.
 async fn ask_client(peer: &Peer<RoleServer>, question: ApprovalQuestion) -> ClientDecision {
-    let Ok(schema) = ElicitationSchema::builder()
-        .required_enum_schema(
-            "decision",
-            EnumSchema::builder(vec![
-                APPROVE_ONCE.into(),
-                DECLINE.into(),
-                OPEN_WINDOW.into(),
-            ])
-            .build(),
-        )
-        .title(question.heading.clone())
-        .build()
-    else {
+    let Some(params) = approval_form(&question) else {
         return ClientDecision::UseWindow;
-    };
-    let params = ElicitRequestParams::FormElicitationParams {
-        meta: None,
-        message: format!("{}\n\n{}", question.heading, question.body),
-        requested_schema: schema,
     };
     match peer
         .create_elicitation_with_timeout(params, Some(CLIENT_ANSWER_TIMEOUT))
@@ -326,6 +543,22 @@ fn job_from_envelope(
         .ok_or_else(|| ErrorData::internal_error("Broker omitted job state", None))?;
     serde_json::from_value(value)
         .map_err(|_| ErrorData::internal_error("Broker returned malformed job state", None))
+}
+
+fn envelope_result(envelope: &Envelope) -> CallToolResult {
+    let value=serde_json::to_value(envelope).unwrap_or_else(|_|json!({"ok":false,"error":{"code":"Internal","message":"Envelope serialization failed"}}));
+    if envelope.ok {
+        CallToolResult::structured(value)
+    } else {
+        CallToolResult::structured_error(value)
+    }
+}
+
+fn expired_retry() -> CallToolResult {
+    CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+        "This approval is no longer waiting. Its action was not run again; inspect the current \
+         state before calling the tool again.",
+    )])
 }
 
 fn call_tool_result_object(envelope: &Envelope) -> JsonObject {
@@ -522,6 +755,7 @@ impl ServerHandler for Server {
                 ClientCapabilities::builder().enable_tasks().build(),
             ));
         }
+        let arguments = request.arguments.clone();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let execute = if matches!(name, "semwright_execute" | "semwright_execute_task") {
             serde_json::from_value::<ExecuteRequest>(args)
@@ -577,10 +811,41 @@ impl ServerHandler for Server {
             return Ok(CreateTaskResult::new(detailed_task(&job).task).into());
         }
 
+        if request.request_state.is_some() || answers_input_required(&context) {
+            let tool = request.name.to_string();
+            return match request.request_state {
+                Some(handle) => {
+                    self.resume(
+                        &handle,
+                        &tool,
+                        arguments,
+                        request.input_responses,
+                        context.ct,
+                    )
+                    .await
+                }
+                None => match execute {
+                    Ok(execute) => self.start(execute, tool, arguments, context.ct).await,
+                    Err(error) => Ok(envelope_result(&Envelope::finish(
+                        unique_id(),
+                        "mcp.invalid_request".into(),
+                        "transport".into(),
+                        Duration::ZERO,
+                        false,
+                        Err(error),
+                    ))
+                    .into()),
+                },
+            };
+        }
         let envelope = match execute {
             Ok(request) => {
-                self.forward_asking(request, context.ct, Some(&context.peer))
-                    .await
+                self.forward_asking(
+                    request,
+                    context.ct,
+                    ClientForm::Request(context.peer.clone()),
+                )
+                .await
             }
             Err(error) => Envelope::finish(
                 unique_id(),
@@ -591,13 +856,7 @@ impl ServerHandler for Server {
                 Err(error),
             ),
         };
-        let value=serde_json::to_value(&envelope).unwrap_or_else(|_|json!({"ok":false,"error":{"code":"Internal","message":"Envelope serialization failed"}}));
-        Ok(if envelope.ok {
-            CallToolResult::structured(value)
-        } else {
-            CallToolResult::structured_error(value)
-        }
-        .into())
+        Ok(envelope_result(&envelope).into())
     }
 
     async fn get_task(
@@ -690,6 +949,36 @@ mod tests {
                 client_decision(&action, Some(&choice(APPROVE_ONCE))),
                 ClientDecision::Decline
             );
+        }
+    }
+    #[test]
+    fn a_retry_approves_only_with_an_explicit_approve_once_answer() {
+        use super::{APPROVAL_INPUT, APPROVE_ONCE, InputResponses, OPEN_WINDOW, input_decision};
+        use semwright_protocol::ClientDecision;
+        let answer =
+            |value: serde_json::Value| InputResponses::from([(APPROVAL_INPUT.to_owned(), value)]);
+        let accept = |choice: &str| {
+            answer(serde_json::json!({"action":"accept","content":{"decision":choice}}))
+        };
+        assert_eq!(
+            input_decision(Some(&accept(APPROVE_ONCE))),
+            ClientDecision::ApproveOnce
+        );
+        assert_eq!(
+            input_decision(Some(&accept(OPEN_WINDOW))),
+            ClientDecision::UseWindow
+        );
+        let other_key = InputResponses::from([(
+            "other".to_owned(),
+            serde_json::json!({"action":"accept","content":{"decision":APPROVE_ONCE}}),
+        )]);
+        for responses in [
+            None,
+            Some(other_key),
+            Some(answer(serde_json::json!({"action":"decline"}))),
+            Some(answer(serde_json::json!("Approve once"))),
+        ] {
+            assert_eq!(input_decision(responses.as_ref()), ClientDecision::Decline);
         }
     }
     #[test]

@@ -8,7 +8,9 @@
   bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
   When the window cannot be shown, approvals are refused as before.
 - MCP clients that support form elicitation can approve one ordinary change at a time (Approve once,
-  Decline, or Open the Semwright window). Session permissions and destructive, secret,
+  Decline, or Open the Semwright window). On protocol 2026-07-28, where a server may not send the
+  client requests, `semwright-mcp` returns the form in an `input_required` result and reads the
+  answer from the client's retry. Session permissions and destructive, secret,
   code-execution and privilege-sensitive actions are still asked only in the broker's window.
 
 ## 1.1.0

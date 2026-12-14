@@ -27,6 +27,7 @@ uuid.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 semwright-daemon.workspace = true
 semwright-core.workspace = true
 semwright-backends.workspace = true

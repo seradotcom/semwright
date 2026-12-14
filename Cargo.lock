@@ -3494,6 +3494,7 @@ dependencies = [
 name = "semwright-mcp"
 version = "1.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "libc",
  "proptest",

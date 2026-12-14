@@ -257,3 +257,174 @@ async fn legacy_initialization_preserves_read_only_policy() {
         .await
         .unwrap();
 }
+
+/// A 2026-07-28 client that shows approval forms. Servers may not send it requests, so the
+/// question must arrive in an `input_required` result and the answer in the retry.
+#[derive(Clone)]
+struct FormClient {
+    choice: &'static str,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl rmcp::ClientHandler for FormClient {
+    fn get_info(&self) -> ClientConfig {
+        let mut capabilities = ClientCapabilities::builder().build();
+        capabilities.elicitation = Some(
+            rmcp::model::ElicitationCapability::new()
+                .with_form(rmcp::model::FormElicitationCapability::new()),
+        );
+        ClientConfig::new(
+            capabilities,
+            Implementation::new("semwright-sdk-form-test", "1"),
+        )
+    }
+    async fn create_elicitation(
+        &self,
+        request: rmcp::model::ElicitRequestParams,
+        _: rmcp::service::RequestContext<rmcp::RoleClient>,
+    ) -> Result<rmcp::model::ElicitResult, rmcp::ErrorData> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            request,
+            rmcp::model::ElicitRequestParams::FormElicitationParams { .. }
+        ));
+        Ok(
+            rmcp::model::ElicitResult::new(rmcp::model::ElicitationAction::Accept)
+                .with_content(json!({ "decision": self.choice })),
+        )
+    }
+}
+
+/// The broker's own window. These tests must never reach it.
+struct Window(Arc<std::sync::atomic::AtomicUsize>);
+#[async_trait::async_trait]
+impl semwright_core::Approver for Window {
+    async fn approve(
+        &self,
+        _: semwright_core::Approval,
+        _: CancellationToken,
+    ) -> semwright_types::Result<semwright_core::ApprovalAnswer> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(semwright_core::ApprovalAnswer::Declined)
+    }
+}
+
+async fn answer_in_input_required_round(choice: &'static str) -> (Value, usize, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = directory.path().join("runtime");
+    semwright_protocol::private_directory(&runtime).unwrap();
+    let socket = runtime.join("broker.sock");
+    let questions = Arc::new(semwright_daemon::client_questions::ClientQuestions::default());
+    let window = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            profile: Profile::Observe,
+            allow: ["clipboard.write".to_owned()].into(),
+            confirm_mutations: true,
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![Arc::new(FakeDesktop::new())],
+        Audit::open(&directory.path().join("audit"), 65536, 2).unwrap(),
+        Arc::new(semwright_daemon::client_questions::RoutedApprover::new(
+            questions.clone(),
+            Arc::new(Window(window.clone())),
+        )),
+        None,
+        json!({"test":"official-sdk-input-required"}),
+        true,
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let cancel_on_drop = stop.clone().drop_guard();
+    let daemon = tokio::spawn({
+        let socket = socket.clone();
+        let stop = stop.clone();
+        async move {
+            semwright_daemon::server::serve_with_questions(&socket, broker, Some(questions), stop)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_semwright-mcp"))
+        .arg("--socket")
+        .arg(&socket)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let transport = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = FormClient {
+        choice,
+        asked: asked.clone(),
+    }
+    .serve_with_lifecycle(
+        transport,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap();
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("semwright_execute").with_arguments(
+                json!({"command":"clipboard.write","args":{"text":"input required fixture"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    client.cancel().await.unwrap();
+    let _ = child.kill().await;
+    child.wait().await.unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(cancel_on_drop);
+    (
+        result.structured_content.unwrap(),
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        window.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn a_modern_client_approves_once_in_an_input_required_round() {
+    let (envelope, asked, window) = tokio::time::timeout(
+        Duration::from_secs(30),
+        answer_in_input_required_round("Approve once"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    assert_eq!(envelope["data"]["written"], true);
+    assert_eq!((asked, window), (1, 0));
+}
+
+#[tokio::test]
+async fn a_modern_client_declines_in_an_input_required_round() {
+    let (envelope, asked, window) = tokio::time::timeout(
+        Duration::from_secs(30),
+        answer_in_input_required_round("Decline"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "PolicyDenied");
+    assert_eq!((asked, window), (1, 0));
+}
