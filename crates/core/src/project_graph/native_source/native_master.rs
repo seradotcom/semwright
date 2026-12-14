@@ -311,7 +311,13 @@ mod tests {
     #[test]
     fn records_the_two_consumed_media_revisions_once_and_reopens_the_master() {
         let dir = tempfile::tempdir().unwrap();
-        let graph_dir = std::fs::canonicalize(dir.path()).unwrap().join("graph");
+        // Unix requires the canonical spelling; on Windows canonicalize returns a
+        // verbatim \\?\ path, which private data files reject by design.
+        #[cfg(unix)]
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        #[cfg(not(unix))]
+        let base = dir.path().to_path_buf();
+        let graph_dir = base.join("graph");
         let project = g::ProjectId::new();
         let principal = PrincipalBinding::Named("mux-graph-test".into());
         let owner = Owner {
