@@ -1364,7 +1364,7 @@ struct AddonSummary {
     has_plugin_cfg: bool,
 }
 
-/// Scan a project root. Never writes; reads at most [`MAX_FILES`] files and parses text files up
+/// Scan a project root. Never writes; reads at most `MAX_FILES` files and parses text files up
 /// to 2 MiB each.
 pub fn scan(project: &str, root: &Path, max_entries: usize) -> Result<Value> {
     let root = root.canonicalize()?;
