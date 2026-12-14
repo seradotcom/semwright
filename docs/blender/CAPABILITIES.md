@@ -1,6 +1,6 @@
 # Blender semantic capabilities
 
-The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The combined semantic branch exposes **140 Blender capabilities total**: 122 explicitly wired semantic/introspection/authoring descriptors plus 18 curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
+The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The driver exposes **171 Blender capabilities total**: semantic/introspection/authoring descriptors, 16 fixed professional operations and the curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
 
 ## Generic semantic substrate
 
@@ -45,6 +45,45 @@ Refs are generation-bound; semantic mutation rotates the generation and stale re
 - Render settings, still render and scoped .blend open/save.
 
 The original curated scene/object/material/render/file capabilities remain for ergonomic common cases. RNA/operator/add-on introspection remains bounded and read-only; it does not grant generic operator execution.
+
+## Professional operations
+
+Sixteen fixed operations cover the editor actions that Blender only exposes through
+context-sensitive operators. Each is one typed capability with bounded arguments; the
+agent never names an operator, a mode, a context or a file path.
+
+| Capability | What it does | Risk |
+| --- | --- | --- |
+| `driver.blender.modifier.apply` | Apply one Object modifier to single-user Mesh data | destructive |
+| `driver.blender.mesh.boolean` | Union, difference or intersect with another Mesh Object (EXACT, FAST or MANIFOLD solver); optionally hide the cutter | destructive |
+| `driver.blender.mesh.remesh` | Voxel, sharp, smooth or blocks remesh within a bounded grid | destructive |
+| `driver.blender.mesh.decimate` | Collapse ratio, un-subdivide or planar dissolve | destructive |
+| `driver.blender.mesh.normals.recalculate` | Make face normals consistent, outside or inside | mutating |
+| `driver.blender.mesh.shade.set` | Smooth, flat or smooth-by-angle shading | mutating |
+| `driver.blender.mesh.merge_by_distance` | Merge vertices closer than a distance | destructive |
+| `driver.blender.mesh.triangulate` | Triangulate quads and n-gons | destructive |
+| `driver.blender.mesh.separate` | Split into new Objects by loose parts or material | destructive |
+| `driver.blender.object.join` | Join Mesh Objects into a target; sources are removed | destructive |
+| `driver.blender.object.origin.set` | Origin to geometry median, bounds center or a world point | mutating |
+| `driver.blender.object.transform.apply` | Apply location, rotation and/or scale to the data | mutating |
+| `driver.blender.object.convert.mesh` | Convert Curve, Text, Surface or modified Mesh to plain Mesh | destructive |
+| `driver.blender.uv.unwrap` | Angle based, conformal, minimum stretch or smart project into an existing UV layer | mutating |
+| `driver.blender.uv.pack` | Pack UV islands of a UV layer | mutating |
+| `driver.blender.bake.texture` | Bake one Cycles pass (optionally selected-to-active from up to 16 sources) into an Image datablock and pack it | mutating |
+
+Shared rules:
+
+- Targets must be local (not library-linked), in the active view layer and visible.
+- Geometry edits refuse Mesh data shared by several Objects instead of silently changing every user.
+- Inputs are capped at 2,000,000 faces; voxel remesh refuses grids above 2,048 cells per axis; separate
+  refuses more than 1,024 resulting Objects; join accepts at most 64 sources; bakes are capped at
+  8192 x 8192 pixels and 4,096 samples.
+- Selection, active object, Object mode, active UV layer, UV selection sync, 3D cursor, render engine,
+  Cycles samples and the active shader node are restored after every call, including on failure.
+- Bakes always write into the given Image datablock and pack it into the .blend; output paths are never accepted.
+- Results return refreshed refs plus before/after vertex, edge and face counts where geometry changes.
+
+`crates/driver-blender/tests/operations_oracle.py` verifies every operation against real Blender 4.5 in CI.
 
 ## Collection GLB export
 

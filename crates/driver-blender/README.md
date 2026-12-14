@@ -59,6 +59,12 @@ reopened and `persisted` reports whether the saved state still matches (`destruc
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
 
+Common editor actions that Blender only offers as context-sensitive operators (modifier apply,
+booleans, remesh, decimate, normals, shading, merge by distance, triangulate, separate, join,
+origin, transform apply, convert to mesh, UV unwrap/pack and texture bake) are exposed as 16 fixed,
+typed operations. Each one is reviewed individually in `src/operations.py`; the agent never picks
+the operator, its context or an output path. See `docs/blender/CAPABILITIES.md`.
+
 ## Typed GLB handoff
 
 `driver.blender.export.glb` is the supported game-asset handoff primitive. It exports exactly one

@@ -53,6 +53,7 @@ Deep relation traversal means one persistent root can reach subobjects such as m
 | Compositor / shader / texture node trees | Managed | node-tree traversal and generic node graph semantics |
 | Scoped file-backed assets | Managed | allowlisted image/sound/font/movie/cache/volume loading from workspace |
 | Render settings / still render | Managed | curated render commands + nested RNA settings |
+| Professional modeling / UV / bake actions | Managed | 16 fixed typed operations (modifier apply, boolean, remesh, decimate, normals, shading, merge, triangulate, separate, join, origin, transform apply, convert, UV unwrap/pack, texture bake) |
 | Add-ons / operators | Discovery only | bounded introspection; no generic invocation |
 
 ## Property classification
@@ -92,3 +93,5 @@ Semantic completeness does **not** authorize:
 - network access.
 
 Where Blender 4.5 exposes lifecycle only through context-sensitive operators and no dedicated context-safe wrapper exists, that lifecycle remains outside the generic semantic substrate rather than becoming an escape hatch. The bounded armature Edit Mode transaction is an explicit reviewed exception: the operator and transition are fixed internally and are not agent-selectable.
+
+The professional operations in `crates/driver-blender/src/operations.py` are a second reviewed exception of the same kind. Each capability maps to one fixed Blender operator or data API call; operator identifiers, modes, context, output targets and every argument outside the typed schema are fixed internally, and the driver's catalog test rejects any operator call in that file outside the reviewed list. Context-free data APIs (bmesh, Mesh methods, modifiers) are used wherever Blender offers them.
