@@ -14,6 +14,9 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 
 jobs:
   windows-render:
@@ -49,16 +52,13 @@ jobs:
         working-directory: integrations/motion-canvas/runtime
         run: npm run probe
       - name: Stage owner-pinned Node tool for Driver Host
-        shell: pwsh
         run: |
-          $tool = Join-Path $env:RUNNER_TEMP 'semwright-motion-node.exe'
-          Copy-Item (Get-Command node).Source $tool
-          New-Item -ItemType Directory -Force verification/motion-canvas-windows | Out-Null
-          "node_sha256=$((Get-FileHash $tool -Algorithm SHA256).Hash.ToLower())" |
-            Set-Content verification/motion-canvas-windows/runtime-tool-attestation.txt
-          Get-Content verification/motion-canvas-windows/runtime-tool-attestation.txt
+          tool="$RUNNER_TEMP/semwright-motion-node.exe"
+          cp "$(command -v node)" "$tool"
+          mkdir -p verification/motion-canvas-windows
+          echo "node_sha256=$(sha256sum "$tool" | awk '{print $1}')" > verification/motion-canvas-windows/runtime-tool-attestation.txt
+          cat verification/motion-canvas-windows/runtime-tool-attestation.txt
       - name: Real render through the Windows Driver Host sandbox
-        shell: pwsh
         env:
           SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
           SEMWRIGHT_TEST_MOTION_RUNTIME: ${{ github.workspace }}\integrations\motion-canvas\runtime
@@ -66,8 +66,7 @@ jobs:
           SEMWRIGHT_TEST_MOTION_EVIDENCE: ${{ github.workspace }}\verification\motion-canvas-windows\artifacts
         run: |
           cargo test --locked -p semwright-driver-motion-canvas --test windows_live -- --ignored --nocapture 2>&1 |
-            Tee-Object -FilePath verification/motion-canvas-windows/render.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            tee verification/motion-canvas-windows/render.log
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
