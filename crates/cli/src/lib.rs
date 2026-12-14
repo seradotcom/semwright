@@ -501,7 +501,7 @@ pub struct McpConnectOptions {
     /// Accept the suggested risk of every tool without asking.
     #[arg(long)]
     pub accept_suggested: bool,
-    /// Grant Semwright permission to use the server (adds external-mcp:<name> to
+    /// Grant Semwright permission to use the server (adds external-mcp:NAME to
     /// policy.allow) without asking.
     #[arg(long)]
     pub grant: bool,
