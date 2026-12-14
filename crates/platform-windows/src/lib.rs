@@ -7,6 +7,7 @@ pub mod uia;
 
 use async_trait::async_trait;
 use semwright_backend_api::{Backend, Context, ProviderSignal, feature};
+use semwright_platform_common::keys::{self, Key, Modifier};
 use semwright_platform_windows_sys::{capture, clipboard, input, window};
 use semwright_types::{
     CapabilityStatus, Error, ErrorCode, Feature, NativeTarget, Result, Selector,
@@ -41,6 +42,7 @@ pub const COMMANDS: &[&str] = &[
     "ui.toggle",
     "ui.select",
     "ui.expand",
+    "input.key",
     "input.type",
     "pointer.move",
     "pointer.click",
@@ -112,6 +114,118 @@ fn delta_arg(args: &Value, key: &str, limit: f64) -> Result<i32> {
         return Err(Error::invalid(format!("{key} outside contract bounds")));
     }
     Ok(value.round() as i32)
+}
+
+enum Chord {
+    Keys {
+        modifiers: Vec<input::VirtualKey>,
+        key: input::VirtualKey,
+    },
+    /// A character with no key on the active layout and no modifiers: typed as Unicode.
+    Text(String),
+}
+
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+
+fn plain(code: u16) -> input::VirtualKey {
+    input::VirtualKey {
+        code,
+        extended: false,
+    }
+}
+
+fn extended(code: u16) -> input::VirtualKey {
+    input::VirtualKey {
+        code,
+        extended: true,
+    }
+}
+
+/// Translate the portable `input.key` arguments to virtual keys. Shell shortcuts that
+/// would act outside the focused window are refused before anything is sent.
+fn key_chord(args: &Value) -> Result<Chord> {
+    let keysym = args
+        .get("keysym")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::invalid("keysym required"))?;
+    let key = keys::key_from_keysym(keysym)?;
+    let mut modifiers = keys::parse_modifiers(args)?;
+    let named = |code| Ok((code, None::<input::LayoutShift>));
+    let (virtual_key, layout) = match key {
+        Key::Enter => named(plain(0x0d)),
+        Key::Tab => named(plain(0x09)),
+        Key::Escape => named(plain(0x1b)),
+        Key::Backspace => named(plain(0x08)),
+        Key::Delete => named(extended(0x2e)),
+        Key::Insert => named(extended(0x2d)),
+        Key::Home => named(extended(0x24)),
+        Key::End => named(extended(0x23)),
+        Key::PageUp => named(extended(0x21)),
+        Key::PageDown => named(extended(0x22)),
+        Key::Left => named(extended(0x25)),
+        Key::Up => named(extended(0x26)),
+        Key::Right => named(extended(0x27)),
+        Key::Down => named(extended(0x28)),
+        Key::Function(n) if (1..=24).contains(&n) => named(plain(0x70 + u16::from(n) - 1)),
+        Key::Function(_) => Err(Error::invalid("Function key outside F1-F24")),
+        Key::Char(' ') => named(plain(0x20)),
+        Key::Char(c) if c.is_ascii_alphabetic() => {
+            // An uppercase keysym is the shifted key, as on X11.
+            if c.is_ascii_uppercase() && !modifiers.contains(&Modifier::Shift) {
+                modifiers.push(Modifier::Shift);
+            }
+            named(plain(c.to_ascii_uppercase() as u16))
+        }
+        Key::Char(c) if c.is_ascii_digit() => named(plain(c as u16)),
+        Key::Char(c) => {
+            let mut units = [0u16; 2];
+            let encoded = c.encode_utf16(&mut units);
+            match (encoded.len(), input::layout_key(units[0])) {
+                (1, Some((virtual_key, shift))) => Ok((virtual_key, Some(shift))),
+                _ if modifiers.is_empty() => return Ok(Chord::Text(c.to_string())),
+                _ => Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "This character has no key on the active keyboard layout, so it cannot carry modifiers",
+                )),
+            }
+        }
+    }?;
+    if let Some(shift) = layout {
+        for (needed, modifier) in [
+            (shift.shift, Modifier::Shift),
+            (shift.ctrl, Modifier::Ctrl),
+            (shift.alt, Modifier::Alt),
+        ] {
+            if needed && !modifiers.contains(&modifier) {
+                modifiers.push(modifier);
+            }
+        }
+    }
+    modifiers.sort();
+    if keys::windows_shell_shortcut(&modifiers, key) {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "This shortcut acts on the Windows shell, not the focused window; use window.focus or window.close instead",
+        ));
+    }
+    let modifiers = modifiers
+        .into_iter()
+        .map(|modifier| match modifier {
+            Modifier::Ctrl => Ok(plain(VK_CONTROL)),
+            Modifier::Shift => Ok(plain(VK_SHIFT)),
+            Modifier::Alt => Ok(plain(VK_MENU)),
+            Modifier::Meta => Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Windows-key shortcuts act on the shell and are not sent",
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Chord::Keys {
+        modifiers,
+        key: virtual_key,
+    })
 }
 
 impl Windows {
@@ -426,6 +540,16 @@ impl Backend for Windows {
                 )?;
                 Ok(json!({"sent":true}))
             }
+            "input.key" => {
+                let t = target(args)?;
+                let chord = key_chord(args)?;
+                self.ensure_synthetic_target_focused(&t)?;
+                match chord {
+                    Chord::Keys { modifiers, key } => input::key_chord(&modifiers, key)?,
+                    Chord::Text(text) => input::type_unicode(&text)?,
+                }
+                Ok(json!({"sent":true}))
+            }
             "pointer.move" => {
                 let t = target(args)?;
                 self.ensure_synthetic_target_focused(&t)?;
@@ -550,9 +674,64 @@ mod contract_tests {
         assert!(delta_arg(&json!({"dx": f64::NAN}), "dx", 10_000.0).is_err());
     }
 
+    fn chord(args: Value) -> Result<(Vec<u16>, u16)> {
+        match key_chord(&args)? {
+            Chord::Keys { modifiers, key } => {
+                Ok((modifiers.iter().map(|m| m.code).collect(), key.code))
+            }
+            Chord::Text(_) => Err(Error::invalid("text")),
+        }
+    }
+
     #[test]
-    fn unsupported_virtual_key_command_is_not_advertised() {
-        assert!(!COMMANDS.contains(&"input.key"));
+    fn shortcuts_map_to_virtual_keys_in_canonical_order() {
+        assert_eq!(
+            chord(json!({"keysym": 0x73, "modifiers": ["ctrl"]})).unwrap(),
+            (vec![VK_CONTROL], 0x53)
+        );
+        assert_eq!(
+            chord(json!({"keysym": 0x50, "modifiers": ["ctrl"]})).unwrap(),
+            (vec![VK_CONTROL, VK_SHIFT], 0x50)
+        );
+        assert_eq!(chord(json!({"keysym": 0xff0d})).unwrap(), (vec![], 0x0d));
+        assert_eq!(
+            chord(json!({"keysym": 0xffc9, "modifiers": ["alt"]})).unwrap(),
+            (vec![VK_MENU], 0x7b)
+        );
+        assert!(matches!(
+            key_chord(&json!({"keysym": 0xff53})).unwrap(),
+            Chord::Keys {
+                key: input::VirtualKey {
+                    code: 0x27,
+                    extended: true
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shell_shortcuts_are_refused_before_sending() {
+        for args in [
+            json!({"keysym": 0xff09, "modifiers": ["alt"]}),
+            json!({"keysym": 0xffc1, "modifiers": ["alt"]}),
+            json!({"keysym": 0x72, "modifiers": ["meta"]}),
+            json!({"keysym": 0xff1b, "modifiers": ["ctrl", "shift"]}),
+        ] {
+            assert_eq!(
+                key_chord(&args).err().unwrap().code,
+                ErrorCode::PolicyDenied
+            );
+        }
+        assert_eq!(
+            key_chord(&json!({"keysym": 0xffe3})).err().unwrap().code,
+            ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn keyboard_and_pointer_commands_are_advertised() {
+        assert!(COMMANDS.contains(&"input.key"));
         assert!(COMMANDS.contains(&"input.type"));
         assert!(COMMANDS.contains(&"pointer.move"));
         assert!(COMMANDS.contains(&"pointer.click"));

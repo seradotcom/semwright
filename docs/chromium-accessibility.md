@@ -1,0 +1,55 @@
+# Chromium and Electron apps
+
+Chrome, Edge and Electron apps such as Figma desktop, VS Code, Slack, Discord and Notion draw
+their content with Chromium. To save memory, Chromium builds the accessibility tree for that
+content only when it believes an assistive technology (a screen reader) is reading it. Until then
+`ui.snapshot` sees the window frame and an empty document, and an agent is pushed toward
+screenshots and pixel clicks.
+
+Semwright asks for the tree the way a screen reader does, so these apps can be driven through
+semantic UI operations (`ui.snapshot`, `ui.find`, `ui.invoke`, `ui.set_text`) instead of pixels.
+
+## Apps that are already running
+
+- **Windows.** A window-scoped `ui.snapshot` of a Chromium window (class `Chrome_WidgetWin_*`)
+  first sends each renderer host window (`Chrome_RenderWidgetHostHWND`) the requests a screen
+  reader sends: the MSAA client object and its name, and the UI Automation root, AutomationId and
+  TextPattern. The first snapshot of a window waits up to 1.5 seconds for the web tree to
+  appear; later snapshots do not wait. No system-wide setting such as the screen reader flag is
+  changed.
+- **macOS.** When Semwright first observes an application it sets `AXManualAccessibility` on the
+  application element, the app-scoped request that Chromium and Electron honour. Semwright does
+  not set `AXEnhancedUserInterface`, which changes window animation and positioning in some apps.
+- **Linux.** Chromium follows the desktop's accessibility setting. Launch
+  through `app.launch` with `chromium_accessibility` (below) when the desktop does not enable it.
+
+Chromium may still keep parts of the tree minimal for apps that disable accessibility themselves.
+When a snapshot of an app stays empty, launch it through `app.launch` with
+`chromium_accessibility = true`.
+
+## Launching with the tree enabled
+
+An owner-configured launch key can start a Chromium or Electron app with
+`--force-renderer-accessibility`, which builds the full tree from startup. On Linux Semwright also
+sets `ACCESSIBILITY_ENABLED=1`, which Electron reads at startup.
+
+```toml
+[applications.figma]
+executable = 'C:\Users\you\AppData\Local\Figma\app-125.4.9\Figma.exe'
+sha256 = "<lowercase SHA-256 of that file>"
+chromium_accessibility = true
+```
+
+The agent calls `app.launch` with `{"application": "figma"}`. It never supplies the executable,
+arguments, environment or working directory. Each launch requires approval and re-verifies the
+file's digest, so an app that updates itself (Figma, VS Code, Slack) needs its digest refreshed
+after an update.
+
+## Shortcuts
+
+`input.key` accepts an optional `modifiers` list (`ctrl`, `shift`, `alt`, `meta`) for shortcuts
+such as Ctrl+S, sent to the focused window only. Windows supports modifiers; the X11, portal and
+macOS backends refuse them for now instead of dropping them. Shortcuts that act on the desktop
+shell rather than the focused window (Alt+Tab, Alt+F4, Ctrl+Esc, Ctrl+Shift+Esc, Ctrl+Alt+Del and
+any Windows-key chord) are refused; use `window.focus` or `window.close`, which carry their own
+approval.

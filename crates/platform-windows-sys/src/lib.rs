@@ -6,6 +6,8 @@ pub mod pe;
 #[cfg(target_os = "windows")]
 pub mod capture;
 #[cfg(target_os = "windows")]
+pub mod chromium;
+#[cfg(target_os = "windows")]
 pub mod clipboard;
 #[cfg(target_os = "windows")]
 pub mod console;

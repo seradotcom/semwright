@@ -18,6 +18,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 semwright-backend-api.workspace = true
 semwright-platform-api.workspace = true
+semwright-platform-common.workspace = true
 semwright-platform-windows-sys.workspace = true
 semwright-types.workspace = true
 
