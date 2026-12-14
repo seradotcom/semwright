@@ -29,6 +29,10 @@ const SUPPORTED_BLENDER_VERSION: [u64; 3] = [4, 5, 14];
 const LEGACY_DESCRIPTORS: &str = include_str!("../../../schemas/commands.json");
 #[cfg(test)]
 const SEMANTIC_PY: &str = include_str!("semantic.py");
+#[cfg(test)]
+const OPERATIONS_PY: &str = include_str!("operations.py");
+#[cfg(test)]
+const BRIDGE_PY: &str = include_str!("bridge.py");
 
 fn curated_capabilities() -> Result<Vec<Capability>> {
     let rows: Vec<CommandDescriptor> = serde_json::from_str(LEGACY_DESCRIPTORS)?;
@@ -1428,10 +1432,345 @@ fn effect_capabilities() -> Vec<Capability> {
     vec![plan, apply]
 }
 
+/// One fixed professional operation. The operator, its context and every argument outside the
+/// typed schema are fixed inside the Blender runtime (`operations.py`); nothing here selects an
+/// operator by name.
+fn operation_descriptor(
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    output_schema: Value,
+    risk: Risk,
+    timeout_ms: u64,
+) -> Capability {
+    let idempotency = if risk == Risk::Destructive {
+        Idempotency::Destructive
+    } else {
+        Idempotency::NonIdempotent
+    };
+    let mut capability = semantic_descriptor(
+        name,
+        description,
+        input_schema,
+        output_schema,
+        risk,
+        idempotency,
+    );
+    capability.descriptor.timeout_ms = timeout_ms;
+    capability.tags.push("operation".into());
+    capability
+}
+
+fn operation_object_input(properties: Value, required: &[&str]) -> Value {
+    let mut all = json!({"object_ref":semantic_ref_schema()});
+    if let (Some(all), Some(extra)) = (all.as_object_mut(), properties.as_object()) {
+        all.extend(extra.clone());
+    }
+    let mut needed = vec!["object_ref"];
+    needed.extend_from_slice(required);
+    json!({"type":"object","properties":all,"required":needed,"additionalProperties":false})
+}
+
+fn operation_output(properties: Value, required: &[&str]) -> Value {
+    let mut all = json!({"ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}});
+    if let (Some(all), Some(extra)) = (all.as_object_mut(), properties.as_object()) {
+        all.extend(extra.clone());
+    }
+    let mut needed = vec!["ref", "changed", "generation"];
+    needed.extend_from_slice(required);
+    json!({"type":"object","properties":all,"required":needed,"additionalProperties":false})
+}
+
+fn operation_capabilities() -> Vec<Capability> {
+    const GEOMETRY_TIMEOUT_MS: u64 = 120_000;
+    const BAKE_TIMEOUT_MS: u64 = 300_000;
+    let counts = json!({"type":"object","properties":{
+        "vertices":{"type":"integer","minimum":0},"edges":{"type":"integer","minimum":0},"faces":{"type":"integer","minimum":0}
+    },"required":["vertices","edges","faces"],"additionalProperties":false});
+    let name = json!({"type":"string","maxLength":128});
+    let layer = json!({"type":"string","minLength":1,"maxLength":128});
+    let vector = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
+    let geometry = |extra: Value, required: &[&str]| {
+        let mut properties = json!({"before":counts.clone(),"after":counts.clone()});
+        if let (Some(all), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
+            all.extend(extra.clone());
+        }
+        let mut needed = vec!["before", "after"];
+        needed.extend_from_slice(required);
+        operation_output(properties, &needed)
+    };
+    let refs = json!({"type":"array","minItems":1,"maxItems":64,"items":semantic_ref_schema()});
+    vec![
+        operation_descriptor(
+            "driver.blender.modifier.apply",
+            "Apply one Object modifier to its single-user Mesh data, making the result permanent",
+            json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
+            geometry(
+                json!({"modifier":name.clone(),"type":{"type":"string","maxLength":64},"was_first":{"type":"boolean"}}),
+                &["modifier", "type", "was_first"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.boolean",
+            "Cut, merge or intersect a Mesh Object with another Mesh Object and keep the result as geometry",
+            operation_object_input(
+                json!({
+                    "operand_ref":semantic_ref_schema(),
+                    "operation":{"type":"string","enum":["UNION","DIFFERENCE","INTERSECT"]},
+                    "solver":{"type":"string","enum":["EXACT","FAST","MANIFOLD"],"default":"EXACT"},
+                    "operand_action":{"type":"string","enum":["KEEP","HIDE"],"default":"KEEP"}
+                }),
+                &["operand_ref", "operation"],
+            ),
+            geometry(
+                json!({"operand_ref":semantic_ref_schema(),"operation":{"type":"string","maxLength":16},"solver":{"type":"string","maxLength":16},"operand_hidden":{"type":"boolean"}}),
+                &["operand_ref", "operation", "solver", "operand_hidden"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.remesh",
+            "Rebuild a Mesh Object's topology with voxel or octree remeshing within a bounded grid",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["VOXEL","SHARP","SMOOTH","BLOCKS"],"default":"VOXEL"},
+                    "voxel_size":{"type":"number","minimum":0.0001,"maximum":1000,"default":0.1},
+                    "adaptivity":{"type":"number","minimum":0,"maximum":1,"default":0},
+                    "octree_depth":{"type":"integer","minimum":1,"maximum":10,"default":4},
+                    "scale":{"type":"number","minimum":0,"maximum":0.99,"default":0.9},
+                    "sharpness":{"type":"number","minimum":0,"maximum":10,"default":1},
+                    "remove_disconnected":{"type":"boolean","default":false},
+                    "smooth_shading":{"type":"boolean","default":false}
+                }),
+                &[],
+            ),
+            geometry(json!({"mode":{"type":"string","maxLength":16}}), &["mode"]),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.decimate",
+            "Reduce a Mesh Object's polygon count by collapse ratio, un-subdivision or planar dissolve",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["COLLAPSE","UNSUBDIV","DISSOLVE"],"default":"COLLAPSE"},
+                    "ratio":{"type":"number","minimum":0,"maximum":1,"default":0.5},
+                    "iterations":{"type":"integer","minimum":1,"maximum":32,"default":1},
+                    "angle_limit":{"type":"number","minimum":0,"maximum":std::f64::consts::PI,"default":0.0872665},
+                    "use_symmetry":{"type":"boolean","default":false},
+                    "symmetry_axis":{"type":"string","enum":["X","Y","Z"],"default":"X"},
+                    "triangulate":{"type":"boolean","default":false}
+                }),
+                &[],
+            ),
+            geometry(json!({"mode":{"type":"string","maxLength":16}}), &["mode"]),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.normals.recalculate",
+            "Make a Mesh Object's face normals consistent, pointing outside or inside",
+            operation_object_input(json!({"inside":{"type":"boolean","default":false}}), &[]),
+            operation_output(
+                json!({"inside":{"type":"boolean"},"faces":{"type":"integer","minimum":0}}),
+                &["inside", "faces"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.shade.set",
+            "Shade a Mesh Object smooth, flat or smooth by angle",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["SMOOTH","FLAT","SMOOTH_BY_ANGLE"]},
+                    "angle":{"type":"number","minimum":0,"maximum":std::f64::consts::PI,"default":std::f64::consts::FRAC_PI_6},
+                    "keep_sharp_edges":{"type":"boolean","default":true}
+                }),
+                &["mode"],
+            ),
+            operation_output(json!({"mode":{"type":"string","maxLength":16}}), &["mode"]),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.merge_by_distance",
+            "Merge a Mesh Object's vertices that lie within a distance of each other",
+            operation_object_input(
+                json!({"distance":{"type":"number","minimum":0,"maximum":10,"default":0.0001}}),
+                &[],
+            ),
+            geometry(
+                json!({"removed_vertices":{"type":"integer","minimum":0}}),
+                &["removed_vertices"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.triangulate",
+            "Convert every quad and n-gon of a Mesh Object into triangles",
+            operation_object_input(
+                json!({
+                    "quad_method":{"type":"string","enum":["BEAUTY","FIXED","ALTERNATE","SHORT_EDGE","LONG_EDGE"],"default":"BEAUTY"},
+                    "ngon_method":{"type":"string","enum":["BEAUTY","EAR_CLIP"],"default":"BEAUTY"}
+                }),
+                &[],
+            ),
+            geometry(json!({}), &[]),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.separate",
+            "Split a Mesh Object into new Objects by loose parts or by material",
+            operation_object_input(
+                json!({"mode":{"type":"string","enum":["LOOSE","MATERIAL"],"default":"LOOSE"}}),
+                &[],
+            ),
+            operation_output(
+                json!({"created":{"type":"array","maxItems":1024,"items":{"type":"object","properties":{"ref":semantic_ref_schema(),"name":name.clone()},"required":["ref","name"],"additionalProperties":false}}}),
+                &["created"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.join",
+            "Join Mesh Objects into a target Mesh Object; the source Objects are removed",
+            operation_object_input(json!({"source_refs":refs}), &["source_refs"]),
+            geometry(
+                json!({"joined":{"type":"array","maxItems":64,"items":name.clone()}}),
+                &["joined"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.origin.set",
+            "Move an Object's origin to its geometry median, bounds center or a world point without moving the geometry",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["GEOMETRY_MEDIAN","GEOMETRY_BOUNDS","POINT"]},
+                    "point":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":-1000000,"maximum":1000000}}
+                }),
+                &["mode"],
+            ),
+            operation_output(
+                json!({"mode":{"type":"string","maxLength":32},"location":vector.clone()}),
+                &["mode", "location"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.transform.apply",
+            "Bake an Object's location, rotation and/or scale into its data and reset them",
+            operation_object_input(
+                json!({
+                    "location":{"type":"boolean","default":false},
+                    "rotation":{"type":"boolean","default":true},
+                    "scale":{"type":"boolean","default":true}
+                }),
+                &[],
+            ),
+            operation_output(
+                json!({"location":vector.clone(),"rotation_euler":vector.clone(),"scale":vector}),
+                &["location", "rotation_euler", "scale"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.convert.mesh",
+            "Convert a Curve, Text, Surface or modified Mesh Object into plain Mesh geometry",
+            operation_object_input(json!({}), &[]),
+            operation_output(
+                json!({"source_type":{"type":"string","maxLength":32},"after":counts.clone()}),
+                &["source_type", "after"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.uv.unwrap",
+            "Unwrap every face of a Mesh Object into an existing UV layer (angle based, conformal, minimum stretch or smart project)",
+            operation_object_input(
+                json!({
+                    "method":{"type":"string","enum":["ANGLE_BASED","CONFORMAL","MINIMUM_STRETCH","SMART_PROJECT"],"default":"ANGLE_BASED"},
+                    "uv_layer":layer.clone(),
+                    "margin":{"type":"number","minimum":0,"maximum":1,"default":0.001},
+                    "angle_limit":{"type":"number","minimum":0,"maximum":std::f64::consts::FRAC_PI_2,"default":1.15192},
+                    "correct_aspect":{"type":"boolean","default":true},
+                    "fill_holes":{"type":"boolean","default":true}
+                }),
+                &[],
+            ),
+            operation_output(
+                json!({"uv_layer_ref":semantic_ref_schema(),"uv_layer":name.clone(),"method":{"type":"string","maxLength":32}}),
+                &["uv_layer_ref", "uv_layer", "method"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.uv.pack",
+            "Pack the UV islands of a Mesh Object's UV layer into the unit square",
+            operation_object_input(
+                json!({
+                    "uv_layer":layer.clone(),
+                    "margin":{"type":"number","minimum":0,"maximum":1,"default":0.001},
+                    "rotate":{"type":"boolean","default":true}
+                }),
+                &[],
+            ),
+            operation_output(
+                json!({"uv_layer_ref":semantic_ref_schema(),"uv_layer":name}),
+                &["uv_layer_ref", "uv_layer"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.bake.texture",
+            "Bake one Cycles pass of a Mesh Object (optionally from high-poly sources) into an Image datablock and pack it into the file",
+            operation_object_input(
+                json!({
+                    "image_ref":semantic_ref_schema(),
+                    "type":{"type":"string","enum":["COMBINED","AO","SHADOW","POSITION","NORMAL","UV","ROUGHNESS","EMIT","ENVIRONMENT","DIFFUSE","GLOSSY","TRANSMISSION"]},
+                    "samples":{"type":"integer","minimum":1,"maximum":4096,"default":16},
+                    "margin":{"type":"integer","minimum":0,"maximum":64,"default":16},
+                    "uv_layer":layer,
+                    "source_refs":{"type":"array","maxItems":16,"items":semantic_ref_schema()},
+                    "cage_extrusion":{"type":"number","minimum":0,"maximum":10,"default":0},
+                    "max_ray_distance":{"type":"number","minimum":0,"maximum":1000,"default":0},
+                    "normal_space":{"type":"string","enum":["TANGENT","OBJECT"],"default":"TANGENT"},
+                    "pass_filter":{"type":"array","maxItems":7,"uniqueItems":true,"items":{"type":"string","enum":["EMIT","DIRECT","INDIRECT","COLOR","DIFFUSE","GLOSSY","TRANSMISSION"]}}
+                }),
+                &["image_ref", "type"],
+            ),
+            operation_output(
+                json!({
+                    "image_ref":semantic_ref_schema(),"type":{"type":"string","maxLength":32},
+                    "width":{"type":"integer","minimum":1,"maximum":65536},"height":{"type":"integer","minimum":1,"maximum":65536},
+                    "packed":{"type":"boolean"}
+                }),
+                &["image_ref", "type", "width", "height", "packed"],
+            ),
+            Risk::Mutating,
+            BAKE_TIMEOUT_MS,
+        ),
+    ]
+}
+
 fn capabilities() -> Result<Vec<Capability>> {
     let mut values = curated_capabilities()?;
     values.extend(introspection_capabilities());
     values.extend(semantic_capabilities());
+    values.extend(operation_capabilities());
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
     Ok(values)
@@ -2192,6 +2531,98 @@ mod tests {
                 &json!({"path":"scene.blend","typed":oversized,"expected_base":expected,"expected_state":expected})
             )
         );
+    }
+
+    #[test]
+    fn professional_operations_are_fixed_bounded_and_governed() {
+        let operations = operation_capabilities();
+        assert_eq!(operations.len(), 16);
+        for capability in &operations {
+            let name = &capability.descriptor.name;
+            assert!(
+                BRIDGE_PY.contains(&format!("\"{name}\": (operations.")),
+                "{name} must be wired to one fixed bridge method"
+            );
+            assert!(
+                capability.descriptor.risk.mutates(),
+                "{name} must be governed as a mutation"
+            );
+            assert!(!capability.descriptor.dry_run);
+            assert!(capability.descriptor.timeout_ms <= 300_000);
+            let input = serde_json::to_string(&capability.descriptor.input_schema).unwrap();
+            assert!(input.contains("\"additionalProperties\":false"), "{name}");
+            for forbidden in ["\"operator\"", "\"filepath\"", "\"path\"", "\"script\""] {
+                assert!(!input.contains(forbidden), "{name} exposes {forbidden}");
+            }
+        }
+        for destructive in [
+            "driver.blender.modifier.apply",
+            "driver.blender.mesh.boolean",
+            "driver.blender.object.join",
+            "driver.blender.mesh.separate",
+        ] {
+            let capability = operations
+                .iter()
+                .find(|capability| capability.descriptor.name == destructive)
+                .unwrap();
+            assert_eq!(capability.descriptor.risk, Risk::Destructive);
+            assert!(capability.descriptor.risk.sensitive());
+        }
+        let wired = BRIDGE_PY.matches("\": (operations.").count();
+        assert_eq!(
+            wired,
+            operations.len(),
+            "bridge wires an operation without a descriptor"
+        );
+    }
+
+    #[test]
+    fn professional_operations_call_only_reviewed_blender_operators() {
+        let allowed = [
+            "object.mode_set",
+            "mesh.reveal",
+            "mesh.select_all",
+            "object.modifier_apply",
+            "object.shade_smooth_by_angle",
+            "object.join",
+            "mesh.separate",
+            "object.origin_set",
+            "object.transform_apply",
+            "object.convert",
+            "uv.smart_project",
+            "uv.unwrap",
+            "uv.pack_islands",
+            "object.bake",
+        ];
+        let mut seen = 0;
+        for (index, _) in OPERATIONS_PY.match_indices("bpy.ops") {
+            let rest = &OPERATIONS_PY[index + "bpy.ops".len()..];
+            let identifier: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            let identifier = identifier.trim_start_matches('.');
+            assert!(
+                allowed.contains(&identifier),
+                "operations.py reaches unreviewed operator `bpy.ops{rest:.40}`"
+            );
+            seen += 1;
+        }
+        assert!(seen >= allowed.len());
+        for token in [
+            "eval(",
+            "exec(",
+            "__import__(",
+            "subprocess",
+            "os.system(",
+            "getattr(self.bpy.ops",
+            "filepath=",
+        ] {
+            assert!(
+                !OPERATIONS_PY.contains(token),
+                "operations.py contains {token}"
+            );
+        }
     }
 
     #[test]
