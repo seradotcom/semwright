@@ -1,0 +1,76 @@
+name: Motion Canvas Windows render
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/driver-motion-canvas/**'
+      - 'crates/driver-host/**'
+      - 'crates/platform-windows-sys/**'
+      - 'crates/platform-host/**'
+      - 'integrations/motion-canvas/runtime/**'
+      - '.github/workflows/motion-canvas-windows-render.yml'
+concurrency:
+  group: motion-canvas-windows-render-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+
+jobs:
+  windows-render:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: motion-canvas-windows-render
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: integrations/motion-canvas/runtime/package-lock.json
+      - name: Install exact runtime without package scripts
+        working-directory: integrations/motion-canvas/runtime
+        run: npm ci --ignore-scripts
+      - name: Runtime contract tests
+        working-directory: integrations/motion-canvas/runtime
+        run: npm test
+      - name: Install pinned Firefox into the runtime bundle
+        working-directory: integrations/motion-canvas/runtime
+        run: npx --no-install playwright install firefox
+      - name: Probe exact runtime outside the sandbox
+        working-directory: integrations/motion-canvas/runtime
+        run: npm run probe
+      - name: Stage owner-pinned Node tool for Driver Host
+        shell: pwsh
+        run: |
+          $tool = Join-Path $env:RUNNER_TEMP 'semwright-motion-node.exe'
+          Copy-Item (Get-Command node).Source $tool
+          New-Item -ItemType Directory -Force verification/motion-canvas-windows | Out-Null
+          "node_sha256=$((Get-FileHash $tool -Algorithm SHA256).Hash.ToLower())" |
+            Set-Content verification/motion-canvas-windows/runtime-tool-attestation.txt
+          Get-Content verification/motion-canvas-windows/runtime-tool-attestation.txt
+      - name: Real render through the Windows Driver Host sandbox
+        shell: pwsh
+        env:
+          SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
+          SEMWRIGHT_TEST_MOTION_RUNTIME: ${{ github.workspace }}\integrations\motion-canvas\runtime
+          SEMWRIGHT_TEST_MOTION_NODE: ${{ runner.temp }}\semwright-motion-node.exe
+          SEMWRIGHT_TEST_MOTION_EVIDENCE: ${{ github.workspace }}\verification\motion-canvas-windows\artifacts
+        run: |
+          cargo test --locked -p semwright-driver-motion-canvas --test windows_live -- --ignored --nocapture 2>&1 |
+            Tee-Object -FilePath verification/motion-canvas-windows/render.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: motion-canvas-windows-render-evidence
+          path: verification/motion-canvas-windows
+          if-no-files-found: warn

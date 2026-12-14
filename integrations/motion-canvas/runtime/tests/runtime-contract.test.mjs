@@ -30,6 +30,8 @@ test('runtime dependencies use exact versions', () => {
 test('render harness is bound to Driver Host, runtime-bundle Firefox, and local origin', () => {
   assert.ok(render.includes('SEMWRIGHT_DRIVER_SANDBOX'));
   assert.ok(render.includes('landlock-bwrap-v1'));
+  assert.ok(render.includes('windows-appcontainer-job-v1'));
+  assert.ok(render.includes("process.platform === 'win32' ? 'junction' : 'dir'"));
   assert.ok(render.includes('buildForEditor:true'));
   assert.ok(render.includes('project:normalizePath(projectEntry)'));
   assert.ok(render.includes("await import(motionPluginEntry)"));
