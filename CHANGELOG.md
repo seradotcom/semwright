@@ -14,6 +14,9 @@
   A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
   operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
   other risk.
+- On Windows, `app.list` and `window.list` rows now carry the same `app` identity (`pid:<process
+  id>`) as their targets, so a `policy.apps` scope keeps the applications it names instead of
+  hiding every row.
 
 ## 1.1.0
 
