@@ -3540,8 +3540,12 @@ mod tests {
     }
     #[test]
     fn browser_runtime_requires_explicit_canonical_digest_pin() {
+        #[cfg(unix)]
+        let executable = "/opt/google/chrome/chrome";
+        #[cfg(windows)]
+        let executable = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
         let mut c = BrowserConfig {
-            executable: PathBuf::from("/opt/google/chrome/chrome"),
+            executable: PathBuf::from(executable),
             ..Default::default()
         };
         assert!(c.validate().is_err());
