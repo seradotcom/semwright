@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-167 built-in descriptors. A descriptor is not proof of live backend support.
+168 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -58,6 +58,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `pointer.scroll` | `input.pointer` | mutating | 10000 ms | portal, macos, windows |
 | `screen.capture` | `screen.capture` | secret_access | 120000 ms | portal, macos, windows |
 | `screen.capture_window` | `screen.capture` | secret_access | 20000 ms | windows |
+| `screen.read_elements` | `screen.capture` | secret_access | 120000 ms | portal, macos, windows |
 | `screen.stream_info` | `desktop.observe` | read_only | 10000 ms | portal |
 | `screen.stream.start` | `screen.capture` | secret_access | 120000 ms | portal |
 | `screen.stream.capture` | `screen.capture` | secret_access | 45000 ms | portal |
@@ -1615,6 +1616,73 @@ Idempotency: `non_idempotent`. Dry run: `true`.
   "required": [
     "ref"
   ],
+  "additionalProperties": false
+}
+```
+
+## `screen.read_elements`
+
+Recognize text in a screen capture with the operating system's OCR and return it as named elements with boxes, centers and confidence. Inferred from pixels: prefer ui.* elements when they exist.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^(ui|win|app|dom|tab|screen|process):[0-9a-f]{32}$",
+      "description": "Window to capture without the system picker, where the backend supports it"
+    },
+    "capture": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "A capture id or artifact path returned earlier by this backend's screen capture"
+    },
+    "query": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Return only elements whose text matches"
+    },
+    "match": {
+      "type": "string",
+      "enum": [
+        "contains",
+        "exact"
+      ]
+    },
+    "min_confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "max_elements": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "include_words": {
+      "type": "boolean"
+    },
+    "detect_boxes": {
+      "type": "boolean"
+    },
+    "languages": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 35,
+        "pattern": "^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$"
+      },
+      "maxItems": 4
+    },
+    "keep_image": {
+      "type": "boolean"
+    }
+  },
+  "required": [],
   "additionalProperties": false
 }
 ```
