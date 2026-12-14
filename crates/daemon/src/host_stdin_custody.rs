@@ -26,6 +26,7 @@ const MAX_TERMINAL: usize = 2 * 1024;
 const QUEUE: usize = 8;
 
 #[derive(Args, Default)]
+#[group(id = "host_stdin_custody")]
 pub(super) struct Options {
     /// Existing empty private directory; sensitive originals remain local.
     #[arg(long)]

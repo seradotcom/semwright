@@ -440,9 +440,7 @@ mod tests {
         let root = temp.path().join("missing");
         let result = selected_paths(&root, temp.path());
         assert!(!root.exists());
-        let error = result
-            .err()
-            .expect("missing explicit root must fail closed");
+        let error = result.expect_err("missing explicit root must fail closed");
         assert!(matches!(
             error.code,
             ErrorCode::Unavailable | ErrorCode::PermissionDenied
@@ -471,7 +469,7 @@ mod tests {
         let result = selected_paths(&root, temp.path());
         assert_eq!(std::fs::read(&keep).unwrap(), b"owner bytes");
         assert_eq!(acl(&state), before, "existing ACL must remain unchanged");
-        let error = result.err().expect("insecure child must be refused");
+        let error = result.expect_err("insecure child must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
         assert!(!root.join("runtime").exists());
         assert!(!root.join("config").exists());
@@ -496,7 +494,7 @@ mod tests {
             before,
             "existing root ACL must remain unchanged"
         );
-        let error = result.err().expect("insecure root must be refused");
+        let error = result.expect_err("insecure root must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
         for name in ["runtime", "state", "config", "cache"] {
             assert!(!root.join(name).exists(), "{name}");
@@ -540,7 +538,7 @@ mod tests {
         assert!(status.success(), "fixture junction creation failed");
         let result = selected_paths(&link.join("owner-data"), temp.path());
         std::fs::remove_dir(&link).unwrap();
-        let error = result.err().expect("junction ancestry must be refused");
+        let error = result.expect_err("junction ancestry must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
         assert!(!selected.join("runtime").exists());
         let (local, roaming) = default_folders(temp.path());

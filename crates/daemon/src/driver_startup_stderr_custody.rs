@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_METADATA: usize = 8 * 1024;
 
 #[derive(Args, Default)]
+#[group(id = "driver_startup_stderr")]
 pub(super) struct Options {
     /// Existing empty private directory; original stderr never enters public logs.
     #[arg(long)]
