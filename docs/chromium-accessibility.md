@@ -35,7 +35,7 @@ sets `ACCESSIBILITY_ENABLED=1`, which Electron reads at startup.
 
 ```toml
 [applications.figma]
-executable = 'C:\Users\you\AppData\Local\Figma\app-125.4.9\Figma.exe'
+executable = 'C:\Users\YOUR_USER\AppData\Local\Figma\app-125.4.9\Figma.exe'
 sha256 = "<lowercase SHA-256 of that file>"
 chromium_accessibility = true
 ```
