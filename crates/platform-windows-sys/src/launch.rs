@@ -2670,6 +2670,7 @@ impl SandboxLauncher for WindowsSandbox {
             "filesystem_mounts": "driver_appcontainer_sid_acl_v1",
             "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
             "network": "internetClient_capability_only_when_requested",
+            "registry_read": "lpac_registryRead_for_network_or_typed_host_tools",
             "sealed_tools": "host_mediated_driver_protocol_v4_plus",
             "driver_child_process_creation": "denied",
             "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
@@ -2713,11 +2714,14 @@ impl WindowsSandbox {
         let profile = AppContainerProfile::create(&capability_entries)?;
         // LPAC strips the registry access that ordinary AppContainers inherit. Winsock
         // initialization depends on read-only system networking configuration, so grant the
-        // documented LPAC registryRead capability only when ambient network was explicitly
-        // owner-authorized. This remains process-scoped and does not change filesystem mounts,
-        // loopback policy, or the AppContainer profile's network capability declaration.
-        let network_registry_sid = spec
-            .network
+        // documented LPAC registryRead capability when ambient network was explicitly
+        // owner-authorized, and to typed Host-tool children: runtime tools such as Node
+        // initialize Winsock at startup even when they never open a socket, and abort
+        // without it. This remains process-scoped and does not grant network, change
+        // filesystem mounts, loopback policy, or the AppContainer profile's network
+        // capability declaration.
+        let winsock_registry_read = spec.network || typed_host_tool;
+        let network_registry_sid = winsock_registry_read
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;
         if let Some(sid) = network_registry_sid.as_ref() {
@@ -2769,10 +2773,10 @@ impl WindowsSandbox {
 
         // Windows-on-ARM x64 emulation performs compatibility initialization that needs
         // read-only registry access. Keep this capability scoped to the cross-architecture
-        // Host-tool case; native drivers/tools and network-disabled children do not gain it.
+        // Host-tool case; it is added here only when the Winsock grant above did not apply.
         // It intentionally remains process-scoped rather than being registered on the profile;
         // this PR changes only ambient network authority.
-        let emulation_registry_sid = cross_arch_host_tool
+        let emulation_registry_sid = (cross_arch_host_tool && !winsock_registry_read)
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;
         if let Some(sid) = emulation_registry_sid.as_ref() {
