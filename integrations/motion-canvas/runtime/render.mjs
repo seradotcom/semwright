@@ -342,6 +342,17 @@ async function loadPinnedFontFaces(fonts, timeoutMs, managedFonts = []) {
 }
 // END PINNED FONT READINESS V04.
 
+// The AppContainer may not create a junction to the read-only runtime, so on Windows bare
+// imports from the staged project and virtual modules resolve from the runtime itself.
+function runtimeModulesPlugin(runtimeRoot) {
+  const anchor = path.join(runtimeRoot, 'package.json');
+  const runtimeModules = path.join(runtimeRoot, 'node_modules') + path.sep;
+  return {name:'semwright-runtime-modules', enforce:'pre', async resolveId(source, importer, options) {
+    if (!/^[@A-Za-z]/.test(source) || source.includes(':')) return null;
+    if (importer && path.normalize(importer).startsWith(runtimeModules)) return null;
+    return this.resolve(source, anchor, {...options, skipSelf:true});
+  }};
+}
 function harnessPlugin(config, entry) {
   const id = '\0semwright-render-entry';
   return {
@@ -643,13 +654,13 @@ async function main() {
     await fs.cp(project, work, {recursive:true,dereference:false,errorOnExist:false});
     await verifyManagedFontFiles(work,managedFonts);
     await fs.rm(path.join(work, 'node_modules'), {recursive:true,force:true});
-    await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+    if (process.platform !== 'win32') await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), 'dir');
     await fs.writeFile(path.join(work, 'semwright-render.html'), '<!doctype html><meta charset="utf-8"><script type="module" src="/semwright-entry.js"></script>');
     await fs.writeFile(path.join(work, 'semwright-entry.js'), "import 'virtual:semwright-render';\n");
     const projectEntry=path.join(work,'src/project.ts');
     const renderEntry=path.join(work,'semwright-render.html');
     failurePhase = 'vite_build'; notePhase();
-    await build({root:work,configFile:false,logLevel:'error',base:'/',...(process.platform==='win32'?{resolve:{preserveSymlinks:true}}:{}),plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry)],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
+    await build({root:work,configFile:false,logLevel:'error',base:'/',...(process.platform==='win32'?{resolve:{preserveSymlinks:true}}:{}),plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry),...(process.platform==='win32'?[runtimeModulesPlugin(runtimeRoot)]:[])],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
     failurePhase = 'frame_export'; notePhase();
     await fs.mkdir(path.join(output, 'frames'), {recursive:true});
     if (!['landlock-bwrap-v1','windows-appcontainer-job-v1'].includes(process.env.SEMWRIGHT_DRIVER_SANDBOX)) fail('renderer requires the Semwright Driver Host sandbox');
