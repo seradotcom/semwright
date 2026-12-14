@@ -2999,8 +2999,8 @@ mod verifier_tests {
     #[test]
     fn container_local_app_data_names_the_user_local_folder() {
         assert_eq!(
-            user_local_app_data(r"C:\Users\a\AppData\Local\Packages\semwright.sandbox.x\AC"),
-            r"C:\Users\a\AppData\Local"
+            user_local_app_data(r"C:\Profiles\AppData\Local\Packages\semwright.sandbox.x\AC"),
+            r"C:\Profiles\AppData\Local"
         );
         assert_eq!(user_local_app_data(r"D:\data\AC"), r"D:\data\AC");
         assert_eq!(
