@@ -5,14 +5,12 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use semwright_backend_api::{Backend, Context};
 use semwright_policy::{FilesystemGrant, Root, validate_relative_path};
-use semwright_protocol::{current_uid, private_directory};
 use semwright_types::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -31,6 +29,95 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+#[cfg(windows)]
+use semwright_platform_api::filesystem::ScopedRoot;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+
+/// Owner-only directory for disposable profiles, downloads, upload staging and artifacts.
+/// Unix: mode 0700 owned by the broker user. Windows: protected DACL for the current user and
+/// LocalSystem, inherited by every file Chromium or the broker creates below it.
+fn owner_only_directory(path: &Path) -> Result<()> {
+    semwright_platform_services::private_data_directory(path)
+}
+/// Create a new broker-owned file that no other local user can read.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    // Windows: the owner-only parent DACL is inherited by the new file.
+    options.open(path)
+}
+/// A regular, non-link file that only the broker user can have created or changed.
+fn owned_private_regular(metadata: &std::fs::Metadata) -> bool {
+    let kind = metadata.file_type();
+    if !kind.is_file() || kind.is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        metadata.uid() == semwright_platform_services::current_uid() && metadata.mode() & 0o022 == 0
+    }
+    #[cfg(windows)]
+    {
+        // FILE_ATTRIBUTE_REPARSE_POINT. Callers only look inside owner-only directories, whose
+        // protected DACL keeps other principals from planting or replacing files.
+        metadata.file_attributes() & 0x400 == 0
+    }
+}
+/// Executable metadata that is safe to advertise in a probe. Launch still re-verifies the
+/// digest (and on Windows the file ACL and Authenticode policy) before every start.
+fn executable_looks_safe(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.is_file() && metadata.mode() & 0o022 == 0
+    }
+    #[cfg(windows)]
+    {
+        metadata.is_file()
+    }
+}
+/// The browser never runs with the platform's all-powerful identity, because that would require
+/// disabling the Chromium sandbox (root on Unix) or would run outside an interactive user
+/// session (LocalSystem on Windows).
+fn privileged_browser_owner() -> bool {
+    #[cfg(unix)]
+    {
+        semwright_platform_services::current_uid() == 0
+    }
+    #[cfg(windows)]
+    {
+        semwright_platform_services::running_as_local_system().unwrap_or(true)
+    }
+}
+#[cfg(unix)]
+const PRIVILEGED_OWNER_MESSAGE: &str = "Browser adapter refuses root; it never adds --no-sandbox";
+#[cfg(windows)]
+const PRIVILEGED_OWNER_MESSAGE: &str =
+    "Browser adapter refuses LocalSystem; run Semwright as the signed-in user";
+/// `canonicalize` on Windows returns the `\\?\C:\...` spelling and the on-disk letter case;
+/// accept the configured path when it names the same canonical location.
+fn is_canonical_spelling(canonical: &Path, configured: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        canonical == configured
+    }
+    #[cfg(windows)]
+    {
+        let canonical = canonical.as_os_str().to_string_lossy();
+        let stripped = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
+        let bytes = stripped.as_bytes();
+        let disk = bytes.len() > 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        disk && stripped.eq_ignore_ascii_case(&configured.as_os_str().to_string_lossy())
+    }
+}
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Pending = Arc<StdMutex<BTreeMap<u64, (String, oneshot::Sender<Result<Value>>)>>>;
@@ -65,7 +152,7 @@ fn verify_browser_executable(config: &BrowserConfig) -> Result<()> {
     }
     let canonical = std::fs::canonicalize(&config.executable)
         .map_err(|_| Error::unavailable("Configured Chromium executable not found"))?;
-    if canonical != config.executable {
+    if !is_canonical_spelling(&canonical, &config.executable) {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
             "Browser executable path must already be canonical",
@@ -178,6 +265,73 @@ impl BrowserConfig {
         Ok(())
     }
 }
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// Minimal environment for the disposable browser. Nothing from the agent reaches it.
+#[cfg(unix)]
+fn browser_environment(command: &mut Command, profile: &Path) -> Result<()> {
+    command
+        .env("HOME", profile)
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8");
+    for key in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XAUTHORITY",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    Ok(())
+}
+/// Windows needs its system locations to load DLLs, Winsock and fonts. Temporary files go to an
+/// owner-only folder inside the disposable profile so they are removed with it.
+#[cfg(windows)]
+fn browser_environment(command: &mut Command, profile: &Path) -> Result<()> {
+    let temporary = profile.join("temp");
+    owner_only_directory(&temporary)?;
+    for key in [
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "USERPROFILE",
+        "USERNAME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::unavailable("Windows SystemRoot is not set"))?;
+    let path = std::env::join_paths([
+        system_root.join("System32"),
+        system_root.clone(),
+        system_root.join("System32").join("Wbem"),
+    ])
+    .map_err(|_| Error::unavailable("Windows system path is not representable"))?;
+    command
+        .env("PATH", path)
+        .env("TEMP", &temporary)
+        .env("TMP", &temporary);
+    Ok(())
+}
 fn target_url_ready(config: &BrowserConfig, text: &str) -> Result<bool> {
     match config.check_url(text) {
         Ok(()) => Ok(true),
@@ -259,11 +413,7 @@ fn remove_owned_regular(path: &std::path::Path) {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if metadata.file_type().is_file()
-        && !metadata.file_type().is_symlink()
-        && metadata.uid() == current_uid()
-        && metadata.mode() & 0o022 == 0
-    {
+    if owned_private_regular(&metadata) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -807,6 +957,9 @@ impl Drop for Cdp {
 }
 struct Instance {
     child: Child,
+    /// Kill-on-close containment for the browser's helper processes; dropping it ends them.
+    #[cfg(windows)]
+    job: semwright_platform_services::ProcessJob,
     profile: PathBuf,
     downloads: PathBuf,
     epoch: String,
@@ -995,12 +1148,7 @@ impl Instance {
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !metadata.file_type().is_file()
-                || metadata.file_type().is_symlink()
-                || metadata.uid() != current_uid()
-                || metadata.mode() & 0o022 != 0
-                || metadata.len() > limits.per_file
-            {
+            if !owned_private_regular(&metadata) || metadata.len() > limits.per_file {
                 continue;
             }
             artifacts.push(json!({
@@ -1042,7 +1190,7 @@ impl Chromium {
         if config.runtime_configured() {
             verify_browser_executable(&config)?;
         }
-        private_directory(&directory)?;
+        owner_only_directory(&directory)?;
         let mut names = std::collections::BTreeSet::new();
         for grant in filesystem_grants {
             if !names.insert(grant.name.clone()) {
@@ -1099,8 +1247,8 @@ impl Chromium {
             .profile
             .join("uploads")
             .join(format!("upload-{}", unique_id()));
-        private_directory(&instance.profile.join("uploads"))?;
-        private_directory(&staging)?;
+        owner_only_directory(&instance.profile.join("uploads"))?;
+        owner_only_directory(&staging)?;
         let mut output = Vec::new();
         let mut total = 0u64;
         let mut names = std::collections::BTreeSet::new();
@@ -1133,11 +1281,7 @@ impl Chromium {
                     ));
                 }
                 let destination = staging.join(name);
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&destination)?;
+                let mut file = create_private_file(&destination)?;
                 file.write_all(&bytes)?;
                 file.sync_all()?;
                 output.push(destination);
@@ -1177,6 +1321,10 @@ impl Chromium {
             let _ = instance.child.kill().await;
             let _ = instance.child.wait().await;
         }
+        // Renderer, GPU and utility processes can outlive the browser process for a moment and
+        // keep profile files open; end the whole tree before deleting the profile.
+        #[cfg(windows)]
+        let _ = instance.job.terminate(0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             match std::fs::remove_dir_all(&instance.profile) {
@@ -1209,17 +1357,17 @@ impl Chromium {
             let stale = state.take().expect("dead browser instance exists");
             self.cleanup_instance(stale, false).await?;
         }
-        if current_uid() == 0 {
+        if privileged_browser_owner() {
             return Err(Error::new(
                 ErrorCode::PermissionDenied,
-                "Browser adapter refuses root; it never adds --no-sandbox",
+                PRIVILEGED_OWNER_MESSAGE,
             ));
         }
         verify_browser_executable(&self.config)?;
         let profile = self.directory.join(format!("profile-{}", unique_id()));
-        private_directory(&profile)?;
+        owner_only_directory(&profile)?;
         let downloads = profile.join("downloads");
-        private_directory(&downloads)?;
+        owner_only_directory(&downloads)?;
         let mut command = Command::new(&self.config.executable);
         command
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -1239,35 +1387,44 @@ impl Chromium {
         if headless {
             command.arg("--headless=new");
         }
-        command
-            .arg("about:blank")
-            .env_clear()
-            .env("HOME", &profile)
-            .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C.UTF-8");
-        for key in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "XDG_RUNTIME_DIR",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "XAUTHORITY",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+        command.arg("about:blank").env_clear();
+        browser_environment(&mut command, &profile)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Windows: start suspended so the whole Chromium process tree is born inside a
+        // kill-on-close Job Object; closing the job ends every helper process with the browser.
+        #[cfg(windows)]
+        command.creation_flags(CREATE_SUSPENDED);
         let mut child = command
             .spawn()
             .map_err(|_| Error::unavailable("Failed to launch configured Chromium"))?;
+        #[cfg(windows)]
+        let job = {
+            let contained = match (child.raw_handle(), child.id()) {
+                (Some(handle), Some(pid)) => {
+                    semwright_platform_services::contain_suspended_child(handle, pid)
+                }
+                _ => Err(Error::unavailable("Chromium exited before containment")),
+            };
+            match contained {
+                Ok(job) => job,
+                Err(error) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = std::fs::remove_dir_all(&profile);
+                    return Err(error);
+                }
+            }
+        };
         let started = std::time::Instant::now();
         let active = profile.join("DevToolsActivePort");
         let endpoint = loop {
             if child.try_wait()?.is_some() {
+                #[cfg(windows)]
+                let _ = job.terminate(1);
                 let _ = std::fs::remove_dir_all(&profile);
                 return Err(Error::unavailable(
                     "Chromium exited before opening CDP; verify the browser sandbox manually",
@@ -1276,6 +1433,8 @@ impl Chromium {
             if started.elapsed() > BROWSER_STARTUP_TIMEOUT {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                #[cfg(windows)]
+                let _ = job.terminate(1);
                 let _ = std::fs::remove_dir_all(&profile);
                 return Err(Error::new(
                     ErrorCode::Timeout,
@@ -1285,6 +1444,7 @@ impl Chromium {
             if let Ok(text) = tokio::fs::read_to_string(&active).await
                 && text.len() <= 4096
                 && let Some((port, path)) = text.trim().split_once('\n')
+                && let (port, path) = (port.trim(), path.trim())
                 && let Ok(port) = port.parse::<u16>()
                 && port > 0
                 && path.starts_with("/devtools/browser/")
@@ -1305,6 +1465,8 @@ impl Chromium {
         cdp.call("Browser.setDownloadBehavior",json!({"behavior":if self.config.allow_downloads{"allowAndName"}else{"deny"},"downloadPath":downloads,"eventsEnabled":true}),None).await?;
         *state = Some(Instance {
             child,
+            #[cfg(windows)]
+            job,
             profile,
             downloads,
             epoch: unique_id(),
@@ -1507,11 +1669,7 @@ impl Chromium {
                 "Browser artifact budget exceeded",
             ));
         }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut file = create_private_file(&path)?;
         file.write_all(&data)?;
         file.sync_all()?;
         artifacts.insert(path.clone(), data.len() as u64);
@@ -2175,7 +2333,7 @@ impl Backend for Chromium {
     }
     async fn probe(&self) -> Vec<Feature> {
         let executable = std::fs::metadata(&self.config.executable)
-            .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o022 == 0);
+            .is_ok_and(|meta| executable_looks_safe(&meta));
         let mut instance = self.instance.lock().await;
         let running = instance.as_mut().is_some_and(|instance| {
             instance.child.try_wait().is_ok_and(|exit| exit.is_none())
@@ -2193,7 +2351,7 @@ impl Backend for Chromium {
             semwright_backend_api::feature(
                 self.name(),
                 "browser.launch",
-                executable && current_uid() != 0 && !running,
+                executable && !privileged_browser_owner() && !running,
                 "A safe executable and an unused owned browser slot are required",
                 "Configure an installed Chromium executable and run as a normal user",
             ),
