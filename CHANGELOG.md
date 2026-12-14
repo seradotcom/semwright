@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
+  `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
+  return a coverage map: what is edited with typed operations, which exported variables, signals,
+  shader uniforms, node-group and modifier inputs are typed controls, what is code that changes
+  only through governed edits, and what is opaque and protected. Semwright now refuses to write
+  add-on files, native libraries and editor sidecars in Godot projects, to patch or delete nodes
+  whose class comes from a GDExtension, and to delete Blender datablocks that are linked from
+  another file or hold third-party add-on data. See `docs/adoption.md`.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
