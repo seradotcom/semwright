@@ -19,7 +19,8 @@ defaults:
 jobs:
   windows-node:
     # A source build takes hours; never cancel one that is running, reuse it from cache.
-    runs-on: windows-2025
+    # Node 22's vcbuild only finds Visual Studio 2022, which windows-2022 provides.
+    runs-on: windows-2022
     timeout-minutes: 330
     concurrency:
       group: motion-canvas-windows-node-${{ github.head_ref || github.ref_name }}
