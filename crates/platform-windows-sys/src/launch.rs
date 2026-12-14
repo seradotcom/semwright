@@ -2720,7 +2720,13 @@ impl WindowsSandbox {
         // without it. This remains process-scoped and does not grant network, change
         // filesystem mounts, loopback policy, or the AppContainer profile's network
         // capability declaration.
-        let winsock_registry_read = spec.network || typed_host_tool;
+        // The typed-args marker counts only together with the Host-tool child marker, which
+        // host_tool_cross_arch has already validated as an isolated, network-free tool child.
+        let host_tool_child = spec
+            .environment
+            .iter()
+            .any(|(name, value)| name == SANDBOX_HOST_TOOL_CHILD_ENV && value == "1");
+        let winsock_registry_read = spec.network || (typed_host_tool && host_tool_child);
         let network_registry_sid = winsock_registry_read
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;

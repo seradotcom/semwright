@@ -1,9 +1,14 @@
-import fs from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
+import {realpath as realpathWalk} from 'node:fs';
+import {promisify} from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
 import process from 'node:process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+// Inside the Windows AppContainer the native realpath cannot ask the mount manager for
+// the drive-letter form, so Windows uses Node's component-walking realpath instead.
+const fs = process.platform === 'win32' ? {...fsPromises, realpath: promisify(realpathWalk)} : fsPromises;
 function fail(message) { throw new Error(message); }
 function unicodeRanges(css) {
   const ranges=[];
