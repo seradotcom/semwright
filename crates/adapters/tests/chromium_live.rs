@@ -988,7 +988,7 @@ fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
 #[cfg(windows)]
 fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
     // The marker travels in the environment so no path quoting reaches PowerShell.
-    let script = "$m = $env:SEMWRIGHT_KILL_MARKER; \
+    let script = "$m = $env:SEMWRIGHT_KILL_MARKER; if (-not $m) { exit 2 }; \
         $p = @(Get-CimInstance -ClassName Win32_Process | \
         Where-Object { $_.CommandLine -and $_.CommandLine.Contains($m) }); \
         foreach ($x in $p) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }; \
