@@ -105,6 +105,9 @@ mod workspace_mount_binding;
 use workspace_mount_binding::WindowsWorkspaceMountState;
 
 const MAX_EXECUTABLE: u64 = 64 * 1024 * 1024;
+// Secondary runtime tools (for example a pinned Node.js) are larger than driver
+// executables; keep the same budget as the Linux and macOS Hosts.
+const MAX_SEALED_TOOL_EXECUTABLE: u64 = 256 * 1024 * 1024;
 const MAX_APPLICATION_EXECUTABLE: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,7 +533,7 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.nNumberOfLinks != 1
         || before.nFileSizeHigh != 0
-        || before.nFileSizeLow as u64 > MAX_EXECUTABLE
+        || before.nFileSizeLow as u64 > MAX_SEALED_TOOL_EXECUTABLE
     {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
@@ -539,9 +542,9 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
     }
     let mut bytes = Vec::with_capacity(before.nFileSizeLow as usize);
     file.by_ref()
-        .take(MAX_EXECUTABLE + 1)
+        .take(MAX_SEALED_TOOL_EXECUTABLE + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_EXECUTABLE {
+    if bytes.len() as u64 > MAX_SEALED_TOOL_EXECUTABLE {
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
             "Materialized Windows sealed tool exceeds size budget",
@@ -807,7 +810,7 @@ fn verify_windows_executable(
 }
 
 pub fn verify_sealed_tool_executable(path: &Path, digest: &str) -> Result<Vec<u8>> {
-    verify_windows_executable(path, digest, true, MAX_EXECUTABLE)
+    verify_windows_executable(path, digest, true, MAX_SEALED_TOOL_EXECUTABLE)
 }
 
 pub fn verify_application_executable(path: &Path, digest: &str) -> Result<()> {
