@@ -14,6 +14,7 @@ The tar recipe is sorted regular USTAR entries under `package/`, mode 0644, uid/
 
 - The asynchronous GLSL hook obtains `normalizePath` from Vite's ESM API. The managed renderer also normalizes its absolute project glob. Extension entry points are import specifiers and must use normalized paths.
 - `settingsFile` is required. It is one ordinary filename within Vite's ordinary project root, such as `.semwright-settings.json`; there is no user-profile fallback. This keeps managed settings inside the owned staging directory.
+- The settings root check rejects links and non-directories in every ancestor it can inspect. On Windows, ancestors that a sandboxed process may not inspect (EPERM/EACCES) are outside its control and are skipped; the real-path comparison then relies on that walk and the root's file identity.
 - Settings reads and atomic replacements are bounded to 1 MiB, reject links/aliases and changed file identities, retain readback, and propagate invalid JSON, permission and filesystem errors. Missing settings alone produces `{}`. A failed write does not produce a meta ACK.
 - Editor, scenes, metadata, assets, exporter, proxy and extension modules remain. The extension key is still `Symbol.for('@motion-canvas/vite-plugin/PLUGIN_OPTIONS')`, including `config`, `runtimeConfig` and `entryPoint`.
 - Runtime probes report the fork's actual name/version. Core and 2d keep their separate 3.17.2 expectation; upstream plugin 3.17.2 cannot satisfy the fork pin.
