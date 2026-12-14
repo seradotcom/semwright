@@ -251,6 +251,13 @@ enum HostToolArgs {
 }
 
 fn redact_host_tool_error(error: Error, message: &'static str) -> Error {
+    // Test builds of live driver suites can opt in to see the original Host class
+    // and fixed message before redaction. Product builds never enable this feature.
+    #[cfg(feature = "tool-failure-diagnostics")]
+    eprintln!(
+        "host tool failure before redaction: code={:?} outcome_known={} message={}",
+        error.code, error.outcome_known, error.message
+    );
     let mut redacted = Error::new(error.code, message);
     redacted.outcome_known = error.outcome_known;
     redacted
