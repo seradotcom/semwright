@@ -23,6 +23,20 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Canonical grant root in the spelling the platform accepts: Windows confinement refuses the
+/// `\\?\` form that `canonicalize` returns there, so strip it for ordinary drive paths.
+fn canonical_directory(path: &Path) -> TestResult<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(text) = canonical.to_str()
+        && let Some(stripped) = text.strip_prefix(r"\\?\")
+        && stripped.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(canonical)
+}
+
 fn executable_sha256(path: &Path) -> TestResult<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -820,7 +834,7 @@ async fn real_chromium_upload_is_grant_scoped_and_privately_staged() -> TestResu
     std::fs::write(&source, payload)?;
     let grant = FilesystemGrant {
         name: "uploads".into(),
-        path: std::fs::canonicalize(upload_root.path())?,
+        path: canonical_directory(upload_root.path())?,
         read: true,
         write: false,
     };
@@ -1067,13 +1081,30 @@ async fn real_chromium_quota_multiframe_crash_recovery_and_artifact_lifecycle() 
         .await?;
 
     let frames_tab = target(&frames["ref"])?;
-    let frame_list = browser
-        .execute(&ctx, "browser.frame.list", &json!({"_target":frames_tab}))
-        .await?;
+    // The iframe may still be committing its first document when the tab opens.
+    let frame_list = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let list = browser
+                .execute(&ctx, "browser.frame.list", &json!({"_target":frames_tab}))
+                .await?;
+            let committed = list["frames"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| !row["parent_frame_id"].is_null() && row["allowed_origin"] == true)
+            });
+            if committed {
+                return Ok::<Value, semwright_types::Error>(list);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
     assert!(frame_list["count"].as_u64().is_some_and(|count| count >= 2));
     let child = frame_list["frames"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|row| !row["parent_frame_id"].is_null()))
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| !row["parent_frame_id"].is_null() && row["allowed_origin"] == true)
+        })
         .ok_or("child frame missing")?;
     let child_frame = target(&child["ref"])?;
     let child_semantic = browser

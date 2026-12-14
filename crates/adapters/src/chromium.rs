@@ -332,6 +332,18 @@ fn browser_environment(command: &mut Command, profile: &Path) -> Result<()> {
         .env("TMP", &temporary);
     Ok(())
 }
+/// A frame that has not committed a document yet (or is between documents) reports an empty or
+/// unparsable URL. Its reference cannot be acted on, so report it as stale instead of as a bad
+/// argument; a disallowed origin is still a policy denial.
+fn check_frame_url(config: &BrowserConfig, text: &str) -> Result<()> {
+    match config.check_url(text) {
+        Err(error) if error.code == ErrorCode::InvalidArgument => Err(Error::new(
+            ErrorCode::StaleReference,
+            "Browser frame has no committed document; obtain a fresh frame reference",
+        )),
+        other => other,
+    }
+}
 fn target_url_ready(config: &BrowserConfig, text: &str) -> Result<bool> {
     match config.check_url(text) {
         Ok(()) => Ok(true),
@@ -1565,8 +1577,7 @@ impl Chromium {
                         "OOPIF session no longer represents the requested frame",
                     ));
                 }
-                self.config
-                    .check_url(child_frame["url"].as_str().unwrap_or(""))?;
+                check_frame_url(&self.config, child_frame["url"].as_str().unwrap_or(""))?;
                 if frame_document_revision(child_frame) != target.revision {
                     return Err(Error::new(
                         ErrorCode::StaleReference,
@@ -1583,7 +1594,7 @@ impl Chromium {
                         Error::new(ErrorCode::StaleReference, "Browser frame no longer exists")
                     })?;
                 let frame_url = frame_tree["frame"]["url"].as_str().unwrap_or("");
-                self.config.check_url(frame_url)?;
+                check_frame_url(&self.config, frame_url)?;
                 if frame_document_revision(&frame_tree["frame"]) != target.revision {
                     return Err(Error::new(
                         ErrorCode::StaleReference,
@@ -3601,6 +3612,10 @@ mod tests {
             allowed_origins: vec!["http://127.0.0.1:1234".into()],
             ..Default::default()
         };
+        assert_eq!(
+            check_frame_url(&c, "").unwrap_err().code,
+            ErrorCode::StaleReference
+        );
         assert!(!target_url_ready(&c, "").unwrap());
         assert!(target_url_ready(&c, "about:blank").unwrap());
         assert!(target_url_ready(&c, "http://127.0.0.1:1234/path").unwrap());
