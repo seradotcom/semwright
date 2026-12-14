@@ -17,7 +17,8 @@
   monitors. They refuse points outside the window, covered by another window, or in a window
   that moved or was resized. The first capture of a window can be approved for the session, and
   later captures of that window then run without asking; no other secret action can be. Semantic
-  routes remain preferred; see `docs/permissions.md`.
+  routes remain preferred; `route.plan` lists `pointer.click_at` last for `element.activate`.
+  See `docs/permissions.md`.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
