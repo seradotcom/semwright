@@ -1,4 +1,4 @@
-//! Bounded stderr for one Linux Host-mediated runtime-tool invocation.
+//! Bounded stderr for one Linux or Windows Host-mediated runtime-tool invocation.
 //! Raw bytes return only in that caller's existing ToolExecutionOutput.
 //! No logs, files, grants, public diagnostics, or shared payload queues.
 

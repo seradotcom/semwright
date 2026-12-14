@@ -4,7 +4,7 @@ mod loopback;
 mod native_mux;
 mod operation_permits;
 mod profile_observation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod runtime_stderr;
 mod startup_stderr;
 mod stdin_custody;
@@ -737,7 +737,11 @@ impl HostToolExecutor for HostToolBroker {
             },
         });
 
-        let mut child = semwright_platform_services::sandbox_spawn(&spec)?;
+        let stderr = Arc::new(runtime_stderr::RuntimeToolStderr::default());
+        let mut child = semwright_platform_services::sandbox_spawn_with_stderr_observer(
+            &spec,
+            Some(stderr.clone()),
+        )?;
         let cpu_accounting = child.cpu_accounting();
         let mut child_stdin = child.take_stdin()?;
         let child_stdout = child.take_stdout()?;
@@ -776,18 +780,21 @@ impl HostToolExecutor for HostToolBroker {
                     "Host-mediated sealed tool did not expose an exit code",
                 )
             })?;
+            let captured_stderr = stderr.finish().await?;
             #[cfg(feature = "tool-failure-diagnostics")]
             if exit_code != 0 {
+                let tail = &captured_stderr[captured_stderr.len().saturating_sub(4096)..];
                 eprintln!(
-                    "host tool exited nonzero: exit={:#010x} stdout_bytes={}",
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stderr_tail=\n{}",
                     exit_code as u32,
-                    stdout.len()
+                    stdout.len(),
+                    String::from_utf8_lossy(tail)
                 );
             }
             let output = ToolExecutionOutput {
                 exit_code,
                 stdout,
-                stderr: Vec::new(),
+                stderr: captured_stderr,
             };
             output.validate()?;
             Ok(output)
@@ -801,6 +808,7 @@ impl HostToolExecutor for HostToolBroker {
         let completion = tokio::select! {
             biased;
             _ = cancellation.cancelled() => ToolCompletion::Cancelled,
+            error = stderr.failure() => ToolCompletion::Finished(Err(error)),
             result = execution => ToolCompletion::Finished(result),
             _ = tokio::time::sleep(timeout) => ToolCompletion::TimedOut,
         };
@@ -2541,7 +2549,7 @@ fn spawn_v2_reader(
                                 ),
                             },
                         };
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
                         let request = match runtime_stderr::bounded_reply(request) {
                             Ok(request) => request,
                             Err(_) => {
@@ -2669,7 +2677,7 @@ fn spawn_v2_reader(
                                 ),
                             },
                         };
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
                         let request = match runtime_stderr::bounded_reply(request) {
                             Ok(request) => request,
                             Err(_) => {
@@ -3110,7 +3118,7 @@ fn spawn_v2_reader(
                                 job: job.clone(),
                                 status,
                             };
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
                             let request = match runtime_stderr::bounded_reply(request) {
                                 Ok(request) => request,
                                 Err(_) => {
@@ -3206,7 +3214,7 @@ fn spawn_v2_reader(
                                 job: job.clone(),
                                 status: observed,
                             };
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
                             let request = match runtime_stderr::bounded_reply(request) {
                                 Ok(request) => request,
                                 Err(_) => {

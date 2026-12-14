@@ -13,9 +13,9 @@ use semwright_platform_api::launch::{
     ExecutableVerifier, MaterializedMount, MaterializedTool, Mount, MountClass,
     SANDBOX_HOST_TOOL_CHILD_ENV, SANDBOX_HOST_TOOL_CWD_ENV, SANDBOX_HOST_TOOL_TYPED_ARGS_ENV,
     SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV, SandboxChildControl, SandboxCpuAccounting,
-    SandboxLauncher, SandboxProcess, SandboxSpec, SealedToolSource, WorkspaceMountBinding,
-    decode_materialized_mounts, decode_materialized_tools, encode_materialized_mounts,
-    encode_materialized_tools, resolve_host_tool_args,
+    SandboxLauncher, SandboxProcess, SandboxSpec, SandboxStderrObserver, SandboxStderrTerminal,
+    SealedToolSource, WorkspaceMountBinding, decode_materialized_mounts, decode_materialized_tools,
+    encode_materialized_mounts, encode_materialized_tools, resolve_host_tool_args,
 };
 use semwright_types::{Error, ErrorCode, Result, unique_id};
 use sha2::{Digest, Sha256};
@@ -2325,6 +2325,48 @@ fn duplicate_owned_handle(handle: HANDLE) -> Result<NativeHandle> {
     Ok(NativeHandle(duplicate))
 }
 
+/// Drain one child's private stderr pipe on a dedicated thread, reporting bytes and
+/// the terminal state to the selected observer. Nothing is logged or persisted here.
+fn drain_stderr(file: std::fs::File, observer: Arc<dyn SandboxStderrObserver>) -> Result<()> {
+    std::thread::Builder::new()
+        .name("semwright-windows-stderr".into())
+        .spawn(move || {
+            use std::io::Read;
+            let mut file = file;
+            observer.started();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => {
+                        observer.terminal(SandboxStderrTerminal::Eof);
+                        break;
+                    }
+                    Ok(read) => observer.bytes(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    // A closed write end surfaces as a broken pipe on Windows: that is EOF.
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                        observer.terminal(SandboxStderrTerminal::Eof);
+                        break;
+                    }
+                    Err(error) => {
+                        observer.terminal(SandboxStderrTerminal::ReadFailed {
+                            kind: error.kind(),
+                            raw_os_error: error.raw_os_error(),
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Windows private stderr drain unavailable",
+            )
+        })
+}
+
 fn inherited_null() -> Result<NativeHandle> {
     let attrs = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -2601,6 +2643,47 @@ impl SandboxLauncher for WindowsSandbox {
     }
 
     fn spawn(&self, spec: &SandboxSpec) -> Result<SandboxProcess> {
+        self.spawn_observed(spec, None)
+    }
+
+    fn spawn_with_stderr_observer(
+        &self,
+        spec: &SandboxSpec,
+        observer: Option<Arc<dyn SandboxStderrObserver>>,
+    ) -> Result<SandboxProcess> {
+        self.spawn_observed(spec, observer)
+    }
+
+    fn available(&self, _helper: &Path) -> bool {
+        true
+    }
+
+    fn mechanism(&self) -> &'static str {
+        "windows-appcontainer-job-handle-list-v1"
+    }
+
+    fn diagnostics(&self, _helper: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "available": true,
+            "mechanism": self.mechanism(),
+            "pre_first_instruction_containment": true,
+            "filesystem_mounts": "driver_appcontainer_sid_acl_v1",
+            "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
+            "network": "internetClient_capability_only_when_requested",
+            "sealed_tools": "host_mediated_driver_protocol_v4_plus",
+            "driver_child_process_creation": "denied",
+            "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
+            "resource_limits": ["processes", "cpu_seconds", "process_memory"],
+        })
+    }
+}
+
+impl WindowsSandbox {
+    fn spawn_observed(
+        &self,
+        spec: &SandboxSpec,
+        observer: Option<Arc<dyn SandboxStderrObserver>>,
+    ) -> Result<SandboxProcess> {
         spec.validate()?;
         let cross_arch_host_tool = host_tool_cross_arch(spec)?;
         let typed_host_tool = spec
@@ -2666,7 +2749,14 @@ impl SandboxLauncher for WindowsSandbox {
         let (parent_stdout, child_stdout) = inheritable_pipe()?;
         clear_inheritance(parent_stdin.raw())?;
         clear_inheritance(parent_stdout.raw())?;
-        let child_stderr = inherited_null()?;
+        // Selected stderr observation gets a private pipe; otherwise stderr stays NUL.
+        let (parent_stderr, child_stderr) = if observer.is_some() {
+            let (read, write) = inheritable_pipe()?;
+            clear_inheritance(read.raw())?;
+            (Some(read), write)
+        } else {
+            (None, inherited_null()?)
+        };
 
         let handles = [child_stdin.raw(), child_stdout.raw(), child_stderr.raw()];
         let mut attributes = ProcAttributes::new(3)?;
@@ -2830,6 +2920,9 @@ impl SandboxLauncher for WindowsSandbox {
 
         let stdin = Box::new(TokioFile::from_std(parent_stdin.into_file()));
         let stdout = Box::new(TokioFile::from_std(parent_stdout.into_file()));
+        if let (Some(read), Some(observer)) = (parent_stderr, observer) {
+            drain_stderr(read.into_file(), observer)?;
+        }
         let profile_name = profile.transfer_name();
         let cpu_accounting: Arc<dyn SandboxCpuAccounting> = job.clone();
         Ok(SandboxProcess::from_parts_with_cpu_accounting(
@@ -2846,29 +2939,6 @@ impl SandboxLauncher for WindowsSandbox {
             }),
             cpu_accounting,
         ))
-    }
-
-    fn available(&self, _helper: &Path) -> bool {
-        true
-    }
-
-    fn mechanism(&self) -> &'static str {
-        "windows-appcontainer-job-handle-list-v1"
-    }
-
-    fn diagnostics(&self, _helper: &Path) -> serde_json::Value {
-        serde_json::json!({
-            "available": true,
-            "mechanism": self.mechanism(),
-            "pre_first_instruction_containment": true,
-            "filesystem_mounts": "driver_appcontainer_sid_acl_v1",
-            "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
-            "network": "internetClient_capability_only_when_requested",
-            "sealed_tools": "host_mediated_driver_protocol_v4_plus",
-            "driver_child_process_creation": "denied",
-            "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
-            "resource_limits": ["processes", "cpu_seconds", "process_memory"],
-        })
     }
 }
 
