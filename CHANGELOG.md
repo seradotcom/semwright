@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Chromium and Electron apps (Chrome, Edge, Figma desktop, VS Code, Slack) are visible to
+  `ui.snapshot`. On Windows a window snapshot asks the app for its web accessibility tree the way a
+  screen reader does; on macOS Semwright sets `AXManualAccessibility`. A launch key can also set
+  `chromium_accessibility = true` to start the app with `--force-renderer-accessibility`. See
+  [Chromium and Electron apps](docs/chromium-accessibility.md).
+- `app.launch` works on Windows and macOS, with the same owner-configured, digest-pinned launch
+  keys as Linux.
+- `input.key` works on Windows and accepts `modifiers` for shortcuts such as Ctrl+S. Shortcuts that
+  act on the desktop shell (Alt+Tab, Alt+F4, Windows-key chords) are refused. Backends that cannot
+  hold modifiers yet refuse them instead of dropping them.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop

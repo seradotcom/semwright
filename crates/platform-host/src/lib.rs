@@ -67,17 +67,19 @@ async fn native(
     _filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    if !a.is_empty() || !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Configured application/Chromium launch is currently available only on Linux",
-        ));
+    reject_browser_adapter(&b)?;
+    let launch = application_launch(&a);
+    let mut backends: Vec<Arc<dyn semwright_backend_api::Backend>> = vec![Arc::new(
+        semwright_platform_macos::Macos::new(&r.join("artifacts")).await?,
+    )];
+    if !a.is_empty() {
+        backends.push(Arc::new(semwright_platform_common::launch::Launcher::new(
+            a,
+        )?));
     }
     Ok(DesktopHost {
-        backends: vec![Arc::new(
-            semwright_platform_macos::Macos::new(&r.join("artifacts")).await?,
-        )],
-        environment: serde_json::json!({"os":"macos","native_api":"public","minimum_os":"14.0","application_launch":"unavailable","linux_application_adapter_launch":"unavailable","third_party_driver_sandbox":"unavailable_fail_closed"}),
+        backends,
+        environment: serde_json::json!({"os":"macos","native_api":"public","minimum_os":"14.0","application_launch":launch,"linux_application_adapter_launch":"unavailable","third_party_driver_sandbox":"unavailable_fail_closed"}),
         keepalive: Box::new(()),
     })
 }
@@ -91,25 +93,48 @@ async fn native(
     _filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    if !a.is_empty() || !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Configured application/Chromium launch is currently available only on Linux",
-        ));
-    }
+    reject_browser_adapter(&b)?;
+    let launch = application_launch(&a);
     let principal = semwright_platform_services::current_principal()?;
+    let mut backends: Vec<Arc<dyn semwright_backend_api::Backend>> = vec![Arc::new(
+        semwright_platform_windows::Windows::new(&r.join("artifacts"))?,
+    )];
+    if !a.is_empty() {
+        backends.push(Arc::new(semwright_platform_common::launch::Launcher::new(
+            a,
+        )?));
+    }
     Ok(DesktopHost {
-        backends: vec![Arc::new(semwright_platform_windows::Windows::new(
-            &r.join("artifacts"),
-        )?)],
+        backends,
         environment: serde_json::json!({
-            "os":"windows","native_api":"public","minimum_os":"Windows 11",
+            "os":"windows","native_api":"public","minimum_os":"Windows 11","application_launch":launch,
             "identity":principal,"interactive_session":"required_for_desktop_actions",
             "uia":"actor_thread","send_input":"uipi_respected","capture":"wgc_system_picker_bounded_readback",
             "third_party_driver_sandbox":"unavailable_fail_closed"
         }),
         keepalive: Box::new(()),
     })
+}
+
+/// The private Chromium CDP adapter (`[browser]`) is still Linux-only.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn reject_browser_adapter(b: &BrowserConfig) -> Result<()> {
+    if !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "The configured private Chromium browser adapter is currently available only on Linux",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn application_launch(a: &BTreeMap<String, Application>) -> &'static str {
+    if a.is_empty() {
+        "not_configured"
+    } else {
+        "owner_allowlist"
+    }
 }
 
 #[cfg(target_os = "linux")]

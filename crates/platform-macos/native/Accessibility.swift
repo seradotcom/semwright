@@ -105,6 +105,11 @@ private let observe:AXObserverCallback={_,element,notification,_ in
     func observeApp(_ app:NSRunningApplication){
         let pid=app.processIdentifier
         guard observers[pid]==nil,observers.count<128 else{return}
+        // Chromium and Electron apps (Chrome, Figma desktop, VS Code, Slack) build their web
+        // accessibility tree only when an assistive technology asks. AXManualAccessibility is
+        // the app-scoped request they honour; unlike AXEnhancedUserInterface it does not
+        // change window animation or positioning. Other apps reject the attribute harmlessly.
+        _=AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid),"AXManualAccessibility" as CFString,kCFBooleanTrue)
         var observer:AXObserver?
         guard AXObserverCreate(pid,observe,&observer) == .success,let observer=observer else{return}
         let root=AXUIElementCreateApplication(pid)

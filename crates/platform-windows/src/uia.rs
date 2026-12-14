@@ -1,6 +1,6 @@
 use crate::{events::semantic_event, roles::semantic_role};
 use semwright_backend_api::ProviderSignal;
-use semwright_platform_windows_sys::window::process_creation_time;
+use semwright_platform_windows_sys::{chromium, window::process_creation_time};
 use semwright_types::{
     Error, ErrorCode, NameOp, NativeTarget, Result, Selector, UiFacets, UiImageFacet,
     UiScrollFacet, UiSelectionFacet, UiTableFacet, UiTextFacet, UiTransformFacet, UiValueFacet,
@@ -9,7 +9,7 @@ use semwright_types::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -33,6 +33,7 @@ use uiautomation::{
     UIAutomation, UIElement, UITreeWalker,
     types::{Handle, Point, TreeScope, WindowVisualState},
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 const MAX_NODES: usize = 2_000;
@@ -40,6 +41,8 @@ const MAX_DEPTH: usize = 32;
 const MAX_CHILDREN: usize = 256;
 const MAX_TEXT: usize = 4_096;
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(1_500);
+/// How long a first snapshot of a Chromium window waits for the web tree to appear.
+const CHROMIUM_TREE_WAIT: Duration = Duration::from_millis(1_500);
 const OBSERVED_EVENTS: &[UIEventType] = &[
     UIEventType::LayoutInvalidated,
     UIEventType::SelectionItem_ElementAddedToSelection,
@@ -114,6 +117,9 @@ struct State {
     next_revision: u64,
     event_generation: Arc<AtomicU64>,
     _events: Option<InstalledEvents>,
+    /// Chromium renderer hosts whose web tree was already requested and observed. Later
+    /// snapshots repeat the cheap requests but do not wait again.
+    chromium_ready: BTreeSet<isize>,
 }
 
 #[derive(Clone)]
@@ -1005,11 +1011,60 @@ impl State {
                 "Windows window reference no longer has a live HWND",
             ));
         }
+        self.request_chromium_tree(hwnd);
         let root = self
             .automation
             .element_from_handle(Handle::from(hwnd))
             .map_err(|e| uia_error(e, "UIA could not resolve the revalidated HWND"))?;
         self.snapshot_element(root, max_nodes, max_depth)
+    }
+
+    /// Chromium and Electron windows publish their web content to UI Automation only
+    /// after an assistive technology asks for it. Make the requests a screen reader
+    /// makes (MSAA client object and name, UIA root, AutomationId and TextPattern) on
+    /// every renderer host, then give the renderer a moment to build the tree the first
+    /// time. Best effort: failures leave the snapshot exactly as it was.
+    fn request_chromium_tree(&mut self, hwnd: isize) {
+        let top = HWND(hwnd as *mut core::ffi::c_void);
+        if !chromium::is_chromium_window(top) {
+            return;
+        }
+        let mut waiting = Vec::new();
+        for host in chromium::render_hosts(top) {
+            chromium::request_msaa_tree(host);
+            let Ok(element) = self
+                .automation
+                .element_from_handle(Handle::from(host.0 as isize))
+            else {
+                continue;
+            };
+            let _ = element.get_automation_id();
+            let _ = element.get_pattern::<UITextPattern>();
+            if !self.chromium_ready.contains(&(host.0 as isize)) {
+                waiting.push((host.0 as isize, element));
+            }
+        }
+        let deadline = Instant::now() + CHROMIUM_TREE_WAIT;
+        while !waiting.is_empty() {
+            waiting.retain(|(host, element)| {
+                if self.walker.get_first_child(element).is_ok() {
+                    self.chromium_ready.insert(*host);
+                    false
+                } else {
+                    true
+                }
+            });
+            if waiting.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // A page that is genuinely empty must not cost the wait on every snapshot.
+        self.chromium_ready
+            .extend(waiting.into_iter().map(|(host, _)| host));
+        if self.chromium_ready.len() > 256 {
+            self.chromium_ready.clear();
+        }
     }
 
     fn inspect(&mut self, target: NativeTarget) -> Result<Value> {
@@ -1272,6 +1327,7 @@ impl UiaActor {
                     next_revision: 0,
                     event_generation: actor_generation,
                     _events: events,
+                    chromium_ready: BTreeSet::new(),
                 };
                 let _ = ready_tx.send(Ok(events_active));
                 while let Ok(call) = rx.recv() {
