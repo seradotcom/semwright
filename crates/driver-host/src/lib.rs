@@ -1868,6 +1868,12 @@ fn validate_owner_permissions(
         }
         validate_secret_source(&grant.path)?;
     }
+    if manifest.interfaces.pairing && manifest.protocol < 9 {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Plugin pairing approval requires driver protocol v9",
+        ));
+    }
     #[cfg(target_os = "windows")]
     if !manifest.tools.is_empty() && (manifest.protocol < 4 || !manifest.interfaces.host_tools) {
         return Err(Error::new(
@@ -2040,6 +2046,8 @@ fn response_id(response: &Response) -> Option<&str> {
         | Response::Shutdown { id } => Some(id),
         Response::Ready { .. }
         | Response::Event { .. }
+        | Response::PairingRequest { .. }
+        | Response::PairingForget { .. }
         | Response::CapabilitiesChanged
         | Response::Progress { .. }
         | Response::ToolExecute { .. }
@@ -2118,6 +2126,22 @@ fn spawn_v2_reader(
                         break;
                     }
                     let _ = signals.send(ProviderSignal::Event { kind, payload });
+                }
+                Response::PairingRequest { prompt } => {
+                    if protocol < 9 || !interfaces.pairing || prompt.validate().is_err() {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                    let _ = signals.send(ProviderSignal::PairingRequested(prompt));
+                }
+                Response::PairingForget { token } => {
+                    if protocol < 9 || !interfaces.pairing || token.validate().is_err() {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                    let _ = signals.send(ProviderSignal::PairingForgotten(token));
                 }
                 Response::CapabilitiesChanged => {
                     if !interfaces.dynamic_capabilities {
@@ -4364,6 +4388,34 @@ impl Provider for DriverProvider {
     }
     fn closed(&self) -> Option<CancellationToken> {
         Some(self.closed.clone())
+    }
+    async fn pairing_decision(
+        &self,
+        id: &str,
+        answer: semwright_types::PairingAnswer,
+    ) -> Result<()> {
+        if self.closed.is_cancelled() {
+            return Err(Error::unavailable("Driver process is disconnected"));
+        }
+        let ProtocolIo::V2(io) = &self.io else {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Driver protocol v1 cannot receive pairing decisions",
+            ));
+        };
+        if self.manifest.protocol < 9 || !self.manifest.interfaces.pairing {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Driver did not negotiate plugin pairing",
+            ));
+        }
+        answer.validate()?;
+        let decision = Request::PairingDecision {
+            id: id.to_owned(),
+            answer,
+        };
+        let mut input = io.input.lock().await;
+        write_frame(&mut *input, &decision).await
     }
     async fn execute(
         &self,

@@ -93,6 +93,7 @@ fn manifest(executable: PathBuf, tool_digest: String, protocol: u32) -> Manifest
             health: true,
             native_refs: false,
             host_tools: true,
+            pairing: false,
         },
     }
 }

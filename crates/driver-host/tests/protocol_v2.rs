@@ -65,6 +65,7 @@ fn manifest(executable: PathBuf) -> Manifest {
             health: true,
             native_refs: false,
             host_tools: false,
+            pairing: false,
         },
     }
 }
