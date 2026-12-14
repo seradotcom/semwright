@@ -30,6 +30,7 @@ async fn same_user_fake_broker_cannot_receive_session_before_attestation() {
                     &ServerMessage::Welcome {
                         version: PROTOCOL_VERSION,
                         session: "00000000-0000-4000-8000-000000000001".to_owned(),
+                        approval_questions: false,
                     },
                 )
                 .await

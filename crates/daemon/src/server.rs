@@ -1,4 +1,5 @@
 //! Peer-authenticated local IPC, resumable bounded sessions and request cancellation.
+use crate::client_questions::ClientQuestions;
 use semwright_core::Broker;
 use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
 #[cfg(unix)]
@@ -190,6 +191,7 @@ async fn connection<S>(
     sessions: Arc<Sessions>,
     stop: CancellationToken,
     jobs: TaskTracker,
+    questions: Option<Arc<ClientQuestions>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -230,6 +232,7 @@ where
         &ServerMessage::Welcome {
             version: PROTOCOL_VERSION,
             session: session.clone(),
+            approval_questions: questions.is_some(),
         },
     )
     .await?;
@@ -255,6 +258,8 @@ where
     });
     let mut subscription = None;
     let permits = Arc::new(Semaphore::new(8));
+    // Set only by this connection's own AcceptApprovalQuestions, and only when the broker offers it.
+    let mut answering: Option<Arc<ClientQuestions>> = None;
     loop {
         let message = tokio::select! {_ = local_stop.cancelled()=>break,message=tokio::time::timeout(Duration::from_secs(300),read_frame::<_,ClientMessage>(&mut read))=>match message{Ok(Ok(message))=>message,_=>break}};
         match message {
@@ -314,10 +319,14 @@ where
                     session: session.clone(),
                     id: request_id.clone(),
                 };
+                let route = match &answering {
+                    Some(questions) => questions.route(&session, &request_id, &id, tx.clone()).ok(),
+                    None => None,
+                };
                 let broker = broker.clone();
                 let session = session.clone();
                 let tx = tx.clone();
-                jobs.spawn(async move{let _permit=permit;let _running=running;
+                jobs.spawn(async move{let _permit=permit;let _running=running;let _route=route;
                     let deadline=token.clone();
                     let envelope=tokio::select!{
                         result=broker.execute(session,request_id.clone(),request.clone(),token)=>result,
@@ -329,6 +338,14 @@ where
             ClientMessage::Cancel { id: request_id } => {
                 if valid_id(&request_id).is_ok() {
                     sessions.cancel(&session, &request_id);
+                }
+            }
+            ClientMessage::AcceptApprovalQuestions {} => {
+                answering = questions.clone();
+            }
+            ClientMessage::ApprovalAnswer { question, decision } => {
+                if let Some(questions) = &answering {
+                    questions.answer(&id, &question, decision);
                 }
             }
             ClientMessage::Ping {} => {
@@ -433,6 +450,17 @@ where
 
 #[cfg(unix)]
 pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) -> Result<()> {
+    serve_with_questions(path, broker, None, stop).await
+}
+
+/// Serve the broker; when `questions` is set, clients may answer ordinary approval questions.
+#[cfg(unix)]
+pub async fn serve_with_questions(
+    path: &Path,
+    broker: Arc<Broker>,
+    questions: Option<Arc<ClientQuestions>>,
+    stop: CancellationToken,
+) -> Result<()> {
     use semwright_platform_services::validate_peer;
     let parent = path
         .parent()
@@ -469,8 +497,8 @@ pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) ->
                 };
                 if validate_peer(&stream).is_err(){continue;}
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
-                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();
-                handlers.spawn(async move{let _permit=permit;let _=connection(stream,broker,sessions,stop,jobs).await;});
+                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();
+                handlers.spawn(async move{let _permit=permit;let _=connection(stream,broker,sessions,stop,jobs,questions).await;});
             },
         }
     }
@@ -494,13 +522,15 @@ pub fn reserve_windows_endpoint(path: &Path) -> Result<WindowsEndpointReservatio
 #[cfg(target_os = "windows")]
 pub async fn serve(path: &Path, broker: Arc<Broker>, stop: CancellationToken) -> Result<()> {
     let reservation = reserve_windows_endpoint(path)?;
-    serve_reserved_windows_endpoint(reservation, broker, stop).await
+    serve_reserved_windows_endpoint(reservation, broker, None, stop).await
 }
 
 #[cfg(target_os = "windows")]
+/// Serve the broker; when `questions` is set, clients may answer ordinary approval questions.
 pub async fn serve_reserved_windows_endpoint(
     reservation: WindowsEndpointReservation,
     broker: Arc<Broker>,
+    questions: Option<Arc<ClientQuestions>>,
     stop: CancellationToken,
 ) -> Result<()> {
     let sessions = Arc::new(Sessions::default());
@@ -528,8 +558,8 @@ pub async fn serve_reserved_windows_endpoint(
                 let connected = listener;
                 listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
-                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();
-                handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs).await;});
+                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();
+                handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs,questions).await;});
             },
         }
     }

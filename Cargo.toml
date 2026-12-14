@@ -54,7 +54,7 @@ clap_complete = "4.5"
 clap_mangen = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-rmcp = { version = "=3.13.0", default-features = false, features = ["base64", "macros", "server", "client", "schemars", "transport-io", "transport-child-process", "transport-async-rw"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["base64", "elicitation", "macros", "server", "client", "schemars", "transport-io", "transport-child-process", "transport-async-rw"] }
 ratatui = "0.30.2"
 crossterm = "0.29"
 proptest = "1"
