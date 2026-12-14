@@ -90,6 +90,11 @@ broker memory and is bound to the broker session, the provider and its current g
 the resolved target application and the approved risk as a ceiling. A permission approved
 for a reversible edit does not cover a non-reversible one. It is not persisted, not
 transferable to another session, and not visible to or extendable by the wire protocol.
+A broker session is one client connection, not one conversation. MCP gives the broker no
+conversation identity, and a client may serve all of its conversations through one
+`semwright-mcp` connection (Claude Desktop does). A session permission then covers every
+conversation in that client until it expires; the window says so. Use **Approve once** when
+that is not intended, or set `enabled = false` under `[policy.session_grants]`.
 
 Only typed driver operations are eligible. Builtin commands such as raw keyboard and pointer
 input, generic UI automation, browser control, filesystem writes, recipes and workflow replay
