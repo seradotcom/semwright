@@ -32,6 +32,12 @@ const PROJECT_MOUNT: &str = "project";
 const OUTPUT_MOUNT: &str = "output";
 const FONTCONFIG_MOUNT: &str = "fontconfig";
 const NODE_RENDER_FLAGS: [&str; 2] = ["--disable-wasm-trap-handler", "--max-old-space-size=512"];
+/// Inside the Windows AppContainer Node's module resolver cannot canonicalize paths: it
+/// lstats every ancestor folder, and the sandbox may not inspect those above its grants.
+/// Keep resolved module paths as spelled; the runtime bundle is a Host-granted, read-only
+/// mount, so no sandboxed code can redirect it.
+#[cfg(windows)]
+const NODE_WINDOWS_RENDER_FLAGS: [&str; 1] = ["--preserve-symlinks"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -790,6 +796,8 @@ fn host_args(
         .into_iter()
         .map(literal)
         .collect::<Vec<_>>();
+    #[cfg(windows)]
+    args.extend(NODE_WINDOWS_RENDER_FLAGS.into_iter().map(literal));
     args.extend([
         literal("--input-type=module"),
         literal("-"),

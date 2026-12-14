@@ -240,6 +240,19 @@ async fn real_motion_canvas_render_runs_inside_windows_sandbox() {
         }
     };
     println!("terminal: {terminal:#}");
+    if terminal["state"] != "succeeded" {
+        // The helper's bounded failure receipt (CI runner paths only) names the failing step.
+        for entry in std::fs::read_dir(output.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let receipt = entry.path().join("native-failure-receipt.json");
+            if let Ok(text) = std::fs::read_to_string(&receipt) {
+                println!("native failure receipt: {text}");
+            }
+        }
+    }
     assert_eq!(terminal["state"], "succeeded", "terminal: {terminal:#}");
     assert_eq!(terminal["artifact"]["frame_count"], 30);
     let result = call(
