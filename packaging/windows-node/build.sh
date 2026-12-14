@@ -26,7 +26,7 @@ sed -i 's/\r$//' "$source_root/deps/uv/src/win/pipe.c"
 (cd "$source_root" && git apply --verbose "$here/libuv-appcontainer-pipes.patch")
 grep -q 'uv__is_appcontainer() ? "LOCAL' "$source_root/deps/uv/src/win/pipe.c"
 
-(cd "$source_root" && MSYS_NO_PATHCONV=1 cmd.exe /d /c 'vcbuild.bat release x64 nosign openssl-no-asm nonpm nocorepack noetw')
+(cd "$source_root" && MSYS_NO_PATHCONV=1 cmd.exe /d /c 'vcbuild.bat release x64 openssl-no-asm nonpm nocorepack no-cctest')
 
 mkdir -p "$out"
 cp "$source_root/out/Release/node.exe" "$out/node.exe"
