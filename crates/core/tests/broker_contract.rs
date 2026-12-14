@@ -2058,6 +2058,127 @@ async fn route_plan_bounds_candidate_count() {
 }
 
 #[tokio::test]
+async fn route_plan_proposes_routes_for_an_intent_without_executing() {
+    let f = RouteFixture::new(true, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({
+                "intent":"object.transform",
+                "target":{"app":"blender","object":"Cube"},
+                "value":{"location":[1,2,3]}
+            }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    assert_eq!(plan["intent"]["name"], "object.transform");
+    assert_eq!(plan["equivalence"], "declared_by_semwright");
+    let selected = &plan["selected"];
+    assert_eq!(selected["command"], "blender.object.transform");
+    assert_eq!(selected["proposed_by"], "semwright");
+    assert_eq!(selected["route_level"], 1);
+    assert_eq!(selected["args"], json!({"name":"Cube","location":[1,2,3]}));
+    assert_eq!(plan["escalation"]["automatic"], false);
+    assert_eq!(plan["escalation"]["ladder"], json!([0]));
+    assert_eq!(f.dispatched(), 0, "planning must never dispatch");
+}
+
+#[tokio::test]
+async fn route_plan_intent_reports_what_each_level_still_needs() {
+    let f = RouteFixture::new(true, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({
+                "intent":"text.set",
+                "target":{"app":"Figma","name":"Title"},
+                "value":"Launch day"
+            }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    let rows = plan["candidates"].as_array().unwrap();
+    let commands: Vec<&str> = rows
+        .iter()
+        .map(|row| row["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "driver.figma.text.patch",
+            "browser.element.fill",
+            "ui.set_text",
+            "input.type"
+        ]
+    );
+    // No Figma driver is connected in this fixture: the native route is named, not hidden.
+    assert_eq!(rows[0]["status"], "not_installed");
+    assert_eq!(rows[0]["route_level"], 1);
+    assert!(rows[0]["resolve_with"].is_null());
+    // The accessibility route needs a live element and says how to get one.
+    assert_eq!(rows[2]["status"], "needs_target");
+    assert_eq!(rows[2]["missing"], "ref");
+    assert_eq!(rows[2]["route_level"], 3);
+    assert_eq!(
+        rows[2]["resolve_with"],
+        json!({"command":"ui.find","args":{"selector":{"app":"Figma","name":{"op":"exact","value":"Title"}}}})
+    );
+    assert!(
+        plan["selected"].is_null(),
+        "nothing is planned without a target"
+    );
+    assert_eq!(plan["escalation"]["ladder"], json!([]));
+    assert_eq!(f.dispatched(), 0);
+}
+
+#[tokio::test]
+async fn route_plan_intent_keeps_stale_references_and_caller_candidates_apart() {
+    let f = RouteFixture::new(true, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({
+                "intent":"element.activate",
+                "target":{"ref":"ui:0123456789abcdef0123456789abcdef"},
+                "candidates":[{"command":"blender.object.list"}]
+            }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    assert_eq!(plan["equivalence"], "mixed");
+    let rows = plan["candidates"].as_array().unwrap();
+    assert_eq!(rows[1]["command"], "ui.invoke");
+    assert_eq!(rows[1]["status"], "stale_reference");
+    assert_eq!(rows[2]["proposed_by"], "caller");
+    assert_eq!(plan["selected"]["index"], 2);
+    assert_eq!(f.dispatched(), 0);
+}
+
+#[tokio::test]
+async fn route_plan_rejects_unknown_intents_and_oversized_mixes() {
+    let f = RouteFixture::new(true, &[]);
+    let unknown = f.call("route.plan", json!({"intent":"teleport"})).await;
+    assert!(!unknown.ok);
+    assert_eq!(unknown.error.unwrap().code, ErrorCode::InvalidArgument);
+    let neither = f.call("route.plan", json!({})).await;
+    assert!(!neither.ok);
+    let candidates: Vec<Value> = (0..8)
+        .map(|_| json!({"command":"blender.object.list"}))
+        .collect();
+    let crowded = f
+        .call(
+            "route.plan",
+            json!({"intent":"text.set","target":{"app":"Figma"},"value":"x","candidates":candidates}),
+        )
+        .await;
+    assert!(!crowded.ok);
+    assert_eq!(crowded.error.unwrap().code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
 async fn executions_report_the_selected_route_and_fidelity_only_on_success() {
     let f = RouteFixture::new(true, &[]);
     let native = f.call("blender.object.list", json!({})).await;

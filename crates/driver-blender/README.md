@@ -41,6 +41,10 @@ fields are excluded because they are derived or differ between a file and its re
 `complete: false` means a traversal budget was reached and the snapshot cannot prove the absence
 of a change.
 
+`driver.blender.adoption.scan` maps the open file for teams adopting Semwright on an existing
+project: typed datablocks and controls, datablocks that also hold add-on data, drivers or script
+nodes, Python texts and protected linked data. It changes nothing. See `docs/adoption.md`.
+
 `driver.blender.effect.plan` and `driver.blender.effect.apply` build on the snapshot to review a
 change by its effect. `plan` takes two workspace files, a base and a target produced elsewhere
 (for example by a script run against a copy), and replays the difference on an unsaved copy of the

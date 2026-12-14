@@ -1428,12 +1428,66 @@ fn effect_capabilities() -> Vec<Capability> {
     vec![plan, apply]
 }
 
+/// Read-only coverage map of the open file for teams adopting Semwright on an existing project.
+fn adoption_capability() -> Capability {
+    let text = json!({"type":"string","maxLength":1024});
+    let scalar = json!({"anyOf":[
+        {"type":["boolean","number","string","null"]},
+        {"type":"array","maxItems":16,"items":{"type":["boolean","number","string"]}}
+    ]});
+    let control = json!({"type":"object","properties":{
+        "name":{"type":"string","maxLength":256},
+        "source":{"enum":["custom_property","group_input","modifier_input"]},
+        "type":{"type":"string","maxLength":256},
+        "default":scalar.clone(),"min":scalar.clone(),"max":scalar,
+        "group":{"type":"string","maxLength":256}
+    },"required":["name","source","type"],"additionalProperties":false});
+    let count = json!({"type":"integer","minimum":0});
+    let mut capability = semantic_descriptor(
+        "driver.blender.adoption.scan",
+        "Map the open .blend file for adoption without changing it: typed datablocks, datablocks that also hold add-on data, drivers or script nodes, Python texts, and protected linked data",
+        json!({"type":"object","properties":{
+            "max_entries":{"type":"integer","minimum":1,"maximum":4096}
+        },"additionalProperties":false}),
+        json!({"type":"object","properties":{
+            "schema":{"const":"semwright-adoption-map/v1"},
+            "app":{"const":"blender"},
+            "blender_version":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":99}},
+            "file":{"type":"string","maxLength":256},
+            "complete":{"type":"boolean"},
+            "enabled_addons":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}},
+            "summary":{"type":"object","properties":{
+                "entries":count.clone(),"semantic":count.clone(),"partial":count.clone(),
+                "code":count.clone(),"opaque":count.clone(),"protected":count.clone()
+            },"required":["entries","semantic","partial","code","opaque","protected"],"additionalProperties":false},
+            "omitted":count,
+            "entries":{"type":"array","maxItems":4096,"items":{"type":"object","properties":{
+                "path":{"type":"string","maxLength":600},
+                "kind":{"type":"string","maxLength":64},
+                "coverage":{"enum":["semantic","partial","code","opaque"]},
+                "protected":{"type":"boolean"},
+                "reason":text.clone(),
+                "ops":{"type":"array","maxItems":32,"items":{"type":"string","pattern":"^(driver|governed)\\.blender\\."}},
+                "controls":{"type":"array","maxItems":128,"items":control},
+                "details":{"type":"object"}
+            },"required":["path","kind","coverage","protected","reason","ops","controls","details"],"additionalProperties":false}},
+            "rules":{"type":"array","maxItems":16,"items":text}
+        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","entries","rules"],"additionalProperties":false}),
+        Risk::ReadOnly,
+        Idempotency::ReadOnly,
+    );
+    capability.descriptor.timeout_ms = 120_000;
+    capability.tags.push("adoption".into());
+    capability
+}
+
 fn capabilities() -> Result<Vec<Capability>> {
     let mut values = curated_capabilities()?;
     values.extend(introspection_capabilities());
     values.extend(semantic_capabilities());
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
+    values.push(adoption_capability());
     Ok(values)
 }
 
@@ -1949,6 +2003,44 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adoption_scan_only_suggests_registered_operations() {
+        let names = capabilities()
+            .unwrap()
+            .into_iter()
+            .map(|capability| capability.descriptor.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        let governed: Vec<CommandDescriptor> = serde_json::from_str(LEGACY_DESCRIPTORS).unwrap();
+        let governed = governed
+            .into_iter()
+            .map(|descriptor| descriptor.name)
+            .filter(|name| name.starts_with("governed.blender."))
+            .collect::<std::collections::BTreeSet<_>>();
+        let start = SEMANTIC_PY.find("# ADOPTION-OPS-BEGIN").unwrap();
+        let end = SEMANTIC_PY.find("# ADOPTION-OPS-END").unwrap();
+        let section = &SEMANTIC_PY[start..end];
+        let mut checked = 0;
+        for literal in section.split('"').skip(1).step_by(2) {
+            if literal.starts_with("driver.blender.") {
+                assert!(
+                    names.contains(literal),
+                    "{literal} is not a Blender capability"
+                );
+                checked += 1;
+            } else if literal.starts_with("governed.blender.") {
+                assert!(
+                    governed.contains(literal),
+                    "{literal} is not a governed command"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "adoption op table was not found");
+        let scan = capability("driver.blender.adoption.scan").unwrap();
+        assert_eq!(scan.descriptor.risk, Risk::ReadOnly);
+        assert!(scan.descriptor.dry_run);
+    }
 
     #[test]
     fn curated_commands_are_migrated_without_generic_python_escape() {
