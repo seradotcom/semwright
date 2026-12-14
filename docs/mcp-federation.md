@@ -3,10 +3,61 @@
 Semwright can consume an external MCP server as a dynamic Provider while remaining the
 authorization and audit boundary presented to the agent.
 
-The initial implementation deliberately supports **owner-configured local stdio upstreams**.
-Upstream definitions can be managed with local `semwright mcp upstream ...` commands, but
-those commands are intentionally not broker/MCP capabilities and never grant authorization.
-There is no agent-callable "install or trust an MCP server" operation.
+Two kinds of upstream are supported, both owner-configured:
+
+- **remote servers** reached over Streamable HTTP, such as an application's own MCP endpoint on
+  this computer or a hosted service; and
+- **local stdio executables**, pinned by digest and launched in the platform sandbox.
+
+Upstreams are managed with local `semwright mcp ...` commands. Those commands are intentionally
+not broker/MCP capabilities. There is no agent-callable "install or trust an MCP server" operation.
+
+## Connect a server in one step
+
+```sh
+semwright mcp connect http://127.0.0.1:3845/mcp
+```
+
+`connect` reaches the server, lists its tools with a suggested risk for each, asks whether to use
+the suggestions, and asks whether Semwright may use the server (which adds `external-mcp:<name>` to
+`policy.allow` in the owner's `daemon.toml`, keeping the rest of the file and a backup). Restart the
+broker afterwards. In scripts, `--accept-suggested` and `--grant` answer both questions,
+`--token-stdin` reads a bearer token from standard input, and `--name` chooses the Semwright name
+(by default it comes from the server's own name). The server's reported name is pinned, so another
+server answering at the same address later is refused.
+
+```sh
+semwright mcp import                 # list servers found in your MCP clients; changes nothing
+semwright mcp import --detected      # put every importable one behind Semwright
+semwright mcp import cursor --only figma
+```
+
+`import` reads the settings of Claude Desktop, Claude Code, Cursor, VS Code, Windsurf and Gemini
+CLI. It imports entries reached by URL, including a static `Authorization: Bearer` header. It skips,
+and says why, entries that start a local command, use the older SSE transport, send other headers,
+or take their token from a variable or prompt. It does not remove the entry from the client: until
+you remove it there, the agent can still call that server directly, outside Semwright.
+
+## Remote servers
+
+```sh
+semwright mcp upstream add-remote figma http://127.0.0.1:3845/mcp
+semwright mcp upstream add-remote linear https://mcp.example.com/mcp --token-stdin < token.txt
+semwright mcp upstream token linear < new-token.txt     # replace; --remove deletes it
+semwright mcp upstream doctor linear
+```
+
+- `https` is required, except for loopback addresses (`localhost`, `127.0.0.1`, `::1`), where
+  desktop applications usually serve plain `http`. URLs with credentials or fragments are refused.
+- Certificates are checked against the operating system's store.
+- No redirect is followed, so requests and the token only ever go to the configured origin.
+- A bearer token is stored in `mcp-upstream-secrets/<name>.token` next to the registry, an
+  owner-only file. It is never written to the registry, shown in output or recorded in audit.
+- The broker connects each enabled remote server in the background. When the server is not
+  running, the broker starts anyway and retries with backoff up to once a minute; after a
+  disconnect it removes the stale provider and reconnects. Each reconnection is a new MCP session
+  and its tools are checked against the reviews again. Calls are never replayed.
+- Provenance reports the origin as `remote-mcp:<scheme>://<host>:<port>`.
 
 ## Execution path
 
@@ -21,19 +72,39 @@ metadata with an independent Semwright digest.
 Remote descriptions, annotations, schemas, tool errors and results are data. They cannot
 change broker policy or approve their own calls.
 
-## Conservative risk model
+## Risk model and tool reviews
 
-MCP `ToolAnnotations` are hints supplied by an external server. Semwright therefore does
-not currently use them to downgrade risk. Imported tools are registered as
-`privilege_sensitive`, non-idempotent operations with no dry-run contract.
+MCP `ToolAnnotations` are hints supplied by an external server, so they never lower risk on their
+own. An imported tool is `privilege_sensitive` (asked every time) unless the owner has reviewed it.
 
-Execution requires both:
+```sh
+semwright mcp upstream tools figma                      # suggested and reviewed risk per tool
+semwright mcp upstream review figma --accept-suggested
+semwright mcp upstream review figma --set get_screenshot=read_only --forget run_script
+```
 
-1. an explicit owner grant for `external-mcp:<slug>`; and
-2. foreground operator approval.
+| Reviewed risk | Under default policy |
+|---|---|
+| `read_only` | runs without approval |
+| `mutating_reversible`, `mutating` | asks when `confirm_mutations = true`, like driver operations |
+| `destructive`, `code_execution` | asks the operator every time |
 
-This is intentionally restrictive until Semwright has an owner-reviewed per-tool policy
-override format.
+Suggestions come from the annotations and the tool's shape: `readOnlyHint` suggests `read_only`;
+`destructiveHint: false` suggests `mutating`; a change without that hint suggests `destructive`
+(the MCP default); no annotations means no suggestion. A tool whose name or argument names mention
+code, scripts, commands or evaluation is suggested as `code_execution` whatever its annotations
+say. Review such tools as `code_execution`, never lower: approving a code tool approves code, not
+effects (see the governed Blender tools below).
+
+A review is stored in the owner registry with a SHA-256 fingerprint of everything the server said
+about the tool: name, title, description, input and output schemas and annotations. When any of it
+changes, the review stops applying and the tool asks every time until it is reviewed again.
+Reviews never grant the `external-mcp:<slug>` scope, and imported tools are still not eligible for
+session permissions.
+
+Execution therefore requires an explicit owner grant for `external-mcp:<slug>`, plus foreground
+operator approval for every tool not reviewed as `read_only` (or as an ordinary change with
+`confirm_mutations` off).
 
 
 ## Owner-managed upstream registry
@@ -50,9 +121,10 @@ single-link owner file with mode `0600`. Writes use a create-new temporary file,
 atomic rename and parent-directory sync. Symlinks, duplicate slugs, unknown TOML fields and
 oversized registries are rejected.
 
-The registry contains **definitions only**. It cannot change `policy.allow`. For example,
-adding `playwright` does not grant `external-mcp:playwright`; that scope must still be reviewed
-and granted separately in daemon policy.
+The registry contains **definitions and tool reviews only**. It cannot change `policy.allow`. For
+example, adding `playwright` does not grant `external-mcp:playwright`; that scope must still be
+granted separately in daemon policy (`semwright mcp connect` offers to do it, as a separate
+question).
 
 Typical lifecycle:
 
@@ -219,14 +291,16 @@ outside a proposal, so keep it on confirmation or leave it ungranted.
 
 ## Current limits
 
-The first federation pass intentionally does not claim:
+Federation intentionally does not claim:
 
-- remote MCP transports;
+- the older SSE transport, OAuth sign-in, or custom request headers for remote servers;
+- importing local command (stdio) servers from client settings;
+- picking up registry changes without a broker restart;
 - an agent-callable upstream installer or policy-grant operation;
 - sandboxing of arbitrary stdio upstream executables;
 - MCP input-required rounds;
 - MCP task-result bridging into Semwright jobs;
-- automatic trust of `ToolAnnotations`;
+- automatic trust of `ToolAnnotations` (they only produce suggestions);
 - persistence changes made by an upstream beyond its normal process behavior.
 
 Those remain explicit follow-on work rather than hidden fallbacks.

@@ -9,8 +9,10 @@ use semwright_driver_registry::{
 };
 use semwright_driver_sdk::Manifest as DriverManifest;
 use semwright_federation::{
-    StdioUpstreamConfig, default_upstream_registry_path, doctor_stdio, load_upstream_registry,
-    new_upstream, save_upstream_registry,
+    RemoteAuth, RemoteUpstreamConfig, ReviewedRisk, StdioUpstreamConfig, UpstreamRegistry,
+    UpstreamReview, default_upstream_registry_path, doctor_remote, doctor_stdio,
+    load_upstream_registry, new_upstream, remote, review, review_remote, review_stdio,
+    save_upstream_registry, validate_remote_url,
 };
 use semwright_protocol::{self as ipc, ClientMessage, ServerMessage};
 use semwright_skills as skills;
@@ -853,6 +855,449 @@ fn upstream_view(upstream: &StdioUpstreamConfig) -> serde_json::Value {
         "required_policy_scope":format!("external-mcp:{}",upstream.slug),
     })
 }
+fn remote_view(upstream: &RemoteUpstreamConfig) -> serde_json::Value {
+    json!({
+        "slug":upstream.slug,
+        "transport":"streamable_http",
+        "enabled":upstream.enabled,
+        "url":upstream.url,
+        "auth":upstream.auth,
+        "expected_name":upstream.expected_name,
+        "expected_version":upstream.expected_version,
+        "request_timeout_ms":upstream.request_timeout_ms,
+        "reviewed_tools":upstream.tools.len(),
+        "required_policy_scope":format!("external-mcp:{}",upstream.slug),
+    })
+}
+
+/// Read one bearer token line from standard input. It is never echoed back.
+fn read_token_stdin() -> Result<zeroize::Zeroizing<String>> {
+    use std::io::{BufRead, IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        eprint!("Paste the bearer token and press Enter: ");
+    }
+    let mut line = zeroize::Zeroizing::new(String::new());
+    std::io::stdin()
+        .lock()
+        .take(16 * 1024 + 2)
+        .read_line(&mut line)?;
+    let token = zeroize::Zeroizing::new(line.trim().to_owned());
+    if token.is_empty() {
+        return Err(Error::invalid(
+            "No bearer token was given on standard input",
+        ));
+    }
+    Ok(token)
+}
+
+fn remote_token(
+    registry: &Path,
+    upstream: &RemoteUpstreamConfig,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
+    match upstream.auth {
+        RemoteAuth::None => Ok(None),
+        RemoteAuth::Bearer => remote::load_token(registry, &upstream.slug).map(Some),
+    }
+}
+
+async fn upstream_review(
+    path: &Path,
+    registry: &UpstreamRegistry,
+    slug: &str,
+) -> Result<UpstreamReview> {
+    if let Some(upstream) = registry.find(slug) {
+        return review_stdio(upstream.clone()).await;
+    }
+    let upstream = registry
+        .find_remote(slug)
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "MCP upstream not found"))?;
+    review_remote(upstream.clone(), remote_token(path, upstream)?).await
+}
+
+/// Recompute review status against the registry's current reviews without reconnecting.
+fn upstream_review_offline(
+    registry: &UpstreamRegistry,
+    slug: &str,
+    review: &UpstreamReview,
+) -> UpstreamReview {
+    let reviews = registry
+        .find(slug)
+        .map(|row| row.tools.clone())
+        .or_else(|| registry.find_remote(slug).map(|row| row.tools.clone()))
+        .unwrap_or_default();
+    let mut updated = review.clone();
+    for report in &mut updated.tools {
+        match reviews.iter().find(|row| row.tool == report.tool) {
+            Some(row) if row.fingerprint == report.fingerprint => {
+                report.status = semwright_federation::ReviewStatus::Reviewed;
+                report.reviewed = Some(row.risk);
+            }
+            Some(_) => {
+                report.status = semwright_federation::ReviewStatus::Changed;
+                report.reviewed = None;
+            }
+            None => {
+                report.status = semwright_federation::ReviewStatus::Unreviewed;
+                report.reviewed = None;
+            }
+        }
+    }
+    updated
+}
+
+fn suggested_decisions(review: &UpstreamReview) -> Vec<(String, ReviewedRisk)> {
+    review
+        .tools
+        .iter()
+        .filter_map(|tool| tool.suggested.map(|risk| (tool.tool.clone(), risk)))
+        .collect()
+}
+
+fn print_review(slug: &str, review: &UpstreamReview) {
+    println!(
+        "{} ({} {}), {} tool(s). Names and descriptions come from the server:",
+        slug,
+        escape_terminal_text(&review.server_name),
+        escape_terminal_text(&review.server_version),
+        review.tools.len()
+    );
+    for tool in &review.tools {
+        let (risk, note) = match (tool.reviewed, tool.suggested) {
+            (Some(risk), _) => (risk.as_str(), format!("reviewed; {}", risk.approval())),
+            (None, Some(risk)) => (risk.as_str(), format!("suggested because {}", tool.reason)),
+            (None, None) => ("unreviewed", format!("asks every time; {}", tool.reason)),
+        };
+        let changed = if tool.status == semwright_federation::ReviewStatus::Changed {
+            " (changed since its review; asks every time)"
+        } else {
+            ""
+        };
+        println!(
+            "  {:<32} {:<20} {}{}",
+            escape_terminal_text(&tool.tool),
+            risk,
+            note,
+            changed
+        );
+    }
+}
+
+fn ask_yes(question: &str) -> Result<bool> {
+    use std::io::{BufRead, Write};
+    eprint!("{question} [Y/n] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(answer.is_empty() || answer == "y" || answer == "yes")
+}
+
+fn daemon_config_path() -> Result<PathBuf> {
+    Ok(setup_config_directory()?.join("daemon.toml"))
+}
+
+/// One server to put behind Semwright.
+struct RemoteServer {
+    url: String,
+    name: Option<String>,
+    token: Option<zeroize::Zeroizing<String>>,
+}
+
+async fn connect_remote_server(
+    cli: &Cli,
+    path: &Path,
+    registry: &mut UpstreamRegistry,
+    server: RemoteServer,
+    options: &McpConnectOptions,
+    interactive: bool,
+) -> Result<Value> {
+    let url = validate_remote_url(&server.url)?.to_string();
+    if let Some(name) = &server.name
+        && !canonical_slug(name)
+    {
+        return Err(Error::invalid(
+            "Names use lowercase letters, digits and dashes, and start with a letter",
+        ));
+    }
+    let auth = if server.token.is_some() {
+        RemoteAuth::Bearer
+    } else {
+        RemoteAuth::None
+    };
+    let mut upstream = RemoteUpstreamConfig {
+        slug: server.name.clone().unwrap_or_else(|| "pending".into()),
+        url: url.clone(),
+        auth,
+        expected_name: None,
+        expected_version: None,
+        request_timeout_ms: 30_000,
+        enabled: true,
+        tools: vec![],
+    };
+    let review = review_remote(upstream.clone(), server.token.clone()).await?;
+    let slug = server
+        .name
+        .clone()
+        .or_else(|| mcp_connect::slug_from(&review.server_name))
+        .or_else(|| {
+            url::Url::parse(&url)
+                .ok()
+                .and_then(|url| url.host_str().and_then(mcp_connect::slug_from))
+        })
+        .ok_or_else(|| Error::invalid("Choose a name with --name"))?;
+    if registry.contains(&slug) && !options.replace {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            format!(
+                "An MCP server named {slug:?} is already connected; pick another --name or pass --replace"
+            ),
+        ));
+    }
+    upstream.slug = slug.clone();
+    // Pin the identity the server reported now, so another server answering at the same
+    // address later is refused instead of inheriting these reviews and this grant.
+    upstream.expected_name = Some(review.server_name.clone());
+    if !cli.json {
+        print_review(&slug, &review);
+    }
+    // Keep the owner's earlier decisions for this server; suggestions only fill gaps.
+    if let Some(existing) = registry.find_remote(&slug)
+        && existing.url == url
+    {
+        upstream.tools = existing.tools.clone();
+    }
+    let suggestions: Vec<_> = suggested_decisions(&review)
+        .into_iter()
+        .filter(|(tool, _)| {
+            !review.tools.iter().any(|report| {
+                &report.tool == tool
+                    && upstream
+                        .tools
+                        .iter()
+                        .any(|row| &row.tool == tool && row.fingerprint == report.fingerprint)
+            })
+        })
+        .collect();
+    let accept = options.accept_suggested
+        || (interactive
+            && !suggestions.is_empty()
+            && ask_yes(&format!(
+                "Use the suggested risk for {} of {} tool(s)? Read-only tools will then run without asking; the rest keep asking.",
+                suggestions.len(),
+                review.tools.len()
+            ))?);
+    if accept {
+        review::apply_decisions(&mut upstream.tools, &review.tools, &suggestions)?;
+    }
+    let scope = format!("external-mcp:{slug}");
+    let config = daemon_config_path()?;
+    let grant = options.grant
+        || (interactive
+            && ask_yes(&format!(
+                "Let Semwright use {slug}? This adds {scope} to policy.allow in {}.",
+                config.display()
+            ))?);
+    let mut granted = false;
+    if !cli.dry_run {
+        registry.add_remote(upstream.clone(), options.replace)?;
+        save_upstream_registry(path, registry)?;
+        match &server.token {
+            Some(token) => remote::save_token(path, &slug, token)?,
+            None => {
+                remote::remove_token(path, &slug)?;
+            }
+        }
+        if grant {
+            granted = mcp_connect::grant_scope_in(&config, &scope)?;
+        }
+    }
+    let reviewed = upstream.tools.len();
+    Ok(json!({
+        "slug":slug,
+        "url":url,
+        "server_name":review.server_name,
+        "server_version":review.server_version,
+        "tools":review.tools.len(),
+        "reviewed_tools":reviewed,
+        "read_only_tools":upstream.tools.iter().filter(|row| row.risk == ReviewedRisk::ReadOnly).count(),
+        "token_stored":server.token.is_some() && !cli.dry_run,
+        "policy_scope":scope,
+        "policy_granted":grant,
+        "policy_grants_changed":granted,
+        "saved":!cli.dry_run,
+        "dry_run":cli.dry_run,
+        "restart_required":!cli.dry_run,
+    }))
+}
+
+fn print_connected(result: &Value) {
+    let slug = result["slug"].as_str().unwrap_or_default();
+    println!(
+        "Connected {slug}: {} tool(s), {} reviewed ({} read-only).",
+        result["tools"], result["reviewed_tools"], result["read_only_tools"]
+    );
+    if result["dry_run"] == true {
+        println!("  Dry run: nothing was saved.");
+        return;
+    }
+    if result["policy_granted"] != true {
+        println!(
+            "  Semwright may not use it yet. Run `semwright mcp connect` again with --grant, or add \"{}\" to policy.allow.",
+            result["policy_scope"].as_str().unwrap_or_default()
+        );
+    }
+    if result["reviewed_tools"] != result["tools"] {
+        println!(
+            "  Tools without a review ask every time. Review them with `semwright mcp upstream review {slug} --set TOOL=RISK`."
+        );
+    }
+    println!("  Restart the Semwright broker to start using it.");
+}
+
+async fn connect_mcp(cli: &Cli, command: &Mcp) -> Result<()> {
+    use std::io::IsTerminal;
+    let path = upstream_registry_path(cli)?;
+    let mut registry = load_upstream_registry(&path)?;
+    let interactive = |options: &McpConnectOptions| {
+        !cli.json && std::io::stdin().is_terminal() && !(options.accept_suggested && options.grant)
+    };
+    match command {
+        Mcp::Upstream { .. } => unreachable!("handled by manage_upstream"),
+        Mcp::Connect { url, name, options } => {
+            let token = if options.token_stdin {
+                Some(read_token_stdin()?)
+            } else {
+                None
+            };
+            let server = RemoteServer {
+                url: url.clone(),
+                name: name.clone(),
+                token,
+            };
+            let result = connect_remote_server(
+                cli,
+                &path,
+                &mut registry,
+                server,
+                options,
+                interactive(options),
+            )
+            .await?;
+            if cli.json {
+                print_result(&result, true)?;
+            } else {
+                print_connected(&result);
+            }
+        }
+        Mcp::Import {
+            clients,
+            detected,
+            only,
+            options,
+        } => {
+            let roots = connect::Roots::from_env()?;
+            let listing = clients.is_empty() && !*detected;
+            let chosen: Vec<_> = if clients.is_empty() {
+                connect::ClientKind::ALL.to_vec()
+            } else {
+                clients.clone()
+            };
+            let mut candidates = mcp_connect::detect(&roots, &chosen);
+            if !only.is_empty() {
+                candidates.retain(|candidate| only.contains(&candidate.name));
+            }
+            if listing {
+                if cli.json {
+                    print_result(&json!({"mode":"list","servers":candidates}), true)?;
+                } else if candidates.is_empty() {
+                    println!("No MCP servers were found in your MCP clients' settings.");
+                } else {
+                    println!(
+                        "MCP servers in your clients (import with `semwright mcp import --detected` or name the client):"
+                    );
+                    for candidate in &candidates {
+                        println!(
+                            "  {:<15} {:<24} {}",
+                            candidate.client,
+                            escape_terminal_text(&candidate.name),
+                            match (&candidate.skipped, &candidate.url) {
+                                (Some(reason), _) =>
+                                    format!("cannot import: {}", escape_terminal_text(reason)),
+                                (None, Some(url)) => escape_terminal_text(url),
+                                (None, None) => String::new(),
+                            }
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let mut results = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for candidate in candidates {
+                if let Some(reason) = &candidate.skipped {
+                    results.push(json!({"client":candidate.client,"name":candidate.name,"status":"skipped","reason":reason}));
+                    continue;
+                }
+                let (Some(url), Some(slug)) = (candidate.url.clone(), candidate.slug.clone())
+                else {
+                    continue;
+                };
+                // The same server is often configured in several clients.
+                if !seen.insert((url.clone(), slug.clone())) {
+                    continue;
+                }
+                let server = RemoteServer {
+                    url,
+                    name: Some(slug),
+                    token: candidate.token.clone().map(zeroize::Zeroizing::new),
+                };
+                match connect_remote_server(
+                    cli,
+                    &path,
+                    &mut registry,
+                    server,
+                    options,
+                    interactive(options),
+                )
+                .await
+                {
+                    Ok(result) => {
+                        if !cli.json {
+                            print_connected(&result);
+                        }
+                        results.push(json!({"client":candidate.client,"name":candidate.name,"status":"connected","result":result}));
+                    }
+                    Err(error) => {
+                        if !cli.json {
+                            eprintln!(
+                                "  {}: not connected: {}",
+                                escape_terminal_text(&candidate.name),
+                                escape_terminal_text(&error.message)
+                            );
+                        }
+                        results.push(json!({"client":candidate.client,"name":candidate.name,"status":"error","error":error}));
+                    }
+                }
+            }
+            if cli.json {
+                print_result(&json!({"mode":"import","results":results}), true)?;
+            } else {
+                for row in results.iter().filter(|row| row["status"] == "skipped") {
+                    println!(
+                        "  {}: skipped because {}",
+                        escape_terminal_text(row["name"].as_str().unwrap_or_default()),
+                        escape_terminal_text(row["reason"].as_str().unwrap_or_default())
+                    );
+                }
+                if results.is_empty() {
+                    println!("No MCP servers were found in those clients' settings.");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn manage_upstream(cli: &Cli, command: &McpUpstream) -> Result<()> {
     let path = upstream_registry_path(cli)?;
     let mut registry = load_upstream_registry(&path)?;
@@ -860,13 +1305,146 @@ async fn manage_upstream(cli: &Cli, command: &McpUpstream) -> Result<()> {
         McpUpstream::List => json!({
             "registry":path,
             "upstreams":registry.upstreams.iter().map(upstream_view).collect::<Vec<_>>(),
+            "remote":registry.remote.iter().map(remote_view).collect::<Vec<_>>(),
             "policy_grants_changed":false
         }),
         McpUpstream::Inspect { slug } => {
+            let upstream = match (registry.find(slug), registry.find_remote(slug)) {
+                (Some(upstream), _) => upstream_view(upstream),
+                (None, Some(upstream)) => remote_view(upstream),
+                (None, None) => {
+                    return Err(Error::new(ErrorCode::NotFound, "MCP upstream not found"));
+                }
+            };
+            json!({"registry":path,"upstream":upstream,"policy_grants_changed":false})
+        }
+        McpUpstream::AddRemote {
+            slug,
+            url,
+            token_stdin,
+            expected_name,
+            expected_version,
+            request_timeout_ms,
+            disabled,
+            replace,
+        } => {
+            let token = if *token_stdin {
+                Some(read_token_stdin()?)
+            } else {
+                None
+            };
+            let upstream = RemoteUpstreamConfig {
+                slug: slug.clone(),
+                url: validate_remote_url(url)?.to_string(),
+                auth: if token.is_some() {
+                    RemoteAuth::Bearer
+                } else {
+                    RemoteAuth::None
+                },
+                expected_name: expected_name.clone(),
+                expected_version: expected_version.clone(),
+                request_timeout_ms: *request_timeout_ms,
+                enabled: !*disabled,
+                tools: vec![],
+            };
+            let view = remote_view(&upstream);
+            registry.add_remote(upstream, *replace)?;
+            if !cli.dry_run {
+                save_upstream_registry(&path, &registry)?;
+                if let Some(token) = &token {
+                    remote::save_token(&path, slug, token)?;
+                }
+            }
+            json!({
+                "registry":path,
+                "upstream":view,
+                "saved":!cli.dry_run,
+                "dry_run":cli.dry_run,
+                "policy_grants_changed":false,
+                "restart_required":!cli.dry_run
+            })
+        }
+        McpUpstream::Token { slug, remove } => {
             let upstream = registry
-                .find(slug)
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "MCP upstream not found"))?;
-            json!({"registry":path,"upstream":upstream_view(upstream),"policy_grants_changed":false})
+                .find_remote(slug)
+                .cloned()
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Remote MCP upstream not found"))?;
+            if *remove {
+                let mut upstream = upstream;
+                upstream.auth = RemoteAuth::None;
+                registry.add_remote(upstream, true)?;
+                if !cli.dry_run {
+                    save_upstream_registry(&path, &registry)?;
+                    remote::remove_token(&path, slug)?;
+                }
+            } else {
+                let token = read_token_stdin()?;
+                let mut upstream = upstream;
+                upstream.auth = RemoteAuth::Bearer;
+                registry.add_remote(upstream, true)?;
+                if !cli.dry_run {
+                    remote::save_token(&path, slug, &token)?;
+                    save_upstream_registry(&path, &registry)?;
+                }
+            }
+            json!({
+                "registry":path,"slug":slug,"token_stored":!*remove,"dry_run":cli.dry_run,
+                "saved":!cli.dry_run,"policy_grants_changed":false,"restart_required":!cli.dry_run
+            })
+        }
+        McpUpstream::Tools { slug } => {
+            let review = upstream_review(&path, &registry, slug).await?;
+            if !cli.json {
+                print_review(slug, &review);
+                return Ok(());
+            }
+            json!({"registry":path,"slug":slug,"review":review,"policy_grants_changed":false})
+        }
+        McpUpstream::Review {
+            slug,
+            accept_suggested,
+            set,
+            forget,
+        } => {
+            let review = upstream_review(&path, &registry, slug).await?;
+            let mut decisions = Vec::new();
+            if *accept_suggested {
+                decisions.extend(suggested_decisions(&review));
+            }
+            for entry in set {
+                let (tool, risk) = entry.rsplit_once('=').ok_or_else(|| {
+                    Error::invalid("Use --set TOOL=RISK, for example --set list_layers=read_only")
+                })?;
+                decisions.retain(|(name, _): &(String, ReviewedRisk)| name != tool);
+                decisions.push((tool.to_owned(), ReviewedRisk::parse(risk)?));
+            }
+            let reviews = registry.reviews_mut(slug)?;
+            let mut changed = review::apply_decisions(reviews, &review.tools, &decisions)?;
+            let before = reviews.len();
+            reviews.retain(|row| !forget.contains(&row.tool));
+            changed += before - reviews.len();
+            changed += review::prune(reviews, &review.tools);
+            if !cli.dry_run && changed > 0 {
+                save_upstream_registry(&path, &registry)?;
+            }
+            let after = upstream_review_offline(&registry, slug, &review);
+            if !cli.json {
+                print_review(slug, &after);
+                println!(
+                    "{changed} change(s){}. Restart the Semwright broker to apply them.",
+                    if cli.dry_run {
+                        " (dry run, not saved)"
+                    } else {
+                        ""
+                    }
+                );
+                return Ok(());
+            }
+            json!({
+                "registry":path,"slug":slug,"changed":changed,"review":after,
+                "dry_run":cli.dry_run,"saved":!cli.dry_run && changed > 0,
+                "policy_grants_changed":false,"restart_required":!cli.dry_run && changed > 0
+            })
         }
         McpUpstream::Add {
             slug,
@@ -925,14 +1503,37 @@ async fn manage_upstream(cli: &Cli, command: &McpUpstream) -> Result<()> {
             })
         }
         McpUpstream::Remove { slug } => {
-            registry.remove(slug)?;
+            let was_remote = registry.remove(slug)?;
             if !cli.dry_run {
                 save_upstream_registry(&path, &registry)?;
+                if was_remote {
+                    remote::remove_token(&path, slug)?;
+                }
             }
             json!({
                 "registry":path,"slug":slug,"removed":true,"policy_grants_changed":false,
                 "dry_run":cli.dry_run,"saved":!cli.dry_run,"restart_required":!cli.dry_run
             })
+        }
+        McpUpstream::Doctor { slug } if registry.find_remote(slug).is_some() => {
+            let upstream = registry
+                .find_remote(slug)
+                .cloned()
+                .unwrap_or_else(|| unreachable!());
+            if cli.dry_run {
+                upstream.validate()?;
+                json!({"registry":path,"slug":slug,"dry_run":true,"definition_valid":true,"connected":false,
+                    "required_policy_scope":format!("external-mcp:{slug}"),"policy_grants_changed":false})
+            } else {
+                let token = remote_token(&path, &upstream)?;
+                let doctor = doctor_remote(upstream, token).await?;
+                json!({
+                    "registry":path,"slug":slug,"healthy":true,"provider":doctor.provider,
+                    "namespace":doctor.namespace,"server_version":doctor.server_version,
+                    "capabilities":doctor.capabilities,"dry_run":false,"connected":true,
+                    "policy_grants_changed":false
+                })
+            }
         }
         McpUpstream::Doctor { slug } => {
             let upstream = registry
@@ -1303,6 +1904,9 @@ async fn local(cli: &Cli) -> Result<bool> {
             command: Mcp::Upstream { command },
         } => {
             manage_upstream(cli, command).await?;
+        }
+        Command::Mcp { command } => {
+            connect_mcp(cli, command).await?;
         }
         Command::Config { .. } => {
             let paths = semwright_platform_services::paths()?;

@@ -1,4 +1,5 @@
 mod recovery;
+mod remote_mcp;
 
 use clap::Parser;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
@@ -117,10 +118,17 @@ async fn run(args: Args) -> Result<()> {
         .cloned()
         .collect::<Vec<_>>();
     upstreams.extend(registry.upstreams.into_iter().filter(|entry| entry.enabled));
+    let remote_upstreams = registry
+        .remote
+        .into_iter()
+        .filter(|entry| entry.enabled)
+        .collect::<Vec<_>>();
     let mut upstream_slugs = BTreeSet::new();
     if upstreams
         .iter()
-        .any(|entry| !upstream_slugs.insert(entry.slug.clone()))
+        .map(|entry| &entry.slug)
+        .chain(remote_upstreams.iter().map(|entry| &entry.slug))
+        .any(|slug| !upstream_slugs.insert(slug.clone()))
     {
         return Err(Error::new(
             ErrorCode::Conflict,
@@ -286,7 +294,7 @@ async fn run(args: Args) -> Result<()> {
             )));
         }
     }
-    if args.fake && !upstreams.is_empty() {
+    if args.fake && !(upstreams.is_empty() && remote_upstreams.is_empty()) {
         return Err(Error::new(
             ErrorCode::PolicyDenied,
             "Fake mode cannot launch trusted MCP upstream processes",
@@ -301,6 +309,18 @@ async fn run(args: Args) -> Result<()> {
         )
         .await?;
         broker.mount_provider(provider).await?;
+    }
+    // Remote upstreams connect in the background and reconnect after the server
+    // restarts; an application that is not running never blocks the broker.
+    if let Some(path) = &upstream_registry_path {
+        for upstream in remote_upstreams {
+            recovery_tasks.push(tokio::spawn(remote_mcp::supervise(
+                broker.clone(),
+                upstream,
+                path.clone(),
+                stop.child_token(),
+            )));
+        }
     }
     // Learned workflows may depend on configured plugins, drivers, or federated MCPs.
     // Restore them only after all owner-configured providers are present in the catalog.
