@@ -1,8 +1,29 @@
-import fs from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import {constants} from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+
+// Same Windows path walk as the render helper: the AppContainer can neither ask the mount
+// manager for drive-letter paths nor inspect folders above its grants.
+async function windowsRealpath(value) {
+  let pending = path.resolve(String(value)).split(path.sep).filter(Boolean);
+  let current = pending.shift() + path.sep;
+  for (let hops = 0; pending.length; ) {
+    const next = path.join(current, pending.shift());
+    let stat = null;
+    try { stat = await fsPromises.lstat(next); }
+    catch (error) { if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error; }
+    if (stat?.isSymbolicLink()) {
+      if (++hops > 32) throw new Error('motion plugin identity: path link depth exceeded');
+      const link = await fsPromises.readlink(next);
+      pending = [...path.resolve(current, link).split(path.sep).filter(Boolean), ...pending];
+      current = pending.shift() + path.sep;
+    } else current = next;
+  }
+  return current;
+}
+const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath} : fsPromises;
 
 // Pinned by the driver-embedded render helper; copied with exported projects.
 export const motionPluginProvenanceSha256 = '68e9d93fc614f19f941dfc8abebc00c5a00461496252c718a8bc7935feec15f6';
