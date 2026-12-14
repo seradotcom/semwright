@@ -62,6 +62,10 @@ single operation, and the operation is recorded as `allow_after_client_confirmat
 `allow_after_confirmation`. Session permissions, and every `destructive`, `secret_access`,
 `code_execution` or `privilege_sensitive` action, are asked only in the broker's window. A client
 that cannot show the form, or fails to, falls back to the window; a dismissed form declines.
+On protocol 2026-07-28 the form travels in an `input_required` tool result and the answer in the
+client's retry of the same call. A retry for a different tool or different arguments, or one
+that arrives after four minutes, never runs the request again; a question left unanswered for
+110 seconds goes to the window.
 
 Apart from those single ordinary approvals, the question and the answer stay inside the broker process. Other broker I/O,
 including Semwright's own desktop input, is blocked while the question is open, so an agent
