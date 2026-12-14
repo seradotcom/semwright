@@ -821,6 +821,13 @@ function documentContinuityId(
   return candidate;
 }
 
+// One device token per plugin install: the person approves this plugin once, not per file.
+const SEMWRIGHT_DEVICE_STORAGE_KEY = "semwright.device.v1";
+
+function validDeviceToken(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
 function resumeStorageKey(documentId: string): string {
   return SEMWRIGHT_RESUME_STORAGE_KEY + ":" + documentId;
 }
@@ -853,6 +860,12 @@ function startBridgeRuntime() {
         await figma.clientStorage.setAsync(resumeStorageKey(documentId), message.credential);
       }
     }
+    if (message.type === "bridge-device-store" && validDeviceToken(message.token)) {
+      await figma.clientStorage.setAsync(SEMWRIGHT_DEVICE_STORAGE_KEY, message.token);
+    }
+    if (message.type === "bridge-device-clear") {
+      await figma.clientStorage.deleteAsync(SEMWRIGHT_DEVICE_STORAGE_KEY);
+    }
     if (message.type === "bridge-resume-clear") {
       const documentId = documentContinuityId(false, null);
       if (documentId && (message.documentId === undefined || message.documentId === documentId)) {
@@ -871,10 +884,15 @@ function startBridgeRuntime() {
       if (documentId && stored !== undefined && stored !== null && resumeCredential === null) {
         await figma.clientStorage.deleteAsync(resumeStorageKey(documentId));
       }
+      const storedDevice = await figma.clientStorage.getAsync(SEMWRIGHT_DEVICE_STORAGE_KEY);
+      const deviceToken = validDeviceToken(storedDevice) ? storedDevice : null;
       figma.ui.postMessage({
         type: "document-context",
         editorType: figma.editorType,
         documentId: documentId ?? figma.root.id,
+        // Shown in Semwright's approval window so the person knows which file asks to connect.
+        documentName: figma.root.name.slice(0, 200),
+        deviceToken,
         pageId: figma.currentPage.id,
         revision,
         resumeCredential,

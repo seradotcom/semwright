@@ -6,6 +6,7 @@ mod jobs;
 mod project_graph;
 pub use project_graph::RebuildCatalogSnapshot;
 mod providers;
+mod remembered_devices;
 mod routes;
 mod workflows;
 use async_trait::async_trait;
@@ -45,7 +46,15 @@ pub struct Approval {
     pub grant_offer: Option<GrantOffer>,
     /// Why an operation that a session grant would otherwise cover is being asked about.
     pub escalation: Option<&'static str>,
+    /// Present when a plugin asks to connect rather than an agent asking to run a command.
+    /// Such a question goes only to the person at the desktop.
+    pub pairing: Option<PairingPrompt>,
 }
+/// The name under which plugin pairing questions are asked and audited. It is not a command
+/// in any catalog, so no agent can invoke or answer it.
+pub const PAIRING_COMMAND: &str = "provider.pairing";
+/// At most this many pairing questions wait for the person at once; further requests are declined.
+const MAX_PAIRING_QUESTIONS: usize = 2;
 /// The trusted operator's answer to one approval request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalAnswer {
@@ -160,6 +169,8 @@ pub struct Broker {
     grants: StdMutex<GrantStore>,
     plugins: Option<Arc<Host>>,
     execution_gate: RwLock<()>,
+    pairing_questions: Arc<tokio::sync::Semaphore>,
+    remembered_devices: StdMutex<Option<remembered_devices::RememberedDevices>>,
     features: RwLock<Option<(u64, Instant, Vec<Feature>)>>,
     runtime_stop: CancellationToken,
     provider_tasks: tokio_util::task::TaskTracker,
@@ -217,6 +228,8 @@ impl Broker {
             approver,
             plugins,
             execution_gate: RwLock::new(()),
+            pairing_questions: Arc::new(tokio::sync::Semaphore::new(MAX_PAIRING_QUESTIONS)),
+            remembered_devices: StdMutex::new(None),
             features: RwLock::new(None),
             runtime_stop,
             provider_tasks: tokio_util::task::TaskTracker::new(),
@@ -274,6 +287,20 @@ impl Broker {
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
         }
+    }
+    /// Remember approved plugins in `path`, so each is approved once rather than after every
+    /// restart. Trusted host initialization; never reachable from a command.
+    pub fn configure_remembered_devices(&self, path: &std::path::Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::invalid("Remembered device store needs a directory"))?;
+        semwright_platform_services::private_data_directory(parent)?;
+        *self
+            .remembered_devices
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Remembered devices lock poisoned"))? =
+            Some(remembered_devices::RememberedDevices::open(path));
+        Ok(())
     }
     /// Trusted host initialization from owner configuration; never reachable from a command.
     pub fn configure_governed_blender(
@@ -1003,6 +1030,7 @@ impl Broker {
                                     // for the rest of the session.
                                     grant_offer: None,
                                     escalation: None,
+                                    pairing: None,
                                 },
                                 cancellation.clone(),
                             )
@@ -1273,6 +1301,7 @@ impl Broker {
                             risk: descriptor.risk,
                             grant_offer,
                             escalation,
+                            pairing: None,
                         },
                         cancellation.clone(),
                     )

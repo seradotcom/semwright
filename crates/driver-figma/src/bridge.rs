@@ -2,7 +2,8 @@ use crate::model::{BRIDGE_PROTOCOL_VERSION, MAX_MESSAGE_BYTES};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
-use semwright_driver_sdk::DriverChildEvent;
+use semwright_driver_sdk::{DriverChildEvent, PairingDecision};
+use semwright_types::{DeviceToken, PairingAnswer, PairingPrompt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -10,7 +11,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use thiserror::Error;
@@ -44,6 +48,10 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(35);
 const MAX_RESUME_CREDENTIALS: usize = 16;
 const RESUME_CREDENTIAL_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Slightly longer than the broker's own approval timeout, so the broker's answer arrives first.
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(150);
+/// Plugins that may wait for the person's answer at once.
+const MAX_PENDING_PAIRINGS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -169,6 +177,29 @@ pub enum Message {
         revision: u64,
         capabilities: Vec<String>,
     },
+    /// Connect without a pairing code: Semwright asks the person in its approval window.
+    PairRequest {
+        protocol: u32,
+        plugin_build: String,
+        figma_api: String,
+        editor_type: String,
+        session_id: String,
+        document_id: String,
+        #[serde(default)]
+        document_name: String,
+        generation: u64,
+        #[serde(default)]
+        revision: u64,
+        capabilities: Vec<String>,
+        /// Issued when the person approved this plugin before; lets Semwright skip the question.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_token: Option<String>,
+    },
+    /// The question is on the person's screen. The plugin shows the same code until it is answered.
+    PairPending {
+        comparison_code: String,
+        expires_in_ms: u64,
+    },
     ResumeHello {
         protocol: u32,
         plugin_build: String,
@@ -210,6 +241,9 @@ pub enum Message {
         resume_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_token: Option<String>,
+        /// Sent after an approval: the plugin keeps it to connect again without asking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_token: Option<String>,
     },
     Request {
         id: String,
@@ -243,6 +277,10 @@ pub enum Message {
     },
     RevokeResume {
         resume_id: String,
+    },
+    /// The person pressed Disconnect: Semwright must ask again before this plugin reconnects.
+    ForgetDevice {
+        device_token: String,
     },
     Close {
         reason: String,
@@ -281,6 +319,8 @@ struct HubState {
     resume: BTreeMap<String, ResumeCredential>,
     /// Document of the most recently authenticated plugin session.
     last_document: Option<String>,
+    /// Plugins currently waiting for the person to answer a pairing question.
+    pending_pairings: Arc<AtomicUsize>,
 }
 
 fn issue_resume_credential(
@@ -808,7 +848,124 @@ impl Drop for BridgeHub {
 
 enum AuthMode {
     Pairing,
-    Resume { resume_id: String, token: [u8; 32] },
+    /// The person approved this connection in Semwright's own window, now or before.
+    Approval {
+        document_name: String,
+        remembered: Option<DeviceToken>,
+    },
+    Resume {
+        resume_id: String,
+        token: [u8; 32],
+    },
+}
+
+/// Why an approval-based pairing did not connect, as told to the plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairingRefusal {
+    /// The person declined, or did not answer in time.
+    Declined,
+    /// This Semwright cannot ask: the plugin should offer the pairing code instead.
+    Unavailable,
+    /// Too many plugins are already waiting for an answer.
+    Busy,
+}
+
+impl PairingRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Declined => "pairing_declined",
+            Self::Unavailable => "pairing_unavailable",
+            Self::Busy => "pairing_busy",
+        }
+    }
+}
+
+/// Six decimal digits for the person to compare. They identify the request, not authenticate it:
+/// only the person's answer in Semwright's window does that.
+fn comparison_code() -> String {
+    let mut bytes = [0u8; 4];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000)
+}
+
+struct PendingPairingSlot(Arc<AtomicUsize>);
+impl PendingPairingSlot {
+    fn take(counter: Arc<AtomicUsize>) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+                (waiting < MAX_PENDING_PAIRINGS).then_some(waiting + 1)
+            })
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+impl Drop for PendingPairingSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Ask the person, through the driver host and broker, whether this plugin may connect. The
+/// plugin learns only the comparison code and the outcome; no secret leaves the driver.
+async fn ask_to_pair<Si, So>(
+    sink: &mut Si,
+    source: &mut So,
+    state: &Arc<RwLock<HubState>>,
+    events: Option<&mpsc::UnboundedSender<DriverChildEvent>>,
+    document_name: &str,
+    remembered: Option<DeviceToken>,
+) -> Result<Option<DeviceToken>, PairingRefusal>
+where
+    Si: Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    So: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let events = events.ok_or(PairingRefusal::Unavailable)?;
+    let counter = Arc::clone(&state.read().await.pending_pairings);
+    let _slot = PendingPairingSlot::take(counter).ok_or(PairingRefusal::Busy)?;
+    let prompt = PairingPrompt {
+        id: random_hex::<16>().0,
+        client: "Figma plugin".into(),
+        detail: document_name.to_owned(),
+        comparison_code: comparison_code(),
+        remembered,
+    };
+    if prompt.validate().is_err() {
+        return Err(PairingRefusal::Unavailable);
+    }
+    send_ws(
+        sink,
+        &Message::PairPending {
+            comparison_code: prompt.comparison_code.clone(),
+            expires_in_ms: PAIRING_TIMEOUT.as_millis().min(u64::MAX as u128) as u64,
+        },
+    )
+    .await
+    .map_err(|_| PairingRefusal::Declined)?;
+    let (decision, answer) = PairingDecision::channel();
+    events
+        .send(DriverChildEvent::PairingRequested { prompt, decision })
+        .map_err(|_| PairingRefusal::Unavailable)?;
+    bridge_log("pairing_requested", serde_json::Map::new());
+    let deadline = tokio::time::sleep(PAIRING_TIMEOUT);
+    tokio::pin!(deadline, answer);
+    loop {
+        tokio::select! {
+            answer = &mut answer => {
+                return match answer {
+                    Ok(PairingAnswer { approved: true, device_token }) => Ok(device_token),
+                    Ok(_) => Err(PairingRefusal::Declined),
+                    // The host did not negotiate pairing, or refused the request unasked.
+                    Err(_) => Err(PairingRefusal::Unavailable),
+                };
+            }
+            _ = &mut deadline => return Err(PairingRefusal::Declined),
+            inbound = source.next() => match inbound {
+                // The plugin says nothing until it is answered; it may only leave.
+                Some(Ok(frame)) if frame.is_ping() || frame.is_pong() => {}
+                _ => return Err(PairingRefusal::Declined),
+            },
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -899,6 +1056,47 @@ where
                     AuthMode::Pairing,
                 )
             }
+            Message::PairRequest {
+                protocol,
+                plugin_build,
+                figma_api,
+                editor_type,
+                session_id,
+                document_id,
+                document_name,
+                generation,
+                revision,
+                capabilities,
+                device_token,
+            } if protocol == BRIDGE_PROTOCOL_VERSION
+                && !plugin_build.is_empty()
+                && plugin_build.len() <= 128
+                && !figma_api.is_empty()
+                && figma_api.len() <= 64
+                && !session_id.is_empty()
+                && session_id.len() <= 128
+                && !document_id.is_empty()
+                && document_id.len() <= 256
+                && document_name.len() <= 256
+                && device_token
+                    .as_ref()
+                    .is_none_or(|token| DeviceToken::new(token.clone()).is_ok())
+                && generation > 0
+                && capabilities.len() <= 256 =>
+            {
+                (
+                    session_id,
+                    document_id,
+                    generation,
+                    revision,
+                    editor_type,
+                    capabilities,
+                    AuthMode::Approval {
+                        document_name,
+                        remembered: device_token.and_then(|token| DeviceToken::new(token).ok()),
+                    },
+                )
+            }
             Message::ResumeHello {
                 protocol,
                 plugin_build,
@@ -965,10 +1163,42 @@ where
             _ => return Err(BridgeError::Protocol),
         };
 
+    let mut issued_device_token: Option<DeviceToken> = None;
     let mut nonce_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = hex::encode(nonce_bytes);
     match &auth_mode {
+        AuthMode::Approval {
+            document_name,
+            remembered,
+        } => {
+            let outcome = ask_to_pair(
+                &mut sink,
+                &mut source,
+                &state,
+                events.as_ref(),
+                document_name,
+                remembered.clone(),
+            )
+            .await;
+            match outcome {
+                Ok(token) => issued_device_token = token,
+                Err(refusal) => {
+                    bridge_log(
+                        "pairing_refused",
+                        serde_json::Map::from_iter([("reason".into(), json!(refusal.reason()))]),
+                    );
+                    let _ = send_ws(
+                        &mut sink,
+                        &Message::Close {
+                            reason: refusal.reason().into(),
+                        },
+                    )
+                    .await;
+                    return Err(BridgeError::Auth);
+                }
+            }
+        }
         AuthMode::Pairing => {
             send_ws(
                 &mut sink,
@@ -994,15 +1224,19 @@ where
         }
     }
 
-    let auth = read_message(&mut source).await?;
+    let auth = match auth_mode {
+        AuthMode::Approval { .. } => None,
+        _ => Some(read_message(&mut source).await?),
+    };
     let authenticated = match (&auth_mode, auth) {
+        (AuthMode::Approval { .. }, None) => true,
         (
             AuthMode::Pairing,
-            Message::Authenticate {
+            Some(Message::Authenticate {
                 session_id: auth_session,
                 generation: auth_generation,
                 proof,
-            },
+            }),
         ) => {
             auth_session == session_id
                 && auth_generation == generation
@@ -1010,12 +1244,12 @@ where
         }
         (
             AuthMode::Resume { resume_id, token },
-            Message::ResumeAuthenticate {
+            Some(Message::ResumeAuthenticate {
                 session_id: auth_session,
                 generation: auth_generation,
                 resume_id: auth_resume_id,
                 proof,
-            },
+            }),
         ) => {
             auth_session == session_id
                 && auth_generation == generation
@@ -1131,7 +1365,7 @@ where
     }
 
     let (next_resume_id, next_resume_token) = match &auth_mode {
-        AuthMode::Pairing => {
+        AuthMode::Pairing | AuthMode::Approval { .. } => {
             let mut guard = state.write().await;
             issue_resume_credential(&mut guard, &session_id, &document_id, generation)
         }
@@ -1156,6 +1390,9 @@ where
                 revision,
                 resume_id: Some(next_resume_id.clone()),
                 resume_token: Some(next_resume_token.clone()),
+                device_token: issued_device_token
+                    .as_ref()
+                    .map(|token| token.expose().to_owned()),
             },
         )
         .await?;
@@ -1275,6 +1512,13 @@ where
                                     return Err(BridgeError::Protocol);
                                 }
                                 guard.resume.remove(resume_id);
+                            }
+                        }
+                        Message::ForgetDevice { device_token } => {
+                            let token = DeviceToken::new(device_token.clone())
+                                .map_err(|_| BridgeError::Protocol)?;
+                            if let Some(events) = &events {
+                                let _ = events.send(DriverChildEvent::PairingForgotten { token });
                             }
                         }
                         Message::Close { reason } => {
@@ -2277,6 +2521,258 @@ mod tests {
             other => panic!("invalid proof must receive Close, got {other:?}"),
         }
         assert!(hub.sessions().await.is_empty());
+    }
+
+    async fn request_pairing(
+        hub: &BridgeHub,
+        session: &str,
+        document_name: &str,
+    ) -> (Client, String) {
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", hub.port()))
+            .await
+            .expect("connect loopback bridge");
+        send_client(
+            &mut ws,
+            &Message::PairRequest {
+                protocol: BRIDGE_PROTOCOL_VERSION,
+                plugin_build: "test-plugin".into(),
+                figma_api: "1.138.0".into(),
+                editor_type: "figma".into(),
+                session_id: session.into(),
+                document_id: "test-document".into(),
+                document_name: document_name.into(),
+                generation: 1,
+                revision: 0,
+                capabilities: vec!["design".into()],
+                device_token: None,
+            },
+        )
+        .await;
+        let code = match recv_client(&mut ws).await {
+            Message::PairPending {
+                comparison_code,
+                expires_in_ms,
+            } => {
+                assert_eq!(expires_in_ms, PAIRING_TIMEOUT.as_millis() as u64);
+                comparison_code
+            }
+            other => panic!("expected pairing to be pending, got {other:?}"),
+        };
+        (ws, code)
+    }
+
+    async fn pairing_question(
+        events: &mut mpsc::UnboundedReceiver<DriverChildEvent>,
+    ) -> (PairingPrompt, PairingDecision) {
+        match timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("pairing question timeout")
+            .expect("driver event channel closed")
+        {
+            DriverChildEvent::PairingRequested { prompt, decision } => (prompt, decision),
+            other => panic!("expected a pairing question, got {other:?}"),
+        }
+    }
+
+    fn answer(decision: &PairingDecision, answer: PairingAnswer) {
+        decision
+            .take()
+            .expect("unanswered decision")
+            .send(answer)
+            .expect("bridge waits for the answer");
+    }
+
+    fn device_token() -> DeviceToken {
+        DeviceToken::new("ab".repeat(32)).expect("token")
+    }
+
+    #[tokio::test]
+    async fn an_approved_pairing_connects_without_a_code_and_issues_a_resume_credential() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let hub = BridgeHub::start_on(0, Some(event_tx))
+            .await
+            .expect("start bridge");
+        let (mut ws, code) = request_pairing(&hub, "approved", "Brand kit").await;
+        let (prompt, decision) = pairing_question(&mut event_rx).await;
+        assert_eq!(
+            prompt.comparison_code, code,
+            "window and plugin show the same code"
+        );
+        assert_eq!(prompt.client, "Figma plugin");
+        assert_eq!(prompt.detail, "Brand kit");
+        prompt.validate().expect("bounded prompt");
+        assert!(
+            hub.sessions().await.is_empty(),
+            "nothing connects before the answer"
+        );
+        assert!(prompt.remembered.is_none());
+        answer(
+            &decision,
+            PairingAnswer {
+                approved: true,
+                device_token: Some(device_token()),
+            },
+        );
+        match recv_client(&mut ws).await {
+            Message::Ready {
+                session_id,
+                generation,
+                resume_id,
+                resume_token,
+                device_token: issued,
+                ..
+            } => {
+                assert_eq!(session_id, "approved");
+                assert_eq!(generation, 1);
+                assert!(resume_id.is_some() && resume_token.is_some());
+                assert_eq!(issued.as_deref(), Some(device_token().expose()));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+        assert_eq!(hub.sessions().await.len(), 1);
+
+        // Disconnect asks Semwright to forget the plugin, so the next connection asks again.
+        send_client(
+            &mut ws,
+            &Message::ForgetDevice {
+                device_token: device_token().expose().to_owned(),
+            },
+        )
+        .await;
+        match timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("forget timeout")
+            .expect("driver event channel closed")
+        {
+            DriverChildEvent::PairingForgotten { token } => assert_eq!(token, device_token()),
+            other => panic!("expected the device to be forgotten, got {other:?}"),
+        }
+        ws.close(None).await.expect("close websocket");
+    }
+
+    #[tokio::test]
+    async fn a_remembered_plugin_presents_its_device_token_to_semwright() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let hub = BridgeHub::start_on(0, Some(event_tx))
+            .await
+            .expect("start bridge");
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", hub.port()))
+            .await
+            .expect("connect loopback bridge");
+        send_client(
+            &mut ws,
+            &Message::PairRequest {
+                protocol: BRIDGE_PROTOCOL_VERSION,
+                plugin_build: "test-plugin".into(),
+                figma_api: "1.138.0".into(),
+                editor_type: "figma".into(),
+                session_id: "remembered".into(),
+                document_id: "test-document".into(),
+                document_name: String::new(),
+                generation: 1,
+                revision: 0,
+                capabilities: vec![],
+                device_token: Some(device_token().expose().to_owned()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_client(&mut ws).await,
+            Message::PairPending { .. }
+        ));
+        let (prompt, decision) = pairing_question(&mut event_rx).await;
+        assert_eq!(prompt.remembered, Some(device_token()));
+        answer(
+            &decision,
+            PairingAnswer {
+                approved: true,
+                device_token: prompt.remembered.clone(),
+            },
+        );
+        assert!(matches!(recv_client(&mut ws).await, Message::Ready { .. }));
+        ws.close(None).await.expect("close websocket");
+    }
+
+    #[tokio::test]
+    async fn a_declined_pairing_closes_without_registering_a_session() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let hub = BridgeHub::start_on(0, Some(event_tx))
+            .await
+            .expect("start bridge");
+        let (mut ws, _) = request_pairing(&hub, "declined", "").await;
+        let (_, decision) = pairing_question(&mut event_rx).await;
+        answer(&decision, PairingAnswer::declined());
+        assert!(matches!(
+            recv_client(&mut ws).await,
+            Message::Close { reason } if reason == "pairing_declined"
+        ));
+        assert!(hub.sessions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_ask_tells_the_plugin_to_use_a_code() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let hub = BridgeHub::start_on(0, Some(event_tx))
+            .await
+            .expect("start bridge");
+        let (mut ws, _) = request_pairing(&hub, "unasked", "").await;
+        // The driver SDK drops the decision when the host did not negotiate pairing.
+        drop(pairing_question(&mut event_rx).await);
+        assert!(matches!(
+            recv_client(&mut ws).await,
+            Message::Close { reason } if reason == "pairing_unavailable"
+        ));
+        assert!(hub.sessions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bridge_without_a_host_never_pairs_by_approval() {
+        let hub = BridgeHub::start_on(0, None).await.expect("start bridge");
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", hub.port()))
+            .await
+            .expect("connect loopback bridge");
+        send_client(
+            &mut ws,
+            &Message::PairRequest {
+                protocol: BRIDGE_PROTOCOL_VERSION,
+                plugin_build: "test-plugin".into(),
+                figma_api: "1.138.0".into(),
+                editor_type: "figma".into(),
+                session_id: "hostless".into(),
+                document_id: "test-document".into(),
+                document_name: String::new(),
+                generation: 1,
+                revision: 0,
+                capabilities: vec![],
+                device_token: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_client(&mut ws).await,
+            Message::Close { reason } if reason == "pairing_unavailable"
+        ));
+        assert!(hub.sessions().await.is_empty());
+    }
+
+    #[test]
+    fn comparison_codes_are_six_digits() {
+        for _ in 0..64 {
+            let code = comparison_code();
+            assert_eq!(code.len(), 6);
+            assert!(code.bytes().all(|b| b.is_ascii_digit()));
+        }
+    }
+
+    #[test]
+    fn pending_pairings_are_bounded_and_released() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_PENDING_PAIRINGS)
+            .map(|_| PendingPairingSlot::take(Arc::clone(&counter)).expect("free slot"))
+            .collect();
+        assert!(PendingPairingSlot::take(Arc::clone(&counter)).is_none());
+        drop(slots);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
