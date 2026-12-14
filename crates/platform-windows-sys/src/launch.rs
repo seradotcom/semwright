@@ -570,16 +570,19 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verify path, identity, ACL, link count and size without reading the contents, so
+/// the size bound may exceed the in-memory read budget (for example a database).
 pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
-    read_verified_private_data_file(path, max_bytes, false).map(|_| ())
+    read_verified_private_data_file(path, max_bytes, false, false).map(|_| ())
 }
 
 fn read_verified_private_data_file(
     path: &Path,
     max_bytes: u64,
     allow_empty: bool,
+    read_contents: bool,
 ) -> Result<Vec<u8>> {
-    if (max_bytes == 0 && !allow_empty) || max_bytes > 16 * 1024 * 1024 {
+    if (max_bytes == 0 && !allow_empty) || (read_contents && max_bytes > 16 * 1024 * 1024) {
         return Err(Error::invalid(
             "Windows private-file verification budget is invalid",
         ));
@@ -641,6 +644,9 @@ fn read_verified_private_data_file(
             "Unsafe Windows private data file type, link count or size",
         ));
     }
+    if !read_contents {
+        return Ok(Vec::new());
+    }
 
     let mut bytes = Vec::with_capacity(size as usize);
     file.by_ref().take(max_bytes + 1).read_to_end(&mut bytes)?;
@@ -676,7 +682,7 @@ pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u
         .parent()
         .ok_or_else(|| Error::invalid("Owner data file requires a parent directory"))?;
     let _guard = retain_private_setup_directory(parent)?;
-    read_verified_private_data_file(&path, max_bytes, true)
+    read_verified_private_data_file(&path, max_bytes, true, true)
 }
 
 /// Retain the selected setup directory and its ancestors while setup writes.
