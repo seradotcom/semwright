@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         assert interfaces["interfaces"]["native_refs"] is True
         catalog, _ = request(driver, {"type": "capabilities", "id": "caps"}, "capabilities")
         caps = {x["descriptor"]["name"]: x for x in catalog["capabilities"]}
-        assert len(caps) == 188, len(caps)
+        assert len(caps) == 189, len(caps)
 
         env = os.environ.copy()
         env.update({
@@ -348,6 +348,40 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
 
         status = call("driver.godot.project.inspect", {"session": sid})
         st = stamp(status)
+
+        # Adoption: an offline read of the existing project maps what Semwright understands
+        # and changes nothing; protected files are refused before they reach the editor.
+        before_scan = {
+            str(path.relative_to(project)): file_sha(path)
+            for path in project.rglob("*")
+            if path.is_file() and ".godot" not in path.parts
+        }
+        adoption = call("driver.godot.adoption.scan", {"project": project_id})
+        assert adoption["schema"] == "semwright-adoption-map/v1", adoption
+        adopted = {entry["path"]: entry for entry in adoption["entries"]}
+        semantic_script = adopted["res://scripts/semantic_node.gd"]
+        assert semantic_script["coverage"] == "partial", semantic_script
+        assert {"semantic_value", "semantic_changed"} <= {
+            control["name"] for control in semantic_script["controls"]
+        }, semantic_script
+        assert adopted["res://addons/semwright/"]["protected"] is True, adopted.keys()
+        assert adopted["res://project.godot"]["coverage"] == "semantic"
+        after_scan = {
+            str(path.relative_to(project)): file_sha(path)
+            for path in project.rglob("*")
+            if path.is_file() and ".godot" not in path.parts
+        }
+        assert after_scan == before_scan, "adoption scan changed project files"
+        refused, _ = execute_failure(driver, caps, "driver.godot.shader.write", {
+            "session": sid,
+            "path": "res://addons/semwright/adopted.gdshader",
+            "code": "shader_type spatial;\n",
+            "expect": st,
+            "dry_run": False,
+        }, "adoption-guard")
+        assert refused["code"] == "PermissionDenied", refused
+        assert not (project / "addons" / "semwright" / "adopted.gdshader").exists()
+
 
         def mutate(name, args):
             global st
