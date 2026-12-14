@@ -12,6 +12,14 @@
 - `input.key` works on Windows and accepts `modifiers` for shortcuts such as Ctrl+S. Shortcuts that
   act on the desktop shell (Alt+Tab, Alt+F4, Windows-key chords) are refused. Backends that cannot
   hold modifiers yet refuse them instead of dropping them.
+- Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
+  `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
+  return a coverage map: what is edited with typed operations, which exported variables, signals,
+  shader uniforms, node-group and modifier inputs are typed controls, what is code that changes
+  only through governed edits, and what is opaque and protected. Semwright now refuses to write
+  add-on files, native libraries and editor sidecars in Godot projects, to patch or delete nodes
+  whose class comes from a GDExtension, and to delete Blender datablocks that are linked from
+  another file or hold third-party add-on data. See `docs/adoption.md`.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
@@ -86,6 +94,11 @@
   take (native, application API, accessibility or pixel input), its fidelity, and why other
   candidates were rejected. It reuses execution route selection and never falls back automatically.
 - Expose `route.plan` as the `semwright_route_plan` MCP tool and `semwright route plan` CLI command.
+- `route.plan` accepts an `intent` (`text.set`, `text.read`, `element.activate`, `value.set`,
+  `toggle.set`, `option.select`, `object.transform`, `app.open`) with a `target` and `value`, and
+  proposes the equivalent routes itself, from native driver to typed input. Routes that cannot be
+  planned yet report `not_installed` or `needs_target` with a read-only lookup that resolves the
+  target. Route equivalence is declared by Semwright, not by providers; nothing falls back on its own.
 - Report `route_level` and `fidelity` in every execution envelope that selected a route. Shadow-governed
   routes are level 2 with fidelity `typed_after_shadow`, `bulk_after_shadow` or `opaque_adopt`.
 

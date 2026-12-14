@@ -334,12 +334,12 @@ fn catalog_plugin_routes_have_editor_handlers() {
 #[test]
 fn catalog_routes_partition_the_full_surface() {
     let catalog = Catalog::load().unwrap();
-    assert_eq!(catalog.names_for(Route::Local).len(), 3);
+    assert_eq!(catalog.names_for(Route::Local).len(), 4);
     assert_eq!(catalog.names_for(Route::Plugin).len(), 179);
     assert_eq!(catalog.names_for(Route::Runner).len(), 6);
     assert_eq!(catalog.names_for(Route::Authoring).len(), 8);
     assert_eq!(catalog.names_for(Route::AuthoringRunner).len(), 4);
-    assert_eq!(catalog.capabilities().len(), 200);
+    assert_eq!(catalog.capabilities().len(), 201);
 }
 
 #[test]
