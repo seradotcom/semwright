@@ -58,7 +58,8 @@ use windows::{
 };
 
 const MAX_DIMENSION: u32 = 4096;
-const MAX_PIXELS: u64 = 4_194_304;
+// Up to a 4096x2160 window (a maximized window on a 4K monitor).
+const MAX_PIXELS: u64 = 4096 * 2160;
 const MAX_ROW_PITCH: usize = MAX_DIMENSION as usize * 16;
 const MAX_PNG_BYTES: usize = 8 * 1024 * 1024;
 const PICKER_POLL: Duration = Duration::from_millis(15);
@@ -922,6 +923,77 @@ where
         ));
     }
     write_artifact(root, &frame, &encoded)
+}
+
+/// One frame of a single, caller-resolved window with no picker.
+///
+/// Authority comes from the caller: the window must be a revalidated reference and policy plus
+/// approval must already have allowed capture. Windows draws its capture border around the
+/// window while the frame is taken. Runs on its own thread with a private WinRT apartment.
+pub fn capture_window_bgra<F>(hwnd: HWND, timeout: Duration, cancelled: F) -> Result<CapturedBgra>
+where
+    F: Fn() -> bool + Send + 'static,
+{
+    if !capture_supported() {
+        return Err(Error::unavailable(
+            "Windows.Graphics.Capture is not supported on this device",
+        ));
+    }
+    let raw = hwnd.0 as isize;
+    let worker = thread::Builder::new()
+        .name("semwright-window-capture".into())
+        .spawn(move || {
+            let _apartment = RoApartment::sta()?;
+            let item = item_for_window(HWND(raw as *mut core::ffi::c_void))?;
+            capture_item_once_cancellable(&item, timeout, &cancelled)
+        })
+        .map_err(|_| Error::new(ErrorCode::BackendFailed, "Window capture thread failed"))?;
+    worker.join().map_err(|_| {
+        Error::new(
+            ErrorCode::BackendFailed,
+            "Window capture worker terminated unexpectedly",
+        )
+    })?
+}
+
+/// A window capture saved as a private PNG, possibly reduced for a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowCaptureArtifact {
+    pub artifact: CaptureArtifact,
+    /// Frame size before any reduction (window frame physical pixels).
+    pub source_width: u32,
+    pub source_height: u32,
+    pub sha256: String,
+}
+
+/// Reduce a captured frame so its longest edge is at most `max_edge`, encode it as PNG and save
+/// it as a private, expiring artifact under `root`.
+pub fn save_window_capture(
+    root: &Path,
+    frame: &CapturedBgra,
+    max_edge: u32,
+) -> Result<WindowCaptureArtifact> {
+    use sha2::{Digest, Sha256};
+    let (width, height) = crate::geometry::fit_within(frame.width, frame.height, max_edge);
+    let reduced = CapturedBgra {
+        width,
+        height,
+        bytes: crate::geometry::downscale_4ch(
+            &frame.bytes,
+            frame.width,
+            frame.height,
+            width,
+            height,
+        )?,
+    };
+    let encoded = encode_png(&reduced)?;
+    let artifact = write_artifact(root, &reduced, &encoded)?;
+    Ok(WindowCaptureArtifact {
+        artifact,
+        source_width: frame.width,
+        source_height: frame.height,
+        sha256: hex::encode(Sha256::digest(&encoded)),
+    })
 }
 
 #[cfg(test)]
