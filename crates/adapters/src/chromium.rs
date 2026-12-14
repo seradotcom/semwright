@@ -2646,9 +2646,24 @@ impl Backend for Chromium {
                 if node.is_some() || frame.is_some() {
                     return Err(Error::invalid("Tab reference required"));
                 }
-                let history = cdp
-                    .call("Page.getNavigationHistory", json!({}), Some(&session))
-                    .await?;
+                // Read-only and idempotent. Right after a cross-document navigation commits, the
+                // page can briefly reject Page domain calls while the browser swaps the document
+                // host, so retry the query (never the navigation) for a bounded time.
+                let mut attempt = 0;
+                let history = loop {
+                    match cdp
+                        .call("Page.getNavigationHistory", json!({}), Some(&session))
+                        .await
+                    {
+                        Ok(history) => break history,
+                        Err(error) if error.code == ErrorCode::BackendFailed && attempt < 20 => {
+                            attempt += 1;
+                            ctx.check_cancelled()?;
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
                 let current = history["currentIndex"].as_i64().ok_or_else(|| {
                     Error::new(ErrorCode::BackendFailed, "Browser history index is missing")
                 })?;
