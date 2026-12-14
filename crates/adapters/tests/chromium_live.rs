@@ -6,9 +6,10 @@ use semwright_policy::FilesystemGrant;
 use semwright_types::{ErrorCode, NativeTarget};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -924,6 +925,7 @@ async fn real_chromium_upload_is_grant_scoped_and_privately_staged() -> TestResu
     Ok(())
 }
 
+#[cfg(unix)]
 fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
     let marker = storage.to_string_lossy();
     let uid = std::fs::metadata("/proc/self")?.uid();
@@ -966,6 +968,31 @@ fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
         return Err(format!("failed to kill still-live owned Chromium process {pid}").into());
     }
     Ok(killed_or_already_gone)
+}
+
+/// Simulate a crash: force-kill every process whose command line names the owned profile.
+#[cfg(windows)]
+fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
+    let marker = storage.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $n=0; \
+         Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{marker}') }} | \
+         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $n++ }}; \
+         Write-Output $n"
+    );
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    if !output.status.success() {
+        return Err("failed to enumerate owned Chromium processes".into());
+    }
+    let killed = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()?;
+    if killed == 0 {
+        return Err("owned Chromium process was not found".into());
+    }
+    Ok(killed)
 }
 
 async fn wait_until_not_running(browser: &Chromium, ctx: &Context) -> TestResult {

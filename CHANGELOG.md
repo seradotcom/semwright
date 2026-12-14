@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Chromium DOM backend (`browser.*`) now runs on Windows with Google Chrome or Microsoft Edge,
+  so web apps are driven by DOM operations instead of pixels. It keeps the Linux contract: disabled
+  until the owner pins the executable and its SHA-256, a disposable owner-only profile, a loopback
+  DevTools endpoint, the origin allowlist, and the usual policy, approval and audit. Every browser
+  process runs in a Windows Job Object, so nothing is left running after shutdown.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
