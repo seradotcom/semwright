@@ -26,7 +26,19 @@ async function windowsRealpath(value) {
   }
   return current;
 }
-const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath} : fsPromises;
+// fs.cp stats every ancestor of the destination, which the sandbox may not inspect. The
+// project is copied entry by entry instead; its node_modules link is replaced afterwards.
+async function windowsCopyTree(source, destination, options, depth = 0) {
+  if (depth > 64) fail('project stage depth exceeded');
+  if (depth) await fsPromises.mkdir(destination);
+  for (const entry of await fsPromises.readdir(source, {withFileTypes: true})) {
+    const from = path.join(source, entry.name), to = path.join(destination, entry.name);
+    if (entry.isDirectory()) await windowsCopyTree(from, to, options, depth + 1);
+    else if (entry.isFile()) await fsPromises.copyFile(from, to);
+    else if (!(depth === 0 && entry.name === 'node_modules')) fail('project stage: links and special files are not supported on Windows');
+  }
+}
+const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;
 // Host-private progress: only the fixed phase name, so a timed-out render shows where it stopped.
 function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
 function noteModule() { process.stderr.write(JSON.stringify({phase:failurePhase,module:failureModule})+'\n'); }
@@ -637,7 +649,7 @@ async function main() {
     const projectEntry=path.join(work,'src/project.ts');
     const renderEntry=path.join(work,'semwright-render.html');
     failurePhase = 'vite_build'; notePhase();
-    await build({root:work,configFile:false,logLevel:'error',base:'/',plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry)],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
+    await build({root:work,configFile:false,logLevel:'error',base:'/',...(process.platform==='win32'?{resolve:{preserveSymlinks:true}}:{}),plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry)],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
     failurePhase = 'frame_export'; notePhase();
     await fs.mkdir(path.join(output, 'frames'), {recursive:true});
     if (!['landlock-bwrap-v1','windows-appcontainer-job-v1'].includes(process.env.SEMWRIGHT_DRIVER_SANDBOX)) fail('renderer requires the Semwright Driver Host sandbox');
