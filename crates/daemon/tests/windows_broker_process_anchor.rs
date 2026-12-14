@@ -66,6 +66,7 @@ async fn endpoint_reservation_survives_early_client_disconnect() {
     let task = tokio::spawn(semwright_daemon::server::serve_reserved_windows_endpoint(
         reservation,
         broker,
+        None,
         stop.clone(),
     ));
     let mut client = tokio::time::timeout(Duration::from_secs(8), async {
@@ -354,6 +355,7 @@ async fn duplicated_broker_handle_reaches_client_and_rejects_fake() {
                     &ServerMessage::Welcome {
                         version: PROTOCOL_VERSION,
                         session: "00000000-0000-4000-8000-000000000001".into(),
+                        approval_questions: false,
                     },
                 )
                 .await

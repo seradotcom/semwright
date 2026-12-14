@@ -30,14 +30,59 @@ pub enum ClientMessage {
         after: u64,
     },
     Ping {},
+    /// Ask the broker to put ordinary approval questions for this connection's requests to the
+    /// client. Honored only when the broker's Welcome advertised `approval_questions`.
+    AcceptApprovalQuestions {},
+    /// The client's answer to one [`ServerMessage::ApprovalQuestion`] on this connection.
+    ApprovalAnswer {
+        question: String,
+        decision: ClientDecision,
+    },
+}
+/// What a client may answer. It can approve a single ordinary operation or decline; anything
+/// broader (session permissions, sensitive risk classes) is decided only in the broker's own
+/// approval window, which `UseWindow` opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientDecision {
+    ApproveOnce,
+    Decline,
+    UseWindow,
+}
+/// One approval question put to the client. Text is broker-rendered and already escaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalQuestion {
+    pub question: String,
+    pub request_id: String,
+    pub heading: String,
+    pub body: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    Welcome { version: u32, session: String },
-    Result { envelope: Box<Envelope> },
-    Event { sequence: u64, event: EventEnvelope },
-    Error { error: Error },
+    Welcome {
+        version: u32,
+        session: String,
+        /// Older brokers omit this; clients then never offer to answer approval questions.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        approval_questions: bool,
+    },
+    ApprovalQuestion {
+        question: String,
+        request_id: String,
+        heading: String,
+        body: String,
+    },
+    Result {
+        envelope: Box<Envelope>,
+    },
+    Event {
+        sequence: u64,
+        event: EventEnvelope,
+    },
+    Error {
+        error: Error,
+    },
     Pong,
 }
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -168,6 +213,8 @@ pub fn retain_spawned_broker(child: &std::process::Child) -> Result<()> {
 pub struct Client {
     pub stream: LocalClientStream,
     pub session: String,
+    /// The broker can put approval questions to this client.
+    pub approval_questions: bool,
 }
 impl Client {
     async fn open_local(path: &Path) -> Result<LocalClientStream> {
@@ -220,9 +267,15 @@ impl Client {
         .await?;
         let reply: ServerMessage = read_frame(&mut stream).await?;
         match reply {
-            ServerMessage::Welcome { version, session } if version == PROTOCOL_VERSION => {
-                Ok(Self { stream, session })
-            }
+            ServerMessage::Welcome {
+                version,
+                session,
+                approval_questions,
+            } if version == PROTOCOL_VERSION => Ok(Self {
+                stream,
+                session,
+                approval_questions,
+            }),
             ServerMessage::Error { error } => Err(error),
             _ => Err(Error::new(
                 ErrorCode::ProtocolMismatch,
@@ -231,7 +284,33 @@ impl Client {
         }
     }
 
+    /// Offer to answer this connection's ordinary approval questions. Returns false, and sends
+    /// nothing, when the broker does not support them.
+    pub async fn accept_approval_questions(&mut self) -> Result<bool> {
+        if !self.approval_questions {
+            return Ok(false);
+        }
+        write_frame(&mut self.stream, &ClientMessage::AcceptApprovalQuestions {}).await?;
+        Ok(true)
+    }
+
     pub async fn execute(&mut self, id: String, request: ExecuteRequest) -> Result<Envelope> {
+        // A client that never accepted questions should not receive one; declining is safe.
+        self.execute_answering(id, request, |_| async { ClientDecision::Decline })
+            .await
+    }
+
+    /// Execute one request, answering any approval question the broker puts for it.
+    pub async fn execute_answering<F, Fut>(
+        &mut self,
+        id: String,
+        request: ExecuteRequest,
+        mut answer: F,
+    ) -> Result<Envelope>
+    where
+        F: FnMut(ApprovalQuestion) -> Fut,
+        Fut: std::future::Future<Output = ClientDecision>,
+    {
         write_frame(
             &mut self.stream,
             &ClientMessage::Execute {
@@ -247,6 +326,25 @@ impl Client {
                 }
                 ServerMessage::Error { error } => return Err(error),
                 ServerMessage::Event { .. } => (),
+                ServerMessage::ApprovalQuestion {
+                    question,
+                    request_id,
+                    heading,
+                    body,
+                } if request_id == id => {
+                    let decision = answer(ApprovalQuestion {
+                        question: question.clone(),
+                        request_id,
+                        heading,
+                        body,
+                    })
+                    .await;
+                    write_frame(
+                        &mut self.stream,
+                        &ClientMessage::ApprovalAnswer { question, decision },
+                    )
+                    .await?;
+                }
                 _ => {
                     return Err(Error::new(
                         ErrorCode::ProtocolMismatch,
@@ -326,6 +424,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn welcome_stays_compatible_with_brokers_and_clients_without_approval_questions() {
+        let old = serde_json::json!({"type":"welcome","version":1,"session":"s"});
+        let ServerMessage::Welcome {
+            approval_questions, ..
+        } = serde_json::from_value::<ServerMessage>(old.clone()).unwrap()
+        else {
+            panic!("expected welcome");
+        };
+        assert!(!approval_questions);
+        let unchanged = ServerMessage::Welcome {
+            version: 1,
+            session: "s".into(),
+            approval_questions: false,
+        };
+        assert_eq!(serde_json::to_value(unchanged).unwrap(), old);
+    }
+    #[test]
+    fn approval_answers_carry_only_the_three_client_decisions() {
+        let answer =
+            serde_json::json!({"type":"approval_answer","question":"q","decision":"approve_once"});
+        assert!(matches!(
+            serde_json::from_value::<ClientMessage>(answer).unwrap(),
+            ClientMessage::ApprovalAnswer {
+                decision: ClientDecision::ApproveOnce,
+                ..
+            }
+        ));
+        for decision in ["session_command", "session_provider", "approve"] {
+            let answer =
+                serde_json::json!({"type":"approval_answer","question":"q","decision":decision});
+            assert!(
+                serde_json::from_value::<ClientMessage>(answer).is_err(),
+                "{decision}"
+            );
+        }
     }
     #[test]
     fn oversized_rejected_before_allocation() {

@@ -111,9 +111,12 @@ impl Autostart {
         let report: Value = serde_json::from_slice(&setup.stdout)?;
         let (program, config) = broker_command(&report, &self.bin_dir)?;
         let mut command = std::process::Command::new(&program);
+        // A broker started for an MCP client has no terminal; approvals go to its own desktop
+        // window, which the client cannot answer.
         command
             .arg("--config")
             .arg(&config)
+            .arg("--approval-dialog")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log_file()?);

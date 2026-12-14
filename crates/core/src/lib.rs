@@ -41,6 +41,9 @@ use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 
 pub struct Approval {
+    /// The broker session and request this question belongs to.
+    pub session: String,
+    pub request_id: String,
     pub command: String,
     pub summary: String,
     pub backend: String,
@@ -1222,6 +1225,8 @@ impl Broker {
                             .approver
                             .approve(
                                 Approval {
+                                    session: session.to_owned(),
+                                    request_id: request_id.to_owned(),
                                     command: request.command.clone(),
                                     summary,
                                     backend: selected.clone(),
@@ -1495,6 +1500,8 @@ impl Broker {
                     .approver
                     .approve(
                         Approval {
+                            session: session.to_owned(),
+                            request_id: request_id.to_owned(),
                             command: request.command.clone(),
                             summary,
                             backend: selected.clone(),
