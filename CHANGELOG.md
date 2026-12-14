@@ -76,6 +76,11 @@
   take (native, application API, accessibility or pixel input), its fidelity, and why other
   candidates were rejected. It reuses execution route selection and never falls back automatically.
 - Expose `route.plan` as the `semwright_route_plan` MCP tool and `semwright route plan` CLI command.
+- `route.plan` accepts an `intent` (`text.set`, `text.read`, `element.activate`, `value.set`,
+  `toggle.set`, `option.select`, `object.transform`, `app.open`) with a `target` and `value`, and
+  proposes the equivalent routes itself, from native driver to typed input. Routes that cannot be
+  planned yet report `not_installed` or `needs_target` with a read-only lookup that resolves the
+  target. Route equivalence is declared by Semwright, not by providers; nothing falls back on its own.
 - Report `route_level` and `fidelity` in every execution envelope that selected a route. Shadow-governed
   routes are level 2 with fidelity `typed_after_shadow`, `bulk_after_shadow` or `opaque_adopt`.
 
