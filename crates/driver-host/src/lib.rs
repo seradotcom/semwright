@@ -826,6 +826,15 @@ impl HostToolExecutor for HostToolBroker {
                 ))
             }
             ToolCompletion::TimedOut => {
+                #[cfg(feature = "tool-failure-diagnostics")]
+                {
+                    let captured = stderr.snapshot();
+                    let tail = &captured[captured.len().saturating_sub(4096)..];
+                    eprintln!(
+                        "host tool timed out; stderr so far=\n{}",
+                        String::from_utf8_lossy(tail)
+                    );
+                }
                 let _ = child.kill().await;
                 Err(Error::new(
                     ErrorCode::Timeout,

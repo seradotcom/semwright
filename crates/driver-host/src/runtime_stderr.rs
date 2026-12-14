@@ -125,6 +125,12 @@ impl RuntimeToolStderr {
             .error()
     }
 
+    /// Live-test diagnostics only: the bytes captured so far, for a tool that timed out.
+    #[cfg(all(feature = "tool-failure-diagnostics", target_os = "windows"))]
+    pub(super) fn snapshot(&self) -> Vec<u8> {
+        self.state().bytes.clone()
+    }
+
     /// Called within the invocation's original deadline, after process exit.
     /// Missing EOF remains pending; partial bytes are never returned as complete.
     pub(super) async fn finish(&self) -> Result<Vec<u8>> {
