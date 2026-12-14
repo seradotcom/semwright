@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Windows: `screen.capture_window` captures a window already listed by `window.list` without
+  the system picker, and MCP clients receive the image itself, not only a file path. It returns a
+  capture id. `pointer.click_at` and `pointer.drag` click, double-click or drag at a point inside
+  that window, in the capture's image pixels or in window pixels, exact on scaled and secondary
+  monitors. They refuse points outside the window, covered by another window, or in a window
+  that moved or was resized. The first capture of a window can be approved for the session, and
+  later captures of that window then run without asking; no other secret action can be. Semantic
+  routes remain preferred; see `docs/permissions.md`.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop

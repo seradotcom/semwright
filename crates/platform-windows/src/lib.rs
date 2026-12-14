@@ -2,6 +2,7 @@
 //! UI Automation lives on one dedicated COM thread; no UIA interface crosses into Tokio.
 #![cfg(target_os = "windows")]
 pub mod events;
+pub mod pixels;
 pub mod roles;
 pub mod uia;
 
@@ -45,7 +46,10 @@ pub const COMMANDS: &[&str] = &[
     "pointer.move",
     "pointer.click",
     "pointer.scroll",
+    "pointer.click_at",
+    "pointer.drag",
     "screen.capture",
+    "screen.capture_window",
     "clipboard.read",
     "clipboard.write",
 ];
@@ -65,6 +69,7 @@ pub struct Windows {
     windows: Arc<Mutex<BTreeMap<String, WindowStamp>>>,
     next_revision: Arc<Mutex<u64>>,
     signals: broadcast::Sender<ProviderSignal>,
+    captures: pixels::CaptureStore,
 }
 
 fn hash_window(pid: u32, start: u64, hwnd: isize, title: &str) -> String {
@@ -125,7 +130,14 @@ impl Windows {
             windows: Arc::new(Mutex::new(BTreeMap::new())),
             next_revision: Arc::new(Mutex::new(0)),
             signals,
+            captures: pixels::CaptureStore::default(),
         })
+    }
+
+    /// A window capture taken earlier in `session`, by its `cap:` id. Lets other Windows
+    /// commands (for example text recognition) work on the exact image the agent saw.
+    pub fn stored_capture(&self, session: &str, id: &str) -> Result<pixels::StoredCapture> {
+        self.captures.get(session, id)
     }
 
     fn remember_window(&self, w: &window::NativeWindow) -> Result<NativeTarget> {
@@ -274,7 +286,24 @@ impl Backend for Windows {
 
     async fn probe(&self) -> Vec<Feature> {
         COMMANDS.iter().map(|c| {
-            if *c == "screen.capture" {
+            if *c == "screen.capture_window" {
+                let supported = capture::capture_supported();
+                let mut f = feature(
+                    "windows",
+                    c,
+                    supported,
+                    if supported {
+                        "Windows.Graphics.Capture window capture is available"
+                    } else {
+                        "Windows.Graphics.Capture is unavailable on this session"
+                    },
+                    "Captures only a window reference already resolved by window.list; Windows draws a border while capturing",
+                );
+                if !supported {
+                    f.status = CapabilityStatus::Unavailable;
+                }
+                f
+            } else if *c == "screen.capture" {
                 let supported = capture::capture_supported();
                 let mut f = feature(
                     "windows",
@@ -451,6 +480,31 @@ impl Backend for Windows {
                 let dy = delta_arg(args, "dy", 1_000.0)?;
                 input::scroll(dx, dy)?;
                 Ok(json!({"sent":true}))
+            }
+            "pointer.click_at" | "pointer.drag" => {
+                let t = target(args)?;
+                if !t.identity.starts_with("win:") {
+                    return Err(Error::invalid(
+                        "Pointer coordinates are relative to a window; pass a win: reference",
+                    ));
+                }
+                self.ensure_synthetic_target_focused(&t)?;
+                let raw = self.resolve_window(&t)?.0 as isize;
+                if command == "pointer.click_at" {
+                    pixels::click_at(&self.captures, ctx, &t, raw, args).await
+                } else {
+                    pixels::drag(&self.captures, ctx, &t, raw, args).await
+                }
+            }
+            "screen.capture_window" => {
+                let t = target(args)?;
+                if !t.identity.starts_with("win:") {
+                    return Err(Error::invalid(
+                        "screen.capture_window needs a win: reference from window.list",
+                    ));
+                }
+                let raw = self.resolve_window(&t)?.0 as isize;
+                pixels::capture_window(&self.captures, &self.artifacts, ctx, &t, raw, args).await
             }
             "clipboard.read" => {
                 let max_bytes = args
