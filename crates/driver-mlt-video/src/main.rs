@@ -3264,7 +3264,7 @@ mod host_native_observation_tests {
             1,
         )
         .unwrap();
-        let frames = if let Some(png) = png {
+        let samples = if let Some(png) = png {
             let actual = color::inspect_decoded_png(png, 0, 16, 16).unwrap();
             work.write_new("scratch", &actual.file, png).unwrap();
             vec![actual]
@@ -3278,13 +3278,18 @@ mod host_native_observation_tests {
                 alpha_max: 255,
             }]
         };
-        let retained_png_bytes: u64 = frames.iter().map(|frame| frame.bytes).sum();
-        let rgba_roster_sha256 = color::rgba_roster_digest(&frames).unwrap();
+        let retained_png_bytes: u64 = samples.iter().map(|frame| frame.bytes).sum();
+        let frame_rgba_sha256 = samples
+            .iter()
+            .map(|frame| frame.rgba_sha256.clone())
+            .collect::<Vec<_>>();
+        let rgba_roster_sha256 = color::rgba_roster_digest(&samples).unwrap();
         let observed = semwright_mlt_video::runtime::EncodedFramesObservation {
             video_sha256: "c".repeat(64),
             video_bytes: 256,
             probe,
-            frames,
+            frame_rgba_sha256,
+            samples,
             retained_png_bytes,
             rgba_roster_sha256,
             ffmpeg_version: "ffmpeg version fixture-only-no-native-execution".into(),
@@ -3769,6 +3774,11 @@ mod host_native_observation_tests {
         let published_png = output.read(frame_path, color::PNG_LIMIT).unwrap();
         assert_eq!(published_png, png);
         let report_value: Value = serde_json::from_slice(&report).unwrap();
+        // A one-frame 16x16 film keeps the unchanged every-frame schema.
+        assert_eq!(
+            report_value["schema"],
+            "semwright.mlt-complete-frame-observation/2"
+        );
         assert_eq!(
             report_value["frames"][0]["png_sha256"],
             sha256(&published_png)

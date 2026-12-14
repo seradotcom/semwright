@@ -2586,7 +2586,10 @@ impl App {
                 ("source_manifest_sha256", expected_manifest_sha256.into()),
                 ("codec", "ffv1".into()),
                 ("container", "matroska".into()),
-                ("frame_count", (observed.frames.len() as u64).into()),
+                (
+                    "frame_count",
+                    (observed.frame_rgba_sha256.len() as u64).into(),
+                ),
                 ("width", u64::from(width).into()),
                 ("height", u64::from(height).into()),
                 ("fps_num", u64::from(fps_num).into()),
