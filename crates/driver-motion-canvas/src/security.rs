@@ -5,6 +5,27 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+/// Canonicalize a path and keep the ordinary Win32 spelling on Windows.
+///
+/// `std::fs::canonicalize` returns a `\\?\C:\...` verbatim path on Windows, while
+/// Host-materialized grant roots use the plain absolute spelling. Equality and
+/// containment checks must compare like with like, so the verbatim disk prefix
+/// is removed; UNC and device paths keep their prefix and therefore never match
+/// a plain root.
+pub fn canonical_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        if let Some(text) = canonical.to_str()
+            && let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return Ok(std::path::PathBuf::from(rest));
+        }
+    }
+    Ok(canonical)
+}
+
 pub fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
