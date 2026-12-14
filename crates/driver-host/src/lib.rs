@@ -743,10 +743,21 @@ impl HostToolExecutor for HostToolBroker {
         let child_stdout = child.take_stdout()?;
 
         let execution = async {
-            if !stdin_bytes.is_empty() {
-                child_stdin.write_all(&stdin_bytes).await?;
+            // A tool may exit, or close its stdin, before it has read the whole
+            // program. That is the tool's own outcome: report its exit code and
+            // stdout rather than an opaque Host pipe failure.
+            let written = async {
+                if !stdin_bytes.is_empty() {
+                    child_stdin.write_all(&stdin_bytes).await?;
+                }
+                child_stdin.shutdown().await
             }
-            child_stdin.shutdown().await?;
+            .await;
+            match written {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(error.into()),
+            }
             drop(child_stdin);
 
             let mut stdout = Vec::new();
@@ -765,6 +776,14 @@ impl HostToolExecutor for HostToolBroker {
                     "Host-mediated sealed tool did not expose an exit code",
                 )
             })?;
+            #[cfg(feature = "tool-failure-diagnostics")]
+            if exit_code != 0 {
+                eprintln!(
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={}",
+                    exit_code as u32,
+                    stdout.len()
+                );
+            }
             let output = ToolExecutionOutput {
                 exit_code,
                 stdout,
