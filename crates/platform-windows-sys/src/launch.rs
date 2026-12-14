@@ -2238,7 +2238,20 @@ fn environment_block(
             "Windows AppContainer TEMP directory could not be prepared",
         )
     })?;
+    // The AppContainer token has no user profile the child may query, so libuv's
+    // home-directory lookup (GetUserProfileDirectoryW) fails. Give runtimes a private,
+    // container-owned home and roaming folder instead of the user's real ones.
+    let home = std::path::Path::new(&profile.local_app_data).join("Home");
+    let roaming = home.join("AppData").join("Roaming");
+    std::fs::create_dir_all(&roaming).map_err(|_| {
+        Error::new(
+            ErrorCode::SandboxDenied,
+            "Windows AppContainer home directory could not be prepared",
+        )
+    })?;
     entries.push(("LOCALAPPDATA".into(), profile.local_app_data.clone()));
+    entries.push(("USERPROFILE".into(), home.to_string_lossy().into_owned()));
+    entries.push(("APPDATA".into(), roaming.to_string_lossy().into_owned()));
     entries.push(("TEMP".into(), temp.to_string_lossy().into_owned()));
     entries.push(("TMP".into(), temp.to_string_lossy().into_owned()));
     entries.sort_by_key(|(name, _)| name.to_ascii_uppercase());
