@@ -205,3 +205,90 @@ fn text_pixel_per_frame_budget_and_render_binding_span_all_subjects() {
     value["subjects"].as_array_mut().unwrap().push(third);
     rejected(value);
 }
+
+fn with_mask(mut value: Value, data: &str, changed: u32, painted: u32) -> Value {
+    let runs = data.len() / 8;
+    pixels(&mut value)["mask"] = json!({"encoding":"row-runs-u16le-base64","data":data,
+        "runs":runs,"changed_pixels":changed});
+    pixels(&mut value)["calls"][0]["changed_pixels"] = json!(painted);
+    value
+}
+
+#[test]
+fn text_pixel_mask_decodes_every_base64_class_and_sums_same_row_runs() {
+    // Runs (y,x,len): (20,10,2) (20,13,3) (100,0,1920) (101,0,1920) (1003,62,255)
+    // (1016,63,1) (1079,1900,20). Together they use upper and lower case letters,
+    // digits, '+' and '/', two runs on one row and more pixels than width + height.
+    let data = "FAAKAAIAFAANAAMAZAAAAIAHZQAAAIAH6wM+AP8A+AM/AAEANwRsBxQA";
+    let classes: [fn(u8) -> bool; 4] = [
+        |b: u8| b.is_ascii_lowercase(),
+        |b: u8| b.is_ascii_digit(),
+        |b: u8| b == b'+',
+        |b: u8| b == b'/',
+    ];
+    for class in classes {
+        assert!(data.bytes().any(class));
+    }
+    let mut value = with_mask(frame(), data, 4121, 4121);
+    pixels(&mut value)["calls"][0]["max_width"] = json!(500.0);
+    accepted(&value);
+    // The decoded total must match the declared count even when the paint total allows it.
+    rejected(with_mask(frame(), "FAAKAAIA", 3, 10));
+}
+
+#[test]
+fn text_pixel_mask_rejects_runs_at_or_past_the_canvas_edges() {
+    for (data, changed) in [
+        ("OAQAAAEA", 1),    // y == height
+        ("AAABAIAH", 1920), // x + len == width + 1
+        ("FAAKAAAA", 0),    // empty run with consistent zero counts
+    ] {
+        rejected(with_mask(frame(), data, changed, changed));
+    }
+}
+
+#[test]
+fn text_pixel_union_must_cover_real_paint() {
+    // A painted call needs a non-empty union; an unpainted call may have none.
+    rejected(with_mask(frame(), "", 0, 2));
+    accepted(&with_mask(frame(), "", 0, 0));
+}
+
+#[test]
+fn text_pixel_rates_backgrounds_and_call_order_are_exact() {
+    let mut value = frame();
+    pixels(&mut value)["fps_num"] = json!(30000);
+    pixels(&mut value)["fps_den"] = json!(1001);
+    pixels(&mut value)["playback_fps"] = json!(30000.0 / 1001.0);
+    accepted(&value);
+    let mut value = frame();
+    pixels(&mut value)["fps_num"] = json!(121);
+    pixels(&mut value)["playback_fps"] = json!(121.0);
+    rejected(value);
+    for background in ["1010200", "#10102g"] {
+        let mut value = frame();
+        pixels(&mut value)["output_background"] = json!(background);
+        rejected(value);
+    }
+    let mut value = frame();
+    let mut second = pixels(&mut value)["calls"][0].clone();
+    second["serial"] = json!(1);
+    second["changed_pixels"] = json!(0);
+    pixels(&mut value)["calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    accepted(&value);
+    pixels(&mut value)["calls"][0]["serial"] = json!(2);
+    rejected(value);
+}
+
+#[test]
+fn text_pixel_native_key_bounds() {
+    for key in [String::new(), "a".repeat(513), "text/\u{7f}".to_owned()] {
+        let mut value = frame();
+        value["subjects"][0]["native_geometry"]["value"]["native_key"] = json!(key);
+        pixels(&mut value)["native_key"] = json!(key);
+        rejected(value);
+    }
+}
