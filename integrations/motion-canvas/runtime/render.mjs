@@ -27,6 +27,8 @@ async function windowsRealpath(value) {
   return current;
 }
 const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath} : fsPromises;
+// Host-private progress: only the fixed phase name, so a timed-out render shows where it stopped.
+function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
 function fail(message) { const error = new Error(message); error.semwrightOwned = true; throw error; }
 function unicodeRanges(css) {
   const ranges=[];
@@ -562,7 +564,7 @@ function validateTextPixelObservationConfig(config) {
 // END NATIVE TEXT PIXEL CONFIG V1.
 
 async function main() {
-  failurePhase = 'arguments';
+  failurePhase = 'arguments'; notePhase();
   const a = args();
   const config = globalThis.__SEMWRIGHT_RENDER_INPUT__;
   if(!config||config.renderInputDigest!==a.config||!/^[a-f0-9]{64}$/.test(a.config))fail('render input binding absent or changed');
@@ -576,7 +578,7 @@ async function main() {
   // Driver Host intentionally clears ambient environment. Pin Playwright's
   // browser registry to this owner-granted runtime bundle before importing it.
   process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
-  failurePhase = 'runtime_module_load';
+  failurePhase = 'runtime_module_load'; notePhase();
   failureModule = 'motion_canvas_vite_plugin';
   const lockBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'package-lock.json'),'dependency lock'));
   if(createHash('sha256').update(lockBytes).digest('hex')!==config.dependencyLockDigest)fail('dependency lock binding changed');
@@ -593,7 +595,7 @@ async function main() {
   failureModule = 'playwright';
   const {firefox} = await import('playwright');
   failureModule = null;
-  failurePhase = 'font_evidence';
+  failurePhase = 'font_evidence'; notePhase();
   if(!Array.isArray(config.fontResourcePins)||config.fontResourcePins.length===0||config.fontResourcePins.length>128)fail('font resource pin budget');
   const resourceHash=createHash('sha256');
   for(const pin of config.fontResourcePins){
@@ -624,7 +626,7 @@ async function main() {
   const cancel = async () => { if (cancelling) return; cancelling = true; try { await page?.evaluate(() => window.__SEMWRIGHT_RENDER__?.abort()); } catch {} await cleanup(); process.exitCode = 130; };
   process.once('SIGTERM', cancel); process.once('SIGINT', cancel);
   try {
-    failurePhase = 'project_stage';
+    failurePhase = 'project_stage'; notePhase();
     await fs.cp(project, work, {recursive:true,dereference:false,errorOnExist:false});
     await verifyManagedFontFiles(work,managedFonts);
     await fs.rm(path.join(work, 'node_modules'), {recursive:true,force:true});
@@ -633,13 +635,13 @@ async function main() {
     await fs.writeFile(path.join(work, 'semwright-entry.js'), "import 'virtual:semwright-render';\n");
     const projectEntry=path.join(work,'src/project.ts');
     const renderEntry=path.join(work,'semwright-render.html');
-    failurePhase = 'vite_build';
+    failurePhase = 'vite_build'; notePhase();
     await build({root:work,configFile:false,logLevel:'error',base:'/',plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry)],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
-    failurePhase = 'frame_export';
+    failurePhase = 'frame_export'; notePhase();
     await fs.mkdir(path.join(output, 'frames'), {recursive:true});
     if (!['landlock-bwrap-v1','windows-appcontainer-job-v1'].includes(process.env.SEMWRIGHT_DRIVER_SANDBOX)) fail('renderer requires the Semwright Driver Host sandbox');
     const profile = path.join(work, '.semwright-firefox-profile');
-    failurePhase = 'browser_launch';
+    failurePhase = 'browser_launch'; notePhase();
     context = await firefox.launchPersistentContext(profile, {
       headless:true,
       executablePath:browser,
@@ -709,7 +711,7 @@ async function main() {
       try { const body = await fs.readFile(file); await route.fulfill({status:200,body,contentType:contentType(file)}); }
       catch { await route.fulfill({status:404,body:'not found',contentType:'text/plain'}); }
     });
-    failurePhase = 'page_load';
+    failurePhase = 'page_load'; notePhase();
     await page.goto('http://semwright.invalid/semwright-render.html', {waitUntil:'domcontentloaded',timeout:config.timeoutMs});
     failurePhase = 'render_wait';
     try {
