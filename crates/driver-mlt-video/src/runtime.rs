@@ -2232,7 +2232,7 @@ fn close_frame_readback(
     reader: impl Read,
     video_sha256: &str,
     video_bytes: u64,
-    frames: &[crate::color::DecodedPng],
+    frame_rgba_sha256: &[String],
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<String> {
@@ -2243,12 +2243,73 @@ fn close_frame_readback(
             "Encoded artifact changed during complete decode",
         ));
     }
-    let roster = crate::color::rgba_roster_digest(frames)?;
+    let roster = crate::color::rgba_sequence_digest(frame_rgba_sha256.iter().map(String::as_str))?;
     remaining_color_budget(deadline)?;
     if cancel.load(Ordering::Acquire) {
         return Err(Error::new("Cancelled", "Complete frame readback cancelled"));
     }
     Ok(roster)
+}
+
+/// Complete per-frame digest stream: header plus one bounded line per frame.
+pub const FRAME_DIGEST_STREAM: usize = 8 * 1024 * 1024;
+
+/// Parses FFmpeg `framehash` (format version 2, SHA256) for exactly one
+/// rawvideo RGBA stream. Every frame must carry the full packed frame size.
+/// Returns one lowercase digest per decoded frame, in decode order.
+#[doc(hidden)]
+pub fn parse_frame_digests(
+    stdout: &[u8],
+    frame_count: u64,
+    frame_bytes: u64,
+) -> Result<Vec<String>> {
+    let invalid = || Error::new("BackendFailed", "Decoded frame digest stream is malformed");
+    let text = std::str::from_utf8(stdout).map_err(|_| invalid())?;
+    let mut header_hash = false;
+    let mut header_version = false;
+    let mut header_codec = false;
+    let mut digests = Vec::with_capacity(frame_count.min(36_000) as usize);
+    for line in text.lines() {
+        if let Some(comment) = line.strip_prefix('#') {
+            let comment = comment.trim();
+            match comment.split_once(':') {
+                Some(("hash", value)) => header_hash |= value.trim() == "SHA256",
+                Some(("version", value)) => header_version |= value.trim() == "2",
+                Some(("codec_id 0", value)) => header_codec |= value.trim() == "rawvideo",
+                Some((key, _)) if key.ends_with(" 1") => return Err(invalid()),
+                _ => {}
+            }
+            continue;
+        }
+        let fields = line.split(',').map(str::trim).collect::<Vec<_>>();
+        if fields.len() != 6
+            || fields[0] != "0"
+            || fields[4].parse::<u64>().ok() != Some(frame_bytes)
+            || fields[5].len() != 64
+            || !fields[5]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid());
+        }
+        digests.push(fields[5].to_owned());
+        if digests.len() as u64 > frame_count {
+            return Err(Error::new(
+                "BackendFailed",
+                "FFmpeg decoded more frames than the complete observation",
+            ));
+        }
+    }
+    if !header_hash || !header_version || !header_codec {
+        return Err(invalid());
+    }
+    if digests.len() as u64 != frame_count {
+        return Err(Error::new(
+            "BackendFailed",
+            "FFmpeg decoded fewer frames than the complete observation",
+        ));
+    }
+    Ok(digests)
 }
 
 fn remaining_color_budget(deadline: Instant) -> Result<Duration> {
@@ -2263,7 +2324,11 @@ pub struct EncodedFramesObservation {
     pub video_sha256: String,
     pub video_bytes: u64,
     pub probe: crate::color::Probe,
-    pub frames: Vec<crate::color::DecodedPng>,
+    /// SHA-256 of every decoded packed RGBA frame, in decode order.
+    pub frame_rgba_sha256: Vec<String>,
+    /// Retained decoded PNGs for `sampled_frame_indices(frame count)`, in order.
+    /// Each is staged in the work Root as `sample-NNNNNN.png` (sample ordinal).
+    pub samples: Vec<crate::color::DecodedPng>,
     pub retained_png_bytes: u64,
     pub rgba_roster_sha256: String,
     pub ffmpeg_version: String,
@@ -3124,6 +3189,7 @@ impl Runtime {
             ));
         }
         let budget = color::observation_budget(width, height, frame_count)?;
+        let every_frame = color::retains_every_frame(width, height, frame_count);
         let root = Root::open(work, true, false)?;
         let (video_sha256, video_bytes) = reader_hash(
             root.read_file(name, crate::jobs::MAX_ARTIFACT_BYTES)?,
@@ -3140,7 +3206,13 @@ impl Runtime {
             "-show_entries",
             entries,
             "-of",
-            "json",
+            // One record per line keeps the complete probe of a long film
+            // within its per-frame byte bound; short films keep plain JSON.
+            if every_frame {
+                "json"
+            } else {
+                "json=compact=1"
+            },
         ]
         .into_iter()
         .map(OsString::from)
@@ -3202,95 +3274,222 @@ impl Runtime {
             .filter(|v| v.starts_with("ffmpeg version ") && v.len() <= 256)
             .ok_or_else(|| Error::new("BackendFailed", "Decoder version observation missing"))?
             .to_owned();
-        // No output-fps rewriting. +1 detects a disagreement with the independent
-        // complete ffprobe decode; normal completion reaches EOF before that limit.
-        let args = vec![
-            "-v".into(),
-            "error".into(),
-            "-nostdin".into(),
-            "-n".into(),
-            "-threads".into(),
-            "2".into(),
-            "-i".into(),
-            self.input_path(work, name).into_os_string(),
-            "-map".into(),
-            "0:v:0".into(),
-            "-an".into(),
-            "-sn".into(),
-            "-dn".into(),
-            "-map_metadata".into(),
-            "-1".into(),
-            "-vsync".into(),
-            "0".into(),
-            "-filter_threads".into(),
-            "1".into(),
-            "-vf".into(),
-            readback_filter.into(),
-            "-frames:v".into(),
-            (frame_count + 1).to_string().into(),
-            "-c:v".into(),
-            "png".into(),
-            "-pix_fmt".into(),
-            "rgba".into(),
-            "-compression_level".into(),
-            "9".into(),
-            "-threads".into(),
-            "2".into(),
-            "-start_number".into(),
-            "0".into(),
-            "-f".into(),
-            "image2".into(),
-            self.work_path(work, "decoded-%06d.png").into_os_string(),
-        ];
-        let spec = self.spec(
-            "ffmpeg",
-            args,
-            work,
-            work,
-            remaining_color_budget(deadline)?,
-        )?;
-        run_checked_ffv1_original(
-            custody,
-            "decode",
-            &spec,
-            cancel,
-            RETAIN_LOG,
-            TOTAL_LOG,
-            budget.png_bytes_upper_bound,
-        )?;
-        if root.exists(&format!("decoded-{frame_count:06}.png"))? {
-            return Err(Error::new(
-                "BackendFailed",
-                "FFmpeg decoded more frames than the complete observation",
-            ));
-        }
-        let mut frames = Vec::with_capacity(frame_count as usize);
-        let mut total = 0u64;
-        for index in 0..frame_count {
-            remaining_color_budget(deadline)?;
-            if cancel.load(Ordering::Acquire) {
-                return Err(Error::new("Cancelled", "Complete frame readback cancelled"));
-            }
-            let png = root.read(&format!("decoded-{index:06}.png"), color::PNG_LIMIT)?;
-            let observed = color::inspect_decoded_png(&png, index, width, height)?;
-            if observed.bytes > budget.png_bytes_upper_bound {
-                return Err(Error::limit("Decoded PNG exceeds reviewed encoder bound"));
-            }
-            total = total
-                .checked_add(observed.bytes)
-                .ok_or_else(|| Error::limit("PNG total overflow"))?;
-            if total > color::RETAINED_PNG_LIMIT {
-                return Err(Error::limit(
-                    "Decoded PNG aggregate exceeds observation budget",
+        let (frame_rgba_sha256, samples, total) = if every_frame {
+            // Schema-1/2 profile: unchanged, every decoded frame retained.
+            // No output-fps rewriting. +1 detects a disagreement with the independent
+            // complete ffprobe decode; normal completion reaches EOF before that limit.
+            let args = vec![
+                "-v".into(),
+                "error".into(),
+                "-nostdin".into(),
+                "-n".into(),
+                "-threads".into(),
+                "2".into(),
+                "-i".into(),
+                self.input_path(work, name).into_os_string(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-an".into(),
+                "-sn".into(),
+                "-dn".into(),
+                "-map_metadata".into(),
+                "-1".into(),
+                "-vsync".into(),
+                "0".into(),
+                "-filter_threads".into(),
+                "1".into(),
+                "-vf".into(),
+                readback_filter.into(),
+                "-frames:v".into(),
+                (frame_count + 1).to_string().into(),
+                "-c:v".into(),
+                "png".into(),
+                "-pix_fmt".into(),
+                "rgba".into(),
+                "-compression_level".into(),
+                "9".into(),
+                "-threads".into(),
+                "2".into(),
+                "-start_number".into(),
+                "0".into(),
+                "-f".into(),
+                "image2".into(),
+                self.work_path(work, "decoded-%06d.png").into_os_string(),
+            ];
+            let spec = self.spec(
+                "ffmpeg",
+                args,
+                work,
+                work,
+                remaining_color_budget(deadline)?,
+            )?;
+            run_checked_ffv1_original(
+                custody,
+                "decode",
+                &spec,
+                cancel,
+                RETAIN_LOG,
+                TOTAL_LOG,
+                budget.png_bytes_upper_bound,
+            )?;
+            if root.exists(&format!("decoded-{frame_count:06}.png"))? {
+                return Err(Error::new(
+                    "BackendFailed",
+                    "FFmpeg decoded more frames than the complete observation",
                 ));
             }
-            frames.push(observed);
-        }
+            let mut frames = Vec::with_capacity(frame_count as usize);
+            let mut total = 0u64;
+            for index in 0..frame_count {
+                remaining_color_budget(deadline)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::new("Cancelled", "Complete frame readback cancelled"));
+                }
+                let png = root.read(&format!("decoded-{index:06}.png"), color::PNG_LIMIT)?;
+                let observed = color::inspect_decoded_png(&png, index, width, height)?;
+                if observed.bytes > budget.png_bytes_upper_bound {
+                    return Err(Error::limit("Decoded PNG exceeds reviewed encoder bound"));
+                }
+                total = total
+                    .checked_add(observed.bytes)
+                    .ok_or_else(|| Error::limit("PNG total overflow"))?;
+                if total > color::RETAINED_PNG_LIMIT {
+                    return Err(Error::limit(
+                        "Decoded PNG aggregate exceeds observation budget",
+                    ));
+                }
+                frames.push(observed);
+            }
+            let frame_rgba_sha256 = frames
+                .iter()
+                .map(|frame| frame.rgba_sha256.clone())
+                .collect::<Vec<_>>();
+            (frame_rgba_sha256, frames, total)
+        } else {
+            // No output-fps rewriting. One decode feeds two outputs of the same
+            // filter graph: a SHA-256 of every packed RGBA frame (framehash on
+            // stdout) and PNGs for the fixed sample roster only. +1 detects a
+            // disagreement with the independent complete ffprobe decode; normal
+            // completion reaches EOF before that limit.
+            let sample_indices = color::sampled_frame_indices(frame_count);
+            let graph = format!(
+                "[0:v:0]{readback_filter},split=2[digest][sample];[sample]select='{}'[png]",
+                sample_indices
+                    .iter()
+                    .map(|index| format!("eq(n\\,{index})"))
+                    .collect::<Vec<_>>()
+                    .join("+")
+            );
+            let args = vec![
+                "-v".into(),
+                "error".into(),
+                "-nostdin".into(),
+                "-n".into(),
+                "-threads".into(),
+                "2".into(),
+                "-i".into(),
+                self.input_path(work, name).into_os_string(),
+                "-an".into(),
+                "-sn".into(),
+                "-dn".into(),
+                "-map_metadata".into(),
+                "-1".into(),
+                "-vsync".into(),
+                "0".into(),
+                "-filter_threads".into(),
+                "1".into(),
+                "-filter_complex".into(),
+                graph.into(),
+                "-map".into(),
+                "[digest]".into(),
+                "-frames:v".into(),
+                (frame_count + 1).to_string().into(),
+                "-c:v".into(),
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                "rgba".into(),
+                "-f".into(),
+                "framehash".into(),
+                "-hash".into(),
+                "sha256".into(),
+                "pipe:1".into(),
+                "-map".into(),
+                "[png]".into(),
+                "-c:v".into(),
+                "png".into(),
+                "-pix_fmt".into(),
+                "rgba".into(),
+                "-compression_level".into(),
+                "9".into(),
+                "-threads".into(),
+                "2".into(),
+                "-start_number".into(),
+                "0".into(),
+                "-f".into(),
+                "image2".into(),
+                self.work_path(work, "sample-%06d.png").into_os_string(),
+            ];
+            let spec = self.spec(
+                "ffmpeg",
+                args,
+                work,
+                work,
+                remaining_color_budget(deadline)?,
+            )?;
+            let decoded = run_checked_ffv1_original(
+                custody,
+                "decode",
+                &spec,
+                cancel,
+                FRAME_DIGEST_STREAM,
+                FRAME_DIGEST_STREAM,
+                budget.png_bytes_upper_bound,
+            )?;
+            let frame_rgba_sha256 =
+                parse_frame_digests(&decoded.stdout, frame_count, budget.rgba_bytes_per_frame)?;
+            if root.exists(&format!("sample-{:06}.png", sample_indices.len()))? {
+                return Err(Error::new(
+                    "BackendFailed",
+                    "FFmpeg decoded more sampled frames than the complete observation",
+                ));
+            }
+            let mut samples = Vec::with_capacity(sample_indices.len());
+            let mut total = 0u64;
+            for (ordinal, index) in sample_indices.iter().copied().enumerate() {
+                remaining_color_budget(deadline)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::new("Cancelled", "Complete frame readback cancelled"));
+                }
+                let png = root.read(&format!("sample-{ordinal:06}.png"), color::PNG_LIMIT)?;
+                let observed = color::inspect_decoded_png(&png, index, width, height)?;
+                if observed.bytes > budget.png_bytes_upper_bound {
+                    return Err(Error::limit("Decoded PNG exceeds reviewed encoder bound"));
+                }
+                // The PNG and the streamed digest come from one split of the same
+                // filter output; any mapping or decoding disagreement fails here.
+                if observed.rgba_sha256 != frame_rgba_sha256[index as usize] {
+                    return Err(Error::new(
+                        "BackendFailed",
+                        "Sampled PNG differs from the streamed frame digest",
+                    ));
+                }
+                total = total
+                    .checked_add(observed.bytes)
+                    .ok_or_else(|| Error::limit("PNG total overflow"))?;
+                if total > color::RETAINED_PNG_LIMIT {
+                    return Err(Error::limit(
+                        "Decoded PNG aggregate exceeds observation budget",
+                    ));
+                }
+                samples.push(observed);
+            }
+            (frame_rgba_sha256, samples, total)
+        };
         let roster = close_frame_readback(
             root.read_file(name, crate::jobs::MAX_ARTIFACT_BYTES)?,
             &video_sha256,
             video_bytes,
-            &frames,
+            &frame_rgba_sha256,
             deadline,
             cancel,
         )?;
@@ -3298,7 +3497,8 @@ impl Runtime {
             video_sha256,
             video_bytes,
             probe,
-            frames,
+            frame_rgba_sha256,
+            samples,
             retained_png_bytes: total,
             rgba_roster_sha256: roster,
             ffmpeg_version: version,
@@ -3730,7 +3930,7 @@ impl Runtime {
                 cancel,
                 custody,
             )?;
-            info.frames = Some(observed.frames.len() as u64);
+            info.frames = Some(observed.frame_rgba_sha256.len() as u64);
             Some(observed)
         } else {
             None
@@ -4678,6 +4878,192 @@ pub(crate) mod native_closure_test_tools {
         let runtime = Runtime::from_host_tools(melt.clone(), ffprobe, melt).unwrap();
         (runtime, tools)
     }
+
+    /// Opt-in check against the real host FFmpeg/ffprobe pair named by
+    /// SEMWRIGHT_TEST_FFMPEG / SEMWRIGHT_TEST_FFPROBE (melt stays the fixture).
+    fn real_decoder_runtime() -> (Runtime, PrivateDir) {
+        let executable = std::env::current_exe().unwrap();
+        let directory = executable.parent().unwrap().parent().unwrap();
+        let tools = PrivateDir::new(Path::new("/tmp")).unwrap();
+        let source = std::fs::canonicalize(directory.join("fake-melt")).unwrap();
+        let path = tools.path().join("fake-melt");
+        std::fs::copy(source, &path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let pin = |path: PathBuf| {
+            let path = std::fs::canonicalize(path).unwrap();
+            let (sha256, _) = reader_hash(File::open(&path).unwrap(), 512 * 1024 * 1024).unwrap();
+            Tool { path, sha256 }
+        };
+        let melt = pin(path);
+        let tool = |name: &str| pin(std::env::var_os(name).expect(name).into());
+        let runtime = Runtime::from_host_tools(
+            melt,
+            tool("SEMWRIGHT_TEST_FFPROBE"),
+            tool("SEMWRIGHT_TEST_FFMPEG"),
+        )
+        .unwrap();
+        (runtime, tools)
+    }
+
+    fn observe_real_film(profile: crate::color::ObservationProfile, name: &str, frames: u64) {
+        let (runtime, _tools) = real_decoder_runtime();
+        let work = PrivateDir::new(Path::new("/tmp")).unwrap();
+        let seconds = format!("{}", frames as f64 / 30.0);
+        let mut args = vec!["-v", "error", "-nostdin", "-f", "lavfi", "-i"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        args.push(format!("testsrc2=s=1920x1080:r=30:d={seconds}"));
+        let master = profile == crate::color::ObservationProfile::MltH264AacMaster;
+        if master {
+            args.extend(["-f", "lavfi", "-i"].map(String::from));
+            args.push(format!("sine=r=48000:d={seconds}"));
+        }
+        args.extend(
+            [
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ]
+            .map(String::from),
+        );
+        if master {
+            args.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-chroma_sample_location",
+                    "left",
+                    "-c:a",
+                    "aac",
+                    "-ac",
+                    "2",
+                ]
+                .map(String::from),
+            );
+        } else {
+            args.extend(["-c:v", "ffv1", "-pix_fmt", "yuv444p"].map(String::from));
+        }
+        args.extend(["-fflags", "+bitexact"].map(String::from));
+        args.push(work.path().join(name).display().to_string());
+        let status = std::process::Command::new(&runtime.ffmpeg.path)
+            .args(&args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let observed = runtime
+            .observe_video_file(
+                work.path(),
+                name,
+                profile,
+                (1920, 1080),
+                frames,
+                30,
+                1,
+                Instant::now() + Duration::from_secs(170),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(observed.frame_rgba_sha256.len() as u64, frames);
+        assert_eq!(
+            observed.samples.len(),
+            crate::color::retained_frame_indices(1920, 1080, frames).len()
+        );
+        // Only the sampled PNGs exist in the work Root.
+        let pngs = std::fs::read_dir(work.path())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".png")
+            })
+            .count();
+        assert_eq!(pngs, observed.samples.len());
+        let report = crate::color::build_observation_report(
+            &observed,
+            name,
+            serde_json::json!({"source_kind":"mlt_render_project_bytes","root":"output",
+                "path":format!("{name}.native-input.mlt"),"sha256":"c".repeat(64),
+                "bytes":123,"source_first_frame":0}),
+            Some(&[crate::fs::Artifact {
+                root: "output".into(),
+                path: "original-video.mkv".into(),
+                sha256: "1".repeat(64),
+                bytes: 456,
+            }]),
+            1920,
+            1080,
+            30,
+            1,
+        )
+        .unwrap();
+        let parsed = crate::color::parse_complete_observation(&report).unwrap();
+        assert_eq!(parsed.profile(), profile);
+        assert!(report.len() <= crate::color::REPORT_LIMIT);
+        let output = PrivateDir::new(Path::new("/tmp")).unwrap();
+        let output_root = crate::fs::Root::open(output.path(), true, true).unwrap();
+        let work_root = crate::fs::Root::open(work.path(), true, false).unwrap();
+        crate::color::publish_complete_observation(
+            &report,
+            &work_root,
+            &output_root,
+            name,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        if let Some(path) = std::env::var_os("SEMWRIGHT_TEST_REPORT_DUMP") {
+            std::fs::write(
+                std::path::PathBuf::from(path).join(format!("{name}.json")),
+                &report,
+            )
+            .unwrap();
+        }
+        for index in crate::color::retained_frame_indices(1920, 1080, frames) {
+            assert!(
+                output_root
+                    .exists(&format!("{name}.decoded-{index:06}.png"))
+                    .unwrap()
+            );
+        }
+        eprintln!(
+            "{name}: {frames} frames, report {} bytes, retained PNG {} bytes",
+            report.len(),
+            observed.retained_png_bytes
+        );
+    }
+
+    #[test]
+    #[ignore = "requires real FFmpeg/ffprobe in SEMWRIGHT_TEST_FFMPEG/SEMWRIGHT_TEST_FFPROBE"]
+    fn real_decoder_observes_eighteen_second_1080p_films_with_bounded_samples() {
+        // Six seconds still retain every frame in the unchanged schema 2.
+        observe_real_film(
+            crate::color::ObservationProfile::MltVisualFfv1,
+            "short.mkv",
+            180,
+        );
+        observe_real_film(
+            crate::color::ObservationProfile::MltVisualFfv1,
+            "visual.mkv",
+            540,
+        );
+        observe_real_film(
+            crate::color::ObservationProfile::MltH264AacMaster,
+            "master.mp4",
+            540,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4685,15 +5071,51 @@ mod native_closure_tests {
     use super::*;
     use std::io::Cursor;
 
-    fn frames() -> Vec<crate::color::DecodedPng> {
-        vec![crate::color::DecodedPng {
-            file: "decoded-000000.png".into(),
-            bytes: 100,
-            sha256: "b".repeat(64),
-            rgba_sha256: "a".repeat(64),
-            alpha_min: 255,
-            alpha_max: 255,
-        }]
+    fn frames() -> Vec<String> {
+        vec!["a".repeat(64)]
+    }
+
+    fn framehash(lines: &[&str]) -> Vec<u8> {
+        let mut text = String::from(
+            "#format: frame checksums\n#version: 2\n#hash: SHA256\n#software: Lavf60.16.100\n\
+             #tb 0: 1/30\n#media_type 0: video\n#codec_id 0: rawvideo\n#dimensions 0: 2x1\n\
+             #sar 0: 1/1\n#stream#, dts,        pts, duration,     size, hash\n",
+        );
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.into_bytes()
+    }
+
+    #[test]
+    fn frame_digest_stream_is_complete_exact_and_single_stream() {
+        let a = "a".repeat(64);
+        let b = "0123456789abcdef".repeat(4);
+        let one = format!("0,          0,          0,        1,        8, {a}");
+        let two = format!("0,          1,          1,        1,        8, {b}");
+        assert_eq!(
+            parse_frame_digests(&framehash(&[&one, &two]), 2, 8).unwrap(),
+            vec![a.clone(), b.clone()]
+        );
+        // Missing, extra, resized, second-stream and uppercase frames fail.
+        assert!(parse_frame_digests(&framehash(&[&one]), 2, 8).is_err());
+        assert!(parse_frame_digests(&framehash(&[&one, &two, &two]), 2, 8).is_err());
+        assert!(parse_frame_digests(&framehash(&[&one, &two]), 2, 12).is_err());
+        let second = format!("1,          1,          1,        1,        8, {b}");
+        assert!(parse_frame_digests(&framehash(&[&one, &second]), 2, 8).is_err());
+        let upper = format!(
+            "0,          1,          1,        1,        8, {}",
+            b.to_uppercase()
+        );
+        assert!(parse_frame_digests(&framehash(&[&one, &upper]), 2, 8).is_err());
+        // The header must name the SHA256 version-2 rawvideo stream.
+        let headless = format!("{one}\n{two}\n").into_bytes();
+        assert!(parse_frame_digests(&headless, 2, 8).is_err());
+        let md5 = String::from_utf8(framehash(&[&one, &two]))
+            .unwrap()
+            .replace("SHA256", "MD5");
+        assert!(parse_frame_digests(md5.as_bytes(), 2, 8).is_err());
     }
 
     struct AtEof<R, F> {
@@ -4725,7 +5147,10 @@ mod native_closure_tests {
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(roster, crate::color::rgba_roster_digest(&frames).unwrap());
+        assert_eq!(
+            roster,
+            crate::color::rgba_sequence_digest(frames.iter().map(String::as_str)).unwrap()
+        );
     }
 
     #[test]
