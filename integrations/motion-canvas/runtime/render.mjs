@@ -29,6 +29,7 @@ async function windowsRealpath(value) {
 const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath} : fsPromises;
 // Host-private progress: only the fixed phase name, so a timed-out render shows where it stopped.
 function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
+function noteModule() { process.stderr.write(JSON.stringify({phase:failurePhase,module:failureModule})+'\n'); }
 function fail(message) { const error = new Error(message); error.semwrightOwned = true; throw error; }
 function unicodeRanges(css) {
   const ranges=[];
@@ -579,7 +580,7 @@ async function main() {
   // browser registry to this owner-granted runtime bundle before importing it.
   process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
   failurePhase = 'runtime_module_load'; notePhase();
-  failureModule = 'motion_canvas_vite_plugin';
+  failureModule = 'motion_canvas_vite_plugin'; noteModule();
   const lockBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'package-lock.json'),'dependency lock'));
   if(createHash('sha256').update(lockBytes).digest('hex')!==config.dependencyLockDigest)fail('dependency lock binding changed');
   const verifierBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'plugin-integrity.mjs'),'plugin verifier'));
@@ -587,12 +588,12 @@ async function main() {
   const {verifyMotionCanvasPlugin}=await import('data:text/javascript;base64,'+verifierBytes.toString('base64'));
   const motionPluginEntry=import.meta.resolve('@semwright/motion-canvas-vite-plugin');
   await verifyMotionCanvasPlugin(runtimeRoot,lockBytes,motionPluginEntry);
-  failureModule = 'vite';
+  failureModule = 'vite'; noteModule();
   const {build,normalizePath} = await import('vite');
-  failureModule = 'motion_canvas_vite_plugin';
+  failureModule = 'motion_canvas_vite_plugin'; noteModule();
   const {default:motionCanvasModule} = await import(motionPluginEntry);
   const motionCanvas = typeof motionCanvasModule === 'function' ? motionCanvasModule : motionCanvasModule.default;
-  failureModule = 'playwright';
+  failureModule = 'playwright'; noteModule();
   const {firefox} = await import('playwright');
   failureModule = null;
   failurePhase = 'font_evidence'; notePhase();
