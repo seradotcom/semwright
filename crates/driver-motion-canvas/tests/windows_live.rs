@@ -38,10 +38,13 @@ fn harden(path: &Path) {
     assert!(status.success(), "executable DACL hardening must succeed");
 }
 
+// Owner input uses the ordinary absolute Win32 spelling: canonicalize() yields a
+// \\?\ extended path, which the Host rejects before opening a grant.
 fn grant(name: &str, path: &Path, write: bool) -> FilesystemGrant {
+    assert!(path.is_absolute(), "grant {name} must be absolute");
     FilesystemGrant {
         name: name.into(),
-        path: path.canonicalize().unwrap(),
+        path: path.to_path_buf(),
         read: true,
         write,
     }
