@@ -40,6 +40,23 @@ async function windowsCopyTree(source, destination, options, depth = 0) {
 }
 const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;
 // Host-private progress: only the fixed phase name, so a timed-out render shows where it stopped.
+async function windowsSpawnProbe(browser, launchEnv) {
+  // Host-private stderr: Windows spawn probe codes only, never paths or third-party text.
+  const {spawnSync} = await import('node:child_process');
+  const result = {};
+  const record = (name, run) => {
+    try { const r = run(); result[name] = r.error ? String(r.error.code ?? 'error') : `status:${r.status}`; }
+    catch (error) { result[name] = String(error?.code ?? 'throw'); }
+  };
+  try { const handle = await fsPromises.open(browser, 'r'); await handle.close(); result.open = 'ok'; }
+  catch (error) { result.open = String(error?.code ?? 'error'); }
+  record('node_ignore', () => spawnSync(process.execPath, ['-e', '0'], {stdio: 'ignore', timeout: 20000}));
+  record('node_pipes', () => spawnSync(process.execPath, ['-e', '0'], {stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], timeout: 20000}));
+  record('browser_ignore', () => spawnSync(browser, ['--version'], {stdio: 'ignore', timeout: 20000}));
+  record('browser_env', () => spawnSync(browser, ['--version'], {stdio: 'ignore', env: launchEnv, timeout: 20000}));
+  record('browser_pipes', () => spawnSync(browser, ['--version'], {stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], env: launchEnv, timeout: 20000}));
+  process.stderr.write(JSON.stringify({phase: 'windows_spawn_probe', ...result}) + '\n');
+}
 function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
 function noteModule() { process.stderr.write(JSON.stringify({phase:failurePhase,module:failureModule})+'\n'); }
 function fail(message) { const error = new Error(message); error.semwrightOwned = true; throw error; }
@@ -666,13 +683,7 @@ async function main() {
     if (!['landlock-bwrap-v1','windows-appcontainer-job-v1'].includes(process.env.SEMWRIGHT_DRIVER_SANDBOX)) fail('renderer requires the Semwright Driver Host sandbox');
     const profile = path.join(work, '.semwright-firefox-profile');
     failurePhase = 'browser_launch'; notePhase();
-    context = await firefox.launchPersistentContext(profile, {
-      headless:true,
-      executablePath:browser,
-      viewport:{width:config.width,height:config.height},
-      serviceWorkers:'block',
-      firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
-      env:{
+    const launchEnv = {
         ...process.env,
         FONTCONFIG_PATH:fontconfigRoot,
         FONTCONFIG_FILE:path.join(fontconfigRoot,'fonts.conf'),
@@ -684,8 +695,20 @@ async function main() {
         XDG_DATA_HOME:path.join(output,'.data'),
         MOZ_ASSUME_USER_NS:'0',
         MOZ_DISABLE_CONTENT_SANDBOX:'1'
-      },
-    });
+    };
+    try {
+      context = await firefox.launchPersistentContext(profile, {
+        headless:true,
+        executablePath:browser,
+        viewport:{width:config.width,height:config.height},
+        serviceWorkers:'block',
+        firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
+        env:launchEnv,
+      });
+    } catch (error) {
+      if (process.platform === 'win32') await windowsSpawnProbe(browser, launchEnv).catch(() => {});
+      throw error;
+    }
     page = context.pages()[0];
     if (!page) fail('Firefox persistent context exposed no startup page');
     page.on('pageerror', error => note('pageerror', error));
