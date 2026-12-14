@@ -164,6 +164,12 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         "func semantic_method(delta: float = 1.0) -> float:\n"
         "    return float(semantic_value) * delta\n"
     )
+    # A third-party add-on scene: Semwright may open it but never changes it.
+    (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
+    (project / "addons" / "vendor" / "panel.tscn").write_text(
+        '[gd_scene format=3]\n\n[node name="Panel" type="Control"]\n\n'
+        '[node name="Title" type="Label" parent="."]\ntext = "Vendor"\n'
+    )
     output = td / "artifacts"
     output.mkdir()
     home = td / "home"
@@ -381,6 +387,23 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         }, "adoption-guard")
         assert refused["code"] == "PermissionDenied", refused
         assert not (project / "addons" / "semwright" / "adopted.gdshader").exists()
+        vendor_scene = project / "addons" / "vendor" / "panel.tscn"
+        vendor_before = file_sha(vendor_scene)
+        opened = call("driver.godot.scene.open", {
+            "session": sid, "path": "res://addons/vendor/panel.tscn", "expect": st, "dry_run": False,
+        })
+        st = stamp(opened)
+        for name, extra in (
+            ("driver.godot.node.patch", {"target": "Title", "properties": [{"name": "visible", "value": False}]}),
+            ("driver.godot.node.remove", {"target": "Title"}),
+            ("driver.godot.scene.save", {}),
+        ):
+            refused, _ = execute_failure(driver, caps, name, dict(
+                extra, session=sid, expect=st, dry_run=False,
+            ), f"adoption-scene-{name}")
+            assert refused["code"] == "PermissionDenied", (name, refused)
+        assert file_sha(vendor_scene) == vendor_before, "protected add-on scene changed"
+        assert adopted["res://addons/semwright/"]["coverage"] in {"code", "opaque"}
 
 
         def mutate(name, args):
