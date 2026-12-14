@@ -148,7 +148,9 @@ impl VideoOriginals {
                 .and_then(|count| count.checked_add(3))
                 .ok_or_else(|| Error::limit("Original Host member count overflow"))?
         };
-        let expected_members = usize::try_from(frames)
+        // Only the bounded sample roster is retained as decoded PNGs.
+        let sample_indices = crate::color::sampled_frame_indices(frames);
+        let expected_members = usize::try_from(budget.sampled_frames)
             .ok()
             .and_then(|count| count.checked_add(3 + native_member + 3 * kind.stages().len()))
             .and_then(|count| {
@@ -185,15 +187,40 @@ impl VideoOriginals {
             reuse_exact_publication: false,
             required_on_success: true,
         }];
-        for index in 0..=frames {
-            let basename = format!("decoded-{index:06}.png");
+        if crate::color::retains_every_frame(dimensions.0, dimensions.1, frames) {
+            for index in 0..=frames {
+                let basename = format!("decoded-{index:06}.png");
+                members.push(Member {
+                    from_inputs: false,
+                    destination: format!("{output_path}.{basename}"),
+                    basename,
+                    maximum: png_limit,
+                    reuse_exact_publication: true,
+                    required_on_success: index < frames,
+                });
+            }
+        }
+        // Sample ordinal k is staged as sample-k.png and published as the
+        // frame-indexed decoded PNG. One extra ordinal detects an overflow.
+        let sample_members =
+            if crate::color::retains_every_frame(dimensions.0, dimensions.1, frames) {
+                0
+            } else {
+                sample_indices.len() + 1
+            };
+        for ordinal in 0..sample_members {
+            let basename = format!("sample-{ordinal:06}.png");
+            let destination = match sample_indices.get(ordinal) {
+                Some(index) => format!("{output_path}.decoded-{index:06}.png"),
+                None => format!("{output_path}.{basename}"),
+            };
             members.push(Member {
                 from_inputs: false,
-                destination: format!("{output_path}.{basename}"),
+                destination,
                 basename,
                 maximum: png_limit,
                 reuse_exact_publication: true,
-                required_on_success: index < frames,
+                required_on_success: ordinal < sample_indices.len(),
             });
         }
         if kind.native() {
