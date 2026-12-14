@@ -3940,3 +3940,65 @@ def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
 
 
 SemanticStore.adoption = _store_adoption
+
+# Methods that change the datablock named by their first argument (a ref). Linked library data is
+# owned by another file: Blender lets Python change it in memory, but Semwright never does,
+# because the change cannot be saved where it belongs. semantic_security.py checks this list
+# against every SemanticStore method that changes state.
+WRITE_TARGET_METHODS = (
+    "rename", "custom_set", "custom_remove", "datablock_remove", "relation_link",
+    "relation_unlink", "relation_set", "armature_bone_add", "armature_bone_remove",
+    "armature_bone_parent_set", "pose_constraint_add", "pose_constraint_remove",
+    "bone_collection_add", "bone_collection_remove", "bone_collection_assign",
+    "node_interface_socket_add", "node_interface_panel_add", "node_interface_item_remove",
+    "node_interface_item_move", "node_interface_item_move_to_parent", "action_slot_add",
+    "action_slot_remove", "action_layer_add", "action_layer_remove", "action_strip_add",
+    "action_strip_remove", "action_channelbag_ensure", "action_fcurve_ensure",
+    "action_fcurve_remove", "nla_track_add", "nla_track_remove", "nla_strip_add",
+    "nla_strip_remove", "fcurve_keyframe_add", "fcurve_keyframe_remove", "fcurve_modifier_add",
+    "fcurve_modifier_remove", "view_layer_add", "view_layer_remove", "view_layer_move",
+    "timeline_marker_add", "timeline_marker_remove", "sequence_editor_ensure",
+    "sequence_media_add", "sequence_datablock_add", "sequence_meta_add", "sequence_effect_add",
+    "sequence_strip_remove", "sequence_modifier_add", "sequence_modifier_remove", "mask_layer_add",
+    "mask_layer_remove", "mask_spline_add", "mask_spline_remove", "mask_points_add",
+    "mask_point_remove", "tracking_object_add", "tracking_object_remove", "tracking_track_add",
+    "tracking_marker_add", "tracking_marker_remove", "grease_layer_add", "grease_layer_remove",
+    "grease_frame_add", "grease_frame_remove", "grease_strokes_add", "grease_strokes_remove",
+    "grease_strokes_resize", "hair_curves_add", "hair_curves_remove", "hair_curves_resize",
+    "hair_curves_reorder", "hair_curves_set_types", "metaball_element_add",
+    "metaball_element_remove", "mesh_geometry_initialize", "mesh_geometry_replace",
+    "mesh_attribute_add", "mesh_attribute_remove", "mesh_uv_layer_add", "mesh_uv_layer_remove",
+    "vertex_group_add", "vertex_group_remove", "vertex_group_weights_set",
+    "vertex_group_weights_remove", "shape_key_add", "shape_key_remove", "spline_add",
+    "spline_remove", "modifier_add", "modifier_remove", "constraint_add", "constraint_remove",
+    "keyframe_insert", "keyframe_delete", "node_add", "node_remove", "node_link", "node_unlink",
+    "property_set", "property_reset",
+)
+
+
+def _require_local(store, reference):
+    root, name, _path, item = store._resolve(reference)
+    owner = getattr(item, "id_data", None) or item
+    datablock = store._root(root).get(name)
+    for candidate in (owner, datablock):
+        if getattr(candidate, "library", None) is not None:
+            raise SemanticError("PolicyDenied", "Semwright does not change data linked from another .blend file")
+
+
+def _guard_write_target(method):
+    first = method.__code__.co_varnames[1]
+
+    def guarded(self, *args, **kwargs):
+        reference = args[0] if args else kwargs.get(first)
+        if isinstance(reference, str):
+            _require_local(self, reference)
+        return method(self, *args, **kwargs)
+
+    guarded.__name__ = method.__name__
+    guarded.__doc__ = method.__doc__
+    guarded.__wrapped__ = method
+    return guarded
+
+
+for _name in WRITE_TARGET_METHODS:
+    setattr(SemanticStore, _name, _guard_write_target(getattr(SemanticStore, _name)))
