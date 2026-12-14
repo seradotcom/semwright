@@ -141,7 +141,11 @@ jobs:
           names=[value for value in sys.argv[1].split(';') if value]
           if not names:
               raise SystemExit('critical mutation symbol list is empty')
-          print('('+'|'.join(re.escape(value) for value in names)+')')
+          # Mutant names end in "in <function>" or start "replace <function> -> / with".
+          # Anchor on that function position: an unanchored name would also match file
+          # paths (measure in measurement.rs) and every function sharing a prefix.
+          alternatives='|'.join(re.escape(value) for value in names)
+          print(f': replace ({alternatives})( -> | with )| in ({alternatives})$')
           PY
           )
           printf 'MUTATION_REGEX=%s\n' "$regex" >> "$GITHUB_ENV"
