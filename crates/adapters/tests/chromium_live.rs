@@ -987,18 +987,22 @@ fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
 /// Simulate a crash: force-kill every process whose command line names the owned profile.
 #[cfg(windows)]
 fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
-    let marker = storage.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $n=0; \
-         Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{marker}') }} | \
-         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $n++ }}; \
-         Write-Output $n"
-    );
+    // The marker travels in the environment so no path quoting reaches PowerShell.
+    let script = "$m = $env:SEMWRIGHT_KILL_MARKER; \
+        $p = @(Get-CimInstance -ClassName Win32_Process | \
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($m) }); \
+        foreach ($x in $p) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }; \
+        Write-Output $p.Count";
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("SEMWRIGHT_KILL_MARKER", storage)
         .output()?;
     if !output.status.success() {
-        return Err("failed to enumerate owned Chromium processes".into());
+        return Err(format!(
+            "failed to enumerate owned Chromium processes: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
     }
     let killed = String::from_utf8_lossy(&output.stdout)
         .trim()
