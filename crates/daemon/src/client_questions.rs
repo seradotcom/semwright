@@ -311,6 +311,7 @@ mod tests {
             client: "Figma plugin".into(),
             detail: String::new(),
             comparison_code: "482913".into(),
+            remembered: None,
         });
         assert!(!client_may_answer(&question));
     }

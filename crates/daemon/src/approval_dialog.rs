@@ -421,6 +421,7 @@ mod tests {
                 client: "Figma plugin".into(),
                 detail: "Brand \u{202e}kit\nApprove".into(),
                 comparison_code: "482913".into(),
+                remembered: None,
             }),
             ..approval(None)
         }
