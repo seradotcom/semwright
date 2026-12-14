@@ -1036,9 +1036,11 @@ where
                 ),
                 "observed point cue does not identify a resolved Film point",
             )?;
+            // Every event names a resolved cue, and a cue graph resolves at most 512 cues,
+            // so uniqueness alone bounds this collection.
             ensure(
-                observed_point_cues.len() < 512 && observed_point_cues.insert(event.cue_id.clone()),
-                "duplicate point cue event or measurement collection budget",
+                observed_point_cues.insert(event.cue_id.clone()),
+                "duplicate point cue event",
             )?;
             point_cue_events.push(event.clone());
         }
