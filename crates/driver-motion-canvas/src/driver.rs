@@ -1932,7 +1932,9 @@ mod tests {
         }
 
         // Every golden in the chain is checked before failing, so one run reports all
-        // digests that moved instead of only the first.
+        // digests that moved instead of only the first. The values reflect schemars 1.2.3,
+        // which emits the serde tag first in internally tagged enums; the schemas are
+        // otherwise unchanged from 1.2.2.
         let mut golden_mismatches = Vec::new();
         let mut check_golden = |label: &str, actual: String, expected: &str| {
             if actual != expected {
@@ -1990,7 +1992,7 @@ mod tests {
         check_golden(
             "catalog changes beyond the reviewed subject blend discovery delta",
             semwright_driver_sdk::capabilities_digest(&observer_catalog).unwrap(),
-            "f6de5045c2e5b54d1df99ae928d2533f71364f2c062a0367aa45f99bde217206",
+            "304b74b172ca52e25f2061850ba2509d5753f7564e397a238600468ebdac5b79",
         );
         let mut expected_failure = embedded_scalar::<crate::renderer::HostFailure>();
         let expected_definitions = expected_failure
@@ -2057,7 +2059,7 @@ mod tests {
         check_golden(
             "catalog changes beyond the optional original Host failure metadata",
             semwright_driver_sdk::capabilities_digest(&observer_catalog).unwrap(),
-            "4f5e39b2c0ac105620ea04aa9540a6d56d22ce5e79006b9ec78409f16e490c37",
+            "0124c50dd468eca4532271c023bbd1093f8f0b77f665c782162b5f719f96770c",
         );
 
         // Recover the prior catalog by removing only the four optional frame
@@ -2135,7 +2137,7 @@ mod tests {
         check_golden(
             "catalog changes beyond the optional native text-pixel frame lists",
             semwright_driver_sdk::capabilities_digest(&font_catalog).unwrap(),
-            "2bd2c4f343243368c929ce49a85e0b8abfb408db9e712e4c458d9e65b00932f4",
+            "8396eb1dfef21535e8afbc087f3414ea8fa8ee996bd4ba3375c0b379435ea034",
         );
 
         // Remove only the reviewed doctor extension, retaining the font catalog.
@@ -2277,12 +2279,12 @@ mod tests {
         check_golden(
             "catalog changes beyond the reviewed font import extension",
             semwright_driver_sdk::capabilities_digest(&legacy_catalog).unwrap(),
-            "d7a1bc53c1cc25bfb839edbb99b81c03bf720441f050e86144fd6c9aa672a5a5",
+            "d6f68d2465cd2ccc878b235f4fe8ba9f74109e6ec9e3cd346102c02017064272",
         );
         check_golden(
             "font catalog",
             digest,
-            "0562a2275cf4e4ef6bcf3cbac0dc16f606a4fd2d726bada6f9ef43e5582fc2ee",
+            "d9c572cdb417ef222b11dfd04bfc41cfc749b2463cccac3e51ab8543a445dbf2",
         );
         assert!(golden_mismatches.is_empty(), "{golden_mismatches:#?}");
 
