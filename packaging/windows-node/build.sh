@@ -21,6 +21,8 @@ curl -fsSL --retry 4 -o "$work/node.tar.gz" "https://nodejs.org/dist/v${node_ver
 echo "${source_sha256}  $work/node.tar.gz" | sha256sum -c -
 tar -xzf "$work/node.tar.gz" -C "$work"
 source_root="$work/node-v${node_version}"
+# The release tarball keeps this file's CRLF line endings; the patch is LF.
+sed -i 's/\r$//' "$source_root/deps/uv/src/win/pipe.c"
 (cd "$source_root" && git apply --verbose "$here/libuv-appcontainer-pipes.patch")
 grep -q 'uv__is_appcontainer() ? "LOCAL' "$source_root/deps/uv/src/win/pipe.c"
 
