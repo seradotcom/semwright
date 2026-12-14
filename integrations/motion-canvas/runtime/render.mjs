@@ -1,15 +1,33 @@
 import fsPromises from 'node:fs/promises';
-import {realpath as realpathWalk} from 'node:fs';
-import {promisify} from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
 import process from 'node:process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 // Inside the Windows AppContainer the native realpath cannot ask the mount manager for
-// the drive-letter form, so Windows uses Node's component-walking realpath instead.
-const fs = process.platform === 'win32' ? {...fsPromises, realpath: promisify(realpathWalk)} : fsPromises;
-function fail(message) { throw new Error(message); }
+// the drive-letter form, and ancestors above the granted folders cannot even be lstat'ed.
+// Windows therefore walks the path itself: every component it can inspect is resolved if
+// it is a link or junction; a component the sandbox is denied (EPERM/EACCES) lies above the
+// granted folders, which sandboxed code cannot change, and is kept as spelled.
+async function windowsRealpath(value) {
+  let pending = path.resolve(String(value)).split(path.sep).filter(Boolean);
+  let current = pending.shift() + path.sep;
+  for (let hops = 0; pending.length; ) {
+    const next = path.join(current, pending.shift());
+    let stat = null;
+    try { stat = await fsPromises.lstat(next); }
+    catch (error) { if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error; }
+    if (stat?.isSymbolicLink()) {
+      if (++hops > 32) fail('path link depth exceeded');
+      const link = await fsPromises.readlink(next);
+      pending = [...path.resolve(current, link).split(path.sep).filter(Boolean), ...pending];
+      current = pending.shift() + path.sep;
+    } else current = next;
+  }
+  return current;
+}
+const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath} : fsPromises;
+function fail(message) { const error = new Error(message); error.semwrightOwned = true; throw error; }
 function unicodeRanges(css) {
   const ranges=[];
   for(const match of css.matchAll(/unicode-range:\s*([^;]+);/gi)){
@@ -755,6 +773,10 @@ async function main() {
 main().catch(async error => {
   const {errorClass,diagnosticPersisted} = await publishFailureOnce(error);
   process.stdout.write(JSON.stringify({ok:false,errorClass,detail:failureDetail,diagnosticPersisted})+'\n');
-  process.stderr.write(JSON.stringify({ok:false,errorClass,diagnosticPersisted})+'\n');
+  // Host-private stderr: the renderer's own fixed check message, or only an allowlisted
+  // system error code, never paths or third-party text.
+  const ownCheck = error?.semwrightOwned === true ? String(error.message).slice(0, 160) : null;
+  const systemCode = ['ENOENT','EACCES','EPERM','EINVAL','ENOTDIR','EISDIR','ELOOP','EBUSY','UNKNOWN'].includes(error?.code) ? error.code : null;
+  process.stderr.write(JSON.stringify({ok:false,errorClass,diagnosticPersisted,ownCheck,systemCode})+'\n');
   process.exitCode = 1;
 });
