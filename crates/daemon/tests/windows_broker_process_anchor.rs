@@ -68,6 +68,7 @@ async fn endpoint_reservation_survives_early_client_disconnect() {
         broker,
         None,
         stop.clone(),
+        semwright_daemon::server::DEFAULT_MAX_SESSIONS,
     ));
     let mut client = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
