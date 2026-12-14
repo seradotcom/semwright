@@ -41,7 +41,7 @@ tempfile.workspace = true
 semwright-recipes.workspace = true
 semwright-registry.workspace = true
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dev-dependencies]
 semwright-backend-api.workspace = true
 semwright-core.workspace = true
 semwright-driver-host.workspace = true

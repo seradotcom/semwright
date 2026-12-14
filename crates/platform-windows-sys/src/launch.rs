@@ -2184,6 +2184,9 @@ fn command_line(spec: &SandboxSpec, args: &[String]) -> Result<Vec<u16>> {
     Ok(out)
 }
 
+const DRIVER_SANDBOX_MARKER_ENV: &str = "SEMWRIGHT_DRIVER_SANDBOX";
+const DRIVER_SANDBOX_MARKER: &str = "windows-appcontainer-job-v1";
+
 fn environment_block(
     spec: &SandboxSpec,
     profile: &AppContainerProfile,
@@ -2200,10 +2203,9 @@ fn environment_block(
         })
         .cloned()
         .collect::<Vec<_>>();
-    if entries
-        .iter()
-        .any(|(name, _)| name == SANDBOX_MOUNTS_ENV || name == SANDBOX_TOOLS_ENV)
-    {
+    if entries.iter().any(|(name, _)| {
+        name == SANDBOX_MOUNTS_ENV || name == SANDBOX_TOOLS_ENV || name == DRIVER_SANDBOX_MARKER_ENV
+    }) {
         return Err(Error::invalid(
             "Sandbox mount/tool table environment is reserved to the platform host",
         ));
@@ -2214,6 +2216,12 @@ fn environment_block(
     if let Some(table) = tool_table {
         entries.push((SANDBOX_TOOLS_ENV.into(), table.to_owned()));
     }
+    // Platform-owned marker, set only after AppContainer/Job containment is prepared, so
+    // runtimes that refuse to run unconfined can tell they are inside the Driver Host sandbox.
+    entries.push((
+        DRIVER_SANDBOX_MARKER_ENV.into(),
+        DRIVER_SANDBOX_MARKER.into(),
+    ));
     if let Some(system_root) = std::env::var_os("SystemRoot") {
         entries.push((
             "SystemRoot".into(),
@@ -2855,6 +2863,7 @@ impl SandboxLauncher for WindowsSandbox {
             "network": "internetClient_capability_only_when_requested",
             "sealed_tools": "host_mediated_driver_protocol_v4_plus",
             "driver_child_process_creation": "denied",
+            "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
             "resource_limits": ["processes", "cpu_seconds", "process_memory"],
         })
     }
