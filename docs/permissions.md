@@ -28,7 +28,9 @@ confirm_mutations = true
 An application scope is exact, not fuzzy. Discover actual app IDs before configuring it.
 No app list means no per-app restriction, not a magical automatic selection. Browser
 commands use `org.semwright.Chromium`; Blender uses `org.blender.Blender` in this model.
-Some native window managers expose class identifiers rather than desktop-file IDs.
+Some native window managers expose class identifiers rather than desktop-file IDs. On Windows an
+application identity is its process, `pid:<process id>`, as listed by `app.list`; it does not
+survive a restart of that application.
 
 Named filesystem grants use `[[policy.filesystem]]`, with `name`, canonical absolute
 `path`, `read` and `write`. Roots may not overlap daemon runtime, state, configuration,
