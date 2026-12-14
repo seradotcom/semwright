@@ -129,6 +129,10 @@ pub fn validate_windows_broker_peer(
 ) -> Result<()> {
     semwright_platform_windows_sys::pipe::validate_tokio_broker_peer(pipe)
 }
+#[cfg(target_os = "windows")]
+pub fn retain_windows_spawned_broker(process: std::os::windows::io::RawHandle) -> Result<()> {
+    semwright_platform_windows_sys::pipe::retain_spawned_broker(process)
+}
 
 #[cfg(target_os = "linux")]
 pub fn verifier() -> impl ExecutableVerifier {

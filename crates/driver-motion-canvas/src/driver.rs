@@ -1931,11 +1931,20 @@ mod tests {
             schema
         }
 
+        // Every golden in the chain is checked before failing, so one run reports all
+        // digests that moved instead of only the first.
+        let mut golden_mismatches = Vec::new();
+        let mut check_golden = |label: &str, actual: String, expected: &str| {
+            if actual != expected {
+                golden_mismatches.push(format!("{label}: {actual} (expected {expected})"));
+            }
+        };
         let catalog = MotionDriver::catalog().unwrap();
         let composed_digest = semwright_driver_sdk::capabilities_digest(&catalog).unwrap();
-        assert_eq!(
-            composed_digest,
-            "727a625a9c0417b07185d097b2309fd5993e3f7bdeee2107bcf3f36a84792704"
+        check_golden(
+            "composed catalog",
+            composed_digest.clone(),
+            "727a625a9c0417b07185d097b2309fd5993e3f7bdeee2107bcf3f36a84792704",
         );
         let observed_doctor = catalog
             .iter()
@@ -1978,10 +1987,10 @@ mod tests {
                 .any(|tag| tag == "film-v2-subject-blend-v1")
         );
         plan.descriptor.version = "1".into();
-        assert_eq!(
+        check_golden(
+            "catalog changes beyond the reviewed subject blend discovery delta",
             semwright_driver_sdk::capabilities_digest(&observer_catalog).unwrap(),
             "f6de5045c2e5b54d1df99ae928d2533f71364f2c062a0367aa45f99bde217206",
-            "catalog changes beyond the reviewed subject blend discovery delta"
         );
         let mut expected_failure = embedded_scalar::<crate::renderer::HostFailure>();
         let expected_definitions = expected_failure
@@ -2045,10 +2054,10 @@ mod tests {
                 "driver.motion-canvas.render.status",
             ]
         );
-        assert_eq!(
+        check_golden(
+            "catalog changes beyond the optional original Host failure metadata",
             semwright_driver_sdk::capabilities_digest(&observer_catalog).unwrap(),
             "4f5e39b2c0ac105620ea04aa9540a6d56d22ce5e79006b9ec78409f16e490c37",
-            "catalog changes beyond the optional original Host failure metadata"
         );
 
         // Recover the prior catalog by removing only the four optional frame
@@ -2123,10 +2132,10 @@ mod tests {
                 })
             );
         }
-        assert_eq!(
+        check_golden(
+            "catalog changes beyond the optional native text-pixel frame lists",
             semwright_driver_sdk::capabilities_digest(&font_catalog).unwrap(),
             "2bd2c4f343243368c929ce49a85e0b8abfb408db9e712e4c458d9e65b00932f4",
-            "catalog changes beyond the optional native text-pixel frame lists"
         );
 
         // Remove only the reviewed doctor extension, retaining the font catalog.
@@ -2265,15 +2274,17 @@ mod tests {
             ]
         );
         assert_eq!(digest_input_count, 1);
-        assert_eq!(
+        check_golden(
+            "catalog changes beyond the reviewed font import extension",
             semwright_driver_sdk::capabilities_digest(&legacy_catalog).unwrap(),
             "d7a1bc53c1cc25bfb839edbb99b81c03bf720441f050e86144fd6c9aa672a5a5",
-            "catalog changes beyond the reviewed font import extension"
         );
-        assert_eq!(
+        check_golden(
+            "font catalog",
             digest,
-            "0562a2275cf4e4ef6bcf3cbac0dc16f606a4fd2d726bada6f9ef43e5582fc2ee"
+            "0562a2275cf4e4ef6bcf3cbac0dc16f606a4fd2d726bada6f9ef43e5582fc2ee",
         );
+        assert!(golden_mismatches.is_empty(), "{golden_mismatches:#?}");
 
         let manifest_bytes = include_bytes!("../driver.manifest.example.json");
         assert_eq!(

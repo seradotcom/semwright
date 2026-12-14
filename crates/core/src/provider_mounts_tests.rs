@@ -97,7 +97,11 @@ impl TestApprover {
 }
 #[async_trait]
 impl Approver for TestApprover {
-    async fn approve(&self, _: Approval, cancel: CancellationToken) -> Result<bool> {
+    async fn approve(
+        &self,
+        _: Approval,
+        cancel: CancellationToken,
+    ) -> Result<crate::ApprovalAnswer> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         if self.gated {
@@ -106,7 +110,7 @@ impl Approver for TestApprover {
                 _=self.release.notified()=>(),
             }
         }
-        Ok(self.accept)
+        Ok(self.accept.into())
     }
 }
 struct Fixture {
