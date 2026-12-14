@@ -5,9 +5,14 @@
 //! plan cannot describe a route that execution would not take. Planning never executes,
 //! retries or escalates: moving to another level is a new, explicit request by the caller and
 //! is only legitimate when the failed route provably produced no effect.
+//!
+//! Callers either propose the candidates themselves or name an intent; for an intent Semwright
+//! proposes the equivalent routes it knows at every level (see `route_intents`), plans each one
+//! the same way, and reports what a route still needs when it cannot be planned yet.
 use super::*;
 
-/// Upper bound on caller-proposed alternatives; plans are explanations, not searches.
+/// Upper bound on planned alternatives, caller-proposed plus Semwright-proposed; plans are
+/// explanations, not searches.
 const MAX_CANDIDATES: usize = 8;
 
 /// Execution level, from the most precise route to the least.
@@ -34,7 +39,7 @@ impl RouteLevel {
             Self::PixelInput => 4,
         }
     }
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Broker => "broker",
             Self::Native => "native",
@@ -44,7 +49,7 @@ impl RouteLevel {
         }
     }
     /// What the caller can rely on when the route reports success.
-    fn fidelity(self) -> RouteFidelity {
+    pub(super) fn fidelity(self) -> RouteFidelity {
         match self {
             Self::Broker => RouteFidelity::Broker,
             Self::Native => RouteFidelity::Exact,
@@ -146,38 +151,125 @@ struct PlannedCandidate {
     row: Value,
     level: Option<RouteLevel>,
     eligible: bool,
+    proposer: Proposer,
+}
+
+/// Where a candidate came from: the caller asserts equivalence, Semwright declares it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proposer {
+    Caller,
+    Semwright,
 }
 
 impl Broker {
     pub(super) async fn route_plan(&self, session: &str, args: &Value) -> Result<Value> {
-        let candidates = args["candidates"]
-            .as_array()
-            .ok_or_else(|| Error::invalid("candidates must be an array"))?;
-        if candidates.is_empty() || candidates.len() > MAX_CANDIDATES {
+        let caller = match args.get("candidates") {
+            None | Some(Value::Null) => &[][..],
+            Some(value) => value
+                .as_array()
+                .ok_or_else(|| Error::invalid("candidates must be an array"))?
+                .as_slice(),
+        };
+        let intent = match args.get("intent").and_then(Value::as_str) {
+            Some(name) => Some(route_intents::intent(name).ok_or_else(|| {
+                Error::invalid(format!(
+                    "Unknown intent {name}; known intents: {}",
+                    route_intents::intent_names().collect::<Vec<_>>().join(", ")
+                ))
+            })?),
+            None if args.get("intent").is_some_and(|value| !value.is_null()) => {
+                return Err(Error::invalid("intent must be a string"));
+            }
+            None => None,
+        };
+        if intent.is_none() && (caller.is_empty() || caller.len() > MAX_CANDIDATES) {
             return Err(Error::invalid(format!(
-                "Provide between 1 and {MAX_CANDIDATES} candidate commands"
+                "Provide an intent or between 1 and {MAX_CANDIDATES} candidate commands"
             )));
         }
-        let mut planned = Vec::with_capacity(candidates.len());
-        for (index, candidate) in candidates.iter().enumerate() {
+        let target = route_intents::IntentTarget::from_value(args.get("target"));
+        let value = args.get("value").cloned().unwrap_or(Value::Null);
+
+        let mut planned = Vec::new();
+        if let Some(intent) = intent {
+            debug_assert!(intent.routes.len() <= route_intents::MAX_INTENT_ROUTES);
+            for route in intent.routes {
+                let index = planned.len();
+                let proposal = (route.build)(&target, &value);
+                let mut candidate = match proposal {
+                    route_intents::Proposal::NotApplicable => continue,
+                    route_intents::Proposal::Ready(route_args) => {
+                        let mut candidate = self
+                            .plan_candidate(session, index, route.command, route_args.clone())
+                            .await;
+                        if candidate.row["status"] == "unknown_command" {
+                            candidate.row["status"] = json!("not_installed");
+                            candidate.row["reason"] = json!(format!(
+                                "No provider offers {}; connect it to use this {} route",
+                                route.command,
+                                route.level.name()
+                            ));
+                        }
+                        candidate.row["args"] = route_args;
+                        candidate
+                    }
+                    route_intents::Proposal::NeedsTarget {
+                        missing,
+                        resolve_with,
+                    } => self.unresolved_candidate(index, route, missing, resolve_with),
+                };
+                candidate.row["proposed_by"] = json!("semwright");
+                if let Some(note) = route.note {
+                    candidate.row["note"] = json!(note);
+                }
+                candidate.proposer = Proposer::Semwright;
+                planned.push(candidate);
+            }
+        }
+        if planned.len() + caller.len() > MAX_CANDIDATES {
+            return Err(Error::invalid(format!(
+                "Semwright proposed {} routes for this intent; add at most {} candidate commands",
+                planned.len(),
+                MAX_CANDIDATES - planned.len()
+            )));
+        }
+        for candidate in caller {
+            let index = planned.len();
             let command = candidate["command"]
                 .as_str()
                 .ok_or_else(|| Error::invalid("Each candidate needs a command name"))?;
             let candidate_args = candidate.get("args").cloned().unwrap_or_else(empty_object);
-            planned.push(
-                self.plan_candidate(session, index, command, candidate_args)
-                    .await,
-            );
+            let mut candidate = self
+                .plan_candidate(session, index, command, candidate_args)
+                .await;
+            if intent.is_some() {
+                candidate.row["proposed_by"] = json!("caller");
+            }
+            planned.push(candidate);
         }
-        // Lowest level wins; ties keep the caller's order so the caller can express preference.
-        let winner = planned
+        // Lowest level wins; ties keep proposal order (Semwright's routes first, in the order the
+        // intent declares them, then the caller's) so preference within a level is explicit.
+        let mut ladder: Vec<usize> = planned
             .iter()
             .enumerate()
             .filter(|(_, candidate)| candidate.eligible)
-            .min_by_key(|(index, candidate)| {
-                (candidate.level.map_or(u8::MAX, RouteLevel::rank), *index)
-            })
-            .map(|(index, _)| index);
+            .map(|(index, _)| index)
+            .collect();
+        ladder.sort_by_key(|index| {
+            (
+                planned[*index].level.map_or(u8::MAX, RouteLevel::rank),
+                *index,
+            )
+        });
+        let winner = ladder.first().copied();
+        let equivalence = match (
+            planned.iter().any(|c| c.proposer == Proposer::Semwright),
+            planned.iter().any(|c| c.proposer == Proposer::Caller),
+        ) {
+            (true, false) => "declared_by_semwright",
+            (true, true) => "mixed",
+            _ => "asserted_by_caller",
+        };
         let mut rows = Vec::with_capacity(planned.len());
         for (index, candidate) in planned.into_iter().enumerate() {
             let mut row = candidate.row;
@@ -187,11 +279,11 @@ impl Broker {
             rows.push(row);
         }
         let selected = winner.map(|index| rows[index].clone());
-        Ok(json!({
+        let mut plan = json!({
             "schema_version": 1,
             "selected": selected,
             "candidates": rows,
-            "equivalence": "asserted_by_caller",
+            "equivalence": equivalence,
             "escalation": {
                 "automatic": false,
                 "allowed_after": ["unavailable_before_dispatch", "unsupported_before_effect"],
@@ -206,7 +298,67 @@ impl Broker {
                 "how": "Plan again without the failed candidate, then execute the new selection explicitly"
             },
             "execution_rechecks": true
-        }))
+        });
+        if let Some(intent) = intent {
+            plan["intent"] = json!({"name": intent.name, "description": intent.description});
+            // The order an explicit escalation would follow; nothing here runs on its own.
+            plan["escalation"]["ladder"] = json!(ladder);
+        }
+        Ok(plan)
+    }
+
+    /// A Semwright-proposed route that cannot be planned until the caller supplies its target.
+    /// It is never selected: planning it without the target would describe a different call.
+    fn unresolved_candidate(
+        &self,
+        index: usize,
+        route: &route_intents::IntentRoute,
+        missing: &str,
+        resolve_with: Option<(&'static str, Value)>,
+    ) -> PlannedCandidate {
+        let installed = self.invocation(route.command).is_ok();
+        let (status, reason) = if installed {
+            let how = match &resolve_with {
+                Some((command, _)) => format!("run {command} and plan again with the result"),
+                None => "supply it and plan again".to_owned(),
+            };
+            (
+                "needs_target",
+                format!(
+                    "This {} route needs target.{missing}; {how}",
+                    route.level.name()
+                ),
+            )
+        } else {
+            (
+                "not_installed",
+                format!(
+                    "No provider offers {}; connect it to use this {} route",
+                    route.command,
+                    route.level.name()
+                ),
+            )
+        };
+        PlannedCandidate {
+            row: json!({
+                "index": index,
+                "command": route.command,
+                "route": null,
+                "provider_id": null,
+                "route_level": route.level.rank(),
+                "level": route.level.name(),
+                "fidelity": route.level.fidelity(),
+                "status": status,
+                "reason": reason,
+                "missing": missing,
+                "resolve_with": resolve_with.filter(|_| installed).map(|(command, args)| {
+                    json!({"command": command, "args": args})
+                }),
+            }),
+            level: Some(route.level),
+            eligible: false,
+            proposer: Proposer::Semwright,
+        }
     }
 
     async fn plan_candidate(
@@ -230,6 +382,7 @@ impl Broker {
             }),
             level: None,
             eligible: false,
+            proposer: Proposer::Caller,
         };
         let invocation = match self.invocation(command) {
             Ok(invocation) => invocation,
@@ -322,6 +475,7 @@ impl Broker {
             row,
             level: Some(level),
             eligible: !denied,
+            proposer: Proposer::Caller,
         }
     }
 }

@@ -735,6 +735,9 @@ func _node_patch(args: Dictionary) -> Dictionary:
     var node := _resolve_node(str(args.get("target", "")))
     if node == null:
         return _error("not_found", "target node not found")
+    var opaque := _opaque_class(node)
+    if not opaque.is_empty():
+        return _error("permission_denied", "Semwright does not modify %s nodes because their class comes from a native extension it cannot verify" % opaque)
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(args.get("target", ""))], "dry-run")
     for patch in args.get("properties", []):
@@ -752,6 +755,9 @@ func _node_remove(args: Dictionary) -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
     if node == null or node == root:
         return _error("invalid_argument", "cannot remove missing/root node")
+    var protected := _first_opaque_in_subtree(node)
+    if protected != null:
+        return _error("permission_denied", "Semwright does not delete %s because it is a %s node from a native extension it cannot verify" % [str(root.get_path_to(protected)), protected.get_class()])
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(args.get("target", ""))], "dry-run")
     var path := str(root.get_path_to(node))
@@ -897,6 +903,28 @@ func _make_ref(kind: String, path: String, klass: String, current_stamp: Diction
         "class": klass,
         "scene": "" if root == null else str(root.scene_file_path),
     }
+
+# Adopted projects can contain node classes registered by GDExtension libraries. Semwright cannot
+# verify their behavior, so it never patches or deletes them (see the driver's adoption scan).
+func _opaque_class(node: Node) -> String:
+    var cls := node.get_class()
+    if not ClassDB.class_exists(cls):
+        return cls
+    var api := ClassDB.class_get_api_type(cls)
+    if api == ClassDB.API_EXTENSION or api == ClassDB.API_EDITOR_EXTENSION:
+        return cls
+    return ""
+
+func _first_opaque_in_subtree(node: Node) -> Node:
+    var pending: Array[Node] = [node]
+    var visited := 0
+    while not pending.is_empty() and visited < 100000:
+        var current: Node = pending.pop_back()
+        visited += 1
+        if not _opaque_class(current).is_empty():
+            return current
+        pending.append_array(current.get_children(true))
+    return null
 
 func _safe_res(path: String) -> bool:
     if not path.begins_with("res://") or path.contains("..") or path.contains("\\"):
