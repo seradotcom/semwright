@@ -1299,3 +1299,46 @@ fn check_explanations_match_findings_and_passing_checks_have_no_failure_reason()
         assert!(!result.findings[0].reason.is_empty());
     }
 }
+
+#[test]
+fn point_cue_measurement_keeps_at_most_512_distinct_cues() {
+    use semwright_media_time::{Anchor, Cue};
+
+    let mut film = film();
+    for index in 0..513 {
+        film.cues.cues.push(Cue {
+            id: format!("point-{index}"),
+            anchor: Anchor::Absolute {
+                time: Q::new(1, 1).unwrap(),
+            },
+            duration: Q::new(0, 1).unwrap(),
+            source: c::Digest::of_bytes(b"audio"),
+            method: "alignment".into(),
+            version: 1,
+            confidence: None,
+        });
+    }
+    let events = |frame_index: u64, ids: std::ops::Range<usize>| {
+        let mut observed = frame(frame_index);
+        observed.point_cue_events = ids
+            .map(|index| PointCueEvent {
+                cue_id: format!("point-{index}"),
+                frame: frame_index,
+            })
+            .collect();
+        observed
+    };
+    let full = measured(&film, vec![frame(0), frame(1), events(2, 0..512)]);
+    assert_eq!(full.point_cue_events.len(), 512);
+    let error = measure(
+        &film,
+        c::Digest::of_bytes(b"plan"),
+        base(),
+        coverage(),
+        [frame(0), events(1, 512..513), events(2, 0..512)]
+            .into_iter()
+            .map(Ok),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("measurement collection budget"));
+}
