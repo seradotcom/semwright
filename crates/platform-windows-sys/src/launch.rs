@@ -970,6 +970,27 @@ fn pwstr_to_string_bounded(value: PWSTR, max_units: usize) -> Result<String> {
     }
 }
 
+/// The user's Local folder above an AppContainer folder `<Local>\Packages\<moniker>\AC`;
+/// any other shape is returned unchanged.
+fn user_local_app_data(container_folder: &str) -> String {
+    let folder = Path::new(container_folder);
+    let local = folder
+        .file_name()
+        .filter(|name| name.eq_ignore_ascii_case("AC"))
+        .and_then(|_| folder.parent())
+        .and_then(Path::parent)
+        .filter(|packages| {
+            packages
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Packages"))
+        })
+        .and_then(Path::parent);
+    local.map_or_else(
+        || container_folder.to_owned(),
+        |local| local.to_string_lossy().into_owned(),
+    )
+}
+
 fn appcontainer_folder(sid: PSID) -> Result<String> {
     let mut sid_text = PWSTR::null();
     // SAFETY: sid is returned by CreateAppContainerProfile and sid_text is a writable out-pointer.
@@ -2249,7 +2270,13 @@ fn environment_block(
             "Windows AppContainer home directory could not be prepared",
         )
     })?;
-    entries.push(("LOCALAPPDATA".into(), profile.local_app_data.clone()));
+    // Windows rewrites TEMP/TMP for an AppContainer child as
+    // %LOCALAPPDATA%\Packages\<moniker>\AC\Temp from this block's LOCALAPPDATA, so
+    // LOCALAPPDATA must name the user's Local folder, not the container folder itself.
+    entries.push((
+        "LOCALAPPDATA".into(),
+        user_local_app_data(&profile.local_app_data),
+    ));
     entries.push(("USERPROFILE".into(), home.to_string_lossy().into_owned()));
     entries.push(("APPDATA".into(), roaming.to_string_lossy().into_owned()));
     entries.push(("TEMP".into(), temp.to_string_lossy().into_owned()));
@@ -2968,6 +2995,19 @@ impl WindowsSandbox {
 #[cfg(test)]
 mod verifier_tests {
     use super::*;
+
+    #[test]
+    fn container_local_app_data_names_the_user_local_folder() {
+        assert_eq!(
+            user_local_app_data(r"C:\Users\a\AppData\Local\Packages\semwright.sandbox.x\AC"),
+            r"C:\Users\a\AppData\Local"
+        );
+        assert_eq!(user_local_app_data(r"D:\data\AC"), r"D:\data\AC");
+        assert_eq!(
+            user_local_app_data(r"D:\Packages\x\Other"),
+            r"D:\Packages\x\Other"
+        );
+    }
 
     #[test]
     fn read_only_ancestor_rights_do_not_grant_mutation() {
