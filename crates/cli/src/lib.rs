@@ -219,12 +219,21 @@ pub enum Route {
         /// Candidate commands for the same intent, without arguments.
         #[arg(
             conflicts_with = "candidates_json",
-            required_unless_present = "candidates_json"
+            required_unless_present_any = ["candidates_json", "intent"]
         )]
         commands: Vec<String>,
         /// JSON array of {"command", "args"} candidates; args resolve live references.
         #[arg(long)]
         candidates_json: Option<String>,
+        /// Let Semwright propose the routes for an intent, such as text.set or element.activate.
+        #[arg(long)]
+        intent: Option<String>,
+        /// JSON object describing what the intent acts on (app, ref, tab, node_id, object, role, name).
+        #[arg(long, requires = "intent")]
+        target_json: Option<String>,
+        /// JSON value the intent applies, such as "new text", 42 or true.
+        #[arg(long, requires = "intent")]
+        value_json: Option<String>,
     },
 }
 #[derive(Subcommand, Debug)]
@@ -900,13 +909,16 @@ fn workflow_parameter(value: &str) -> Result<Value> {
     }
     Ok(json!({"name":name,"step":step,"pointer":pointer,"secret":false}))
 }
+fn route_json(text: &str) -> Result<Value> {
+    if text.len() > 262144 {
+        return Err(Error::invalid("JSON input too large"));
+    }
+    Ok(serde_json::from_str(text)?)
+}
 fn route_candidates(commands: &[String], candidates_json: &Option<String>) -> Result<Value> {
     let candidates = match candidates_json {
         Some(text) => {
-            if text.len() > 262144 {
-                return Err(Error::invalid("JSON input too large"));
-            }
-            let value: Value = serde_json::from_str(text)?;
+            let value = route_json(text)?;
             if !value.is_array() {
                 return Err(Error::invalid("Route candidates must be a JSON array"));
             }
@@ -920,6 +932,33 @@ fn route_candidates(commands: &[String], candidates_json: &Option<String>) -> Re
         ),
     };
     Ok(json!({"candidates":candidates}))
+}
+fn route_plan_args(
+    commands: &[String],
+    candidates_json: &Option<String>,
+    intent: &Option<String>,
+    target_json: &Option<String>,
+    value_json: &Option<String>,
+) -> Result<Value> {
+    let mut args = if commands.is_empty() && candidates_json.is_none() {
+        json!({})
+    } else {
+        route_candidates(commands, candidates_json)?
+    };
+    if let Some(intent) = intent {
+        args["intent"] = json!(intent);
+        if let Some(text) = target_json {
+            let target = route_json(text)?;
+            if !target.is_object() {
+                return Err(Error::invalid("Route target must be a JSON object"));
+            }
+            args["target"] = target;
+        }
+        if let Some(text) = value_json {
+            args["value"] = route_json(text)?;
+        }
+    }
+    Ok(args)
 }
 pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
     let (cmd, args) = match &cli.command {
@@ -959,10 +998,13 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
                 Route::Plan {
                     commands,
                     candidates_json,
+                    intent,
+                    target_json,
+                    value_json,
                 },
         } => (
             "route.plan".into(),
-            route_candidates(commands, candidates_json)?,
+            route_plan_args(commands, candidates_json, intent, target_json, value_json)?,
         ),
         Command::Execute { command, args } => (command.clone(), args.value()?),
         Command::App { command } => match command {
@@ -1673,6 +1715,43 @@ mod tests {
         ])
         .unwrap();
         assert!(request_is_invalid(&object));
+    }
+
+    #[test]
+    fn route_plan_accepts_an_intent_instead_of_candidates() {
+        let parsed = Cli::try_parse_from([
+            "semwright",
+            "route",
+            "plan",
+            "--intent",
+            "text.set",
+            "--target-json",
+            r#"{"app":"figma","node_id":"1:2"}"#,
+            "--value-json",
+            r#""Launch day""#,
+        ])
+        .unwrap();
+        let request = request(&parsed).unwrap().unwrap();
+        assert_eq!(request.command, "route.plan");
+        assert_eq!(request.args["intent"], "text.set");
+        assert_eq!(request.args["target"]["node_id"], "1:2");
+        assert_eq!(request.args["value"], "Launch day");
+        assert!(request.args.get("candidates").is_none());
+        // A target without an intent is meaningless and rejected by the parser.
+        assert!(
+            Cli::try_parse_from(["semwright", "route", "plan", "--target-json", "{}"]).is_err()
+        );
+        let list = Cli::try_parse_from([
+            "semwright",
+            "route",
+            "plan",
+            "--intent",
+            "text.set",
+            "--target-json",
+            "[]",
+        ])
+        .unwrap();
+        assert!(request_is_invalid(&list));
     }
     fn request_is_invalid(cli: &Cli) -> bool {
         request(cli).is_err_and(|error| error.code == ErrorCode::InvalidArgument)

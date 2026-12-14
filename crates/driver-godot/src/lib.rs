@@ -1,3 +1,5 @@
+pub mod adoption;
+mod adoption_classes;
 pub mod authoring;
 pub mod bridge;
 pub mod catalog;
@@ -21,12 +23,14 @@ use semwright_driver_sdk::{
 use semwright_semantic_composition::{Owner, PrincipalBinding};
 use semwright_types::{Error, ErrorCode, NativeTarget, Result, target_marker};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 use tokio::sync::mpsc;
 
 pub struct GodotDriver {
     catalog: Catalog,
     pub bridge: Bridge,
+    /// Logical project name and resolved root of every paired project, for offline reads.
+    project_roots: Vec<(String, PathBuf)>,
     runner: Option<Runner>,
     #[cfg(target_os = "linux")]
     authoring: Option<AuthoringRuntime>,
@@ -55,11 +59,17 @@ impl GodotDriver {
             .clone()
             .map(|runner| Runner::new(runner, &config.projects, config.authoring.as_ref()))
             .transpose()?;
+        let project_roots = config
+            .projects
+            .iter()
+            .map(|project| (project.project.clone(), project.root.clone()))
+            .collect();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let bridge = Bridge::start(config.port, config.projects, event_tx).await?;
         Ok(Self {
             catalog,
             bridge,
+            project_roots,
             runner,
             #[cfg(target_os = "linux")]
             authoring,
@@ -302,6 +312,9 @@ impl GodotDriver {
         let result = match route {
             Route::Local => self.execute_local(command, &args).await,
             Route::Plugin => {
+                if mutation {
+                    adoption::protected_write_target(command, &args)?;
+                }
                 let session = args
                     .get("session")
                     .and_then(Value::as_str)
@@ -723,6 +736,29 @@ impl GodotDriver {
                 }))
             }
             "driver.godot.session.list" => Ok(json!({"sessions": self.bridge.list().await})),
+            "driver.godot.adoption.scan" => {
+                let project = args
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::invalid("Adoption scan requires a project"))?;
+                let root = self
+                    .project_roots
+                    .iter()
+                    .find(|(name, _)| name == project)
+                    .map(|(_, root)| root.clone())
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "No paired Godot project has that name")
+                    })?;
+                let max_entries = args
+                    .get("max_entries")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize)
+                    .unwrap_or(adoption::DEFAULT_MAX_ENTRIES);
+                let project = project.to_owned();
+                tokio::task::spawn_blocking(move || adoption::scan(&project, &root, max_entries))
+                    .await
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Adoption scan task failed"))?
+            }
             "driver.godot.snapshot.diff" => {
                 Ok(model::semantic_diff(&args["before"], &args["after"]))
             }
