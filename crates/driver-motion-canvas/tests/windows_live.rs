@@ -38,13 +38,13 @@ fn harden(path: &Path) {
     assert!(status.success(), "executable DACL hardening must succeed");
 }
 
-// Owner input uses the ordinary absolute Win32 spelling: canonicalize() yields a
-// \\?\ extended path, which the Host rejects before opening a grant.
+// Owner input uses the ordinary absolute Win32 spelling of the canonical path:
+// the Host rejects \\?\ extended paths, and the driver requires its project root
+// to be canonical (long names, real case), so 8.3 temp spellings are expanded.
 fn grant(name: &str, path: &Path, write: bool) -> FilesystemGrant {
-    assert!(path.is_absolute(), "grant {name} must be absolute");
     FilesystemGrant {
         name: name.into(),
-        path: path.to_path_buf(),
+        path: semwright_driver_motion_canvas::security::canonical_path(path).unwrap(),
         read: true,
         write,
     }
