@@ -3216,7 +3216,8 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     let png = std::fs::read(workspace_path.join("preview.png")).unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     let blend = std::fs::read(workspace_path.join("scene.blend")).unwrap();
-    assert!(blend.starts_with(b"BLENDER"));
+    // Blender 5 compresses saved files with Zstandard by default; 4.x writes them raw.
+    assert!(blend.starts_with(b"BLENDER") || blend.starts_with(b"\x28\xb5\x2f\xfd"));
 
     // Effect replay: a target produced outside the plan is reproduced on a third file through
     // typed changes only, verified before saving and confirmed after reopening.
