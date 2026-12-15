@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The Blender bridge works on Windows and macOS. The add-on serves authenticated loopback
+  (`127.0.0.1`, token proven with HMAC-SHA256 in both directions, private `bridge.json`) on every
+  system and keeps the Linux Unix socket. New `blender.file.save_new` saves a copy that never
+  replaces a file, and `blender.file.inspect` lists the objects and materials of a saved `.blend`
+  without opening it. Object results now list their material slots.
+
 - Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
   `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
   return a coverage map: what is edited with typed operations, which exported variables, signals,

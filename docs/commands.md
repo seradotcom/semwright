@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-164 built-in descriptors. A descriptor is not proof of live backend support.
+166 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -87,6 +87,8 @@ for many backends at this stage; strengthening them is a release gate.
 | `blender.export.glb` | `blender.modify` | mutating | 120000 ms | blender |
 | `blender.file.save` | `blender.modify` | destructive | 30000 ms | blender |
 | `blender.file.open` | `blender.modify` | destructive | 30000 ms | blender |
+| `blender.file.save_new` | `blender.modify` | mutating | 30000 ms | blender |
+| `blender.file.inspect` | `blender.observe` | read_only | 30000 ms | blender |
 | `browser.status` | `browser.observe` | read_only | 60000 ms | chromium |
 | `browser.launch` | `browser.modify` | code_execution | 60000 ms | chromium |
 | `browser.tab.list` | `browser.observe` | read_only | 60000 ms | chromium |
@@ -2289,6 +2291,50 @@ Idempotency: `destructive`. Dry run: `true`.
 Open an existing .blend with automatic Python execution disabled.
 
 Idempotency: `destructive`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `blender.file.save_new`
+
+Save a copy of the current scene as a new .blend in the workspace; never replaces an existing file.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `blender.file.inspect`
+
+List the objects and materials stored in a workspace .blend without opening it.
+
+Idempotency: `read_only`. Dry run: `true`.
 
 ```json
 {
