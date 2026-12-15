@@ -1,5 +1,6 @@
 # Explicit Godot companion payloads for Driver Package v2.
 # Sources are resolved relative to this list file. Installation does not activate them.
+addons/semwright/ops/adoption_ops.gd=../../integrations/godot/addons/semwright/ops/adoption_ops.gd
 addons/semwright/ops/animation_graph_ops.gd=../../integrations/godot/addons/semwright/ops/animation_graph_ops.gd
 addons/semwright/ops/animation_ops.gd=../../integrations/godot/addons/semwright/ops/animation_ops.gd
 addons/semwright/ops/animation_tree_ops.gd=../../integrations/godot/addons/semwright/ops/animation_tree_ops.gd

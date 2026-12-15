@@ -89,7 +89,29 @@ def main():
     for token in forbidden:
         assert token not in source, token
 
+    check_write_targets_are_guarded()
     print("blender semantic security tests: ok")
+
+
+def check_write_targets_are_guarded():
+    """Every state-changing method whose first argument is a ref must refuse linked data."""
+    import ast
+
+    source = SEMANTIC.read_text()
+    tree = ast.parse(source)
+    expected = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "SemanticStore":
+            for function in node.body:
+                if not isinstance(function, ast.FunctionDef):
+                    continue
+                arguments = [argument.arg for argument in function.args.args[1:]]
+                body = ast.get_source_segment(source, function)
+                if "self.changed()" in body and arguments and (arguments[0] == "reference" or arguments[0].endswith("_ref")):
+                    expected.add(function.name)
+    assert expected == set(semantic.WRITE_TARGET_METHODS), sorted(expected ^ set(semantic.WRITE_TARGET_METHODS))
+    for name in expected:
+        assert getattr(getattr(semantic.SemanticStore, name), "__wrapped__", None) is not None, name
 
 
 if __name__ == "__main__":

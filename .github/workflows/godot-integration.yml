@@ -120,6 +120,27 @@ jobs:
               exit 1
             fi
           done
+      - name: Adoption protection contract with a real GDExtension
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/godot-adoption-contract"
+          mkdir -p "$fixture/addons" "$fixture/tests" "$fixture/adoption_probe" "$fixture/.godot" "$RUNNER_TEMP/gdextension-api"
+          cp -R integrations/godot/addons/semwright "$fixture/addons/"
+          cp integrations/godot/tests/adoption_contract.gd "$fixture/tests/"
+          cp integrations/godot/tests/adoption_probe/adoption_probe.gdextension "$fixture/adoption_probe/"
+          (cd "$RUNNER_TEMP/gdextension-api" && "$GODOT_BIN" --headless --dump-gdextension-interface)
+          gcc -std=c11 -Wall -shared -fPIC -I "$RUNNER_TEMP/gdextension-api" \
+            integrations/godot/tests/adoption_probe/probe.c -o "$fixture/adoption_probe/libadoption_probe.so"
+          printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Adoption Contract"' > "$fixture/project.godot"
+          # Load the extension the way an imported project would, without running the editor import.
+          echo "res://adoption_probe/adoption_probe.gdextension" > "$fixture/.godot/extension_list.cfg"
+          log=verification/godot-real-ci/adoption-contract.log
+          timeout 90 "$GODOT_BIN" --headless --path "$fixture" \
+            --script res://tests/adoption_contract.gd 2>&1 | tee "$log"
+          grep -q "^ADOPTION_FIXTURE_TESTS PASS:" "$log"
+          if grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" "$log"; then
+            exit 1
+          fi
       - name: Build production driver
         run: |
           set -o pipefail
