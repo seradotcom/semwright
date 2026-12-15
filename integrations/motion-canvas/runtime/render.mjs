@@ -737,8 +737,19 @@ async function main() {
         XDG_CONFIG_HOME:path.join(output,'.config'),
         XDG_DATA_HOME:path.join(output,'.data'),
         MOZ_ASSUME_USER_NS:'0',
-        MOZ_DISABLE_CONTENT_SANDBOX:'1'
+        MOZ_DISABLE_CONTENT_SANDBOX:'1',
+        // Inside the Windows AppContainer the browser cannot create the IPC channels it needs
+        // for content and helper processes, so it renders in a single process there.
+        ...(process.platform==='win32'?{MOZ_FORCE_DISABLE_E10S:'1'}:{})
     };
+    const windowsSingleProcessPrefs = process.platform==='win32' ? {
+        'fission.autostart':false,
+        'dom.ipc.processPrelaunch.enabled':false,
+        'network.process.enabled':false,
+        'media.utility-process.enabled':false,
+        'media.rdd-process.enabled':false,
+        'layers.gpu-process.enabled':false
+    } : {};
     if (process.platform === 'win32') await installWindowsNullFreeSpawn();
     try {
       context = await firefox.launchPersistentContext(profile, {
@@ -746,7 +757,7 @@ async function main() {
         executablePath:browser,
         viewport:{width:config.width,height:config.height},
         serviceWorkers:'block',
-        firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
+        firefoxUserPrefs:{'dom.ipc.forkserver.enable':false,...windowsSingleProcessPrefs},
         env:launchEnv,
       });
     } catch (error) {
