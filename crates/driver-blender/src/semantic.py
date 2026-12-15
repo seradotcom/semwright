@@ -2352,7 +2352,6 @@ class SemanticStore:
         }
     def _require_grease_pencil(self, reference):
         root, name, path, grease = self._resolve(reference)
-        identifier = _text(getattr(getattr(grease, "bl_rna", None), "identifier", ""), 256)
         if root not in GREASE_ROOTS or path or not _modern_grease(grease):
             raise SemanticError("InvalidArgument", "Operation requires a root modern Grease Pencil ref")
         return root, name, path, grease
