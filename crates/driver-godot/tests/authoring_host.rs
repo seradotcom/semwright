@@ -274,9 +274,9 @@ impl Approver for TestApprover {
         &self,
         approval: Approval,
         cancellation: CancellationToken,
-    ) -> semwright_types::Result<bool> {
+    ) -> semwright_types::Result<semwright_core::ApprovalAnswer> {
         if cancellation.is_cancelled() {
-            return Ok(false);
+            return Ok(false.into());
         }
         Ok(matches!(
             approval.command.as_str(),
@@ -288,7 +288,8 @@ impl Approver for TestApprover {
                 | "driver.godot.project.validate"
                 | "driver.godot.project.run_test"
                 | "driver.godot.export.build"
-        ))
+        )
+        .into())
     }
 }
 

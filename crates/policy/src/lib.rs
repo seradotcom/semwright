@@ -1,7 +1,12 @@
 //! Pure authorization decisions plus Linux descriptor-relative filesystem confinement.
 //! Caller-provided backend preferences and confirmation flags never grant authority.
 mod filesystem;
+mod grants;
 pub use filesystem::{Root, validate_relative_path};
+pub use grants::{
+    Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
+    argument_items,
+};
 use semwright_types::{CommandDescriptor, Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +48,9 @@ pub struct PolicyConfig {
     /// Extra classes may require confirmation; built-in dangerous classes cannot be removed.
     #[serde(default)]
     pub confirm_mutations: bool,
+    /// Limits for operator-issued session grants covering ordinary mutations.
+    #[serde(default)]
+    pub session_grants: SessionGrantConfig,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -85,6 +93,7 @@ impl Policy {
                 "This build deliberately exposes no unrestricted shell",
             ));
         }
+        config.session_grants.validate()?;
         let mut names = BTreeSet::new();
         for root in &config.filesystem {
             if root.name.is_empty()
@@ -178,8 +187,34 @@ impl Policy {
         hex::encode(Sha256::digest(body))
     }
 }
+/// Largest approval summary, measured after `char::escape_default`, that operator consoles show
+/// in full. Longer summaries are refused rather than truncated, so no argument can be pushed
+/// out of the operator's view.
+pub const MAX_APPROVAL_SUMMARY_CHARS: usize = 8192;
+
+/// Length of `summary` as an operator console displays it (`char::escape_default`).
+pub fn displayed_summary_len(summary: &str) -> usize {
+    summary.chars().map(|c| c.escape_default().count()).sum()
+}
+
+/// Client argument names beginning with `_` are reserved for broker-resolved values
+/// such as `_target`; a client must never be able to supply them.
+pub fn reject_reserved_arguments(args: &Value) -> Result<()> {
+    if args
+        .as_object()
+        .is_some_and(|map| map.keys().any(|key| key.starts_with('_')))
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Argument names beginning with '_' are reserved for broker-resolved values",
+        ));
+    }
+    Ok(())
+}
+
 /// Select metadata suitable for the trusted operator, never the audit sink.
 /// JSON escaping prevents a malicious field from injecting terminal control codes.
+/// Every argument key is shown; only the values of known secret-bearing keys are redacted.
 pub fn confirmation_summary(command: &str, args: &Value) -> String {
     let mut redacted = serde_json::Map::new();
     if let Some(map) = args.as_object() {
@@ -198,7 +233,7 @@ pub fn confirmation_summary(command: &str, args: &Value) -> String {
             .contains(&k.as_str())
             {
                 redacted.insert(k.clone(), Value::String("[REDACTED]".into()));
-            } else if !k.starts_with('_') {
+            } else {
                 redacted.insert(k.clone(), v.clone());
             }
         }
@@ -374,6 +409,31 @@ mod tests {
         assert!(!summary.contains("one-time secret"));
         assert_eq!(summary.matches("[REDACTED]").count(), 2);
     }
+    #[test]
+    fn confirmation_summary_never_hides_underscore_keys() {
+        let summary = confirmation_summary(
+            "external.tool",
+            &serde_json::json!({"_destination":"/tmp/elsewhere","name":"visible"}),
+        );
+        assert!(summary.contains("_destination"));
+        assert!(summary.contains("/tmp/elsewhere"));
+    }
+
+    #[test]
+    fn reserved_argument_names_are_rejected() {
+        let error =
+            reject_reserved_arguments(&serde_json::json!({"_target":{},"ref":"x"})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
+        assert!(reject_reserved_arguments(&serde_json::json!({"ref":"x","app_id":"y"})).is_ok());
+        assert!(reject_reserved_arguments(&serde_json::json!(null)).is_ok());
+    }
+
+    #[test]
+    fn displayed_length_counts_escapes() {
+        assert_eq!(displayed_summary_len("ab"), 2);
+        assert_eq!(displayed_summary_len("\u{1b}"), "\\u{1b}".len());
+    }
+
     proptest! {
         #[test] fn deny_is_monotone(cap in "[a-z]{1,20}\\.[a-z]{1,20}"){
             let mut c=PolicyConfig::default();c.allow.insert(cap.clone());c.deny.insert(cap.clone());let p=Policy::new(c).unwrap();prop_assert!(!p.capabilities().contains(&cap));

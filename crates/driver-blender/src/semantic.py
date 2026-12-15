@@ -891,6 +891,9 @@ class SemanticStore:
         root, name, path, item = self._resolve(reference)
         if path:
             raise SemanticError("InvalidArgument", "Datablock removal requires a root datablock ref")
+        blocker = adoption_blocker(item)
+        if blocker is not None:
+            raise SemanticError("PolicyDenied", f"Semwright does not delete this datablock because {blocker}")
         if root == "scenes":
             if len(self.bpy.data.scenes) <= 1:
                 raise SemanticError("Conflict", "Blender must retain at least one Scene")
@@ -3114,3 +3117,826 @@ class SemanticStore:
             raise SemanticError("Unsupported", "RNA property does not expose a bounded reset default") from error
         self.changed()
         return {"ref": self._ref(root, name, path), "property": property_id, "value": _serialize(getattr(item, property_id), prop), "changed": True, "generation": self.generation}
+
+
+# --- Effect-oriented state snapshot -------------------------------------------------------------
+#
+# The snapshot lets a caller compare two .blend states by effect. It never reports refs: names and
+# roots are stable across files, generation-bound refs are not. Each ID carries three digests so
+# that a comparison can tell which kind of change happened:
+#   values    - generically managed scalar properties (the `semantic.property.set` vocabulary);
+#   relations - top-level pointers/collections whose targets are persistent IDs;
+#   content   - everything else reachable through bounded RNA traversal (nested structs, geometry,
+#               node trees, path-bearing strings). Content has no generic typed mutation.
+# Read-only scalars are excluded: they are derived or session-local (user counts, session ids)
+# and would otherwise report effects that no script produced.
+
+STATE_SCHEMA = "blender-semantic-state/v1"
+STATE_MAX_IDS = 1024
+STATE_MAX_DETAILS = 8
+STATE_MAX_DEPTH = 8
+STATE_MAX_NODES = 200_000
+STATE_MAX_COLLECTION_ITEMS = 4096
+STATE_MAX_GEOMETRY = 4_000_000
+
+ID_TYPE_ROOTS = {
+    "ACTION": "actions", "ARMATURE": "armatures", "BRUSH": "brushes", "CACHEFILE": "cache_files",
+    "CAMERA": "cameras", "COLLECTION": "collections", "CURVE": "curves", "FONT": "fonts",
+    "GREASEPENCIL": "grease_pencils", "GREASEPENCIL_V3": "grease_pencils_v3", "CURVES": "hair_curves",
+    "IMAGE": "images", "LATTICE": "lattices", "LIGHT": "lights", "LIGHT_PROBE": "lightprobes",
+    "LINESTYLE": "linestyles", "MASK": "masks", "MATERIAL": "materials", "MESH": "meshes",
+    "META": "metaballs", "MOVIECLIP": "movieclips", "NODETREE": "node_groups", "OBJECT": "objects",
+    "PAINTCURVE": "paint_curves", "PALETTE": "palettes", "PARTICLE": "particles",
+    "POINTCLOUD": "pointclouds", "SCENE": "scenes", "KEY": "shape_keys", "SOUND": "sounds",
+    "SPEAKER": "speakers", "TEXTURE": "textures", "VOLUME": "volumes", "WORLD": "worlds",
+}
+
+# Derived from other authored state: matrices from location/rotation/scale and parenting,
+# dimensions from the evaluated bounds of the object's data. Setting them as independent values
+# would contradict the properties they are computed from, and geometry edits would otherwise be
+# reported as object value changes.
+DERIVED_VALUES = {
+    ("Object", "matrix_world"),
+    ("Object", "matrix_local"),
+    ("Object", "matrix_basis"),
+    ("Object", "dimensions"),
+}
+
+# Runtime-only flags that are not saved and would differ between a file and its reload.
+VOLATILE_IDENTIFIERS = {"tag", "is_runtime_data"}
+
+# Reading these loads external payloads or evaluated runtime state rather than authored data.
+SKIPPED_PROPERTIES = {("Image", "pixels")}
+SKIPPED_STRUCTS = {"Depsgraph", "DepsgraphObjectInstance", "DepsgraphUpdate", "WindowManager", "Window", "Screen", "Area", "Region", "Space", "WorkSpace"}
+
+# Mesh element collections are hashed through foreach_get instead of per-element RNA walks.
+MESH_GEOMETRY = {"vertices", "edges", "loops", "polygons", "loop_triangles", "loop_triangle_polygons", "attributes", "uv_layers", "color_attributes", "vertex_normals", "polygon_normals", "corner_normals", "normals_domain"}
+
+
+def _is_id(value):
+    return value is not None and isinstance(getattr(value, "id_type", None), str) and hasattr(value, "is_embedded_data")
+
+
+def _targets_id(prop):
+    """True when an RNA pointer/collection is typed to hold ID datablocks."""
+    current = getattr(prop, "fixed_type", None)
+    for _ in range(16):
+        if current is None:
+            return False
+        if str(getattr(current, "identifier", "")) == "ID":
+            return True
+        current = getattr(current, "base", None)
+    return False
+
+
+def _id_target(value):
+    """Return a portable identity for a persistent ID, "embedded" or "external"."""
+    if bool(getattr(value, "is_embedded_data", False)):
+        return "embedded"
+    root = ID_TYPE_ROOTS.get(str(getattr(value, "id_type", "")))
+    if root is None or getattr(value, "library", None) is not None:
+        return "external"
+    return {"root": root, "name": _text(getattr(value, "name", ""), MAX_NAME)}
+
+
+# Texture space follows the geometry while `use_auto_texspace` is on and is only refreshed
+# lazily, so its stored value is not authored state in that mode.
+AUTO_TEXSPACE = {"texspace_location", "texspace_size"}
+
+
+def _derived(owner, identifier):
+    rna = getattr(owner, "bl_rna", None)
+    if (str(getattr(rna, "identifier", "")), identifier) in DERIVED_VALUES:
+        return True
+    return identifier in AUTO_TEXSPACE and bool(getattr(owner, "use_auto_texspace", False))
+
+
+def _value_property(owner, prop):
+    """Properties that `semantic.property.set` can reproduce exactly from a snapshot value."""
+    if _property_status(prop)[0] != "managed" or bool(getattr(prop, "is_enum_flag", False)):
+        return False
+    return not _derived(owner, str(getattr(prop, "identifier", "")))
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+class _Hasher:
+    def __init__(self):
+        import hashlib
+
+        self._digest = hashlib.sha256()
+
+    def add(self, *parts):
+        for part in parts:
+            raw = part if isinstance(part, bytes) else _canonical(part).encode("utf-8")
+            self._digest.update(len(raw).to_bytes(8, "little"))
+            self._digest.update(raw)
+
+    def hex(self):
+        return self._digest.hexdigest()
+
+
+class _Walk:
+    """Bounded deterministic RNA traversal for content digests.
+
+    Revisited non-ID structs hash the path of their first visit, never a memory address, so equal
+    states in different files produce equal digests.
+    """
+
+    def __init__(self):
+        self.nodes = 0
+        self.complete = True
+        self.seen = {}
+
+    def spend(self, count=1):
+        self.nodes += count
+        if self.nodes > STATE_MAX_NODES:
+            self.complete = False
+            return False
+        return True
+
+    def struct(self, hasher, value, path, depth):
+        if not self.spend():
+            return
+        key = None
+        pointer = getattr(value, "as_pointer", None)
+        if callable(pointer):
+            try:
+                key = (str(getattr(getattr(value, "bl_rna", None), "identifier", "")), pointer())
+            except Exception:
+                key = None
+        if key is not None:
+            if key in self.seen:
+                hasher.add(["seen", path, self.seen[key]])
+                return
+            self.seen[key] = path
+        rna = getattr(value, "bl_rna", None)
+        if rna is None:
+            hasher.add(["opaque-struct", path])
+            return
+        if str(getattr(rna, "identifier", "")) in SKIPPED_STRUCTS:
+            return
+        hasher.add(["struct", path, _text(getattr(rna, "identifier", ""), 256)])
+        if depth >= STATE_MAX_DEPTH:
+            self.complete = False
+            return
+        for prop in list(rna.properties)[:1024]:
+            self.prop(hasher, value, prop, path, depth, top_level=False)
+
+    def prop(self, hasher, owner, prop, path, depth, top_level):
+        identifier = str(getattr(prop, "identifier", ""))
+        if identifier == "rna_type" or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
+            return
+        owner_rna = str(getattr(getattr(owner, "bl_rna", None), "identifier", ""))
+        if (owner_rna, identifier) in SKIPPED_PROPERTIES:
+            return
+        ptype = str(getattr(prop, "type", ""))
+        child = f"{path}.{identifier}"
+        try:
+            value = getattr(owner, identifier)
+        except Exception:
+            hasher.add(["unreadable", child])
+            return
+        if ptype in {"BOOLEAN", "INT", "FLOAT", "ENUM", "STRING"}:
+            if bool(getattr(prop, "is_readonly", False)):
+                return
+            if top_level and _value_property(owner, prop):
+                return
+            try:
+                hasher.add(["value", child, _content_value(value, prop)])
+            except Exception:
+                hasher.add(["unrepresentable", child])
+            return
+        if ptype == "POINTER":
+            if value is None:
+                hasher.add(["null", child])
+            elif _is_id(value):
+                target = _id_target(value)
+                if target == "embedded":
+                    self.struct(hasher, value, child, depth + 1)
+                elif not top_level:
+                    hasher.add(["id", child, target])
+            else:
+                self.struct(hasher, value, child, depth + 1)
+            return
+        if ptype == "COLLECTION":
+            try:
+                items = list(value)
+            except Exception:
+                hasher.add(["unreadable", child])
+                return
+            if len(items) > STATE_MAX_COLLECTION_ITEMS or not self.spend(len(items)):
+                self.complete = False
+                hasher.add(["truncated", child, len(items)])
+                return
+            hasher.add(["collection", child, len(items)])
+            for index, item in enumerate(items):
+                if _is_id(item):
+                    target = _id_target(item)
+                    if target == "embedded":
+                        self.struct(hasher, item, f"{child}[{index}]", depth + 1)
+                    elif not top_level:
+                        hasher.add(["id", f"{child}[{index}]", target])
+                else:
+                    self.struct(hasher, item, f"{child}[{index}]", depth + 1)
+
+
+def _content_value(value, prop):
+    length = int(getattr(prop, "array_length", 0) or 0)
+    ptype = str(getattr(prop, "type", ""))
+    if length:
+        if length > 4096:
+            raise ValueError("array too large")
+        return [_serialize_scalar(item, ptype) for item in list(value)[:length]]
+    if ptype == "ENUM" and isinstance(value, (set, frozenset)):
+        return sorted(_text(item, 256) for item in value)
+    return _serialize_scalar(value, ptype)
+
+
+def _mesh_geometry(hasher, mesh, walk):
+    """Hash mesh topology and attribute payloads without a per-element RNA walk."""
+    import array
+
+    def bulk(collection, field, count, typecode, label):
+        if count > STATE_MAX_GEOMETRY:
+            walk.complete = False
+            hasher.add(["truncated", label, count])
+            return
+        buffer = array.array(typecode, bytes(array.array(typecode).itemsize * count))
+        try:
+            collection.foreach_get(field, buffer)
+        except Exception:
+            hasher.add(["unreadable", label])
+            return
+        hasher.add(["bulk", label, count], buffer.tobytes())
+
+    vertices, edges, loops, polygons = len(mesh.vertices), len(mesh.edges), len(mesh.loops), len(mesh.polygons)
+    hasher.add(["mesh", vertices, edges, loops, polygons])
+    bulk(mesh.vertices, "co", vertices * 3, "f", "vertices.co")
+    bulk(mesh.edges, "vertices", edges * 2, "i", "edges.vertices")
+    bulk(mesh.loops, "vertex_index", loops, "i", "loops.vertex_index")
+    bulk(mesh.polygons, "loop_start", polygons, "i", "polygons.loop_start")
+    bulk(mesh.polygons, "material_index", polygons, "i", "polygons.material_index")
+    bulk(mesh.polygons, "use_smooth", polygons, "b", "polygons.use_smooth")
+    attributes = sorted(list(mesh.attributes), key=lambda attribute: str(attribute.name))
+    hasher.add(["attributes", len(attributes)])
+    widths = {"FLOAT": ("value", 1, "f"), "INT": ("value", 1, "i"), "BOOLEAN": ("value", 1, "b"),
+              "FLOAT_VECTOR": ("vector", 3, "f"), "FLOAT2": ("vector", 2, "f"), "FLOAT_COLOR": ("color", 4, "f"),
+              "BYTE_COLOR": ("color", 4, "f"), "INT8": ("value", 1, "i"), "INT32_2D": ("value", 2, "i"),
+              "QUATERNION": ("value", 4, "f"), "FLOAT4X4": ("value", 16, "f")}
+    for attribute in attributes:
+        name = _text(attribute.name, MAX_NAME)
+        data_type = str(getattr(attribute, "data_type", ""))
+        hasher.add(["attribute", name, str(getattr(attribute, "domain", "")), data_type])
+        shape = widths.get(data_type)
+        if shape is None:
+            hasher.add(["unsupported-attribute", name])
+            walk.complete = False
+            continue
+        field, width, typecode = shape
+        bulk(attribute.data, field, len(attribute.data) * width, typecode, f"attribute.{name}")
+
+
+class _StateReader:
+    def __init__(self, store):
+        self.store = store
+
+    def entry(self, root, item, detail):
+        rna = getattr(item, "bl_rna", None)
+        owner = _text(getattr(rna, "identifier", ""), 256)
+        values, relations, content = _Hasher(), _Hasher(), _Hasher()
+        walk = _Walk()
+        properties, pointers, collections, sections = {}, {}, {}, {}
+        for prop in list(rna.properties)[:1024] if rna is not None else []:
+            identifier = str(getattr(prop, "identifier", ""))
+            if identifier in {"rna_type", "name"} or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
+                continue
+            if (owner, identifier) in SKIPPED_PROPERTIES:
+                continue
+            ptype = str(getattr(prop, "type", ""))
+            status = _property_status(prop)[0]
+            if _value_property(item, prop):
+                try:
+                    value = _serialize(getattr(item, identifier), prop)
+                except Exception:
+                    content.add(["unrepresentable", identifier])
+                    continue
+                values.add([identifier, value])
+                if detail:
+                    properties[identifier] = value
+                continue
+            if status == "managed" and _derived(item, identifier):
+                continue
+            if root == "meshes" and identifier in MESH_GEOMETRY:
+                continue
+            section = _Hasher()
+            if ptype == "POINTER" and _targets_id(prop):
+                try:
+                    target = getattr(item, identifier)
+                except Exception:
+                    target = None
+                if target is None or _id_target(target) != "embedded":
+                    portable = None if target is None else _id_target(target)
+                    relations.add([identifier, portable])
+                    if detail:
+                        writable = status == "relation" and not bool(getattr(prop, "is_readonly", False)) and (owner, identifier) not in DOMAIN_SPECIFIC_POINTERS
+                        pointers[identifier] = {"target": portable, "writable": writable}
+                    continue
+            if ptype == "COLLECTION" and _targets_id(prop):
+                try:
+                    relation = getattr(item, identifier)
+                    members = list(relation)
+                except Exception:
+                    relation, members = None, None
+                if members is not None and len(members) <= STATE_MAX_COLLECTION_ITEMS and all(_id_target(member) != "embedded" for member in members if _is_id(member)) and all(_is_id(member) for member in members):
+                    portable = [_id_target(member) for member in members]
+                    relations.add([identifier, portable])
+                    if detail:
+                        linkable = status == "relation" and callable(getattr(relation, "link", None)) and callable(getattr(relation, "unlink", None))
+                        collections[identifier] = {"members": portable, "linkable": linkable}
+                    continue
+                walk.complete = walk.complete and members is not None and len(members) <= STATE_MAX_COLLECTION_ITEMS
+            walk.prop(section, item, prop, identifier, 0, top_level=True)
+            digest = section.hex()
+            content.add([identifier, digest])
+            if detail:
+                sections[identifier] = digest
+        if root == "meshes":
+            geometry = _Hasher()
+            _mesh_geometry(geometry, item, walk)
+            content.add(["geometry", geometry.hex()])
+            if detail:
+                sections["geometry"] = geometry.hex()
+        summary = {
+            "root": root,
+            "name": _text(getattr(item, "name", ""), MAX_NAME),
+            "rna_type": owner,
+            "values": values.hex(),
+            "relations": relations.hex(),
+            "content": content.hex(),
+            "complete": walk.complete,
+        }
+        if not detail:
+            return summary
+        return {
+            "root": root,
+            "name": summary["name"],
+            "properties": properties,
+            "pointers": pointers,
+            "collections": collections,
+            "content": sections,
+        }
+
+
+# Images Blender regenerates for display and does not keep across a save and reload.
+RUNTIME_IMAGE_TYPES = {"RENDER_RESULT", "COMPOSITING"}
+
+
+def _runtime_only(root, item):
+    return root == "images" and str(getattr(item, "type", "")) in RUNTIME_IMAGE_TYPES
+
+
+def _settle_mesh(store, reader, mesh):
+    """Read a mesh once before its first snapshot in this session.
+
+    Real Blender 4.5 reports different content for a mesh on its first reading after a file is
+    opened than on every later one (lazily materialized data). Without this, a plan and an apply
+    that start from byte-identical files would not observe the same base.
+    """
+    settled = getattr(store, "_settled_meshes", None)
+    if settled is None:
+        settled = set()
+        store._settled_meshes = settled
+    identity = getattr(mesh, "session_uid", None)
+    if identity is None or identity in settled:
+        return
+    if len(settled) >= STATE_MAX_NODES:
+        settled.clear()
+    reader.entry("meshes", mesh, False)
+    settled.add(identity)
+
+
+def _state(store, detail_requests):
+    reader = _StateReader(store)
+    ids, complete = [], True
+    for root in sorted(ROOTS):
+        source = getattr(store.bpy.data, root, None)
+        if source is None:
+            continue
+        for item in sorted(list(source), key=lambda value: str(getattr(value, "name", ""))):
+            if getattr(item, "library", None) is not None:
+                # Linked library data is owned by another file and is never an effect target.
+                continue
+            if _runtime_only(root, item):
+                continue
+            if len(ids) >= STATE_MAX_IDS:
+                complete = False
+                break
+            if root == "meshes":
+                _settle_mesh(store, reader, item)
+            entry = reader.entry(root, item, False)
+            complete = complete and entry["complete"]
+            ids.append(entry)
+    details = []
+    for request in detail_requests:
+        # Match the enumeration above (local datablocks by exact name) instead of `get`, which
+        # resolves names differently for some roots and for library-qualified duplicates.
+        item = next(
+            (
+                candidate
+                for candidate in store._root(request["root"])
+                if getattr(candidate, "library", None) is None and not _runtime_only(request["root"], candidate) and _text(getattr(candidate, "name", ""), MAX_NAME) == request["name"]
+            ),
+            None,
+        )
+        if item is None:
+            raise SemanticError("NotFound", f"Requested {request['root']} datablock does not exist")
+        details.append(reader.entry(request["root"], item, True))
+    return {
+        "schema": STATE_SCHEMA,
+        "blender_version": list(store.bpy.app.version[:3]),
+        "generation": store.generation,
+        "complete": complete,
+        "ids": ids,
+        "details": details,
+    }
+
+
+def _state_detail_requests(detail):
+    if detail is None:
+        return []
+    if not isinstance(detail, list) or len(detail) > STATE_MAX_DETAILS:
+        raise SemanticError("InvalidArgument", "State detail request list is invalid")
+    requests, seen = [], set()
+    for entry in detail:
+        if not isinstance(entry, dict) or set(entry) != {"root", "name"}:
+            raise SemanticError("InvalidArgument", "State detail request requires root and name")
+        root, name = entry["root"], entry["name"]
+        if root not in ROOTS or not isinstance(name, str) or not name or len(name) > MAX_NAME or "\x00" in name:
+            raise SemanticError("InvalidArgument", "State detail request is invalid")
+        if (root, name) in seen:
+            raise SemanticError("InvalidArgument", "State detail request is duplicated")
+        seen.add((root, name))
+        requests.append({"root": root, "name": name})
+    return requests
+
+
+def _store_state(self, detail=None):
+    return _state(self, _state_detail_requests(detail))
+
+
+SemanticStore.state = _store_state
+
+
+# ---------------------------------------------------------------------------------------------
+# Adoption scan: a read-only coverage map of an existing .blend file.
+#
+# semantic  data edited with typed operations (every datablock in ROOTS)
+# partial   datablocks that also carry content Semwright cannot verify: add-on registered
+#           properties, scripted driver expressions or OSL script nodes. The typed part stays
+#           editable; the datablock itself is protected from deletion.
+# code      Python text datablocks; they change only through governed effect review
+# opaque    linked library data and the libraries themselves; preserved, never written
+#
+# ADOPTION-OPS-BEGIN (every literal below must be a registered capability)
+ADOPTION_GENERIC_OPS = (
+    "driver.blender.semantic.property.set",
+    "driver.blender.semantic.relation.set",
+    "driver.blender.semantic.custom.set",
+    "driver.blender.semantic.rename",
+)
+ADOPTION_ROOT_OPS = {
+    "objects": ("driver.blender.modifier.add", "driver.blender.constraint.add", "driver.blender.vertex_group.add"),
+    "meshes": ("driver.blender.mesh.summary", "driver.blender.mesh.geometry.replace", "driver.blender.mesh.attribute.add", "driver.blender.mesh.uv_layer.add"),
+    "materials": ("driver.blender.node.add", "driver.blender.node.link", "driver.blender.node.remove"),
+    "worlds": ("driver.blender.node.add", "driver.blender.node.link", "driver.blender.node.remove"),
+    "node_groups": ("driver.blender.node.add", "driver.blender.node.link", "driver.blender.node.remove", "driver.blender.node.interface.socket.add"),
+    "actions": ("driver.blender.action.fcurve.ensure", "driver.blender.fcurve.keyframe.add"),
+    "armatures": ("driver.blender.armature.bone.add", "driver.blender.bone_collection.add"),
+    "curves": ("driver.blender.curve.spline.add",),
+    "scenes": ("driver.blender.render.settings", "driver.blender.scene.marker.add", "driver.blender.scene.view_layer.add"),
+    "grease_pencils_v3": ("driver.blender.grease.layer.add", "driver.blender.grease.strokes.add"),
+    "hair_curves": ("driver.blender.hair_curves.add",),
+    "masks": ("driver.blender.mask.layer.add",),
+    "metaballs": ("driver.blender.metaball.element.add",),
+    "shape_keys": ("driver.blender.shape_key.add",),
+    "movieclips": ("driver.blender.tracking.track.add",),
+}
+ADOPTION_CODE_OPS = ("governed.blender.propose", "governed.blender.apply")
+# ADOPTION-OPS-END
+ADOPTION_SCHEMA = "semwright-adoption-map/v1"
+ADOPTION_DEFAULT_ENTRIES = 512
+ADOPTION_MAX_ENTRIES = 4096
+ADOPTION_MAX_CONTROLS = 128
+ADOPTION_MAX_LIST = 64
+ADOPTION_MAX_IDS = 50_000
+ADOPTION_RANK = {"opaque": 0, "partial": 1, "code": 2, "semantic": 3}
+
+
+def _adoption_text(value):
+    return _text(value, MAX_NAME)
+
+
+def _adoption_value(value):
+    """Short JSON-safe rendering of a default/min/max for a control."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value if -(2**53) <= value <= 2**53 else None
+    if isinstance(value, float):
+        return round(value, 6) if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _text(value, MAX_NAME)
+    try:
+        items = list(value)
+    except Exception:
+        return None
+    if len(items) > 16:
+        return None
+    out = [_adoption_value(item) for item in items]
+    return out if all(item is not None for item in out) else None
+
+
+def _adoption_control(name, source, value_type, default=None, minimum=None, maximum=None, group=None):
+    control = {"name": _adoption_text(name), "source": source, "type": _adoption_text(value_type)}
+    for key, value in (("default", default), ("min", minimum), ("max", maximum)):
+        value = _adoption_value(value)
+        if value is not None:
+            control[key] = value
+    if group:
+        control["group"] = _adoption_text(group)
+    return control
+
+
+def _bundled_module(module_name):
+    """True when a Python module ships with Blender (Cycles and other core add-ons)."""
+    import sys  # noqa: PLC0415
+
+    module = sys.modules.get(str(module_name).split(".")[0])
+    origin = str(getattr(module, "__file__", "") or "")
+    if not origin:
+        return False
+    try:
+        import bpy  # noqa: PLC0415 - only inside Blender
+
+        system = Path(bpy.utils.system_resource("SCRIPTS")).resolve()
+        return Path(origin).resolve().is_relative_to(system)
+    except Exception:
+        return False
+
+
+def _group_has_data(group, depth=0):
+    rna = getattr(group, "bl_rna", None)
+    for prop in getattr(rna, "properties", ()) or ():
+        identifier = str(getattr(prop, "identifier", ""))
+        if identifier in {"rna_type", "name"}:
+            continue
+        try:
+            if group.is_property_set(identifier):
+                if str(getattr(prop, "type", "")) == "POINTER" and depth < 4:
+                    if _group_has_data(getattr(group, identifier, None), depth + 1):
+                        return True
+                    continue
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _addon_properties(item):
+    """Properties registered by third-party add-ons that hold data on this datablock.
+
+    Add-ons register RNA properties from Python (`is_runtime`). Those that ship with Blender,
+    such as Cycles, are part of the supported application and are not counted.
+    """
+    names = []
+    rna = getattr(item, "bl_rna", None)
+    for prop in getattr(rna, "properties", ()) or ():
+        identifier = str(getattr(prop, "identifier", ""))
+        if not getattr(prop, "is_runtime", False) or identifier == "rna_type":
+            continue
+        try:
+            value = getattr(item, identifier)
+            if str(getattr(prop, "type", "")) == "POINTER":
+                owner = type(value) if value is not None else None
+                if owner is not None and _bundled_module(getattr(owner, "__module__", "")):
+                    continue
+                stored = value is not None and _group_has_data(value)
+            else:
+                stored = item.is_property_set(identifier)
+        except Exception:
+            stored = False
+        if stored and len(names) < ADOPTION_MAX_LIST:
+            names.append(_adoption_text(identifier))
+    return names
+
+
+def _custom_controls(item, registered):
+    controls = []
+    try:
+        keys = [str(key) for key in item.keys() if str(key) != "_RNA_UI" and str(key) not in registered]
+    except Exception:
+        return controls
+    for key in sorted(keys)[:ADOPTION_MAX_CONTROLS]:
+        try:
+            value = item[key]
+        except Exception:
+            continue
+        data = {}
+        try:
+            data = item.id_properties_ui(key).as_dict()
+        except Exception:
+            data = {}
+        value_type = type(value).__name__
+        if hasattr(value, "to_list"):
+            value_type = "array"
+        elif hasattr(value, "to_dict"):
+            value_type = "group"
+        controls.append(_adoption_control(key, "custom_property", data.get("subtype") and f"{value_type}:{data['subtype']}" or value_type, data.get("default"), data.get("min"), data.get("max")))
+    return controls
+
+
+def _interface_controls(tree, source):
+    controls = []
+    interface = getattr(tree, "interface", None)
+    if interface is None:
+        return controls
+    for socket in getattr(interface, "items_tree", ()):
+        if len(controls) >= ADOPTION_MAX_CONTROLS:
+            break
+        if getattr(socket, "item_type", "") != "SOCKET" or getattr(socket, "in_out", "") != "INPUT":
+            continue
+        parent = getattr(socket, "parent", None)
+        group = getattr(parent, "name", "") if parent is not None and getattr(parent, "parent", None) is not None else ""
+        controls.append(_adoption_control(
+            socket.name,
+            source,
+            getattr(socket, "socket_type", "NodeSocket"),
+            getattr(socket, "default_value", None),
+            getattr(socket, "min_value", None),
+            getattr(socket, "max_value", None),
+            group,
+        ))
+    return controls
+
+
+def _scripted_drivers(item):
+    animation = getattr(item, "animation_data", None)
+    count = 0
+    for fcurve in getattr(animation, "drivers", ()) or ():
+        driver = getattr(fcurve, "driver", None)
+        if getattr(driver, "type", "") == "SCRIPTED":
+            count += 1
+    return count
+
+
+def _script_nodes(tree):
+    return sum(1 for node in getattr(tree, "nodes", ()) or () if getattr(node, "bl_idname", "") == "ShaderNodeScript")
+
+
+def _adoption_entry(root, item):
+    name = _adoption_text(getattr(item, "name", ""))
+    entry = {
+        "path": f"{root}/{name}",
+        "kind": root,
+        "coverage": "semantic",
+        "protected": False,
+        "reason": "Datablock edited with typed operations",
+        "ops": list(ADOPTION_GENERIC_OPS) + list(ADOPTION_ROOT_OPS.get(root, ())),
+        "controls": [],
+        "details": {"rna_type": _adoption_text(getattr(getattr(item, "bl_rna", None), "identifier", ""))},
+    }
+    library = getattr(item, "library", None)
+    if library is not None:
+        entry.update({
+            "coverage": "opaque",
+            "protected": True,
+            "reason": "Linked from another .blend file; edit it in its source file",
+            "ops": [],
+        })
+        entry["details"]["library"] = _adoption_text(getattr(library, "name", ""))
+        return entry
+    addon = _addon_properties(item)
+    registered = set(addon)
+    controls = _custom_controls(item, registered)
+    tree = item if root == "node_groups" else getattr(item, "node_tree", None)
+    if root == "node_groups":
+        controls = _interface_controls(item, "group_input") + controls
+    if root == "objects":
+        for modifier in getattr(item, "modifiers", ()) or ():
+            if getattr(modifier, "type", "") != "NODES" or getattr(modifier, "node_group", None) is None:
+                continue
+            for control in _interface_controls(modifier.node_group, "modifier_input"):
+                control["group"] = _adoption_text(modifier.name)
+                controls.append(control)
+    entry["controls"] = controls[:ADOPTION_MAX_CONTROLS]
+    reasons = []
+    if addon:
+        entry["details"]["addon_properties"] = addon
+        reasons.append("add-on data Semwright cannot verify")
+    drivers = _scripted_drivers(item)
+    if drivers:
+        entry["details"]["scripted_drivers"] = drivers
+        reasons.append("scripted driver expressions")
+    scripts = _script_nodes(tree) if tree is not None else 0
+    if scripts:
+        entry["details"]["script_nodes"] = scripts
+        reasons.append("OSL script nodes")
+    if reasons:
+        entry["coverage"] = "partial"
+        entry["protected"] = True
+        entry["reason"] = "Typed data plus " + ", ".join(reasons) + "; that part is preserved and the datablock is never deleted"
+    elif controls:
+        entry["reason"] = "Datablock edited with typed operations; its inputs and custom properties are typed controls"
+    return entry
+
+
+def adoption_blocker(item):
+    """Why a datablock must never be deleted by Semwright, or None."""
+    if getattr(item, "library", None) is not None:
+        return "it is linked from another .blend file"
+    if _addon_properties(item):
+        return "it carries add-on data Semwright cannot verify"
+    return None
+
+
+def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= ADOPTION_MAX_ENTRIES:
+        raise SemanticError("InvalidArgument", "Adoption max_entries is invalid")
+    data = self.bpy.data
+    entries, complete, seen = [], True, 0
+    for root in sorted(ROOTS):
+        source = getattr(data, root, None)
+        if source is None:
+            continue
+        for item in sorted(list(source), key=lambda value: str(getattr(value, "name", ""))):
+            if _runtime_only(root, item):
+                continue
+            seen += 1
+            if seen > ADOPTION_MAX_IDS:
+                complete = False
+                break
+            entries.append(_adoption_entry(root, item))
+    for text in sorted(list(getattr(data, "texts", ())), key=lambda value: str(value.name)):
+        name = _adoption_text(text.name)
+        linked = getattr(text, "library", None) is not None
+        module = bool(getattr(text, "use_module", False))
+        entries.append({
+            "path": f"texts/{name}",
+            "kind": "texts",
+            "coverage": "opaque" if linked else "code",
+            "protected": linked or module,
+            "reason": (
+                "Linked from another .blend file; edit it in its source file" if linked
+                else "Registered script that runs when the file loads; Semwright reads it but never changes it" if module
+                else "Text or Python source; it changes only through governed effect review"
+            ),
+            "ops": [] if linked or module else list(ADOPTION_CODE_OPS),
+            "controls": [],
+            "details": {"lines": len(getattr(text, "lines", ())), "registered": module},
+        })
+    for library in sorted(list(getattr(data, "libraries", ())), key=lambda value: str(value.name)):
+        entries.append({
+            "path": f"libraries/{_adoption_text(library.name)}",
+            "kind": "libraries",
+            "coverage": "opaque",
+            "protected": True,
+            "reason": "Linked .blend library; its datablocks are owned by that file",
+            "ops": [],
+            "controls": [],
+            "details": {"file": _adoption_text(Path(str(getattr(library, "filepath", "")).replace("\\", "/")).name)},
+        })
+    summary = {"semantic": 0, "partial": 0, "code": 0, "opaque": 0}
+    protected = 0
+    for entry in entries:
+        summary[entry["coverage"]] += 1
+        protected += int(entry["protected"])
+    entries.sort(key=lambda entry: (ADOPTION_RANK[entry["coverage"]], entry["path"]))
+    addons = []
+    try:
+        import addon_utils  # noqa: PLC0415 - only available inside Blender
+        addons = sorted(str(module.__name__) for module in addon_utils.modules() if addon_utils.check(module.__name__)[1])
+    except Exception:
+        addons = []
+    return {
+        "schema": ADOPTION_SCHEMA,
+        "app": "blender",
+        "blender_version": list(self.bpy.app.version[:3]),
+        "file": _adoption_text(Path(str(getattr(data, "filepath", "") or "")).name),
+        "complete": complete,
+        "enabled_addons": [_adoption_text(name) for name in addons[:ADOPTION_MAX_LIST]],
+        "summary": dict(summary, entries=len(entries), protected=protected),
+        "omitted": max(0, len(entries) - max_entries),
+        "entries": entries[:max_entries],
+        "rules": [
+            "The scan only reads the open file; it changed nothing.",
+            "Protected datablocks are never deleted by Semwright, and linked data is never written.",
+            "Code changes go through governed.blender.propose on a shadow copy and are reviewed by their effect before they are applied.",
+            "Opaque content is preserved as is; it can become typed later without rewriting the file.",
+        ],
+    }
+
+
+SemanticStore.adoption = _store_adoption

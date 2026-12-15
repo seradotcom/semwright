@@ -11,6 +11,7 @@ on:
       - "schemas/builtin-provenance.json"
       - ".github/workflows/blender-semantic.yml"
       - "scripts/dev/ci-driver-bwrap-profile.sh"
+      - "scripts/ci/fetch-blender.sh"
 
 permissions:
   contents: read
@@ -45,8 +46,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap fontconfig xz-utils libpipewire-0.3-dev
-          curl --fail --location --retry 3 --output /tmp/blender.tar.xz "$BLENDER_URL"
-          echo "$BLENDER_SHA256  /tmp/blender.tar.xz" | sha256sum --check -
+          bash scripts/ci/fetch-blender.sh "${BLENDER_URL#https://download.blender.org/release/}" "$BLENDER_SHA256" /tmp/blender.tar.xz
           sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
           rm -f /tmp/blender.tar.xz
           mkdir -p verification/blender-semantic
@@ -108,8 +108,20 @@ jobs:
           PY
       - name: Bounded semantic security and adversarial refs
         run: |
-          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py
+          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py
           python3 crates/driver-blender/tests/semantic_security.py
+      - name: Effect snapshot oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1             --python crates/driver-blender/tests/semantic_state_oracle.py             2>&1 | tee verification/blender-semantic/semantic-state-oracle.log
+          grep -q "semantic state oracle passed" verification/blender-semantic/semantic-state-oracle.log
+      - name: Adoption scan oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/adoption_oracle.py \
+            2>&1 | tee verification/blender-semantic/adoption-oracle.log
+          grep -q "ADOPTION_ORACLE PASS" verification/blender-semantic/adoption-oracle.log
       - name: Build semantic driver and sandbox
         run: |
           cargo build --locked -p semwright-driver-blender \
@@ -118,6 +130,7 @@ jobs:
             -p semwright-cli --bin semwright \
             -p semwright-daemon --bin semwrightd
           cargo test --locked -p semwright-driver-blender --bin semwright-blender-driver -- --nocapture
+          cargo test --locked -p semwright-driver-blender --lib effect:: -- --nocapture
       - name: Direct framed protocol probe
         run: |
           VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="semwright-driver-blender") | .version')

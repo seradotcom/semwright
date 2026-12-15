@@ -26,6 +26,40 @@ It also exposes bounded read-only introspection:
 - `driver.blender.introspect.types`
 - `driver.blender.introspect.addons`
 
+`driver.blender.semantic.state` returns a portable snapshot of the open file for comparing two
+states by effect. Every persistent datablock is identified by root and name (never by a
+generation-bound ref) and carries three SHA-256 digests:
+
+- `values`: generically managed scalar properties, the values `semantic.property.set` accepts;
+- `relations`: top-level pointers and collections whose targets are persistent datablocks;
+- `content`: everything else reachable through bounded RNA traversal, including mesh geometry
+  and embedded node trees, which have no generic typed mutation.
+
+Up to eight datablocks per call can be requested in `detail` to obtain their property values,
+relation targets (with writability) and per-property content digests. Read-only and runtime-only
+fields are excluded because they are derived or differ between a file and its reload.
+`complete: false` means a traversal budget was reached and the snapshot cannot prove the absence
+of a change.
+
+`driver.blender.adoption.scan` maps the open file for teams adopting Semwright on an existing
+project: typed datablocks and controls, datablocks that also hold add-on data, drivers or script
+nodes, Python texts and protected linked data. It changes nothing. See `docs/adoption.md`.
+
+`driver.blender.effect.plan` and `driver.blender.effect.apply` build on the snapshot to review a
+change by its effect. `plan` takes two workspace files, a base and a target produced elsewhere
+(for example by a script run against a copy), and replays the difference on an unsaved copy of the
+base using only typed semantic mutations: datablock and object creation, property and pointer
+sets, collection link/unlink and datablock removal. It repeats until the replay stops changing and
+reports the typed changes, what remains opaque (geometry, node trees, modifiers, read-only
+relations, rejected values, budget gaps), and digests of the replayed and target states. It
+replaces the session's open document and never writes a file (`mutating`).
+
+`apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the
+typed changes, and compares the result with the plan's `replay_state` before saving. A different
+base or a change that no longer applies is a `Conflict` and nothing is saved; a file larger than
+the snapshot budget is refused with `ResourceExhausted`, since its digest would cover only part of it; a digest mismatch returns `verified: false` without saving. After saving, the file is
+reopened and `persisted` reports whether the saved state still matches (`destructive`).
+
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
 

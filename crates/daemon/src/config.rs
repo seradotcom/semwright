@@ -33,6 +33,9 @@ pub struct Config {
     /// Trusted executables explicitly selected by the owner. Tool calls remain policy-gated.
     #[serde(default)]
     pub trusted_mcp_stdio_upstreams: Vec<StdioUpstreamConfig>,
+    /// Owner opt-in to govern a code-running Blender MCP tool through shadow copies.
+    #[serde(default)]
+    pub governed_blender: Option<semwright_core::governed::GovernedBlenderConfig>,
     #[serde(default)]
     pub plugins: Vec<PathBuf>,
     #[serde(default)]
@@ -54,6 +57,13 @@ pub struct Config {
     pub audit_max_bytes: u64,
     #[serde(default = "retention")]
     pub audit_retention: usize,
+    /// Concurrently retained IPC sessions. Connected sessions and sessions with unfinished
+    /// work are never evicted, so raising this only helps many simultaneous clients.
+    #[serde(default = "max_sessions")]
+    pub max_sessions: usize,
+}
+fn max_sessions() -> usize {
+    crate::server::DEFAULT_MAX_SESSIONS
 }
 fn audit_bytes() -> u64 {
     8 * 1024 * 1024
@@ -70,6 +80,7 @@ impl Default for Config {
             blender_socket: None,
             blender_endpoint: None,
             trusted_mcp_stdio_upstreams: vec![],
+            governed_blender: None,
             plugins: vec![],
             drivers: vec![],
             driver_network: false,
@@ -79,6 +90,7 @@ impl Default for Config {
             mcp_network: false,
             audit_max_bytes: audit_bytes(),
             audit_retention: retention(),
+            max_sessions: max_sessions(),
         }
     }
 }
@@ -136,10 +148,22 @@ pub fn owner_text(path: &Path, max: usize) -> Result<String> {
 }
 pub fn load(path: Option<&Path>) -> Result<Config> {
     match path {
-        Some(path) => toml::from_str(&owner_text(path, 1_048_576)?)
-            .map_err(|_| Error::invalid("Invalid owner configuration; unknown keys are rejected")),
+        Some(path) => parse(&owner_text(path, 1_048_576)?),
         None => Ok(Config::default()),
     }
+}
+fn parse(text: &str) -> Result<Config> {
+    let config: Config = toml::from_str(text)
+        .map_err(|_| Error::invalid("Invalid owner configuration; unknown keys are rejected"))?;
+    let range = crate::server::MIN_MAX_SESSIONS..=crate::server::MAX_MAX_SESSIONS;
+    if !range.contains(&config.max_sessions) {
+        return Err(Error::invalid(format!(
+            "max_sessions must be between {} and {}",
+            range.start(),
+            range.end()
+        )));
+    }
+    Ok(config)
 }
 pub fn driver_manifest(path: &Path) -> Result<DriverManifest> {
     let manifest: DriverManifest = serde_json::from_str(&owner_text(path, 1_048_576)?)?;
@@ -212,6 +236,61 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
+/// Locations where a write grant would hand an agent credentials, login-time code
+/// execution or a binary on the user's PATH. Relative to the user's home directory.
+const SENSITIVE_HOME_LOCATIONS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".netrc",
+    ".git-credentials",
+    ".config/autostart",
+    ".config/systemd",
+    ".config/environment.d",
+    ".config/gcloud",
+    ".config/gh",
+    ".local/bin",
+    ".local/share/applications",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+];
+
+/// Refuse grants that would expose credential, autostart or PATH locations under `home`.
+/// Write grants may neither sit inside nor contain such a location. Read grants may not
+/// cover a whole sensitive location or an ancestor of one; a read-only grant of a single
+/// file inside one (for example a driver key file) stays possible.
+pub fn confine_sensitive_grants(config: &Config, home: &Path) -> Result<()> {
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    for grant in &config.policy.filesystem {
+        let root = grant.path.as_path();
+        for location in SENSITIVE_HOME_LOCATIONS {
+            let sensitive = home.join(location);
+            // `contains` includes the location itself as well as every ancestor of it.
+            let contains = sensitive.starts_with(root);
+            let inside = root.starts_with(&sensitive);
+            let directory_inside = inside && !root.is_file();
+            if contains || directory_inside || (grant.write && inside) {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "Filesystem grant {:?} covers the sensitive location ~/{location}; grant a separate project directory instead",
+                        grant.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +328,40 @@ slug = "fixture"
 program = "/usr/bin/true"
 sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 trust_everything = true
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn governed_blender_configuration_is_explicit_and_strict() {
+        let parsed: Config = toml::from_str(
+            r#"
+[governed_blender]
+tool = "mcp.blender.execute_blender_code_for_cli"
+code_argument = "code"
+path_argument = "blend_file"
+denied_tools = ["mcp.blender.execute_blender_code"]
+root = "blender_workspace"
+upstream_shadow_directory = "/workspace/shadow"
+"#,
+        )
+        .unwrap();
+        let governed = parsed.governed_blender.unwrap();
+        assert_eq!(governed.shadow_directory, "semwright-shadow");
+        assert_eq!(governed.frozen_directory, "semwright-frozen");
+        assert!(governed.validate().is_ok());
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+[governed_blender]
+tool = "mcp.blender.run"
+code_argument = "code"
+path_argument = "blend_file"
+root = "blender_workspace"
+upstream_shadow_directory = "/workspace/shadow"
+apply_without_approval = true
 "#
             )
             .is_err()
@@ -344,5 +457,59 @@ trust_driver_everything = true
         assert!(!opted.driver_nvidia_gpu);
         assert!(!opted.plugin_network);
         assert!(!opted.mcp_network);
+    }
+
+    fn grant(name: &str, path: &Path, write: bool) -> semwright_policy::FilesystemGrant {
+        semwright_policy::FilesystemGrant {
+            name: name.into(),
+            path: path.into(),
+            read: true,
+            write,
+        }
+    }
+
+    #[test]
+    fn sensitive_home_locations_cannot_be_granted() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        for directory in [".ssh", ".config/autostart", ".local/bin", "projects/demo"] {
+            std::fs::create_dir_all(home_path.join(directory)).unwrap();
+        }
+        std::fs::write(home_path.join(".ssh/driver_key"), "x").unwrap();
+        let check = |grant| {
+            let mut config = Config::default();
+            config.policy.filesystem.push(grant);
+            confine_sensitive_grants(&config, &home_path)
+        };
+        // Whole sensitive directories, their ancestors and any write inside are refused.
+        assert!(check(grant("ssh", &home_path.join(".ssh"), false)).is_err());
+        assert!(
+            check(grant(
+                "autostart",
+                &home_path.join(".config/autostart"),
+                true
+            ))
+            .is_err()
+        );
+        assert!(check(grant("local", &home_path.join(".local"), true)).is_err());
+        assert!(check(grant("key", &home_path.join(".ssh/driver_key"), true)).is_err());
+        // A read-only grant of one file inside, and ordinary project folders, stay allowed.
+        std::fs::create_dir_all(home_path.join(".ssh/nested")).unwrap();
+        assert!(check(grant("nested", &home_path.join(".ssh/nested"), false)).is_err());
+        assert!(check(grant("key", &home_path.join(".ssh/driver_key"), false)).is_ok());
+        assert!(check(grant("project", &home_path.join("projects/demo"), true)).is_ok());
+    }
+
+    #[test]
+    fn max_sessions_defaults_and_is_bounded() {
+        assert_eq!(parse("").unwrap().max_sessions, 32);
+        assert_eq!(parse("max_sessions = 64").unwrap().max_sessions, 64);
+        for value in [0, 3, 129, 4096] {
+            let Err(error) = parse(&format!("max_sessions = {value}")) else {
+                panic!("max_sessions = {value} was accepted");
+            };
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(error.message.contains("max_sessions"));
+        }
     }
 }

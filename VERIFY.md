@@ -91,7 +91,7 @@ blocked checks are never treated as successful execution.
 | Driver continuity | PASS | Observed run `36394993500`: success |
 | Plasma Wayland / Openbox EWMH | PASS | Observed runs `36394993404` / `36394993501`: success |
 
-The development matrix uses Rust 1.98.1, while Rust **1.88.0 is the declared and executed MSRV**. The hosted MSRV job runs the required fmt/check/build/Clippy/tests/doctests/docs/release/fake/federation gates at that lower bound. The normal x86_64/ARM64 matrix runs the locked workspace on 1.98.1. Source contracts run Python discovery, Node tests, source/schema validation and the native C/openat2 harness; a separate hosted static-lints job executes pinned Ruff 0.13.2, ShellCheck and actionlint including embedded workflow shell.
+The development matrix uses Rust 1.98.1, while Rust **1.89.0 is the declared and executed MSRV**. The hosted MSRV job runs the required fmt/check/build/Clippy/tests/doctests/docs/release/fake/federation gates at that lower bound. The normal x86_64/ARM64 matrix runs the locked workspace on 1.98.1. Source contracts run Python discovery, Node tests, source/schema validation and the native C/openat2 harness; a separate hosted static-lints job executes pinned Ruff 0.13.2, ShellCheck and actionlint including embedded workflow shell.
 
 The dependency job runs `cargo audit --deny warnings` and `cargo deny --locked check`. Coverage
 produces workspace LCOV and JSON artifacts; no percentage is asserted here. The fuzz job executes

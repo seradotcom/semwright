@@ -14,6 +14,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 mod authoring_runtime;
 
+use semwright_driver_blender::effect;
+
 const DRIVER_ID: &str = "blender";
 const DRIVER_SCOPE: &str = "driver:blender";
 const WORKSPACE_MOUNT: &str = "workspace";
@@ -303,6 +305,47 @@ fn semantic_descriptor(
     capability
 }
 
+/// Portable, effect-oriented snapshot of the open file. Entries carry root/name identities and
+/// digests instead of refs so that two files can be compared; details are bounded per call.
+fn semantic_state_capability(value: &Value) -> Capability {
+    let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    let name = json!({"type":"string","minLength":1,"maxLength":256});
+    let identity = json!({"type":"object","properties":{"root":semantic_root_schema(),"name":name.clone()},"required":["root","name"],"additionalProperties":false});
+    let target = json!({"anyOf":[{"type":"null"},{"const":"external"},identity.clone()]});
+    let property_id =
+        json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"});
+    let mut capability = semantic_descriptor(
+        "driver.blender.semantic.state",
+        "Read a portable digest snapshot of every persistent datablock in the open file, with typed values and ID relations for up to eight requested datablocks",
+        json!({"type":"object","properties":{
+            "detail":{"type":"array","maxItems":8,"items":identity.clone()}
+        },"additionalProperties":false}),
+        json!({"type":"object","properties":{
+            "schema":{"const":"blender-semantic-state/v1"},
+            "blender_version":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":99}},
+            "generation":{"type":"integer","minimum":1},
+            "complete":{"type":"boolean"},
+            "ids":{"type":"array","maxItems":1024,"items":{"type":"object","properties":{
+                "root":semantic_root_schema(),"name":name.clone(),"rna_type":{"type":"string","maxLength":256},
+                "values":digest.clone(),"relations":digest.clone(),"content":digest.clone(),"complete":{"type":"boolean"}
+            },"required":["root","name","rna_type","values","relations","content","complete"],"additionalProperties":false}},
+            "details":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
+                "root":semantic_root_schema(),"name":name,
+                "properties":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":value.clone()},
+                "pointers":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"target":target,"writable":{"type":"boolean"}},"required":["target","writable"],"additionalProperties":false}},
+                "collections":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"members":{"type":"array","maxItems":4096,"items":{"anyOf":[{"const":"external"},identity]}},"linkable":{"type":"boolean"}},"required":["members","linkable"],"additionalProperties":false}},
+                "content":{"type":"object","maxProperties":1025,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
+            },"required":["root","name","properties","pointers","collections","content"],"additionalProperties":false}}
+        },"required":["schema","blender_version","generation","complete","ids","details"],"additionalProperties":false}),
+        Risk::ReadOnly,
+        Idempotency::ReadOnly,
+    );
+    // Traversal is bounded by node and geometry budgets, not by wall time; large scenes need room.
+    capability.descriptor.timeout_ms = 120_000;
+    capability.tags.push("effect-snapshot".into());
+    capability
+}
+
 fn semantic_capabilities() -> Vec<Capability> {
     let property = semantic_property_descriptor_schema();
     let value = semantic_value_schema();
@@ -325,6 +368,7 @@ fn semantic_capabilities() -> Vec<Capability> {
             Risk::ReadOnly,
             Idempotency::ReadOnly,
         ),
+        semantic_state_capability(&value),
         semantic_descriptor(
             "driver.blender.semantic.types",
             "Search allowlisted persistent Blender RNA root types",
@@ -1340,11 +1384,110 @@ fn semantic_capabilities() -> Vec<Capability> {
     ]
 }
 
+fn effect_path_schema() -> Value {
+    // The bridge enforces clean relative workspace paths; this keeps obviously absolute or
+    // non-.blend values out of the replay before any file is opened.
+    json!({"type":"string","minLength":7,"maxLength":4096,"pattern":"^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"})
+}
+
+/// Effect replay and verified apply. Both drive typed semantic mutations inside the sandboxed
+/// bridge; neither accepts code. `plan` replaces the session's open document but never writes a
+/// file; `apply` overwrites its target only after the in-memory result matches the plan.
+fn effect_capabilities() -> Vec<Capability> {
+    let schema =
+        |value: schemars::Schema| serde_json::to_value(value).unwrap_or(Value::Bool(false));
+    let mut plan_input = schema(schemars::schema_for!(effect::EffectPlanInput));
+    plan_input["properties"]["base"] = effect_path_schema();
+    plan_input["properties"]["target"] = effect_path_schema();
+    let mut apply_input = schema(schemars::schema_for!(effect::EffectApplyInput));
+    apply_input["properties"]["path"] = effect_path_schema();
+    apply_input["properties"]["typed"]["maxItems"] = json!(effect::MAX_TYPED_CHANGES);
+    for digest in ["expected_base", "expected_state"] {
+        apply_input["properties"][digest] = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
+    }
+    let mut plan = semantic_descriptor(
+        "driver.blender.effect.plan",
+        "Replay the difference between two workspace .blend files as typed semantic changes and report what remains opaque; replaces the open document without saving",
+        plan_input,
+        schema(schemars::schema_for!(effect::EffectPlanReport)),
+        Risk::Mutating,
+        Idempotency::Idempotent,
+    );
+    plan.descriptor.timeout_ms = 300_000;
+    plan.tags.push("effect-replay".into());
+    let mut apply = semantic_descriptor(
+        "driver.blender.effect.apply",
+        "Apply a replayed typed plan to a workspace .blend file, verify the result before saving, and confirm it after reopening; replaces the open document, and refuses files larger than the snapshot budget",
+        apply_input,
+        schema(schemars::schema_for!(effect::EffectApplyReport)),
+        Risk::Destructive,
+        Idempotency::NonIdempotent,
+    );
+    apply.descriptor.timeout_ms = 300_000;
+    apply.tags.push("effect-replay".into());
+    vec![plan, apply]
+}
+
+/// Read-only coverage map of the open file for teams adopting Semwright on an existing project.
+fn adoption_capability() -> Capability {
+    let text = json!({"type":"string","maxLength":1024});
+    let scalar = json!({"anyOf":[
+        {"type":["boolean","number","string","null"]},
+        {"type":"array","maxItems":16,"items":{"type":["boolean","number","string"]}}
+    ]});
+    let control = json!({"type":"object","properties":{
+        "name":{"type":"string","maxLength":256},
+        "source":{"enum":["custom_property","group_input","modifier_input"]},
+        "type":{"type":"string","maxLength":256},
+        "default":scalar.clone(),"min":scalar.clone(),"max":scalar,
+        "group":{"type":"string","maxLength":256}
+    },"required":["name","source","type"],"additionalProperties":false});
+    let count = json!({"type":"integer","minimum":0});
+    let mut capability = semantic_descriptor(
+        "driver.blender.adoption.scan",
+        "Map the open .blend file for adoption without changing it: typed datablocks, datablocks that also hold add-on data, drivers or script nodes, Python texts, and protected linked data",
+        json!({"type":"object","properties":{
+            "max_entries":{"type":"integer","minimum":1,"maximum":4096}
+        },"additionalProperties":false}),
+        json!({"type":"object","properties":{
+            "schema":{"const":"semwright-adoption-map/v1"},
+            "app":{"const":"blender"},
+            "blender_version":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":99}},
+            "file":{"type":"string","maxLength":256},
+            "complete":{"type":"boolean"},
+            "enabled_addons":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}},
+            "summary":{"type":"object","properties":{
+                "entries":count.clone(),"semantic":count.clone(),"partial":count.clone(),
+                "code":count.clone(),"opaque":count.clone(),"protected":count.clone()
+            },"required":["entries","semantic","partial","code","opaque","protected"],"additionalProperties":false},
+            "omitted":count,
+            "entries":{"type":"array","maxItems":4096,"items":{"type":"object","properties":{
+                "path":{"type":"string","maxLength":600},
+                "kind":{"type":"string","maxLength":64},
+                "coverage":{"enum":["semantic","partial","code","opaque"]},
+                "protected":{"type":"boolean"},
+                "reason":text.clone(),
+                "ops":{"type":"array","maxItems":32,"items":{"type":"string","pattern":"^(driver|governed)\\.blender\\."}},
+                "controls":{"type":"array","maxItems":128,"items":control},
+                "details":{"type":"object"}
+            },"required":["path","kind","coverage","protected","reason","ops","controls","details"],"additionalProperties":false}},
+            "rules":{"type":"array","maxItems":16,"items":text}
+        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","entries","rules"],"additionalProperties":false}),
+        Risk::ReadOnly,
+        Idempotency::ReadOnly,
+    );
+    capability.descriptor.timeout_ms = 120_000;
+    capability.tags.push("adoption".into());
+    capability
+}
+
 fn capabilities() -> Result<Vec<Capability>> {
     let mut values = curated_capabilities()?;
     values.extend(introspection_capabilities());
     values.extend(semantic_capabilities());
     values.extend(authoring_runtime::capabilities());
+    values.extend(effect_capabilities());
+    values.push(adoption_capability());
     Ok(values)
 }
 
@@ -1520,6 +1663,53 @@ impl NativeSession<'_> {
     }
     async fn close(&self) -> Result<()> {
         self.context.close_runtime_tool_session(self.session).await
+    }
+}
+
+#[async_trait]
+impl effect::EffectBridge for NativeSession<'_> {
+    async fn call(&self, command: &str, args: Value) -> Result<Value> {
+        self.context.check_cancelled()?;
+        let seconds = if command == "driver.blender.semantic.state" {
+            120
+        } else {
+            62
+        };
+        self.request(command, args, seconds).await
+    }
+}
+
+async fn execute_effect(channel: &NativeSession<'_>, command: &str, args: Value) -> Result<Value> {
+    match command {
+        "driver.blender.effect.plan" => {
+            let input: effect::EffectPlanInput = serde_json::from_value(args)?;
+            Ok(serde_json::to_value(
+                effect::plan(channel, &input.base, &input.target).await?,
+            )?)
+        }
+        "driver.blender.effect.apply" => {
+            let input: effect::EffectApplyInput = serde_json::from_value(args)?;
+            if input.typed.len() > effect::MAX_TYPED_CHANGES {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "Typed plan exceeds the bounded apply budget",
+                ));
+            }
+            Ok(serde_json::to_value(
+                effect::apply(
+                    channel,
+                    &input.path,
+                    &input.typed,
+                    &input.expected_base,
+                    &input.expected_state,
+                )
+                .await?,
+            )?)
+        }
+        _ => Err(Error::new(
+            ErrorCode::NotFound,
+            "Blender effect command is not registered",
+        )),
     }
 }
 
@@ -1746,14 +1936,22 @@ impl Driver for BlenderDriver {
             Self::validate_output(&capability, &value)?;
             return Ok(value);
         }
-        let result = Self::exchange(
-            &context,
-            &session,
-            command,
-            args,
-            capability.descriptor.timeout_ms,
-        )
-        .await;
+        let result = if command.starts_with("driver.blender.effect.") {
+            let channel = NativeSession {
+                context: &context,
+                session: &session,
+            };
+            execute_effect(&channel, command, args).await
+        } else {
+            Self::exchange(
+                &context,
+                &session,
+                command,
+                args,
+                capability.descriptor.timeout_ms,
+            )
+            .await
+        };
         let value = match result {
             Ok(value) => value,
             Err(error)
@@ -1805,6 +2003,44 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adoption_scan_only_suggests_registered_operations() {
+        let names = capabilities()
+            .unwrap()
+            .into_iter()
+            .map(|capability| capability.descriptor.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        let governed: Vec<CommandDescriptor> = serde_json::from_str(LEGACY_DESCRIPTORS).unwrap();
+        let governed = governed
+            .into_iter()
+            .map(|descriptor| descriptor.name)
+            .filter(|name| name.starts_with("governed.blender."))
+            .collect::<std::collections::BTreeSet<_>>();
+        let start = SEMANTIC_PY.find("# ADOPTION-OPS-BEGIN").unwrap();
+        let end = SEMANTIC_PY.find("# ADOPTION-OPS-END").unwrap();
+        let section = &SEMANTIC_PY[start..end];
+        let mut checked = 0;
+        for literal in section.split('"').skip(1).step_by(2) {
+            if literal.starts_with("driver.blender.") {
+                assert!(
+                    names.contains(literal),
+                    "{literal} is not a Blender capability"
+                );
+                checked += 1;
+            } else if literal.starts_with("governed.blender.") {
+                assert!(
+                    governed.contains(literal),
+                    "{literal} is not a governed command"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "adoption op table was not found");
+        let scan = capability("driver.blender.adoption.scan").unwrap();
+        assert_eq!(scan.descriptor.risk, Risk::ReadOnly);
+        assert!(scan.descriptor.dry_run);
+    }
 
     #[test]
     fn curated_commands_are_migrated_without_generic_python_escape() {
@@ -1964,6 +2200,90 @@ mod tests {
         assert_eq!(replace.descriptor.risk, Risk::Destructive);
         assert_eq!(replace.descriptor.idempotency, Idempotency::Idempotent);
         assert!(replace.descriptor.risk.sensitive());
+    }
+
+    #[test]
+    fn semantic_state_is_read_only_portable_and_bounded() {
+        let capability = capability("driver.blender.semantic.state").unwrap();
+        assert_eq!(capability.descriptor.risk, Risk::ReadOnly);
+        assert_eq!(capability.descriptor.idempotency, Idempotency::ReadOnly);
+        let input = jsonschema::validator_for(&capability.descriptor.input_schema).unwrap();
+        assert!(input.is_valid(&json!({})));
+        assert!(input.is_valid(&json!({"detail":[{"root":"objects","name":"Cube"}]})));
+        let nine: Vec<Value> = (0..9)
+            .map(|index| json!({"root":"objects","name":format!("Cube{index}")}))
+            .collect();
+        assert!(!input.is_valid(&json!({ "detail": nine })));
+        assert!(!input.is_valid(&json!({"detail":[{"root":"texts","name":"script"}]})));
+        assert!(!input.is_valid(&json!({"ref":"blender-rna/v1/objects/Q3ViZQ@1"})));
+
+        // Fixture shaped like a real snapshot; values are illustrative, not observed.
+        let digest = "a".repeat(64);
+        let snapshot = json!({
+            "schema":"blender-semantic-state/v1",
+            "blender_version":[4,5,14],
+            "generation":3,
+            "complete":true,
+            "ids":[{"root":"objects","name":"Cube","rna_type":"Object","values":digest,"relations":digest,"content":digest,"complete":true}],
+            "details":[{
+                "root":"objects","name":"Cube",
+                "properties":{"location":[1.0,0.0,0.0],"hide_render":false},
+                "pointers":{"parent":{"target":null,"writable":true},"data":{"target":{"root":"meshes","name":"Cube"},"writable":false},"library":{"target":"external","writable":false}},
+                "collections":{"users_collection":{"members":[{"root":"collections","name":"Collection"}],"linkable":false}},
+                "content":{"modifiers":digest,"material_slots":digest}
+            }]
+        });
+        let output = jsonschema::validator_for(&capability.descriptor.output_schema).unwrap();
+        assert!(output.is_valid(&snapshot));
+        let mut with_ref = snapshot.clone();
+        with_ref["ids"][0]["ref"] = json!("blender-rna/v1/objects/Q3ViZQ@3");
+        assert!(
+            !output.is_valid(&with_ref),
+            "generation-bound refs are not portable between files"
+        );
+        let mut short_digest = snapshot;
+        short_digest["ids"][0]["content"] = json!("abc");
+        assert!(!output.is_valid(&short_digest));
+    }
+
+    #[test]
+    fn effect_commands_are_bounded_and_classified_by_their_file_effect() {
+        let plan = capability("driver.blender.effect.plan").unwrap();
+        assert_eq!(plan.descriptor.risk, Risk::Mutating);
+        let apply = capability("driver.blender.effect.apply").unwrap();
+        assert_eq!(apply.descriptor.risk, Risk::Destructive);
+        let plan_input = jsonschema::validator_for(&plan.descriptor.input_schema).unwrap();
+        assert!(
+            plan_input.is_valid(&json!({"base":"shadow/base.blend","target":"shadow/t.blend"}))
+        );
+        for invalid in [
+            json!({"base":"/etc/base.blend","target":"t.blend"}),
+            json!({"base":"base.txt","target":"t.blend"}),
+            json!({"base":"base.blend"}),
+            json!({"base":"base.blend","target":"t.blend","code":"import os"}),
+        ] {
+            assert!(!plan_input.is_valid(&invalid), "{invalid}");
+        }
+        let apply_input = jsonschema::validator_for(&apply.descriptor.input_schema).unwrap();
+        let change = json!({"op":"set_property","id":{"root":"objects","name":"Cube"},"property":"location","value":[1.0,0.0,0.0]});
+        let expected = "a".repeat(64);
+        assert!(apply_input.is_valid(
+            &json!({"path":"scene.blend","typed":[change.clone()],"expected_base":expected,"expected_state":expected})
+        ));
+        assert!(!apply_input.is_valid(
+            &json!({"path":"scene.blend","typed":[{"op":"run_script","source":"x"}],"expected_base":expected,"expected_state":expected})
+        ));
+        assert!(!apply_input.is_valid(
+            &json!({"path":"scene.blend","typed":[change.clone()],"expected_base":expected,"expected_state":"short"})
+        ));
+        let oversized: Vec<Value> = (0..=effect::MAX_TYPED_CHANGES)
+            .map(|_| change.clone())
+            .collect();
+        assert!(
+            !apply_input.is_valid(
+                &json!({"path":"scene.blend","typed":oversized,"expected_base":expected,"expected_state":expected})
+            )
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 HOME_ROOT=$(cd "$HOME" && pwd -P)
 case $(uname -s) in
   Linux) DEFAULT_PREFIX="$HOME_ROOT/.local/share/semwright" ;;
-  Darwin) DEFAULT_PREFIX="$HOME_ROOT/Library/Application Support/Semwright" ;;
+  Darwin) DEFAULT_PREFIX="$HOME_ROOT/.local/share/semwright" ;;
   *) fail 'This helper supports Linux and macOS only.' ;;
 esac
 MODE=${1:-}; shift || true

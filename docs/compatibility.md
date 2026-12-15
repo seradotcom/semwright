@@ -9,7 +9,7 @@ preflight keeps its failed Windows result as historical evidence. Consult
 
 | Environment or route | Implementation boundary | Current evidence | Remaining |
 |---|---|---|---|
-| Rust toolchain | MSRV 1.88; development pin 1.98.1 | locked workspace CI on both policy points | raise MSRV only through an explicit reviewed change |
+| Rust toolchain | MSRV 1.89; development pin 1.98.1 | locked workspace CI on both policy points | raise MSRV only through an explicit reviewed change |
 | Native SDK | application-owned model/storage/transactions over optional cooperation contracts and canonical Driver Host | public exact-SHA repository/file-profile/Driver/Graph/binding/package + real Host runs; six-platform portable baseline | Host E2E is currently a Linux accepted profile; portability does not imply real Host certification on every OS |
 | Linux portable/runtime core | Provider Runtime + platform boundary | workspace fmt/check/Clippy/tests/doctests/docs and source contract gates | live desktop matrix remains separate |
 | GNOME Wayland | AT-SPI + optional GJS bridge + portal | real GNOME Shell 46.0 Wayland semantic GTK/AT-SPI mutation, delta and stale-ref run; owner-approved keyboard+pointer `ConnectToEIS` grant/stop lifecycle; controlled Ubuntu 24.04 host acceptance with the `d442ee18` AT-SPI backport, including direct lifetime churn, normal/guarded Semwright snapshots, event-driven churn, stale-ref recovery and semantic mutation without SIGSEGV | broader Noble hardware/session and physical mixed-scale/multi-monitor matrix; historical isolated VM input and bridge-reconnect evidence is recorded separately |

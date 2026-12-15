@@ -7,20 +7,28 @@ complete reference for package selection, checksums, custom prefixes, source bui
 
 ```sh
 # Linux and macOS
-curl -fsSL https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.sh | sh
+curl -fsSL https://semwright.com/install.sh | sh
 ```
 
 ```powershell
 # Windows PowerShell (normal, not elevated)
-irm https://raw.githubusercontent.com/seradotcom/semwright/main/scripts/install/install.ps1 | iex
+irm https://semwright.com/install.ps1 | iex
 ```
 
-Read the script first if you prefer: it is short and does only this, in order:
+Read the script first if you prefer ([install.sh](https://semwright.com/install.sh),
+[install.ps1](https://semwright.com/install.ps1); the same files are attached to each release and
+listed in its `SHA256SUMS`). It is short and does only this, in order:
 
 1. picks the release bundle for your OS and CPU from GitHub Releases (`SEMWRIGHT_VERSION` pins one);
-2. downloads `SHA256SUMS` and the bundle and **stops before extracting** if the hash differs;
-3. runs the bundle's own receipt-checked installer into the default per-user prefix. An existing
-   install is upgraded only through its own uninstaller, which refuses if any installed file changed;
+2. downloads `SHA256SUMS` and the bundle and **stops before extracting** if the hash differs. Both
+   come from the same release, so this is an integrity check (it catches a damaged or truncated
+   download), not proof of publisher identity;
+3. runs the bundle's own receipt-checked installer into `~/.local/share/semwright` (Linux, macOS)
+   or `%LOCALAPPDATA%\Programs\Semwright` (Windows). Program files stay apart from the folders where
+   the broker keeps its state and configuration. An existing install is upgraded only through its own
+   uninstaller, which refuses if any installed file changed. An install left by an earlier version
+   in `%LOCALAPPDATA%\Semwright` or `~/Library/Application Support/Semwright` is removed the same way
+   once your AI apps point at the new location; its configuration and history are kept;
 4. runs `semwright setup`, which creates the observe-only config only when none exists;
 5. runs `semwright connect --detected` (skip with `SEMWRIGHT_NO_CONNECT=1`).
 
@@ -70,24 +78,30 @@ Semwright in Claude Desktop with no terminal step.
 
 ## Install a release bundle
 
-The normal installation path is the [Semwright v1.0.0 public release](https://github.com/seradotcom/semwright/releases/tag/v1.0.0):
+The normal installation path is the [Semwright v1.1.0 public release](https://github.com/seradotcom/semwright/releases/tag/v1.1.0):
 download the matching bundle and `SHA256SUMS`, verify, install, run `semwright setup`, then copy the
 printed MCP configuration into your client. No Rust build is required.
 
-The 1.0.0 source is prepared for final validation; these public download destinations activate
-only after independent security review and the final exact-SHA release gates pass.
+Each release's notes state its verification evidence and limits, including the status of
+independent security review.
 Build from source below remains a secondary contributor path.
 
 | Platform | Architecture | Public package |
 | --- | --- | --- |
-| Linux | x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-x86_64.tar.gz) · [amd64 deb](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright_1.0.0_amd64.deb) |
-| Linux | aarch64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-aarch64.tar.gz) · [arm64 deb](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright_1.0.0_arm64.deb) |
-| macOS | Intel x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-macos-x86_64.tar.gz) |
-| macOS | Apple Silicon arm64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-macos-arm64.tar.gz) |
-| Windows | x86_64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-windows-x86_64.zip) |
-| Windows | ARM64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.0.0/semwright-1.0.0-windows-arm64.zip) |
+| Linux | x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-x86_64.tar.gz) · [amd64 deb](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright_1.1.0_amd64.deb) |
+| Linux | aarch64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-aarch64.tar.gz) · [arm64 deb](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright_1.1.0_arm64.deb) |
+| macOS | Intel x86_64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-x86_64.tar.gz) |
+| macOS | Apple Silicon arm64 | [tar.gz](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-arm64.tar.gz) |
+| Windows | x86_64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-x86_64.zip) |
+| Windows | ARM64 | [zip](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-arm64.zip) |
 
-[Download SHA256SUMS](https://github.com/seradotcom/semwright/releases/download/v1.0.0/SHA256SUMS).
+[Download SHA256SUMS](https://github.com/seradotcom/semwright/releases/download/v1.1.0/SHA256SUMS).
+
+Claude Desktop bundles, built from the packages above:
+[macOS Apple Silicon](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-arm64.mcpb) ·
+[macOS Intel](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-macos-x86_64.mcpb) ·
+[Windows x86_64](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-x86_64.mcpb) ·
+[Windows ARM64](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-arm64.mcpb).
 
 Each portable bundle contains all five commands (`semwright`, `semwrightd`, `semwright-mcp`,
 `semwright-inspect`, `semwright-sandbox`), required packaged macOS native libraries where applicable,
@@ -103,13 +117,13 @@ an operating-system or organization security policy.
 
 ### Linux — x86_64 or aarch64
 
-Choose the matching architecture; the examples below use 1.0.0:
+Choose the matching architecture; the examples below use 1.1.0:
 
 ```sh
-sha256sum semwright-1.0.0-x86_64.tar.gz
+sha256sum semwright-1.1.0-x86_64.tar.gz
 # Compare with the matching entry in the external SHA256SUMS.
-tar -xzf semwright-1.0.0-x86_64.tar.gz
-cd semwright-1.0.0-x86_64
+tar -xzf semwright-1.1.0-x86_64.tar.gz
+cd semwright-1.1.0-x86_64
 ./install.sh
 "$HOME/.local/share/semwright/bin/semwright" setup
 ```
@@ -122,7 +136,7 @@ baseline; other Linux distributions/library versions require separate compatibil
 On compatible Debian/Ubuntu systems, the matching `.deb` is an alternative:
 
 ```sh
-sudo apt install ./semwright_1.0.0_amd64.deb
+sudo apt install ./semwright_1.1.0_amd64.deb
 semwright --help
 # Later, to remove the package:
 sudo apt remove semwright
@@ -136,14 +150,14 @@ it does not enable a service or give the daemon root authority. Never run the da
 Check the ZIP's SHA-256 against the matching external manifest entry, then extract it:
 
 ```powershell
-Get-FileHash .\semwright-1.0.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\semwright-1.0.0-windows-x86_64.zip -DestinationPath .\semwright-release
-Set-Location .\semwright-release\semwright-1.0.0-windows-x86_64
+Get-FileHash .\semwright-1.1.0-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\semwright-1.1.0-windows-x86_64.zip -DestinationPath .\semwright-release
+Set-Location .\semwright-release\semwright-1.1.0-windows-x86_64
 .\Install-Semwright.ps1
-& "$env:LOCALAPPDATA\Semwright\bin\semwright.exe" setup
+& "$env:LOCALAPPDATA\Programs\Semwright\bin\semwright.exe" setup
 ```
 
-Use the `windows-arm64` ZIP for ARM64. Installation defaults to `%LOCALAPPDATA%\Semwright`,
+Use the `windows-arm64` ZIP for ARM64. Installation defaults to `%LOCALAPPDATA%\Programs\Semwright`,
 requires no administrator rights, and accepts `-Prefix` for another new directory under your user
 profile. It never edits PATH, registry, services or security settings. These are unsigned portable
 ZIPs, not MSI/MSIX or Authenticode-signed applications. SmartScreen and script execution policy are
@@ -155,15 +169,15 @@ evaluation/distribution method. No reputation or signing claim is made.
 Use `macos-arm64` for Apple Silicon and `macos-x86_64` for Intel:
 
 ```sh
-shasum -a 256 semwright-1.0.0-macos-arm64.tar.gz
+shasum -a 256 semwright-1.1.0-macos-arm64.tar.gz
 # Compare with the matching entry in the external SHA256SUMS.
-tar -xzf semwright-1.0.0-macos-arm64.tar.gz
-cd semwright-1.0.0-macos-arm64
+tar -xzf semwright-1.1.0-macos-arm64.tar.gz
+cd semwright-1.1.0-macos-arm64
 ./install.sh
-"$HOME/Library/Application Support/Semwright/bin/semwright" setup
+"$HOME/.local/share/semwright/bin/semwright" setup
 ```
 
-The default prefix is `$HOME/Library/Application Support/Semwright`; `--prefix` selects another new
+The default prefix is `$HOME/.local/share/semwright`; `--prefix` selects another new
 directory under HOME. Native runtime libraries remain beside the commands in the packaged layout.
 These are unsigned/unnotarized archives, not notarized apps or TCC-certified deployments. Helpers do
 not remove quarantine, disable Gatekeeper/SIP, change TCC databases or grant consent.
@@ -192,15 +206,13 @@ authority escalation.
 Use the installed helper, or the extracted helper with the same explicit prefix:
 
 ```sh
-# Linux default:
+# Linux and macOS default:
 "$HOME/.local/share/semwright/uninstall.sh"
-# macOS default:
-"$HOME/Library/Application Support/Semwright/uninstall.sh"
 ```
 
 ```powershell
 # Windows default:
-& "$env:LOCALAPPDATA\Semwright\Uninstall-Semwright.ps1"
+& "$env:LOCALAPPDATA\Programs\Semwright\Uninstall-Semwright.ps1"
 ```
 
 Stop any broker you started before uninstalling. Installation refuses every existing destination,
@@ -233,7 +245,7 @@ sudo apt-get install --no-install-recommends -y git build-essential pkg-config c
 
 Install Rust through its official distribution and make Cargo available in your shell.
 `rust-toolchain.toml` pins **1.98.1**, including rustfmt and Clippy; the declared workspace MSRV is
-**1.88**. Network access is needed for an empty dependency cache. Preserve `Cargo.lock` and use
+**1.89**. Network access is needed for an empty dependency cache. Preserve `Cargo.lock` and use
 `--locked`; do not regenerate it to get past a failed build. Never run the daemon as root.
 
 ## Development quickstart
@@ -296,8 +308,10 @@ semwright --json doctor
 semwright ui snapshot --max-nodes 100
 ```
 
-Observe access can reveal application labels. Sensitive actions need a separate foreground
-`--approval-console`; do not connect an agent to the operator terminal. See [permissions](permissions.md).
+Observe access can reveal application labels. Sensitive actions need human approval: either
+the broker's desktop window (`--approval-dialog`, the default when `semwright-mcp` starts the
+broker) or a separate foreground `--approval-console`; do not connect an agent to the operator
+terminal. See [permissions](permissions.md).
 
 ## Optional user service
 
