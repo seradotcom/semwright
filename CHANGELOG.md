@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Blender 5 is now the target for the Blender driver. Blender 5.3 and Blender 4.5 LTS are certified
+  and tested in CI. Other versions from 4.2 on also start: the driver checks which Blender APIs are
+  present and turns off only the operations that need a missing one, with a message that names the
+  missing API and the certified versions. `driver.blender.introspect.summary` and the driver health
+  report show the running version, whether it is certified and what is turned off. Versions older
+  than 4.2 are refused. On Blender 5, Grease Pencil operations use the renamed `grease_pencils` root,
+  the new `annotations` root is managed, and `blender.render.settings` accepts both `BLENDER_EEVEE`
+  and `BLENDER_EEVEE_NEXT`.
 - Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
   `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
   return a coverage map: what is edited with typed operations, which exported variables, signals,

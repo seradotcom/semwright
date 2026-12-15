@@ -22,6 +22,7 @@ pub const DETAIL_BATCH: usize = 8;
 
 const SIMPLE_CREATE_ROOTS: &[&str] = &[
     "actions",
+    "annotations",
     "armatures",
     "brushes",
     "cameras",
