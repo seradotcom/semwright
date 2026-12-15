@@ -22,6 +22,8 @@ jobs:
     # Node 22's vcbuild only finds Visual Studio 2022, which windows-2022 provides.
     runs-on: windows-2022
     timeout-minutes: 330
+    outputs:
+      node_sha256: ${{ steps.digest.outputs.node_sha256 }}
     concurrency:
       group: motion-canvas-windows-node-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: false
@@ -40,7 +42,16 @@ jobs:
       - name: Check the built Node can start a child process
         run: |
           "$RUNNER_TEMP/windows-node/node.exe" -e "const r=require('node:child_process').spawnSync(process.execPath,['-v'],{encoding:'utf8',timeout:10000}); if(r.status!==0) process.exit(1); console.log(r.stdout.trim())"
-          sha256sum "$RUNNER_TEMP/windows-node/node.exe"
+      - id: digest
+        name: Record the Node digest
+        run: echo "node_sha256=$(sha256sum "$RUNNER_TEMP/windows-node/node.exe" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      # The cache can be evicted between jobs; hand the exact binary to the render job.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows-node-x64
+          path: ${{ runner.temp }}/windows-node/node.exe
+          if-no-files-found: error
+          retention-days: 3
 
   windows-render:
     needs: windows-node
@@ -78,15 +89,18 @@ jobs:
       - name: Probe exact runtime outside the sandbox
         working-directory: integrations/motion-canvas/runtime
         run: npm run probe
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
+          name: windows-node-x64
           path: ${{ runner.temp }}/windows-node
-          key: windows-node-x64-${{ hashFiles('packaging/windows-node/**') }}
-          fail-on-cache-miss: true
       - name: Stage owner-pinned Node tool for Driver Host
+        env:
+          NODE_SHA256: ${{ needs.windows-node.outputs.node_sha256 }}
         run: |
           tool="$RUNNER_TEMP/semwright-motion-node.exe"
           cp "$RUNNER_TEMP/windows-node/node.exe" "$tool"
+          actual="$(sha256sum "$tool" | awk '{print $1}')"
+          test -n "$NODE_SHA256" && test "$actual" = "$NODE_SHA256"
           mkdir -p verification/motion-canvas-windows
           echo "node_sha256=$(sha256sum "$tool" | awk '{print $1}')" > verification/motion-canvas-windows/runtime-tool-attestation.txt
           cat verification/motion-canvas-windows/runtime-tool-attestation.txt
