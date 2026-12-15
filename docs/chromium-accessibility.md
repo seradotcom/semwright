@@ -11,12 +11,12 @@ semantic UI operations (`ui.snapshot`, `ui.find`, `ui.invoke`, `ui.set_text`) in
 
 ## Apps that are already running
 
-- **Windows.** A window-scoped `ui.snapshot` of a Chromium window (class `Chrome_WidgetWin_*`)
-  first sends each renderer host window (`Chrome_RenderWidgetHostHWND`) the requests a screen
-  reader sends: the MSAA client object and its name, and the UI Automation root, AutomationId and
-  TextPattern. The first snapshot of a window waits up to 1.5 seconds for the web tree to
-  appear; later snapshots do not wait. No system-wide setting such as the screen reader flag is
-  changed.
+- **Windows.** Before `ui.snapshot` or `ui.find` walks the UI Automation tree, Semwright sends
+  each renderer host window (`Chrome_RenderWidgetHostHWND`) of every visible Chromium window
+  (class `Chrome_WidgetWin_*`) the requests a screen reader sends: the MSAA client object and its
+  name, and the UI Automation root, AutomationId and TextPattern. The first time a renderer is seen,
+  Semwright waits up to 1.5 seconds for its web tree to appear; later snapshots do not wait. No
+  system-wide setting such as the screen reader flag is changed.
 - **macOS.** When Semwright first observes an application it sets `AXManualAccessibility` on the
   application element, the app-scoped request that Chromium and Electron honour. Semwright does
   not set `AXEnhancedUserInterface`, which changes window animation and positioning in some apps.
