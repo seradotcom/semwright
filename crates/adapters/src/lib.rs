@@ -1,5 +1,4 @@
 //! First-party application-native adapters. They never evaluate agent-supplied code.
-#[cfg(unix)]
 pub mod blender;
 #[cfg(unix)]
 pub mod chromium;

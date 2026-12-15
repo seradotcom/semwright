@@ -137,6 +137,26 @@ Setup creates `mcp-client.json` with the exact installed `semwright-mcp` path:
 
 Run `semwright connect --detected` to add it for you, or copy the entry into the MCP client you choose. With `--start-broker` (included in the generated entry) the MCP frontend starts the broker on demand with this config; it never broadens policy.
 
+## 4. First real task: Blender
+
+If you have Blender 4.2 or newer, one flow takes you from installation to a verified scene saved
+in a project folder you choose. It works the same on Windows, macOS and Linux:
+
+```sh
+semwright blender detect
+semwright blender install-addon
+semwright blender setup --workspace <project folder>
+semwrightd --config <path to daemon.toml>   # restart the broker in a terminal
+semwright blender launch
+semwright blender first-task
+```
+
+`detect` finds your Blender, `install-addon` copies the built-in add-on into Blender's user add-on
+folder, `setup` grants that one folder to the broker, `launch` opens Blender with the add-on enabled
+for that session, and `first-task` adds a cube with a material, saves a new copy and checks it. It needs no
+approval: it never opens a file over your scene or replaces a file. Add `--dry-run` to see what a command
+would do, and `--json` for a machine-readable result. Details: [Blender](blender.md).
+
 ## What should I install?
 
 For normal use, install the **one native Semwright core bundle** for your OS and architecture. Splitting CLI/TUI/MCP into separately versioned downloads would create avoidable version-skew and support problems.

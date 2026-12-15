@@ -1,4 +1,6 @@
 //! Desktop composition ONLY. The broker, policy and protocols are shared.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use semwright_adapters::blender::Blender;
 use semwright_adapters::chromium::BrowserConfig;
 use semwright_platform_api::DesktopHost;
 use semwright_platform_common::{Application, fake::FakeDesktop};
@@ -21,6 +23,7 @@ pub async fn bootstrap(
     browser: BrowserConfig,
     filesystem_grants: Vec<FilesystemGrant>,
     blender_socket: Option<PathBuf>,
+    blender_endpoint: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     if fake {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -40,6 +43,7 @@ pub async fn bootstrap(
         browser,
         filesystem_grants,
         blender_socket,
+        blender_endpoint,
     )
     .await?;
     host.environment["root_fixture_only"] = serde_json::json!(false);
@@ -54,8 +58,9 @@ async fn native(
     b: BrowserConfig,
     filesystem_grants: Vec<FilesystemGrant>,
     s: Option<PathBuf>,
+    e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    semwright_platform_linux::bootstrap(r, state, a, b, filesystem_grants, s).await
+    semwright_platform_linux::bootstrap(r, state, a, b, filesystem_grants, s, e).await
 }
 
 #[cfg(target_os = "macos")]
@@ -66,6 +71,7 @@ async fn native(
     b: BrowserConfig,
     _filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
+    e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     if !a.is_empty() || !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
         return Err(Error::new(
@@ -73,13 +79,16 @@ async fn native(
             "Configured application/Chromium launch is currently available only on Linux",
         ));
     }
-    Ok(DesktopHost {
+    let mut host = DesktopHost {
         backends: vec![Arc::new(
             semwright_platform_macos::Macos::new(&r.join("artifacts")).await?,
         )],
         environment: serde_json::json!({"os":"macos","native_api":"public","minimum_os":"14.0","application_launch":"unavailable","linux_application_adapter_launch":"unavailable","third_party_driver_sandbox":"unavailable_fail_closed"}),
         keepalive: Box::new(()),
-    })
+    };
+    // macOS has no peer-credentialed Blender socket; the add-on uses authenticated loopback.
+    host.backends.push(Arc::new(Blender::new(None, e)));
+    Ok(host)
 }
 
 #[cfg(target_os = "windows")]
@@ -90,6 +99,7 @@ async fn native(
     b: BrowserConfig,
     _filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
+    e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     if !a.is_empty() || !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
         return Err(Error::new(
@@ -98,7 +108,7 @@ async fn native(
         ));
     }
     let principal = semwright_platform_services::current_principal()?;
-    Ok(DesktopHost {
+    let mut host = DesktopHost {
         backends: vec![Arc::new(semwright_platform_windows::Windows::new(
             &r.join("artifacts"),
         )?)],
@@ -109,7 +119,10 @@ async fn native(
             "third_party_driver_sandbox":"unavailable_fail_closed"
         }),
         keepalive: Box::new(()),
-    })
+    };
+    // Windows has no Unix socket; the add-on uses authenticated loopback.
+    host.backends.push(Arc::new(Blender::new(None, e)));
+    Ok(host)
 }
 
 #[cfg(target_os = "linux")]
