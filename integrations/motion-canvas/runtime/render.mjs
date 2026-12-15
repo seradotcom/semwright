@@ -48,13 +48,28 @@ async function windowsSpawnProbe(browser, launchEnv) {
     try { const r = run(); result[name] = r.error ? String(r.error.code ?? 'error') : `status:${r.status}`; }
     catch (error) { result[name] = String(error?.code ?? 'throw'); }
   };
+  const access = async (name, target) => {
+    try { await fsPromises.access(target); result[name] = 'ok'; }
+    catch (error) { result[name] = String(error?.code ?? 'error'); }
+  };
   try { const handle = await fsPromises.open(browser, 'r'); await handle.close(); result.open = 'ok'; }
   catch (error) { result.open = String(error?.code ?? 'error'); }
-  record('node_ignore', () => spawnSync(process.execPath, ['-e', '0'], {stdio: 'ignore', timeout: 20000}));
-  record('node_pipes', () => spawnSync(process.execPath, ['-e', '0'], {stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], timeout: 20000}));
-  record('browser_ignore', () => spawnSync(browser, ['--version'], {stdio: 'ignore', timeout: 20000}));
-  record('browser_env', () => spawnSync(browser, ['--version'], {stdio: 'ignore', env: launchEnv, timeout: 20000}));
-  record('browser_pipes', () => spawnSync(browser, ['--version'], {stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], env: launchEnv, timeout: 20000}));
+  await access('cwd_access', process.cwd());
+  await access('tmp_access', os.tmpdir());
+  const system32 = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+  const cmd = path.join(system32, 'cmd.exe');
+  await access('cmd_access', cmd);
+  const quick = {stdio: 'ignore', timeout: 20000};
+  record('node_ignore', () => spawnSync(process.execPath, ['-e', '0'], quick));
+  record('node_hidden', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true}));
+  record('node_detached', () => spawnSync(process.execPath, ['-e', '0'], {...quick, detached: true}));
+  record('node_tmp_cwd', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true, cwd: os.tmpdir()}));
+  record('node_min_env', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true, env: {SystemRoot: process.env.SystemRoot ?? ''}}));
+  record('cmd_hidden', () => spawnSync(cmd, ['/d', '/c', 'exit 3'], {...quick, windowsHide: true}));
+  record('cmd_system32_cwd', () => spawnSync(cmd, ['/d', '/c', 'exit 3'], {...quick, windowsHide: true, cwd: system32}));
+  record('browser_ignore', () => spawnSync(browser, ['--version'], quick));
+  record('browser_hidden', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv}));
+  record('browser_tmp_cwd', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv, cwd: os.tmpdir()}));
   process.stderr.write(JSON.stringify({phase: 'windows_spawn_probe', ...result}) + '\n');
 }
 function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
