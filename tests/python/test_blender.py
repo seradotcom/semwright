@@ -323,10 +323,10 @@ class HostTests(unittest.TestCase):
 class EndpointDirectoryTests(unittest.TestCase):
     def test_matches_the_broker_per_os(self):
         cases = [
-            ({"SEMWRIGHT_BLENDER_ENDPOINT_DIR": "/x/override", "HOME": "/home/u"}, "linux", Path("/x/override")),
-            ({"HOME": "/home/u"}, "linux", Path("/home/u/.local/state/semwright/blender")),
-            ({"HOME": "/home/u", "XDG_STATE_HOME": "/state"}, "linux", Path("/state/semwright/blender")),
-            ({"HOME": "/Users/u"}, "darwin", Path("/Users/u/Library/Application Support/Semwright/blender")),
+            ({"SEMWRIGHT_BLENDER_ENDPOINT_DIR": "/x/override", "HOME": "/home/user"}, "linux", Path("/x/override")),
+            ({"HOME": "/home/user"}, "linux", Path("/home/user/.local/state/semwright/blender")),
+            ({"HOME": "/home/user", "XDG_STATE_HOME": "/state"}, "linux", Path("/state/semwright/blender")),
+            ({"HOME": "/Users/user"}, "darwin", Path("/Users/user/Library/Application Support/Semwright/blender")),
         ]
         for environ, platform, expected in cases:
             with self.subTest(platform=platform, environ=environ):

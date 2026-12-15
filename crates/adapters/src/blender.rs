@@ -749,11 +749,11 @@ mod tests {
     #[test]
     fn macos_default_endpoint_uses_application_support() {
         let resolved =
-            endpoint_file_from_env(|key| (key == "HOME").then(|| OsString::from("/Users/u")));
+            endpoint_file_from_env(|key| (key == "HOME").then(|| OsString::from("/Users/user")));
         assert_eq!(
             resolved.ok(),
             Some(PathBuf::from(
-                "/Users/u/Library/Application Support/Semwright/blender/bridge.json"
+                "/Users/user/Library/Application Support/Semwright/blender/bridge.json"
             ))
         );
     }
@@ -762,12 +762,12 @@ mod tests {
     #[test]
     fn windows_default_endpoint_uses_local_app_data() {
         let resolved = endpoint_file_from_env(|key| {
-            (key == "LOCALAPPDATA").then(|| OsString::from(r"C:\Users\u\AppData\Local"))
+            (key == "LOCALAPPDATA").then(|| OsString::from(r"C:\Users\user\AppData\Local"))
         });
         assert_eq!(
             resolved.ok(),
             Some(PathBuf::from(
-                r"C:\Users\u\AppData\Local\Semwright\blender\bridge.json"
+                r"C:\Users\user\AppData\Local\Semwright\blender\bridge.json"
             ))
         );
     }
@@ -775,17 +775,17 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_profile_containment_is_component_wise() {
-        let root = Path::new(r"C:\Users\u\AppData\Local");
+        let root = Path::new(r"C:\Users\user\AppData\Local");
         assert!(path_within(
-            Path::new(r"c:\users\U\appdata\local\Semwright\blender\bridge.json"),
+            Path::new(r"c:\users\user\appdata\local\Semwright\blender\bridge.json"),
             root
         ));
         assert!(!path_within(
-            Path::new(r"C:\Users\u\AppData\LocalOther\bridge.json"),
+            Path::new(r"C:\Users\user\AppData\LocalOther\bridge.json"),
             root
         ));
         assert!(!path_within(
-            Path::new(r"C:\Users\u\AppData\Local\..\..\x\bridge.json"),
+            Path::new(r"C:\Users\user\AppData\Local\..\..\x\bridge.json"),
             root
         ));
         assert!(!path_within(root, root));

@@ -102,7 +102,7 @@ Setup does three things, and each is idempotent:
    | Linux | `${XDG_STATE_HOME:-~/.local/state}/semwright/blender/addon.json` |
 
    ```json
-   {"version":1,"workspace":"/home/you/blender-projects/semwright"}
+   {"version":1,"workspace":"/home/user/blender-projects/semwright"}
    ```
 
 3. Applies the `blender-first-task` preset to the broker's owner configuration (`daemon.toml`,
@@ -115,7 +115,7 @@ Setup does three things, and each is idempotent:
 
    [[policy.filesystem]]
    name = "blender-workspace"
-   path = "/home/you/blender-projects/semwright"
+   path = "/home/user/blender-projects/semwright"
    read = true
    write = true
    ```
