@@ -10,7 +10,6 @@ This is the same reviewed exception as the armature Edit Mode transaction; it is
 operator gateway.
 """
 import math
-import re
 from contextlib import contextmanager
 
 from .semantic import SemanticError, _finite, _text
