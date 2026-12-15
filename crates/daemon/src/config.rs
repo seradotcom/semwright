@@ -25,7 +25,11 @@ pub struct Config {
     pub applications: BTreeMap<String, Application>,
     #[serde(default)]
     pub browser: BrowserConfig,
+    /// Linux-only peer-credentialed Blender socket (protocol 1), used while it exists.
     pub blender_socket: Option<PathBuf>,
+    /// Blender add-on loopback endpoint file (protocol 2). Defaults per OS when unset.
+    #[serde(default)]
+    pub blender_endpoint: Option<PathBuf>,
     /// Trusted executables explicitly selected by the owner. Tool calls remain policy-gated.
     #[serde(default)]
     pub trusted_mcp_stdio_upstreams: Vec<StdioUpstreamConfig>,
@@ -64,6 +68,7 @@ impl Default for Config {
             applications: BTreeMap::new(),
             browser: BrowserConfig::default(),
             blender_socket: None,
+            blender_endpoint: None,
             trusted_mcp_stdio_upstreams: vec![],
             plugins: vec![],
             drivers: vec![],

@@ -1288,6 +1288,10 @@ async fn local(cli: &Cli) -> Result<bool> {
             let result = connect_result(cli, clients, *detected, *remove, *print)?;
             print_connect(&result, cli.json)?;
         }
+        Command::Blender { command } => {
+            return blender::run_local(command, setup_config_directory, cli.json, cli.dry_run)
+                .await;
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 *shell,
@@ -1441,7 +1445,23 @@ async fn run(cli: &Cli) -> Result<i32> {
         .clone()
         .map(Ok)
         .unwrap_or_else(|| ipc::default_session_ticket(&socket))?;
-    let mut client = ipc::connect_persistent(&socket, &ticket).await?;
+    let connected = ipc::connect_persistent(&socket, &ticket).await;
+    if let Command::Blender {
+        command: blender::BlenderCommand::FirstTask { workspace },
+    } = &cli.command
+    {
+        let broker_config = setup_config_directory()
+            .ok()
+            .map(|directory| directory.join("daemon.toml"));
+        return blender::first_task(
+            connected,
+            workspace.as_deref(),
+            broker_config.as_deref(),
+            cli.json,
+        )
+        .await;
+    }
+    let mut client = connected?;
     if let Command::Skill { command } = &cli.command {
         return manage_skill_remote(cli, command, &mut client).await;
     }
