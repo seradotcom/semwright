@@ -96,11 +96,16 @@ bound to a live `win:` reference from `window.list`; none of them can address th
   broker refuses a point outside the window or off every monitor, a point another window covers,
   a capture from a different window, and a window resized since the capture. It checks the window
   position again immediately before the input, so a window that moved in between is not clicked.
+  A drag checks the end point again before releasing the button: if the window moved or another
+  window now covers that point, it presses Escape to cancel the drag, then releases the button and
+  reports a conflict. Capture files left by a broker that stopped early are deleted when the
+  broker starts again.
 
 Coordinates are physical pixels. Image pixel (0, 0) is the top-left corner of the window's visible
 frame, the same rectangle the capture shows. The broker measures the window, the monitors and the
-cursor with a per-monitor DPI aware thread, so positions stay exact on scaled displays and on
-monitors left of or above the primary one. The result reports `origin` (the frame's top-left on the
+cursor with a per-monitor DPI aware thread, so that positions are meant to stay exact on scaled
+displays and on monitors left of or above the primary one. That is the design; it has not yet been
+exercised on a real desktop (see [compatibility](compatibility.md)). The result reports `origin` (the frame's top-left on the
 virtual desktop), `dpi_scale` and `image_scale`. A click reports `delivery_verified: false`:
 verify the effect with `ui.*`, a driver, or a fresh capture.
 
