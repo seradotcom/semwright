@@ -3,8 +3,9 @@
 //! A grant is created only from an affirmative operator answer on the trusted approval
 //! channel. It lives in broker memory, is bound to one broker session, one provider
 //! generation, one resolved application and a risk ceiling, and it is consumed by a bounded
-//! number of operations. Sensitive risk classes are never grantable. Nothing in the wire
-//! protocol can create, extend or inspect a grant.
+//! number of operations. Sensitive risk classes are never grantable, with one narrow
+//! exception: repeated captures of one already-approved window (see [`WINDOW_CAPTURE`]).
+//! Nothing in the wire protocol can create, extend or inspect a grant.
 use semwright_types::{Error, Result, Risk, unique_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,6 +13,10 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
+
+/// The one `secret_access` command a session grant may cover, and only for the exact window
+/// reference the operator approved. The broker supplies the window identity, never the client.
+pub const WINDOW_CAPTURE: &str = "screen.capture_window";
 
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_GRANTS: usize = 64;
@@ -83,6 +88,14 @@ impl SessionGrantConfig {
     pub fn grantable(&self, risk: Risk) -> bool {
         self.enabled && risk.mutates() && !risk.sensitive()
     }
+    /// Whether this exact operation may be covered: an ordinary mutation, or a capture of one
+    /// broker-resolved window.
+    pub fn grantable_request(&self, request: &GrantRequest<'_>) -> bool {
+        if request.command == WINDOW_CAPTURE {
+            return self.enabled && request.risk == Risk::SecretAccess && request.target.is_some();
+        }
+        request.target.is_none() && self.grantable(request.risk)
+    }
 }
 
 /// How far an operator chose to extend one approval.
@@ -107,6 +120,8 @@ pub struct GrantRequest<'a> {
     pub risk: Risk,
     /// Size of the largest collection in the validated arguments; see [`argument_items`].
     pub items: usize,
+    /// Broker-resolved target the grant is pinned to. Only [`WINDOW_CAPTURE`] sets it.
+    pub target: Option<&'a str>,
 }
 
 /// Size of the largest array or nested object anywhere in `args`. A typed operation names
@@ -144,6 +159,8 @@ pub struct GrantOffer {
     pub max_operations: u32,
     pub max_operations_per_minute: u32,
     pub max_items_per_operation: u32,
+    /// The permission covers captures of the approved window only.
+    pub window_capture: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +184,7 @@ struct Grant {
     generation: Option<u64>,
     app: Option<String>,
     command: Option<String>,
+    target: Option<String>,
     ceiling: Risk,
     expires: Instant,
     remaining: u32,
@@ -183,7 +201,12 @@ impl Grant {
                 .command
                 .as_deref()
                 .is_none_or(|command| command == request.command)
-            && rank(request.risk).is_some_and(|risk| Some(risk) <= rank(self.ceiling))
+            && self.target.as_deref() == request.target
+            && if self.target.is_some() {
+                request.command == WINDOW_CAPTURE && request.risk == self.ceiling
+            } else {
+                rank(request.risk).is_some_and(|risk| Some(risk) <= rank(self.ceiling))
+            }
     }
 }
 fn rank(risk: Risk) -> Option<u8> {
@@ -206,7 +229,7 @@ impl GrantStore {
         }
     }
     pub fn offer(&self, request: &GrantRequest<'_>) -> Option<GrantOffer> {
-        self.config.grantable(request.risk).then(|| GrantOffer {
+        self.config.grantable_request(request).then(|| GrantOffer {
             provider: request.provider.into(),
             app: request.app.map(String::from),
             risk: request.risk,
@@ -214,11 +237,12 @@ impl GrantStore {
             max_operations: self.config.max_operations,
             max_operations_per_minute: self.config.max_operations_per_minute,
             max_items_per_operation: self.config.max_items_per_operation,
+            window_capture: request.target.is_some(),
         })
     }
     /// Decide whether an existing grant covers `request`, consuming budget when it does.
     pub fn authorize(&mut self, request: &GrantRequest<'_>, now: Instant) -> Authorization {
-        if !self.config.grantable(request.risk) {
+        if !self.config.grantable_request(request) {
             return Authorization::NotCovered;
         }
         self.grants.retain(|grant| grant.expires > now);
@@ -269,9 +293,16 @@ impl GrantStore {
         scope: GrantScope,
         now: Instant,
     ) -> Option<String> {
-        if !self.config.grantable(request.risk) {
+        if !self.config.grantable_request(request) {
             return None;
         }
+        // A window capture permission never widens to a provider: it stays on this command
+        // and this window whatever scope the operator picked.
+        let scope = if request.target.is_some() {
+            GrantScope::Command
+        } else {
+            scope
+        };
         self.grants
             .retain(|grant| grant.expires > now && !grant.covers(request));
         if self.grants.len() >= MAX_ACTIVE_GRANTS {
@@ -285,6 +316,7 @@ impl GrantStore {
             generation: request.generation,
             app: request.app.map(String::from),
             command: (scope == GrantScope::Command).then(|| request.command.into()),
+            target: request.target.map(String::from),
             ceiling: request.risk,
             expires: now + Duration::from_secs(self.config.ttl_seconds),
             remaining: self.config.max_operations - 1,
@@ -346,6 +378,7 @@ mod tests {
             command,
             risk,
             items: 1,
+            target: None,
         }
     }
     fn store() -> GrantStore {
@@ -395,6 +428,63 @@ mod tests {
             store.authorize(&request("node.delete", Risk::Destructive), now),
             Authorization::NotCovered
         );
+    }
+
+    #[test]
+    fn window_capture_grant_covers_only_that_window_and_command() {
+        let mut store = store();
+        let now = Instant::now();
+        let capture = GrantRequest {
+            command: WINDOW_CAPTURE,
+            risk: Risk::SecretAccess,
+            target: Some("windows:win:aa#1"),
+            ..request(WINDOW_CAPTURE, Risk::SecretAccess)
+        };
+        // Without a broker-resolved window there is nothing to pin the grant to.
+        let untargeted = GrantRequest {
+            target: None,
+            ..capture
+        };
+        assert!(store.offer(&untargeted).is_none());
+        assert!(store.issue(&untargeted, GrantScope::Command, now).is_none());
+        // Other secret commands stay ungrantable even with a target.
+        let clipboard = GrantRequest {
+            command: "clipboard.read",
+            ..capture
+        };
+        assert!(store.offer(&clipboard).is_none());
+        let offer = store.offer(&capture).unwrap();
+        assert!(offer.window_capture);
+        // A provider scope is narrowed to this command and window.
+        store.issue(&capture, GrantScope::Provider, now).unwrap();
+        assert!(covered(&mut store, &capture, now));
+        let other_window = GrantRequest {
+            target: Some("windows:win:bb#1"),
+            ..capture
+        };
+        assert!(!covered(&mut store, &other_window, now));
+        assert!(!covered(&mut store, &clipboard, now));
+        let other_session = GrantRequest {
+            session: "session-b",
+            ..capture
+        };
+        assert!(!covered(&mut store, &other_session, now));
+        for (command, risk) in [
+            ("pointer.click_at", Risk::Mutating),
+            ("node.fill.set", Risk::MutatingReversible),
+            ("node.delete", Risk::Destructive),
+        ] {
+            let mut other = request(command, risk);
+            assert!(!covered(&mut store, &other, now), "{command}");
+            other.target = Some("windows:win:aa#1");
+            assert!(!covered(&mut store, &other, now), "{command} with target");
+        }
+        // Expiry still applies.
+        assert!(!covered(
+            &mut store,
+            &capture,
+            now + Duration::from_secs(SessionGrantConfig::default().ttl_seconds + 1)
+        ));
     }
 
     #[test]

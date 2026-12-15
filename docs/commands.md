@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-166 built-in descriptors. A descriptor is not proof of live backend support.
+169 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -53,8 +53,11 @@ for many backends at this stage; strengthening them is a release gate.
 | `input.type` | `input.keyboard` | mutating | 10000 ms | portal, macos, windows |
 | `pointer.move` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
 | `pointer.click` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
+| `pointer.click_at` | `input.pointer` | mutating | 10000 ms | windows |
+| `pointer.drag` | `input.pointer` | mutating | 15000 ms | windows |
 | `pointer.scroll` | `input.pointer` | mutating | 10000 ms | portal, macos, windows |
 | `screen.capture` | `screen.capture` | secret_access | 120000 ms | portal, macos, windows |
+| `screen.capture_window` | `screen.capture` | secret_access | 20000 ms | windows |
 | `screen.stream_info` | `desktop.observe` | read_only | 10000 ms | portal |
 | `screen.stream.start` | `screen.capture` | secret_access | 120000 ms | portal |
 | `screen.stream.capture` | `screen.capture` | secret_access | 45000 ms | portal |
@@ -1401,6 +1404,142 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 }
 ```
 
+## `pointer.click_at`
+
+Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^win:[0-9a-f]{32}$"
+    },
+    "x": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 16384
+    },
+    "y": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 16384
+    },
+    "button": {
+      "type": "string",
+      "enum": [
+        "left",
+        "middle",
+        "right"
+      ]
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+    },
+    "capture": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^cap:[0-9a-f]{32}$"
+    }
+  },
+  "required": [
+    "ref",
+    "x",
+    "y"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `pointer.drag`
+
+Last-resort pixel route: press at one point inside a referenced window, move to another point inside the same window and release. Points follow pointer.click_at rules.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^win:[0-9a-f]{32}$"
+    },
+    "from": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "to": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "button": {
+      "type": "string",
+      "enum": [
+        "left",
+        "middle",
+        "right"
+      ]
+    },
+    "steps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    },
+    "capture": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^cap:[0-9a-f]{32}$"
+    }
+  },
+  "required": [
+    "ref",
+    "from",
+    "to"
+  ],
+  "additionalProperties": false
+}
+```
+
 ## `pointer.scroll`
 
 Scroll through the approved pointer backend; no raw coordinate fallback.
@@ -1447,6 +1586,37 @@ Idempotency: `non_idempotent`. Dry run: `true`.
   "type": "object",
   "properties": {},
   "required": [],
+  "additionalProperties": false
+}
+```
+
+## `screen.capture_window`
+
+Capture one frame of a window already resolved by window.list, without a picker, as a private expiring PNG that MCP clients also receive as an image. Use for verification and evidence, or as a last resort when no semantic route exists. Returns a capture id that pointer.click_at and pointer.drag accept.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^win:[0-9a-f]{32}$"
+    },
+    "max_edge": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 4096
+    },
+    "include_image": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "ref"
+  ],
   "additionalProperties": false
 }
 ```

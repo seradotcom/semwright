@@ -849,6 +849,34 @@
     ],
     "untrusted_metadata": false
   },
+  "pointer.click_at": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "pointer",
+      "click",
+      "coordinates"
+    ],
+    "untrusted_metadata": false
+  },
+  "pointer.drag": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "pointer",
+      "drag",
+      "coordinates"
+    ],
+    "untrusted_metadata": false
+  },
   "pointer.move": {
     "aliases": [],
     "app": null,
@@ -1075,6 +1103,20 @@
     "tags": [
       "screen",
       "capture"
+    ],
+    "untrusted_metadata": false
+  },
+  "screen.capture_window": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "screen",
+      "capture",
+      "window"
     ],
     "untrusted_metadata": false
   },
