@@ -494,6 +494,20 @@ fn protected_paths_are_refused_before_reaching_the_editor() {
         "res://.godot/global_script_class_cache.cfg",
         "res://icon.svg.import",
         "res://project.godot",
+        // Spellings that resolve to the same protected places.
+        "res://./addons/dialogue/theme.tres",
+        "res:///addons/dialogue/theme.tres",
+        "res://ADDONS/Dialogue/theme.tres",
+        "RES://addons/dialogue/theme.tres",
+        "res://addons./dialogue/theme.tres",
+        "res://addons /dialogue/theme.tres",
+        "res://addons\\dialogue\\theme.tres",
+        "res://levels/../addons/dialogue/theme.tres",
+        "res://levels/../../outside.tres",
+        "res://bin/libgame.SO",
+        "res://bin/libgame.so.",
+        "res://./.godot/editor/state.cfg",
+        "res://./project.godot",
     ] {
         assert!(protected_res_path(path).is_some(), "{path}");
         let error = protected_write_target(
@@ -512,6 +526,9 @@ fn protected_paths_are_refused_before_reaching_the_editor() {
         "res://levels/one.tscn",
         "res://materials/water.tres",
         "res://player.gd",
+        "res://./levels/one.tscn",
+        "res://addons_backup/notes.tres",
+        "res://my_addons/theme.tres",
     ] {
         assert!(protected_res_path(path).is_none(), "{path}");
         protected_write_target("driver.godot.resource.patch", &json!({"path": path})).unwrap();
@@ -644,4 +661,28 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
         }
     }
     out
+}
+
+/// Operations the editor plugin lets through while a protected scene is open must be real
+/// mutating commands; a typo there would silently widen nothing but hide a drift.
+#[test]
+fn scene_neutral_mutations_are_mutating_commands() {
+    let plugin = include_str!("../../../integrations/godot/addons/semwright/plugin.gd");
+    let start = plugin.find("const SCENE_NEUTRAL_MUTATIONS := [").unwrap();
+    let end = start + plugin[start..].find(']').unwrap();
+    let names: Vec<&str> = plugin[start..end].split('"').skip(1).step_by(2).collect();
+    assert!(names.len() > 30, "{names:?}");
+    let catalog = Catalog::load().unwrap();
+    for name in names {
+        let entry = catalog
+            .get(&format!("driver.godot.{name}"))
+            .unwrap_or_else(|_| panic!("{name} is not a Godot capability"));
+        assert!(entry.mutation, "{name} is not mutating");
+        assert!(
+            !["node.", "scene.save", "scene.instantiate", "signal."]
+                .iter()
+                .any(|prefix| name.starts_with(prefix)),
+            "{name} changes the open scene"
+        );
+    }
 }

@@ -7,6 +7,10 @@
   until the owner pins the executable and its SHA-256, a disposable owner-only profile, a loopback
   DevTools endpoint, the origin allowlist, and the usual policy, approval and audit. Every browser
   process runs in a Windows Job Object, so nothing is left running after shutdown.
+- Adopted projects are better protected: Godot path checks resolve `.`, empty segments,
+  backslashes, letter case and Windows trailing dots before deciding, `..` paths are refused, an
+  open add-on scene cannot be changed or saved, and Blender typed and curated commands never
+  change data linked from another file.
 - Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
   `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
   return a coverage map: what is edited with typed operations, which exported variables, signals,
