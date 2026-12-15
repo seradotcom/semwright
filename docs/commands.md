@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-159 built-in descriptors. A descriptor is not proof of live backend support.
+164 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -21,6 +21,10 @@ for many backends at this stage; strengthening them is a release gate.
 | `recipe.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.validate` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.run` | `desktop.observe` | mutating | 300000 ms | core |
+| `governed.blender.propose` | `governed.blender` | mutating | 300000 ms | core |
+| `governed.blender.apply` | `governed.blender` | mutating | 300000 ms | core |
+| `governed.blender.adopt` | `governed.blender` | destructive | 300000 ms | core |
+| `governed.blender.discard` | `governed.blender` | mutating | 10000 ms | core |
 | `app.list` | `app.observe` | read_only | 10000 ms | atspi, macos, windows |
 | `app.launch` | `app.launch` | code_execution | 10000 ms | system |
 | `app.close` | `app.close`, `window.manage` | destructive | 10000 ms | sway, hyprland, gnome, kwin, x11 |
@@ -102,6 +106,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `plugin.doctor` | `desktop.observe` | read_only | 30000 ms | core |
 | `capabilities.search` | `desktop.observe` | read_only | 10000 ms | core |
 | `capabilities.describe` | `desktop.observe` | read_only | 10000 ms | core |
+| `route.plan` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.start` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.get` | `desktop.observe` | read_only | 10000 ms | core |
@@ -364,6 +369,115 @@ Idempotency: `non_idempotent`. Dry run: `true`.
   },
   "required": [
     "recipe"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.propose`
+
+Run the configured Blender MCP code tool on a shadow copy of a workspace .blend, then express its effect as typed changes plus declared opaque residue. The real file is not modified.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "blend": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 262144
+    }
+  },
+  "required": [
+    "blend",
+    "code"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.apply`
+
+Replay a proposed plan's typed changes on the real .blend through the Blender driver; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "typed_only": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "plan_id",
+    "plan_digest"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.adopt`
+
+Replace the real .blend with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "plan_id",
+    "plan_digest"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.discard`
+
+Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the shadow directory.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    }
+  },
+  "required": [
+    "plan_id"
   ],
   "additionalProperties": false
 }
@@ -2687,6 +2801,109 @@ Idempotency: `read_only`. Dry run: `true`.
 }
 ```
 
+## `route.plan`
+
+Plan, without executing, which route an action would take: native operation (1), application API or MCP (2), accessibility element (3) or pixel input (4). Name an intent and Semwright proposes the equivalent routes it knows at every level, or pass candidate commands whose equivalence the caller asserts, or both. Selects the lowest available, non-denied level, explains every rejection and says what an unplannable route still needs. Never falls back automatically; execution re-checks policy.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "required": [
+        "candidates"
+      ]
+    },
+    {
+      "required": [
+        "intent"
+      ]
+    }
+  ],
+  "properties": {
+    "intent": {
+      "enum": [
+        "text.set",
+        "text.read",
+        "element.activate",
+        "value.set",
+        "toggle.set",
+        "option.select",
+        "object.transform",
+        "app.open"
+      ]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+        },
+        "tab": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "object": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "value": {},
+    "candidates": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "args": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
 ## `jobs.start`
 
 Start a bounded session-scoped job; the nested command is independently authorized and audited.
@@ -4216,7 +4433,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.register`
 
-Register one logical file asset and immediately reconcile its bounded current observation.
+Register one logical file asset and immediately reconcile its bounded current observation. A path that already has a live identity is rejected with Conflict instead of creating a duplicate.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -4252,7 +4469,8 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
     }
   },
   "required": [
@@ -4326,6 +4544,14 @@ Idempotency: `non_idempotent`. Dry run: `false`.
       "type": "string",
       "minLength": 1,
       "maxLength": 256
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4364,7 +4590,16 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4416,7 +4651,16 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4453,6 +4697,14 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "asset": {
       "type": "string",
       "pattern": "^asset_[0-9a-f]{32}$"
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [

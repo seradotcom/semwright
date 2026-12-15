@@ -1,6 +1,6 @@
 {
   "name": "@semwright/native-sdk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Optional application-owned cooperation interfaces and pinned process bridge",
   "type": "module",
   "exports": {
