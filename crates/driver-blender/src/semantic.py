@@ -2016,15 +2016,21 @@ class SemanticStore:
             raise SemanticError("InvalidArgument", "Sequence effect type is invalid")
         input1 = self._sequence_input(root, scene_name, input1_ref)
         input2 = self._sequence_input(root, scene_name, input2_ref)
+        # Blender 5 replaced the exclusive ``frame_end`` keyword with ``length``.
+        parameters = editor.strips.bl_rna.functions["new_effect"].parameters
+        if "length" in parameters:
+            span = {"length": max(frame_end - frame_start, 0)} if frame_end else {}
+        else:
+            span = {"frame_end": frame_end}
         try:
             strip = editor.strips.new_effect(
                 name,
                 effect_type,
                 channel,
                 frame_start,
-                frame_end=frame_end,
                 input1=input1,
                 input2=input2,
+                **span,
             )
         except Exception as error:
             raise SemanticError("InvalidArgument", "Blender rejected Sequence effect creation or inputs") from error
