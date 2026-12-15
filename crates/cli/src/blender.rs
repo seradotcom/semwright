@@ -17,6 +17,9 @@ use std::{
 
 /// Oldest Blender series the add-on supports.
 pub const MIN_SUPPORTED: Series = Series { major: 4, minor: 2 };
+/// Blender series verified end to end in CI on Windows, macOS and Linux. Other supported series
+/// work too but are not certified.
+pub const CERTIFIED: [Series; 2] = [Series { major: 5, minor: 3 }, Series { major: 4, minor: 5 }];
 /// Python package name of the add-on, as passed to `blender --addons`.
 pub const ADDON_MODULE: &str = "semwright_blender";
 /// Name of the filesystem grant `semwright blender setup` adds to the broker config.
@@ -177,6 +180,9 @@ impl BlenderVersion {
     }
     pub fn supported(&self) -> bool {
         self.series() >= MIN_SUPPORTED
+    }
+    pub fn certified(&self) -> bool {
+        CERTIFIED.contains(&self.series())
     }
     fn number(&self) -> (u32, u32, u32) {
         (self.major, self.minor, self.patch)
@@ -427,6 +433,7 @@ impl Installation {
             "series": self.version.as_ref().map(|v| v.series().to_string()),
             "label": self.version.as_ref().and_then(|v| v.label.clone()),
             "supported": self.supported(),
+            "certified": self.version.as_ref().is_some_and(BlenderVersion::certified),
             "error": self.error,
         })
     }
@@ -447,6 +454,7 @@ impl Detection {
         json!({
             "schema_version": 1,
             "minimum_supported": MIN_SUPPORTED.to_string(),
+            "certified": CERTIFIED.iter().map(Series::to_string).collect::<Vec<_>>(),
             "installations": self.installations.iter().map(Installation::view).collect::<Vec<_>>(),
             "selected": self.chosen().map(Installation::view),
             "searched": self.searched,
@@ -465,7 +473,8 @@ impl Detection {
     }
 }
 
-/// Newest supported version wins; on a tie the earliest search location wins.
+/// A certified version wins over an uncertified one, then the newest; on a tie the earliest
+/// search location wins.
 pub fn select_newest(installations: &[Installation]) -> Option<usize> {
     installations
         .iter()
@@ -474,7 +483,7 @@ pub fn select_newest(installations: &[Installation]) -> Option<usize> {
             item.version
                 .as_ref()
                 .filter(|version| version.supported())
-                .map(|version| (index, version.number()))
+                .map(|version| (index, (version.certified(), version.number())))
         })
         .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
         .map(|(index, _)| index)
@@ -744,6 +753,11 @@ pub fn print_detection(value: &Value, machine: bool) -> Result<()> {
         } else {
             "✗"
         };
+        let note = if item["supported"] == true && item["certified"] != true {
+            "  (works, not certified)"
+        } else {
+            ""
+        };
         let chosen = if Some(&item["path"]) == selected {
             "  [selected]"
         } else {
@@ -755,7 +769,7 @@ pub fn print_detection(value: &Value, machine: bool) -> Result<()> {
             _ => "unknown".to_owned(),
         };
         println!(
-            "  {mark} {:<14} {} ({}){chosen}",
+            "  {mark} {:<14} {} ({}){chosen}{note}",
             escape_terminal_text(&version),
             escape_terminal_text(item["path"].as_str().unwrap_or_default()),
             escape_terminal_text(item["source"].as_str().unwrap_or_default()),
@@ -1304,7 +1318,7 @@ pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value
                 std::fs::create_dir_all(parent)?;
             }
             semwright_platform_services::private_directory(config_dir)?;
-            backup = connect::write(&config, text, existed)?;
+            backup = connect::write(&config, text, existing.as_deref())?;
             if existed { "updated" } else { "created" }
         }
     };
@@ -2316,6 +2330,17 @@ mod tests {
             found("/e", version(5, 2, 0)),
         ];
         assert_eq!(select_newest(&list), Some(2));
+        // A certified series beats a newer uncertified one; among certified, newest wins.
+        let list = vec![
+            found("/alpha", version(6, 0, 0)),
+            found("/lts", version(4, 5, 17)),
+            found("/current", version(5, 3, 1)),
+            found("/old-current", version(5, 3, 0)),
+        ];
+        assert_eq!(select_newest(&list), Some(2));
+        assert!(version(5, 3, 1).unwrap().certified());
+        assert!(version(4, 5, 17).unwrap().certified());
+        assert!(!version(5, 2, 5).unwrap().certified());
         assert_eq!(
             select_newest(&[found("/old", version(3, 6, 0)), found("/x", None)]),
             None

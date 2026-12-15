@@ -2,8 +2,9 @@
 
 Semwright drives the Blender you already have, on Windows, macOS or Linux. A small add-on runs
 inside your Blender, in your normal window, and accepts only typed, allowlisted commands from the
-local Semwright broker. No Blender build, version or install location is pinned: any Blender
-**4.2 or newer** works.
+local Semwright broker. No Blender build or install location is pinned. **Blender 5.3** and
+**Blender 4.5 LTS** are certified: CI runs the full first task on both, on all three systems. Any
+other Blender **4.2 or newer** also works, and `detect` marks it as not certified.
 
 The whole flow is six commands:
 
@@ -22,8 +23,8 @@ write anything also accept `--dry-run`, which reports what would happen and chan
 ## Before you start
 
 1. Install Semwright and run `semwright setup` ([quick start](quickstart.md)).
-2. Install Blender 4.2 or newer from [blender.org](https://www.blender.org/download/), Steam or
-   your package manager.
+2. Install Blender 5.3 (recommended), Blender 4.5 LTS or any Blender 4.2 or newer from
+   [blender.org](https://www.blender.org/download/), Steam or your package manager.
 
 ## 1. Find Blender
 
@@ -32,7 +33,8 @@ semwright blender detect
 ```
 
 Detection looks in the usual places and on `PATH`, runs `blender --version` (with a timeout) on
-each candidate and lists everything it found, with the newest supported version selected:
+each candidate and lists everything it found. It selects the newest certified version (5.3 or 4.5),
+or the newest supported one when no certified version is installed:
 
 | OS | Searched |
 | --- | --- |
