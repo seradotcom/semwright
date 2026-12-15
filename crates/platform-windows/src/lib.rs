@@ -8,7 +8,7 @@ pub mod uia;
 
 use async_trait::async_trait;
 use semwright_backend_api::{Backend, Context, ProviderSignal, feature};
-use semwright_platform_windows_sys::{capture, clipboard, input, ocr, window};
+use semwright_platform_windows_sys::{capture, clipboard, geometry, input, ocr, window};
 use semwright_types::{
     CapabilityStatus, Error, ErrorCode, Feature, NativeTarget, Result, Selector,
 };
@@ -622,44 +622,83 @@ fn ocr_available() -> bool {
 }
 
 impl Windows {
-    /// Recognizes text in a user-selected capture (or one returned earlier by
-    /// `screen.capture`) and returns it as named elements in capture image pixels.
+    /// Recognizes text in a window (`ref`, no picker), an earlier capture (`cap:` id from
+    /// `screen.capture_window`, or a `screen.capture` artifact) or a new user-selected capture,
+    /// and returns it as named elements in that capture's image pixels.
     async fn read_elements(&self, ctx: &Context, args: &Value) -> Result<Value> {
         use semwright_screen_text::{
             ReadOptions, build_elements, owned_capture_path, raster::Raster,
         };
         let options = ReadOptions::from_args(args)?;
-        if args.get("ref").is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Capturing a window by reference is not available in this build; omit ref and choose the window in the system picker",
-            ));
-        }
         let keep_image = args
             .get("keep_image")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let (path, caller_owned) = match args.get("capture").and_then(Value::as_str) {
-            Some(given) => (
-                owned_capture_path(&self.artifacts, given, &["capture-"])?,
-                true,
-            ),
-            None => {
-                let artifacts = self.artifacts.clone();
-                let cancellation = ctx.cancellation.clone();
-                let artifact = tokio::task::spawn_blocking(move || {
-                    capture::pick_and_capture_artifact(&artifacts, Duration::from_secs(110), || {
-                        cancellation.is_cancelled()
+        // Where the image comes from, and the capture id clicks can be aimed with.
+        let mut capture_id: Option<String> = None;
+        let (path, caller_owned) = if let Some(reference) = args.get("ref") {
+            if args.get("capture").is_some() {
+                return Err(Error::invalid("Pass either ref or capture, not both"));
+            }
+            let t: NativeTarget = serde_json::from_value(
+                args.get("_target")
+                    .cloned()
+                    .unwrap_or_else(|| reference.clone()),
+            )
+            .map_err(|_| Error::invalid("ref must be a win: reference from window.list"))?;
+            if !t.identity.starts_with("win:") {
+                return Err(Error::invalid(
+                    "ref must be a win: reference from window.list",
+                ));
+            }
+            let raw = self.resolve_window(&t)?.0 as isize;
+            // Full resolution: downscaling would cost recognition accuracy.
+            let captured = pixels::capture_window(
+                &self.captures,
+                &self.artifacts,
+                ctx,
+                &t,
+                raw,
+                &json!({"max_edge": geometry::MAX_IMAGE_EDGE, "include_image": false}),
+            )
+            .await?;
+            capture_id = captured["capture"].as_str().map(str::to_owned);
+            let path = captured["path"]
+                .as_str()
+                .map(PathBuf::from)
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "Capture path missing"))?;
+            // The capture store owns this image and deletes it on its own schedule.
+            (path, true)
+        } else {
+            match args.get("capture").and_then(Value::as_str) {
+                Some(id) if id.starts_with("cap:") => {
+                    let stored = self.stored_capture(&ctx.session, id)?;
+                    capture_id = Some(id.to_owned());
+                    (stored.path, true)
+                }
+                Some(given) => (
+                    owned_capture_path(&self.artifacts, given, &["capture-"])?,
+                    true,
+                ),
+                None => {
+                    let artifacts = self.artifacts.clone();
+                    let cancellation = ctx.cancellation.clone();
+                    let artifact = tokio::task::spawn_blocking(move || {
+                        capture::pick_and_capture_artifact(
+                            &artifacts,
+                            Duration::from_secs(110),
+                            || cancellation.is_cancelled(),
+                        )
                     })
-                })
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::BackendFailed,
-                        "Windows capture worker terminated unexpectedly",
-                    )
-                })??;
-                (artifact.path, false)
+                    .await
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::BackendFailed,
+                            "Windows capture worker terminated unexpectedly",
+                        )
+                    })??;
+                    (artifact.path, false)
+                }
             }
         };
         let discard = !caller_owned && !keep_image;
@@ -689,10 +728,16 @@ impl Windows {
         let (raster, recognition) = outcome??;
         ctx.check_cancelled()?;
         let mut result = build_elements(&recognition, Some(&raster), &options);
-        if !discard {
+        if let Some(id) = capture_id {
+            // Pass this id with an element's center to pointer.click_at.
+            result["capture"] = json!({"id": id});
+            result["coordinate_space"] = json!("capture_image_pixels");
+        } else if !discard {
             result["capture"] = json!({"artifact": path});
         }
-        result["scope"] = json!(if caller_owned {
+        result["scope"] = json!(if args.get("ref").is_some() {
+            "window_reference"
+        } else if caller_owned {
             "caller_supplied_capture"
         } else {
             "system_content_picker"
