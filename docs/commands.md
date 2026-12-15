@@ -2803,7 +2803,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `route.plan`
 
-Plan, without executing, which route each caller-proposed candidate command would take: native operation (1), application API or MCP (2), accessibility element (3) or pixel input (4). Selects the lowest available, non-denied level and explains every rejection. Equivalence between candidates is asserted by the caller. Never falls back automatically; execution re-checks policy.
+Plan, without executing, which route an action would take: native operation (1), application API or MCP (2), accessibility element (3) or pixel input (4). Name an intent and Semwright proposes the equivalent routes it knows at every level, or pass candidate commands whose equivalence the caller asserts, or both. Selects the lowest available, non-denied level, explains every rejection and says what an unplannable route still needs. Never falls back automatically; execution re-checks policy.
 
 Idempotency: `read_only`. Dry run: `false`.
 
@@ -2811,10 +2811,73 @@ Idempotency: `read_only`. Dry run: `false`.
 {
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "candidates"
+  "anyOf": [
+    {
+      "required": [
+        "candidates"
+      ]
+    },
+    {
+      "required": [
+        "intent"
+      ]
+    }
   ],
   "properties": {
+    "intent": {
+      "enum": [
+        "text.set",
+        "text.read",
+        "element.activate",
+        "value.set",
+        "toggle.set",
+        "option.select",
+        "object.transform",
+        "app.open"
+      ]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+        },
+        "tab": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "object": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "value": {},
     "candidates": {
       "type": "array",
       "minItems": 1,
