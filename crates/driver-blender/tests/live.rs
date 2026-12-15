@@ -48,7 +48,7 @@ async fn call(
 }
 
 #[tokio::test]
-#[ignore = "requires Blender 4.5 LTS and bubblewrap on a Linux host"]
+#[ignore = "requires a certified Blender (4.5 LTS or 5.3) and bubblewrap on a Linux host"]
 async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() {
     if std::env::var_os("SEMWRIGHT_TEST_BLENDER").is_none() {
         return;
@@ -71,20 +71,32 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     );
     let blender_runtime = std::fs::canonicalize(PathBuf::from(
         std::env::var_os("SEMWRIGHT_TEST_BLENDER_ROOT")
-            .expect("SEMWRIGHT_TEST_BLENDER_ROOT must point to Blender 4.5.14 LTS"),
+            .expect("SEMWRIGHT_TEST_BLENDER_ROOT must point to a certified Blender release"),
     ))
     .unwrap();
     let blender_tool = blender_runtime.join("blender");
     assert!(blender_tool.is_file());
-    for relative in [
-        "lib",
-        "4.5/scripts",
-        "4.5/extensions",
-        "4.5/datafiles",
-        "4.5/python",
-    ] {
-        assert!(blender_runtime.join(relative).is_dir());
+    let series = std::fs::read_dir(&blender_runtime)
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .find(|name| {
+            name.split_once('.').is_some_and(|(major, minor)| {
+                major.parse::<u64>().is_ok() && minor.parse::<u64>().is_ok()
+            })
+        })
+        .expect("Blender runtime has a MAJOR.MINOR resource directory");
+    let (major, minor) = series.split_once('.').unwrap();
+    let (major, minor): (u64, u64) = (major.parse().unwrap(), minor.parse().unwrap());
+    assert!(blender_runtime.join("lib").is_dir());
+    for relative in ["scripts", "extensions", "datafiles", "python"] {
+        assert!(blender_runtime.join(&series).join(relative).is_dir());
     }
+    // Blender 5 renamed the layered Grease Pencil root from grease_pencils_v3 to grease_pencils.
+    let (grease_root, grease_type) = if major >= 5 {
+        ("grease_pencils", "GreasePencil")
+    } else {
+        ("grease_pencils_v3", "GreasePencilv3")
+    };
     assert!(Path::new("/etc/fonts").is_dir());
 
     let workspace = tempfile::tempdir().unwrap();
@@ -104,7 +116,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         application: ApplicationMatch {
             desktop_id: Some("org.blender.Blender".into()),
             process_names: vec!["blender".into()],
-            supported_versions: vec!["4.5.14".into()],
+            supported_versions: vec![series.clone()],
         },
         transport: Transport::StdioV1,
         mounts: vec![
@@ -247,8 +259,10 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     )
     .await
     .unwrap();
-    assert_eq!(summary["version"][0], 4);
-    assert_eq!(summary["version"][1], 5);
+    assert_eq!(summary["version"][0], major);
+    assert_eq!(summary["version"][1], minor);
+    assert_eq!(summary["support"]["certified"], true);
+    assert_eq!(summary["support"]["disabled_features"], json!([]));
     assert!(summary["rna_types"].as_u64().unwrap() > 100);
     assert!(summary["operators"].as_u64().unwrap() > 100);
     assert_eq!(summary["arbitrary_python"], false);
@@ -263,8 +277,8 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     .await
     .unwrap();
     assert_eq!(semantic_summary["schema"], "blender-rna-semantic/v1");
-    assert_eq!(semantic_summary["blender_version"][0], 4);
-    assert_eq!(semantic_summary["blender_version"][1], 5);
+    assert_eq!(semantic_summary["blender_version"][0], major);
+    assert_eq!(semantic_summary["blender_version"][1], minor);
     assert_eq!(semantic_summary["arbitrary_python"], false);
 
     // The effect snapshot crosses the real sandboxed bridge and the driver's output-schema check.
@@ -672,7 +686,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     .unwrap();
     assert_eq!(unkeyed["changed"], true);
 
-    // Exercise Blender 4.5's layered/slotted Action API without relying on
+    // Exercise the layered/slotted Action API (Blender 4.4+) without relying on
     // legacy Action.fcurves.
     let layered_action = call(
         provider.as_ref(),
@@ -1087,11 +1101,11 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         provider.as_ref(),
         &capabilities,
         "driver.blender.semantic.datablock.create",
-        json!({"root":"grease_pencils_v3","name":"SemwrightGrease"}),
+        json!({"root":grease_root,"name":"SemwrightGrease"}),
     )
     .await
     .unwrap();
-    assert_eq!(grease["rna_type"], "GreasePencilv3");
+    assert_eq!(grease["rna_type"], grease_type);
     let grease_ref = grease["ref"].as_str().unwrap().to_owned();
     let grease_layer = call(
         provider.as_ref(),
@@ -1153,7 +1167,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         provider.as_ref(),
         &capabilities,
         "driver.blender.semantic.objects",
-        json!({"root":"grease_pencils_v3","query":"SemwrightGrease","limit":8}),
+        json!({"root":grease_root,"query":"SemwrightGrease","limit":8}),
     )
     .await
     .unwrap();

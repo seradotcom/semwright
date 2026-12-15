@@ -13,7 +13,7 @@ from pathlib import Path
 
 from mathutils import Vector, geometry
 
-from .validation import CommandError
+from .validation import CommandError, ensure_nodes, uses_nodes
 
 ISLAND = "sw_authoring_island"
 ENTITY = "sw_authoring_entity"
@@ -243,7 +243,7 @@ class AuthoringRuntime:
                   "color": list(material.diffuse_color), "roughness": material.roughness,
                   "metallic": material.metallic, "library": material.library is not None,
                   "nodes": []}
-        if material.use_nodes:
+        if uses_nodes(material):
             shader = material.node_tree.nodes.get("Principled BSDF")
             check(shader is not None, "managed Principled shader missing", "Unsupported")
             for socket in ("Base Color", "Alpha", "Emission Color", "Emission Strength"):
@@ -541,7 +541,7 @@ class AuthoringRuntime:
                     check(all(o.as_pointer() in pointers for o in self.bpy.data.objects if o.data == obj.data), "shared datablock has an external user", "PolicyDenied")
                     for m in obj.data.materials:
                         check(m and m.get(ISLAND) == island and m.library is None, "foreign material dependency", "PolicyDenied")
-                        check(m.use_nodes and all(n.bl_idname in {"ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial", "ShaderNodeTexImage", "ShaderNodeNormalMap", "ShaderNodeSeparateColor"} for n in m.node_tree.nodes), "material graph outside managed PBR profile", "PolicyDenied")
+                        check(uses_nodes(m) and all(n.bl_idname in {"ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial", "ShaderNodeTexImage", "ShaderNodeNormalMap", "ShaderNodeSeparateColor"} for n in m.node_tree.nodes), "material graph outside managed PBR profile", "PolicyDenied")
                         for node in m.node_tree.nodes:
                             if node.bl_idname == "ShaderNodeTexImage":
                                 check(node.image is not None and node.image.get(ISLAND) == island and node.image.get(TEXTURE), "foreign image dependency", "PolicyDenied")
@@ -557,7 +557,7 @@ class AuthoringRuntime:
             if obj.type == "CURVE":
                 for material in obj.data.materials:
                     check(material and material.get(ISLAND) == island and material.library is None, "foreign curve material dependency", "PolicyDenied")
-                    check(material.use_nodes and all(node.bl_idname in {"ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial", "ShaderNodeTexImage", "ShaderNodeNormalMap", "ShaderNodeSeparateColor"} for node in material.node_tree.nodes), "curve material graph outside managed PBR profile", "PolicyDenied")
+                    check(uses_nodes(material) and all(node.bl_idname in {"ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial", "ShaderNodeTexImage", "ShaderNodeNormalMap", "ShaderNodeSeparateColor"} for node in material.node_tree.nodes), "curve material graph outside managed PBR profile", "PolicyDenied")
                     for node in material.node_tree.nodes:
                         if node.bl_idname == "ShaderNodeTexImage":
                             check(node.image is not None and node.image.get(ISLAND) == island and node.image.get(TEXTURE), "foreign curve image dependency", "PolicyDenied")
@@ -638,7 +638,7 @@ class AuthoringRuntime:
             base = vec(spec["base_color"], 4)
             opacity = spec["opacity"]
             mat.diffuse_color = [base[0], base[1], base[2], opacity]
-            mat.roughness = spec["roughness"]; mat.metallic = spec["metallic"]; mat.use_nodes = True
+            mat.roughness = spec["roughness"]; mat.metallic = spec["metallic"]; ensure_nodes(mat)
             node = mat.node_tree.nodes.get("Principled BSDF")
             check(node is not None, "pinned Principled shader missing", "Unsupported")
             for socket in ("Base Color", "Roughness", "Metallic", "Alpha", "Emission Color", "Emission Strength"):
