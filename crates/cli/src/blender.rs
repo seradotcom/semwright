@@ -1291,8 +1291,15 @@ pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value
         Some(_) if dry_run => "would-replace",
         None if dry_run => "would-create",
         existing => {
-            if let Some(parent) = endpoint_dir.parent() {
-                std::fs::create_dir_all(parent)?;
+            // The parent is Semwright's own state folder, which the broker requires to be
+            // owner-only; create it that way rather than with the process umask.
+            if let Some(parent) = endpoint_dir.parent()
+                && !parent.exists()
+            {
+                if let Some(grandparent) = parent.parent() {
+                    std::fs::create_dir_all(grandparent)?;
+                }
+                semwright_platform_services::private_data_directory(parent)?;
             }
             semwright_platform_services::private_data_directory(&endpoint_dir)?;
             replace_private_file(&addon_json, &document)?;

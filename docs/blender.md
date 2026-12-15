@@ -152,6 +152,15 @@ that Blender version.
 Prefer to start Blender yourself? Enable *Semwright semantic bridge* in Blender's add-on
 preferences; it reads the workspace from `addon.json`.
 
+### How the broker reaches Blender
+
+When the add-on starts it listens on `127.0.0.1` only, on a port the system picks, and writes
+`bridge.json` next to `addon.json`. That file holds the port and a fresh random token, and only
+your user can read it. Before any command, the broker and the add-on each prove that they hold the
+token (HMAC-SHA256 over random nonces), so another program on the machine cannot drive Blender or
+pose as it. The add-on removes `bridge.json` when it stops. On Linux, when `XDG_RUNTIME_DIR` is
+set, the add-on also serves a private Unix socket checked by user id, and the broker prefers it.
+
 ## 5. Run the first task
 
 Wait until the Blender window is open, then:

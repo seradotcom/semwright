@@ -114,6 +114,19 @@
     ],
     "untrusted_metadata": false
   },
+  "blender.file.inspect": {
+    "aliases": [],
+    "app": "org.blender.Blender",
+    "object_types": [],
+    "provider": "blender-native",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "blender",
+      "file"
+    ],
+    "untrusted_metadata": false
+  },
   "blender.file.open": {
     "aliases": [],
     "app": "org.blender.Blender",
@@ -128,6 +141,19 @@
     "untrusted_metadata": false
   },
   "blender.file.save": {
+    "aliases": [],
+    "app": "org.blender.Blender",
+    "object_types": [],
+    "provider": "blender-native",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "blender",
+      "file"
+    ],
+    "untrusted_metadata": false
+  },
+  "blender.file.save_new": {
     "aliases": [],
     "app": "org.blender.Blender",
     "object_types": [],
