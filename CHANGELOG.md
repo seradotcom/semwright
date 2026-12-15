@@ -3,8 +3,8 @@
 ## Unreleased
 
 - Chromium and Electron apps (Chrome, Edge, Figma desktop, VS Code, Slack) are visible to
-  `ui.snapshot`. On Windows a window snapshot asks the app for its web accessibility tree the way a
-  screen reader does; on macOS Semwright sets `AXManualAccessibility`. A launch key can also set
+  `ui.snapshot` and `ui.find`. On Windows Semwright asks these apps for their web accessibility tree
+  the way a screen reader does; on macOS it sets `AXManualAccessibility`. A launch key can also set
   `chromium_accessibility = true` to start the app with `--force-renderer-accessibility`. See
   [Chromium and Electron apps](docs/chromium-accessibility.md).
 - `app.launch` works on Windows and macOS, with the same owner-configured, digest-pinned launch
@@ -12,6 +12,9 @@
 - `input.key` works on Windows and accepts `modifiers` for shortcuts such as Ctrl+S. Shortcuts that
   act on the desktop shell (Alt+Tab, Alt+F4, Windows-key chords) are refused. Backends that cannot
   hold modifiers yet refuse them instead of dropping them.
+- On Windows a desktop `ui.snapshot` no longer fails as a whole when one window belongs to a
+  process that exited or cannot be queried; that branch is skipped and the snapshot is marked
+  partial.
 - Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
   `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
   return a coverage map: what is edited with typed operations, which exported variables, signals,

@@ -1,6 +1,9 @@
 use crate::{events::semantic_event, roles::semantic_role};
 use semwright_backend_api::ProviderSignal;
-use semwright_platform_windows_sys::{chromium, window::process_creation_time};
+use semwright_platform_windows_sys::{
+    chromium,
+    window::{self, process_creation_time},
+};
 use semwright_types::{
     Error, ErrorCode, NameOp, NativeTarget, Result, Selector, UiFacets, UiImageFacet,
     UiScrollFacet, UiSelectionFacet, UiTableFacet, UiTextFacet, UiTransformFacet, UiValueFacet,
@@ -708,14 +711,29 @@ impl State {
             for _ in 0..MAX_CHILDREN {
                 direct_children += 1;
                 if depth < max_depth && *count < max_nodes && Instant::now() < deadline {
-                    children.push(self.node(
+                    match self.node(
                         child.clone(),
                         depth + 1,
                         count,
                         deadline,
                         max_nodes,
                         max_depth,
-                    )?);
+                    ) {
+                        Ok(node) => children.push(node),
+                        // One child that exited, is protected or vanished mid-walk must not
+                        // fail the whole snapshot; it is reported as partial, as find does.
+                        Err(error)
+                            if matches!(
+                                error.code,
+                                ErrorCode::StaleReference
+                                    | ErrorCode::BackendFailed
+                                    | ErrorCode::Timeout
+                            ) =>
+                        {
+                            children.push(json!({"truncated": true}));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 match self.walker.get_next_sibling(&child) {
                     Ok(next) => child = next,
@@ -872,6 +890,7 @@ impl State {
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<Value> {
+        self.request_chromium_trees(None);
         let max_nodes = max_nodes.clamp(1, MAX_NODES);
         let max_depth = max_depth.min(MAX_DEPTH);
         let deadline = Instant::now() + SNAPSHOT_BUDGET;
@@ -994,6 +1013,7 @@ impl State {
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<Value> {
+        self.request_chromium_trees(None);
         let root = match target {
             Some(t) => self.resolve(&t)?,
             None => self
@@ -1011,7 +1031,7 @@ impl State {
                 "Windows window reference no longer has a live HWND",
             ));
         }
-        self.request_chromium_tree(hwnd);
+        self.request_chromium_trees(Some(hwnd));
         let root = self
             .automation
             .element_from_handle(Handle::from(hwnd))
@@ -1022,15 +1042,24 @@ impl State {
     /// Chromium and Electron windows publish their web content to UI Automation only
     /// after an assistive technology asks for it. Make the requests a screen reader
     /// makes (MSAA client object and name, UIA root, AutomationId and TextPattern) on
-    /// every renderer host, then give the renderer a moment to build the tree the first
+    /// every renderer host of one window, or of every visible top-level Chromium window
+    /// when `hwnd` is None, then give the renderers a moment to build the tree the first
     /// time. Best effort: failures leave the snapshot exactly as it was.
-    fn request_chromium_tree(&mut self, hwnd: isize) {
-        let top = HWND(hwnd as *mut core::ffi::c_void);
-        if !chromium::is_chromium_window(top) {
-            return;
-        }
+    fn request_chromium_trees(&mut self, hwnd: Option<isize>) {
+        let tops: Vec<HWND> = match hwnd {
+            Some(hwnd) => vec![HWND(hwnd as *mut core::ffi::c_void)],
+            None => window::enumerate()
+                .map(|windows| windows.into_iter().map(|w| w.hwnd).collect())
+                .unwrap_or_default(),
+        };
+        let hosts: Vec<HWND> = tops
+            .into_iter()
+            .filter(|top| chromium::is_chromium_window(*top))
+            .flat_map(chromium::render_hosts)
+            .take(64)
+            .collect();
         let mut waiting = Vec::new();
-        for host in chromium::render_hosts(top) {
+        for host in hosts {
             chromium::request_msaa_tree(host);
             let Ok(element) = self
                 .automation
