@@ -23,8 +23,10 @@ Recognition runs locally. No image or text is sent anywhere.
 
 | Field | Meaning |
 |---|---|
-| `capture` | Reuse an image returned earlier by this backend's `screen.capture`. Without it, the backend asks for a new capture (system picker or portal dialog). Only images in the backend's private artifact directory are accepted. |
-| `ref` | Capture this window without the picker, where the backend supports it. |
+| `ref` | Windows: capture this `win:` window from `window.list` without the picker (full resolution), then read it. |
+| `capture` | Reuse an earlier image: a `cap:` id from `screen.capture_window` (Windows), or a path returned by this backend's `screen.capture`. Only images in the backend's private artifact directory are accepted. |
+
+With neither field, the backend asks for a new capture through the system picker or portal dialog.
 | `query`, `match` | Return only elements whose text matches (`contains`, the default, or `exact`). Case and surrounding punctuation are ignored. |
 | `min_confidence` | Drop elements below this confidence (0 to 1). |
 | `max_elements` | At most this many elements (default 200, maximum 1000). |
@@ -65,8 +67,11 @@ The command requires the `screen.capture` permission and is approved like a scre
 }
 ```
 
-- **Coordinates** are pixels of the captured image, origin at its top-left corner. Pass the capture
-  together with `center` to the pointer command so the broker maps it to the screen.
+- **Coordinates** are pixels of the captured image, origin at its top-left corner. On Windows,
+  when the image came from a window (`ref` or a `cap:` id), the result includes
+  `"capture": {"id": "cap:…"}`. Pass that id with an element's `center` to `pointer.click_at`
+  (`{"ref": "win:…", "capture": "cap:…", "x": …, "y": …}`) and the broker maps the point to the
+  window, refusing if the window moved or was resized.
 - **`kind`** is `text` for a run of words, `text_span` when the query matched some words inside a
   longer run (the box covers just those words), and `button_like` when a rectangle closes around
   the text. Then `control_bounds` is that rectangle and `center` is its center. `button_like` means
