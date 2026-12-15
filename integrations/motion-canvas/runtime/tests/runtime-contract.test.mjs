@@ -53,7 +53,10 @@ test('render harness is bound to Driver Host, runtime-bundle Firefox, and local 
   assert.ok(render.includes('escapes runtime bundle'));
   assert.ok(render.includes("MOZ_DISABLE_CONTENT_SANDBOX:'1'"));
   assert.ok(render.includes("'dom.ipc.forkserver.enable':false"));
-  assert.ok(!render.includes('MOZ_FORCE_DISABLE_E10S'));
+  // Multi-process stays mandatory except inside the Windows AppContainer, where the browser
+  // cannot create its child-process IPC channels.
+  assert.equal(render.split('MOZ_FORCE_DISABLE_E10S').length, 2);
+  assert.ok(render.includes("...(process.platform==='win32'?{MOZ_FORCE_DISABLE_E10S:'1'}:{})"));
   assert.ok(!render.includes('MOZ_WEBRENDER'));
   assert.ok(!render.includes('connectOverCDP'));
   assert.ok(render.includes('semwright.invalid'));
