@@ -40,6 +40,32 @@ async function windowsCopyTree(source, destination, options, depth = 0) {
 }
 const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;
 // Host-private progress: only the fixed phase name, so a timed-out render shows where it stopped.
+// Inside the Windows AppContainer the NUL device cannot be opened, and libuv opens NUL for
+// every 'ignore' stdio slot. Replace those slots with pipes that are closed (stdin) or drained.
+async function installWindowsNullFreeSpawn() {
+  const {default: childProcess} = await import('node:child_process');
+  if (childProcess.spawn.semwrightNullFree) return;
+  const original = childProcess.spawn;
+  const spawn = function (command, args, options) {
+    let spawnArgs = args; let spawnOptions = options;
+    if (!Array.isArray(spawnArgs)) { spawnOptions = spawnArgs; spawnArgs = []; }
+    const stdio = spawnOptions?.stdio;
+    const slots = stdio === 'ignore' ? ['ignore', 'ignore', 'ignore'] : Array.isArray(stdio) ? stdio : null;
+    if (!slots || !slots.includes('ignore')) return original.call(this, command, spawnArgs, spawnOptions);
+    const replaced = slots.map(slot => slot === 'ignore' ? 'pipe' : slot);
+    const child = original.call(this, command, spawnArgs, {...spawnOptions, stdio: replaced});
+    slots.forEach((slot, index) => {
+      if (slot !== 'ignore') return;
+      const stream = child.stdio[index];
+      if (!stream) return;
+      if (index === 0) stream.end(); else stream.resume();
+      stream.on('error', () => {});
+    });
+    return child;
+  };
+  spawn.semwrightNullFree = true;
+  childProcess.spawn = spawn;
+}
 async function windowsSpawnProbe(browser, launchEnv) {
   // Host-private stderr: Windows spawn probe codes only, never paths or third-party text.
   const {spawnSync} = await import('node:child_process');
@@ -54,6 +80,8 @@ async function windowsSpawnProbe(browser, launchEnv) {
   };
   try { const handle = await fsPromises.open(browser, 'r'); await handle.close(); result.open = 'ok'; }
   catch (error) { result.open = String(error?.code ?? 'error'); }
+  try { const handle = await fsPromises.open('\\\\.\\NUL', 'r'); await handle.close(); result.nul_open = 'ok'; }
+  catch (error) { result.nul_open = String(error?.code ?? 'error'); }
   await access('cwd_access', process.cwd());
   await access('tmp_access', os.tmpdir());
   const system32 = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
@@ -711,6 +739,7 @@ async function main() {
         MOZ_ASSUME_USER_NS:'0',
         MOZ_DISABLE_CONTENT_SANDBOX:'1'
     };
+    if (process.platform === 'win32') await installWindowsNullFreeSpawn();
     try {
       context = await firefox.launchPersistentContext(profile, {
         headless:true,
