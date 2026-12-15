@@ -6437,6 +6437,344 @@
     ]
   },
   {
+    "name": "pointer.click_at",
+    "version": "1.0",
+    "description": "Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^win:[0-9a-f]{32}$"
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "capture": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^cap:[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "ref",
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "sent": {
+          "const": true
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "point": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "screen": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "capture": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
+        },
+        "coordinate_space": {
+          "const": "window_frame_pixels"
+        },
+        "delivery_verified": {
+          "const": false
+        }
+      },
+      "required": [
+        "sent",
+        "button",
+        "count",
+        "point",
+        "screen",
+        "capture",
+        "coordinate_space",
+        "delivery_verified"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "input.pointer"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 10000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "windows"
+    ]
+  },
+  {
+    "name": "pointer.drag",
+    "version": "1.0",
+    "description": "Last-resort pixel route: press at one point inside a referenced window, move to another point inside the same window and release. Points follow pointer.click_at rules.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^win:[0-9a-f]{32}$"
+        },
+        "from": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "to": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "capture": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^cap:[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "ref",
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "sent": {
+          "const": true
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "from": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "to": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "screen_from": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "screen_to": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "capture": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
+        },
+        "coordinate_space": {
+          "const": "window_frame_pixels"
+        },
+        "delivery_verified": {
+          "const": false
+        }
+      },
+      "required": [
+        "sent",
+        "button",
+        "from",
+        "to",
+        "screen_from",
+        "screen_to",
+        "steps",
+        "capture",
+        "coordinate_space",
+        "delivery_verified"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "input.pointer"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 15000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "windows"
+    ]
+  },
+  {
     "name": "pointer.scroll",
     "version": "1.0",
     "description": "Scroll through the approved pointer backend; no raw coordinate fallback.",
@@ -6764,6 +7102,149 @@
     "backends": [
       "portal",
       "macos",
+      "windows"
+    ]
+  },
+  {
+    "name": "screen.capture_window",
+    "version": "1.0",
+    "description": "Capture one frame of a window already resolved by window.list, without a picker, as a private expiring PNG that MCP clients also receive as an image. Use for verification and evidence, or as a last resort when no semantic route exists. Returns a capture id that pointer.click_at and pointer.drag accept.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^win:[0-9a-f]{32}$"
+        },
+        "max_edge": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 4096
+        },
+        "include_image": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "capture": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^cap:[0-9a-f]{32}$"
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "mime_type": {
+          "const": "image/png"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "window_width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "window_height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "image_scale": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "origin": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "dpi_scale": {
+          "type": "number",
+          "minimum": 0
+        },
+        "coordinate_space": {
+          "const": "window_frame_pixels"
+        },
+        "include_image": {
+          "type": "boolean"
+        },
+        "expires_in_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "warning": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "capture",
+        "path",
+        "mime_type",
+        "bytes",
+        "sha256",
+        "width",
+        "height",
+        "window_width",
+        "window_height",
+        "image_scale",
+        "origin",
+        "dpi_scale",
+        "coordinate_space",
+        "include_image",
+        "expires_in_seconds",
+        "warning"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "screen.capture"
+    ],
+    "risk": "secret_access",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 20000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
       "windows"
     ]
   },

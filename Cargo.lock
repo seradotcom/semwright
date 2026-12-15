@@ -3496,7 +3496,9 @@ dependencies = [
 name = "semwright-mcp"
 version = "1.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
+ "hex",
  "libc",
  "proptest",
  "rmcp",
@@ -3509,6 +3511,7 @@ dependencies = [
  "semwright-types",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3752,6 +3755,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uiautomation",
+ "uuid",
  "windows 0.62.2",
 ]
 
