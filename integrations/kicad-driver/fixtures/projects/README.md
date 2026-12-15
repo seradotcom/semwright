@@ -1,7 +1,7 @@
-# Diseños desechables autoredactados
+# Self-authored disposable designs
 
-`empty.kicad_pcb`: placa mínima sin componentes. `disposable.kicad_pcb`: dos footprints/pads, net, pista, via y contorno. `disposable.kicad_pro`: metadata mínima. Los UUIDs y el diseño son sintéticos; no hay bibliotecas ni diseños de terceros.
+`empty.kicad_pcb`: minimal board with no components. `disposable.kicad_pcb`: two footprints/pads, a net, a track, a via and an outline. `disposable.kicad_pro`: minimal metadata. The UUIDs and the design are synthetic; there are no third-party libraries or designs.
 
-**No se cargaron en KiCad en esta entrega.** La validez completa del formato es un gate live pendiente. La geometría y los UUIDs de estos archivos no deben confundirse con los fixtures protobuf del fake, que son un modelo en memoria separado.
+**They were not loaded in KiCad in this delivery.** Full format validity is a pending live gate. The geometry and UUIDs of these files must not be confused with the fake's protobuf fixtures, which are a separate in-memory model.
 
-Copiar a un directorio temporal privado antes de abrirlos. Nunca trabajar sobre proyectos personales ni atribuir seguridad eléctrica/DRC a estos ejemplos.
+Copy them to a private temporary directory before opening them. Never work on personal projects or attribute electrical/DRC safety to these examples.
