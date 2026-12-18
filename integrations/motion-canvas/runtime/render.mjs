@@ -677,7 +677,11 @@ async function main() {
   const {default:motionCanvasModule} = await import(motionPluginEntry);
   const motionCanvas = typeof motionCanvasModule === 'function' ? motionCanvasModule : motionCanvasModule.default;
   failureModule = 'playwright'; noteModule();
-  const {firefox} = await import('playwright');
+  const {firefox, chromium} = await import('playwright');
+  // Inside the Windows AppContainer a browser cannot create the helper processes and IPC
+  // channels a multi-process engine needs. Chromium can run every component in one process,
+  // so Windows renders with it; Linux keeps the Firefox engine its goldens were recorded on.
+  const engine = process.platform === 'win32' ? 'chromium' : 'firefox';
   failureModule = null;
   failurePhase = 'font_evidence'; notePhase();
   if(!Array.isArray(config.fontResourcePins)||config.fontResourcePins.length===0||config.fontResourcePins.length>128)fail('font resource pin budget');
@@ -700,7 +704,7 @@ async function main() {
   if(config.authoring) config.fontEvidence=[...await pinnedFontEvidence(runtimeRoot),...managedFonts];
   const fontconfigRoot = await fs.realpath(a['fontconfig-root']);
   if (!(await fs.stat(fontconfigRoot)).isDirectory()) fail('fontconfig root is not a directory');
-  const browser = await containedFile(runtimeRoot, firefox.executablePath(), 'Firefox executable');
+  const browser = await containedFile(runtimeRoot, (engine === 'chromium' ? chromium : firefox).executablePath(), `${engine} executable`);
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-motion-render-'));
   const dist = path.join(work, '.semwright-render-dist');
   let context; let page; let cancelling = false;
@@ -738,34 +742,38 @@ async function main() {
         XDG_DATA_HOME:path.join(output,'.data'),
         MOZ_ASSUME_USER_NS:'0',
         MOZ_DISABLE_CONTENT_SANDBOX:'1',
-        // Inside the Windows AppContainer the browser cannot create the IPC channels it needs
-        // for content and helper processes, so it renders in a single process there.
-        ...(process.platform==='win32'?{MOZ_FORCE_DISABLE_E10S:'1'}:{})
     };
-    const windowsSingleProcessPrefs = process.platform==='win32' ? {
-        'fission.autostart':false,
-        'dom.ipc.processPrelaunch.enabled':false,
-        'network.process.enabled':false,
-        'media.utility-process.enabled':false,
-        'media.rdd-process.enabled':false,
-        'layers.gpu-process.enabled':false
-    } : {};
     if (process.platform === 'win32') await installWindowsNullFreeSpawn();
     try {
-      context = await firefox.launchPersistentContext(profile, {
-        headless:true,
-        executablePath:browser,
-        viewport:{width:config.width,height:config.height},
-        serviceWorkers:'block',
-        firefoxUserPrefs:{'dom.ipc.forkserver.enable':false,...windowsSingleProcessPrefs},
-        env:launchEnv,
-      });
+      context = engine === 'chromium'
+        ? await chromium.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          // The Driver Host sandbox is the isolation boundary; the browser's own sandbox
+          // would need child processes the AppContainer forbids.
+          chromiumSandbox:false,
+          args:['--single-process','--no-zygote','--disable-gpu','--in-process-gpu',
+            '--enable-features=NetworkServiceInProcess2','--disable-features=NetworkServiceSandbox',
+            '--disable-breakpad','--disable-crash-reporter','--no-first-run',
+            '--disable-background-networking','--disable-component-update'],
+          env:launchEnv,
+        })
+        : await firefox.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
+          env:launchEnv,
+        });
     } catch (error) {
       if (process.platform === 'win32') await windowsSpawnProbe(browser, launchEnv).catch(() => {});
       throw error;
     }
     page = context.pages()[0];
-    if (!page) fail('Firefox persistent context exposed no startup page');
+    if (!page) fail('browser persistent context exposed no startup page');
     page.on('pageerror', error => note('pageerror', error));
     page.on('console', message => { if (['error','warning'].includes(message.type())) note(`console:${message.type()}`, message.text()); });
     const written = new Set();
@@ -867,7 +875,7 @@ async function main() {
     finally { await canvasColorsFile.close(); }
     failurePhase = 'finalize';
     const files = (await fs.readdir(path.join(output,'frames'))).sort();
-    process.stdout.write(JSON.stringify({ok:true,renderer:'motion-canvas-core-renderer-v3.17.2-firefox',lastFrame:state.frame,files:files.map(file=>`frames/${file}`)})+'\n');
+    process.stdout.write(JSON.stringify({ok:true,renderer:`motion-canvas-core-renderer-v3.17.2-${engine}`,lastFrame:state.frame,files:files.map(file=>`frames/${file}`)})+'\n');
   } catch (error) {
     // Browser cleanup may never settle; retain the first error before entering it.
     await publishFailureOnce(error);
