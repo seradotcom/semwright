@@ -44,6 +44,9 @@ const MAX_DEPTH: usize = 32;
 const MAX_CHILDREN: usize = 256;
 const MAX_TEXT: usize = 4_096;
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(1_500);
+/// Walk budget for `ui.find` scoped to one app (`app: "pid:N"`): the walk starts at that app's
+/// top-level windows, and a large Electron window has a few hundred elements.
+const SCOPED_FIND_BUDGET: Duration = Duration::from_millis(3_000);
 /// How long a first snapshot of a Chromium window waits for the web tree to appear.
 const CHROMIUM_TREE_WAIT: Duration = Duration::from_millis(1_500);
 const OBSERVED_EVENTS: &[UIEventType] = &[
@@ -901,15 +904,44 @@ impl State {
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<Value> {
-        self.request_chromium_trees(None);
         let max_nodes = max_nodes.clamp(1, MAX_NODES);
         let max_depth = max_depth.min(MAX_DEPTH);
-        let deadline = Instant::now() + SNAPSHOT_BUDGET;
-        let root = self
-            .automation
-            .get_root_element()
-            .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?;
-        let mut queue = VecDeque::from([(root, 0usize)]);
+        let scoped_pid = selector
+            .app
+            .as_deref()
+            .and_then(|value| value.strip_prefix("pid:"))
+            .and_then(|value| value.parse::<u32>().ok());
+        let mut queue = VecDeque::new();
+        let deadline = match scoped_pid {
+            // An app-scoped search starts at that app's top-level windows, so the budget is
+            // spent inside the app instead of on every other window of the desktop.
+            Some(pid) => {
+                let tops: Vec<HWND> = window::enumerate()?
+                    .into_iter()
+                    .filter(|w| w.pid == pid)
+                    .map(|w| w.hwnd)
+                    .collect();
+                self.request_chromium_trees_for(tops.clone());
+                for top in tops {
+                    if let Ok(element) = self
+                        .automation
+                        .element_from_handle(Handle::from(top.0 as isize))
+                    {
+                        queue.push_back((element, 1usize));
+                    }
+                }
+                Instant::now() + SCOPED_FIND_BUDGET
+            }
+            None => {
+                self.request_chromium_trees(None);
+                let root = self
+                    .automation
+                    .get_root_element()
+                    .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?;
+                queue.push_back((root, 0usize));
+                Instant::now() + SNAPSHOT_BUDGET
+            }
+        };
         let mut nodes = Vec::new();
         let mut visited = 0usize;
         let mut partial = false;
@@ -955,6 +987,7 @@ impl State {
                         if matches!(
                             error.code,
                             ErrorCode::StaleReference
+                                | ErrorCode::PermissionDenied
                                 | ErrorCode::BackendFailed
                                 | ErrorCode::Timeout
                         ) =>
@@ -1063,6 +1096,10 @@ impl State {
                 .map(|windows| windows.into_iter().map(|w| w.hwnd).collect())
                 .unwrap_or_default(),
         };
+        self.request_chromium_trees_for(tops);
+    }
+
+    fn request_chromium_trees_for(&mut self, tops: Vec<HWND>) {
         let hosts: Vec<HWND> = tops
             .into_iter()
             .filter(|top| chromium::is_chromium_window(*top))

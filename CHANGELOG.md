@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Chromium and Electron apps (Chrome, Edge, Figma desktop, VS Code, Slack) are visible to
+- Chromium and Electron apps (Chrome, Edge, VS Code, Slack) are visible to
   `ui.snapshot` and `ui.find`. On Windows Semwright asks these apps for their web accessibility tree
   the way a screen reader does; on macOS it sets `AXManualAccessibility`. A launch key can also set
   `chromium_accessibility = true` to start the app with `--force-renderer-accessibility`. See
@@ -16,6 +16,8 @@
   process that exited or cannot be queried; that branch is skipped and the snapshot is marked
   partial. The desktop root itself, owned by the protected `csrss.exe` process, is now readable
   without elevation, and `window.list` skips windows it cannot give a stable reference.
+- On Windows `ui.find` scoped to an app (`app: "pid:N"`) walks only that app's windows, with its own
+  budget, instead of the whole desktop.
 - Adopted projects are better protected: Godot path checks resolve `.`, empty segments,
   backslashes, letter case and Windows trailing dots before deciding, `..` paths are refused, an
   open add-on scene cannot be changed or saved, and Blender typed and curated commands never

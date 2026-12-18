@@ -1,6 +1,6 @@
 # Chromium and Electron apps
 
-Chrome, Edge and Electron apps such as Figma desktop, VS Code, Slack, Discord and Notion draw
+Chrome, Edge and Electron apps such as VS Code, Slack, Discord and Notion draw
 their content with Chromium. To save memory, Chromium builds the accessibility tree for that
 content only when it believes an assistive technology (a screen reader) is reading it. Until then
 `ui.snapshot` sees the window frame and an empty document, and an agent is pushed toward
@@ -25,7 +25,12 @@ semantic UI operations (`ui.snapshot`, `ui.find`, `ui.invoke`, `ui.set_text`) in
 
 Chromium may still keep parts of the tree minimal for apps that disable accessibility themselves.
 When a snapshot of an app stays empty, launch it through `app.launch` with
-`chromium_accessibility = true`.
+`chromium_accessibility = true`. Some apps keep their web content hidden even then: Figma desktop
+126 on Windows exposes only empty documents with or without the switch, so use the Figma driver
+for Figma.
+
+`ui.find` with `app: "pid:N"` starts its walk at that app's top-level windows on Windows, so a
+large Electron window is searched within its own budget instead of after the rest of the desktop.
 
 ## Launching with the tree enabled
 
@@ -34,16 +39,18 @@ An owner-configured launch key can start a Chromium or Electron app with
 sets `ACCESSIBILITY_ENABLED=1`, which Electron reads at startup.
 
 ```toml
-[applications.figma]
-executable = 'C:\Users\YOUR_USER\AppData\Local\Figma\app-125.4.9\Figma.exe'
+[applications.code]
+executable = 'C:\Users\YOUR_USER\AppData\Local\Programs\Microsoft VS Code\Code.exe'
 sha256 = "<lowercase SHA-256 of that file>"
 chromium_accessibility = true
 ```
 
-The agent calls `app.launch` with `{"application": "figma"}`. It never supplies the executable,
+The agent calls `app.launch` with `{"application": "code"}`. It never supplies the executable,
 arguments, environment or working directory. Each launch requires approval and re-verifies the
-file's digest, so an app that updates itself (Figma, VS Code, Slack) needs its digest refreshed
-after an update.
+file's digest, so an app that updates itself (VS Code, Slack) needs its digest refreshed after an
+update. On Windows the executable must not be readable or writable by an untrusted principal,
+such as a sandbox users group added by another tool; Semwright refuses to start with such a
+launch key and names the reason.
 
 ## Shortcuts
 
