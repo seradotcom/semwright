@@ -208,16 +208,30 @@ pub fn directory_filesystem_grants(
     Ok(grants)
 }
 
+/// `canonicalize`, in the form grants are written in. On Windows that is the plain drive form
+/// (`C:\work`): Windows confinement refuses verbatim `\\?\` roots, and both sides of every
+/// comparison below go through this function so they stay comparable.
+fn canonical_root(path: &Path) -> Result<PathBuf> {
+    let root = std::fs::canonicalize(path)?;
+    #[cfg(target_os = "windows")]
+    if let Some(rest) = root.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(root)
+}
+
 pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     for grant in &config.policy.filesystem {
-        let root = std::fs::canonicalize(&grant.path)?;
+        let root = canonical_root(&grant.path)?;
         if root != grant.path {
             return Err(Error::invalid(
                 "Filesystem grant must be canonical; links in its path are not accepted",
             ));
         }
         for private in protected {
-            let private = std::fs::canonicalize(private)?;
+            let private = canonical_root(private)?;
             if root.starts_with(&private) || private.starts_with(&root) {
                 return Err(Error::new(
                     ErrorCode::PolicyDenied,
