@@ -1,4 +1,6 @@
 //! Real Rust CDP adapter against an owned, disposable browser and loopback HTTP fixture.
+// The Chromium adapter is Unix-only (see the non-Unix stub in lib.rs), as is this fixture.
+#![cfg(unix)]
 use futures_util::FutureExt;
 use semwright_adapters::chromium::{BrowserConfig, Chromium};
 use semwright_backend_api::{Backend, Context};

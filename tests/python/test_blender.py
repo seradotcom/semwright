@@ -211,6 +211,18 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Workspace("/")
 
+    @unittest.skipUnless(hasattr(os, "symlink") and POSIX, "symlinks need privileges on Windows")
+    def test_root_through_a_link_is_canonicalized(self):
+        link = real_temp(self) / "linked-root"
+        os.symlink(self.root, link)
+        workspace = Workspace(str(link))
+        self.assertEqual(workspace.root, self.root.resolve())
+        self.assertEqual(workspace.path("scene.blend", ".blend"), str(self.root.resolve() / "scene.blend"))
+
+    def test_missing_root_rejected(self):
+        with self.assertRaises(ValueError):
+            Workspace(str(self.root / "missing"))
+
     @unittest.skipUnless(POSIX, "POSIX modes; Windows directories inherit the profile ACL")
     def test_private_directory_rejects_modes(self):
         target = self.root / "private"

@@ -28,9 +28,17 @@ def require_new(items, name):
 
 class Workspace:
     def __init__(self, root):
-        self.root = Path(root)
-        if not self.root.is_absolute() or self.root.parent == self.root or self.root.resolve(strict=True) != self.root:
-            raise ValueError("Blender workspace must be a canonical absolute non-root directory")
+        root = Path(root)
+        if not root.is_absolute():
+            raise ValueError("Blender workspace must be an absolute directory")
+        # The owner names the root once; keep its canonical form so later checks compare like
+        # with like (macOS /var -> /private/var, Windows 8.3 short names).
+        try:
+            self.root = root.resolve(strict=True)
+        except OSError:
+            raise ValueError("Blender workspace must exist") from None
+        if self.root.parent == self.root:
+            raise ValueError("Blender workspace must not be a filesystem root")
         if not self.root.is_dir():
             raise ValueError("Blender workspace must exist")
 
