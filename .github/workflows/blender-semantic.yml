@@ -88,11 +88,11 @@ jobs:
             --setenv HOME /home
             --setenv PYTHONNOUSERSITE 1
             --setenv LD_LIBRARY_PATH /workspace/blender-runtime/lib
-            --setenv BLENDER_SYSTEM_RESOURCES /workspace/blender-runtime/$SERIES
-            --setenv BLENDER_SYSTEM_SCRIPTS /workspace/blender-runtime/$SERIES/scripts
-            --setenv BLENDER_SYSTEM_EXTENSIONS /workspace/blender-runtime/$SERIES/extensions
-            --setenv BLENDER_SYSTEM_DATAFILES /workspace/blender-runtime/$SERIES/datafiles
-            --setenv BLENDER_SYSTEM_PYTHON /workspace/blender-runtime/$SERIES/python
+            --setenv BLENDER_SYSTEM_RESOURCES "/workspace/blender-runtime/$SERIES"
+            --setenv BLENDER_SYSTEM_SCRIPTS "/workspace/blender-runtime/$SERIES/scripts"
+            --setenv BLENDER_SYSTEM_EXTENSIONS "/workspace/blender-runtime/$SERIES/extensions"
+            --setenv BLENDER_SYSTEM_DATAFILES "/workspace/blender-runtime/$SERIES/datafiles"
+            --setenv BLENDER_SYSTEM_PYTHON "/workspace/blender-runtime/$SERIES/python"
             --setenv BLENDER_USER_RESOURCES /tmp/blender-user
           )
           bwrap "${bwrap_args[@]}" -- /plugin/tools/blender --version
