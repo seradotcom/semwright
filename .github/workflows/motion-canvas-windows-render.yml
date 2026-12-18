@@ -125,21 +125,17 @@ jobs:
             New-ItemProperty -Force -Path $key -Name DumpType -PropertyType DWord -Value 1 | Out-Null
             New-ItemProperty -Force -Path $key -Name DumpCount -PropertyType DWord -Value 4 | Out-Null
           }
-      - name: Probe the browser against the sandbox memory limit
-        # Chromium aborted under a 4 GiB address-space limit on Linux; check whether the
-        # Job Object's per-process memory limit has the same effect on Windows.
+      - name: Record file, registry and pipe access of the sandboxed render
+        # The browser aborts inside the AppContainer before it can log; Process Monitor
+        # runs outside the sandbox and records the access that was denied.
         shell: pwsh
-        continue-on-error: true
         run: |
-          $shell = Get-ChildItem integrations/motion-canvas/runtime/node_modules/playwright-core/.local-browsers -Recurse -Filter chrome-headless-shell.exe | Select-Object -First 1
-          $profile = Join-Path $env:RUNNER_TEMP 'probe-profile'
-          foreach ($mode in @('', '--single-process ')) {
-            foreach ($limit in 0, 4294967296, 17179869184) {
-              $dir = "$profile-$limit-$($mode.Length)"
-              $args = "--headless --no-sandbox --disable-gpu $mode--user-data-dir=`"$dir`" --dump-dom about:blank"
-              "mode=[$mode] " + (& ./scripts/ci/job-memory-probe.ps1 -Program $shell.FullName -Arguments $args -ProcessMemoryLimit $limit)
-            }
-          }
+          $dir = Join-Path $env:RUNNER_TEMP 'procmon'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile "$dir/pm.zip"
+          Expand-Archive "$dir/pm.zip" $dir
+          Start-Process "$dir/Procmon64.exe" -ArgumentList '/AcceptEula','/Quiet','/Minimized','/BackingFile',"$dir\trace.pml"
+          Start-Sleep 10
       - name: Real render through the Windows Driver Host sandbox
         env:
           SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
@@ -149,6 +145,25 @@ jobs:
         run: |
           cargo test --locked -p semwright-driver-motion-canvas --test windows_live -- --ignored --nocapture 2>&1 |
             tee verification/motion-canvas-windows/render.log
+      - name: Summarize denied access of the sandboxed browser
+        if: always()
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'procmon'
+          if (-not (Test-Path "$dir/Procmon64.exe")) { exit 0 }
+          & "$dir/Procmon64.exe" /AcceptEula /Terminate
+          Start-Sleep 5
+          Start-Process "$dir/Procmon64.exe" -ArgumentList '/AcceptEula','/Quiet','/OpenLog',"$dir\trace.pml",'/SaveAs',"$dir\trace.csv" -Wait
+          $out = 'verification/motion-canvas-windows/denied-access.txt'
+          New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
+          $rows = Import-Csv "$dir/trace.csv" | Where-Object { $_.'Process Name' -like 'chrome-headless-shell*' }
+          "browser events: $($rows.Count)" | Tee-Object -FilePath $out
+          $rows | Where-Object { $_.Result -match 'DENIED|PRIVILEGE' } |
+            Select-Object -Last 80 | ForEach-Object { "$($_.'Time of Day') $($_.PID) $($_.Operation) $($_.Result) $($_.Path) $($_.Detail)" } |
+            Tee-Object -Append -FilePath $out
+          '---- last 40 events' | Tee-Object -Append -FilePath $out
+          $rows | Select-Object -Last 40 | ForEach-Object { "$($_.PID) $($_.Operation) $($_.Result) $($_.Path)" } |
+            Tee-Object -Append -FilePath $out
       - name: Summarize browser crash stacks
         if: failure()
         shell: pwsh
