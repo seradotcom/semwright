@@ -246,7 +246,8 @@ expect_error("Conflict", ops.uv_unwrap, ref("Plain"))
 
 # Bake an emission colour into a generated image and pack it.
 material = bpy.data.materials.new("Glow")
-material.use_nodes = True
+if not getattr(material.bl_rna.properties["use_nodes"], "is_deprecated", False):
+    material.use_nodes = True  # Blender 4.x; Blender 5 materials always have a node tree
 tree = material.node_tree
 emission = tree.nodes.new("ShaderNodeEmission")
 emission.inputs["Color"].default_value = (1.0, 0.0, 0.0, 1.0)
