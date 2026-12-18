@@ -125,6 +125,21 @@ jobs:
             New-ItemProperty -Force -Path $key -Name DumpType -PropertyType DWord -Value 1 | Out-Null
             New-ItemProperty -Force -Path $key -Name DumpCount -PropertyType DWord -Value 4 | Out-Null
           }
+      - name: Probe the browser against the sandbox memory limit
+        # Chromium aborted under a 4 GiB address-space limit on Linux; check whether the
+        # Job Object's per-process memory limit has the same effect on Windows.
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $shell = Get-ChildItem integrations/motion-canvas/runtime/node_modules/playwright-core/.local-browsers -Recurse -Filter chrome-headless-shell.exe | Select-Object -First 1
+          $profile = Join-Path $env:RUNNER_TEMP 'probe-profile'
+          foreach ($mode in @('', '--single-process ')) {
+            foreach ($limit in 0, 4294967296, 17179869184) {
+              $dir = "$profile-$limit-$($mode.Length)"
+              $args = "--headless --no-sandbox --disable-gpu $mode--user-data-dir=`"$dir`" --dump-dom about:blank"
+              "mode=[$mode] " + (& ./scripts/ci/job-memory-probe.ps1 -Program $shell.FullName -Arguments $args -ProcessMemoryLimit $limit)
+            }
+          }
       - name: Real render through the Windows Driver Host sandbox
         env:
           SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
