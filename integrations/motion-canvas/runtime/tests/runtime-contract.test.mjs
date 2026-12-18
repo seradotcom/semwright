@@ -43,7 +43,8 @@ test('render harness is bound to Driver Host, runtime-bundle browser, and local 
   assert.ok(render.includes("const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;"));
   assert.ok(render.includes("process.env.PLAYWRIGHT_BROWSERS_PATH = '0'"));
   assert.ok(render.includes("await import('playwright')"));
-  assert.ok(render.includes("containedFile(runtimeRoot, (engine === 'chromium' ? chromium : firefox).executablePath(), `${engine} executable`)"));
+  assert.ok(render.includes("containedFile(runtimeRoot, browserPath, `${engine} executable`)"));
+  assert.ok(render.includes('chromiumHeadlessShellPath(chromium.executablePath())'));
   // Only the Windows AppContainer selects the single-process Chromium engine.
   assert.ok(render.includes("const engine = process.platform === 'win32' ? 'chromium' : 'firefox';"));
   assert.ok(render.includes('chromium.launchPersistentContext'));

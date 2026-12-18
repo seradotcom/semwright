@@ -647,6 +647,12 @@ function validateTextPixelObservationConfig(config) {
 }
 // END NATIVE TEXT PIXEL CONFIG V1.
 
+function chromiumHeadlessShellPath(chromeExecutable) {
+  const match = /^(.*[\\/])chromium-(\d+)[\\/]chrome-win64[\\/]chrome\.exe$/.exec(chromeExecutable);
+  if (!match) fail('unexpected Chromium executable layout');
+  return path.join(`${match[1]}chromium_headless_shell-${match[2]}`, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
+}
+
 async function main() {
   failurePhase = 'arguments'; notePhase();
   const a = args();
@@ -704,7 +710,11 @@ async function main() {
   if(config.authoring) config.fontEvidence=[...await pinnedFontEvidence(runtimeRoot),...managedFonts];
   const fontconfigRoot = await fs.realpath(a['fontconfig-root']);
   if (!(await fs.stat(fontconfigRoot)).isDirectory()) fail('fontconfig root is not a directory');
-  const browser = await containedFile(runtimeRoot, (engine === 'chromium' ? chromium : firefox).executablePath(), `${engine} executable`);
+  // The full Chrome binary starts Crashpad unconditionally, and Crashpad's global named pipe is
+  // denied inside the AppContainer. The headless shell build of the same revision has no crash
+  // reporter unless asked for one, so Windows renders with it.
+  const browserPath = engine === 'chromium' ? chromiumHeadlessShellPath(chromium.executablePath()) : firefox.executablePath();
+  const browser = await containedFile(runtimeRoot, browserPath, `${engine} executable`);
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-motion-render-'));
   const dist = path.join(work, '.semwright-render-dist');
   let context; let page; let cancelling = false;
