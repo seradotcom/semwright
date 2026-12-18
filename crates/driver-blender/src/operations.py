@@ -12,7 +12,7 @@ operator gateway.
 import math
 from contextlib import contextmanager
 
-from .semantic import SemanticError, _finite, _text
+from .semantic import SemanticError, _finite, _text, adoption_blocker
 
 MAX_FACES = 2_000_000
 MAX_JOIN_SOURCES = 64
@@ -96,7 +96,7 @@ class ProfessionalOperations:
         if path:
             raise SemanticError("InvalidArgument", f"{label} reference must address an Object datablock")
         if getattr(obj, "library", None) is not None or getattr(getattr(obj, "data", None), "library", None) is not None:
-            raise SemanticError("Conflict", f"{label} comes from a linked library and is read-only")
+            raise SemanticError("PolicyDenied", f"{label} comes from a linked library and is read-only")
         return obj
 
     def _mesh_object(self, reference, label="Object", single_user=True):
@@ -425,6 +425,10 @@ class ProfessionalOperations:
             source = self._mesh_object(reference, "Source", single_user=False)
             if source == target or any(source == seen for seen in sources):
                 raise SemanticError("InvalidArgument", "source_refs must be distinct and exclude the target")
+            # Joining removes every source Object, so it follows the same rule as object.delete.
+            blocker = adoption_blocker(source)
+            if blocker is not None:
+                raise SemanticError("PolicyDenied", f"Semwright does not join and remove {source.name} because {blocker}")
             self._in_view_layer(source, "Source")
             sources.append(source)
         self._in_view_layer(target, "Target")

@@ -82,9 +82,9 @@ project with `driver.blender.file.open` first.
 - No typed operation changes data linked from another `.blend` file. Blender lets Python change
   linked data in memory, so Semwright checks the target of every typed change and of the curated
   object, material and collection commands before running it.
-- `driver.blender.semantic.datablock.remove` and `driver.blender.object.delete` refuse datablocks
-  that are linked from another file or that hold third-party add-on data. Their typed settings stay
-  editable.
+- `driver.blender.semantic.datablock.remove`, `driver.blender.object.delete` and
+  `driver.blender.object.join` (which removes its source Objects) refuse datablocks that are linked
+  from another file or that hold third-party add-on data. Their typed settings stay editable.
 
 ## What adoption does not do yet
 
