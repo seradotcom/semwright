@@ -104,6 +104,20 @@ jobs:
           mkdir -p verification/motion-canvas-windows
           echo "node_sha256=$(sha256sum "$tool" | awk '{print $1}')" > verification/motion-canvas-windows/runtime-tool-attestation.txt
           cat verification/motion-canvas-windows/runtime-tool-attestation.txt
+      - name: Collect crash dumps of the sandboxed browser
+        # Windows Error Reporting writes the dump from outside the AppContainer, so a browser
+        # that crashes before it can log still leaves a stack to inspect.
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'browser-dumps'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          foreach ($exe in 'chrome-headless-shell.exe', 'firefox.exe') {
+            $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe"
+            New-Item -Force $key | Out-Null
+            New-ItemProperty -Force -Path $key -Name DumpFolder -PropertyType ExpandString -Value $dir | Out-Null
+            New-ItemProperty -Force -Path $key -Name DumpType -PropertyType DWord -Value 1 | Out-Null
+            New-ItemProperty -Force -Path $key -Name DumpCount -PropertyType DWord -Value 4 | Out-Null
+          }
       - name: Real render through the Windows Driver Host sandbox
         env:
           SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
@@ -113,6 +127,24 @@ jobs:
         run: |
           cargo test --locked -p semwright-driver-motion-canvas --test windows_live -- --ignored --nocapture 2>&1 |
             tee verification/motion-canvas-windows/render.log
+      - name: Summarize browser crash stacks
+        if: failure()
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'browser-dumps'
+          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers' -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          $out = 'verification/motion-canvas-windows/crash-stacks.txt'
+          New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
+          $dumps = Get-ChildItem $dir -Filter *.dmp -ErrorAction SilentlyContinue
+          "dumps: $($dumps.Count); cdb: $($cdb.FullName)" | Tee-Object -FilePath $out
+          foreach ($dump in $dumps) {
+            "==== $($dump.Name)" | Tee-Object -Append -FilePath $out
+            if ($cdb) {
+              & $cdb.FullName -z $dump.FullName -c '.symfix c:\symcache; .sympath+ srv*c:\symcache*https://chromium-browser-symsrv.commondatastorage.googleapis.com; .reload; .ecxr; kn 40; q' 2>&1 |
+                Select-Object -Last 80 | Tee-Object -Append -FilePath $out
+            }
+          }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
