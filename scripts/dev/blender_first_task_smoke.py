@@ -123,6 +123,7 @@ def main():
 
         deadline = time.monotonic() + 120
         status = None
+        result = None
         while time.monotonic() < deadline:
             if blender.poll() is not None or broker.poll() is not None:
                 break
@@ -132,6 +133,15 @@ def main():
                 break
             time.sleep(1)
         if status is None:
+            blender_log.flush()
+            broker_log.flush()
+            print(f"blender exit: {blender.poll()}, broker exit: {broker.poll()}")
+            if result is not None:
+                print("last blender.status:", result.returncode, result.stdout, result.stderr)
+            for name in ("blender.log", "broker.log"):
+                text = (options.evidence / name).read_text(errors="replace")
+                print(f"--- {name} (last 60 lines) ---")
+                print("\n".join(text.splitlines()[-60:]))
             raise SystemExit("Blender add-on never became reachable through the broker")
         evidence["status"] = status["data"]
 
