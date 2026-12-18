@@ -83,9 +83,9 @@ jobs:
       - name: Runtime contract tests
         working-directory: integrations/motion-canvas/runtime
         run: npm test
-      - name: Install pinned Firefox into the runtime bundle
+      - name: Install pinned Firefox and Chromium into the runtime bundle
         working-directory: integrations/motion-canvas/runtime
-        run: npx --no-install playwright install firefox
+        run: npx --no-install playwright install firefox chromium
       - name: Probe exact runtime outside the sandbox
         working-directory: integrations/motion-canvas/runtime
         run: npm run probe

@@ -2,7 +2,7 @@
 //! Real Motion Canvas render through the Windows Driver Host sandbox
 //! (AppContainer/LPAC + Job). Mirrors the Linux `live.rs` render case so both
 //! hosts prove the same contract: sealed driver, Host-mediated Node tool,
-//! pinned runtime-bundle Firefox, PNG frames in the granted output root.
+//! pinned runtime-bundle Chromium (single process), PNG frames in the granted output root.
 use semwright_backend_api::{Context, Provider};
 use semwright_driver_host::DriverProvider;
 use semwright_driver_sdk::{
@@ -143,7 +143,7 @@ async fn call(
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node/Firefox Motion Canvas runtime on a Windows host"]
+#[ignore = "requires pinned Node/Chromium Motion Canvas runtime on a Windows host"]
 async fn real_motion_canvas_render_runs_inside_windows_sandbox() {
     if std::env::var_os("SEMWRIGHT_TEST_MOTION_CANVAS_RENDER").is_none() {
         return;
