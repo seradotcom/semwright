@@ -772,8 +772,7 @@ async function main() {
           // The Driver Host sandbox is the isolation boundary; the browser's own sandbox
           // would need child processes the AppContainer forbids.
           chromiumSandbox:false,
-          args:['--single-process','--no-zygote','--disable-gpu','--in-process-gpu',
-            '--enable-features=NetworkServiceInProcess2','--disable-features=NetworkServiceSandbox',
+          args:['--disable-gpu','--enable-features=NetworkServiceInProcess2',
             // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
             // treats as fatal; crash reporting has no use inside the render sandbox anyway.
             '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',

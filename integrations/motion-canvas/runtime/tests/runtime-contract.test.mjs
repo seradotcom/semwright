@@ -48,7 +48,7 @@ test('render harness is bound to Driver Host, runtime-bundle browser, and local 
   // Only the Windows AppContainer selects the single-process Chromium engine.
   assert.ok(render.includes("const engine = process.platform === 'win32' ? 'chromium' : 'firefox';"));
   assert.ok(render.includes('chromium.launchPersistentContext'));
-  assert.ok(render.includes("'--single-process'"));
+  assert.ok(render.includes("'--disable-gpu','--enable-features=NetworkServiceInProcess2'"));
   assert.ok(render.includes('chromiumSandbox:false'));
   assert.ok(render.includes('executablePath:browser'));
   assert.ok(!render.includes('a.browser'));
