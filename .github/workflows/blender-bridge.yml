@@ -99,16 +99,30 @@ jobs:
         run: echo "PY=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
       - name: Download and verify Blender ${{ matrix.blender }}
         env:
-          BLENDER_URL: https://download.blender.org/release/Blender${{ matrix.series }}/${{ matrix.asset }}
+          RELEASE_PATH: Blender${{ matrix.series }}/${{ matrix.asset }}
           BLENDER_SHA256: ${{ matrix.sha256 }}
           ASSET: ${{ matrix.asset }}
         run: |
           set -euo pipefail
           dest="$RUNNER_TEMP/blender"
           mkdir -p "$dest"
-          curl --fail --location --retry 3 --output "$RUNNER_TEMP/$ASSET" "$BLENDER_URL"
-          actual=$("$PY" -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$RUNNER_TEMP/$ASSET")
-          test "$actual" = "$BLENDER_SHA256"
+          # The official host sometimes answers 403 to hosted runners. Official mirrors serve
+          # the same bytes; the pinned digest, not the host, decides what is accepted.
+          verified=""
+          for host in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release \
+              https://mirror.clarkson.edu/blender/release https://ftp.nluug.nl/pub/graphics/blender/release; do
+            rm -f "$RUNNER_TEMP/$ASSET"
+            if curl --fail --location --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors --retry-delay 10 \
+                --output "$RUNNER_TEMP/$ASSET" "$host/$RELEASE_PATH"; then
+              actual=$("$PY" -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$RUNNER_TEMP/$ASSET")
+              if [ "$actual" = "$BLENDER_SHA256" ]; then verified="$host"; break; fi
+              echo "Digest mismatch from $host; trying the next mirror" >&2
+            else
+              echo "Download failed from $host; trying the next mirror" >&2
+            fi
+          done
+          test -n "$verified"
+          echo "Verified $RELEASE_PATH from $verified"
           case "$ASSET" in
             *.tar.xz)
               tar -xJf "$RUNNER_TEMP/$ASSET" -C "$dest"
