@@ -227,3 +227,91 @@ pub fn scroll(dx: i32, dy: i32) -> Result<()> {
     }
     send(&inputs)
 }
+
+fn button_flags(
+    button: &str,
+) -> Result<(
+    windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+)> {
+    match button {
+        "left" => Ok((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)),
+        "middle" => Ok((MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)),
+        "right" => Ok((MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)),
+        _ => Err(Error::invalid("Unsupported mouse button")),
+    }
+}
+
+fn button_event(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Put the cursor on an exact physical virtual-desktop point and confirm it arrived.
+/// Call inside a `window::PhysicalPixelScope` so the point is not DPI-virtualized.
+pub fn place_cursor(x: i32, y: i32) -> Result<()> {
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos},
+    };
+    // SAFETY: SetCursorPos/GetCursorPos take plain values / a local POINT.
+    unsafe { SetCursorPos(x, y) }.map_err(|_| {
+        Error::new(
+            ErrorCode::PermissionDenied,
+            "Windows refused to move the pointer (secure desktop or input boundary)",
+        )
+    })?;
+    let mut actual = POINT::default();
+    // SAFETY: as above.
+    unsafe { GetCursorPos(&mut actual) }
+        .map_err(|_| Error::new(ErrorCode::BackendFailed, "Pointer position unavailable"))?;
+    if actual.x != x || actual.y != y {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Pointer did not reach the requested point (clipped or moved by another input)",
+        ));
+    }
+    Ok(())
+}
+
+/// Click `count` times (1 or 2) at the current cursor position in one atomic input batch,
+/// so a double click falls within the system double-click time.
+pub fn click_count(button: &str, count: u8) -> Result<()> {
+    if !(1..=2).contains(&count) {
+        return Err(Error::invalid("Click count must be 1 or 2"));
+    }
+    let (down, up) = button_flags(button)?;
+    let mut batch = Vec::with_capacity(usize::from(count) * 2);
+    for _ in 0..count {
+        batch.push(button_event(down));
+        batch.push(button_event(up));
+    }
+    send(&batch)
+}
+
+/// Press `button`, travel through `path` (physical points), release at its last point.
+/// The button is always released, even when a move fails part-way.
+pub fn drag_through(button: &str, path: &[(i32, i32)]) -> Result<()> {
+    let (down, up) = button_flags(button)?;
+    send(&[button_event(down)])?;
+    let travel = (|| {
+        for (x, y) in path {
+            place_cursor(*x, *y)?;
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        Ok(())
+    })();
+    let release = send(&[button_event(up)]);
+    travel.and(release)
+}

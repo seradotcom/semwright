@@ -58,7 +58,9 @@ and, when the target names the element, a read-only `resolve_with` lookup (`ui.f
 `browser.semantic.query`, `driver.figma.node.search`, `blender.object.list`) whose result is
 passed back as `target.ref`, `target.node_id` or `target.object` in the next plan. Intents today:
 `text.set`, `text.read`, `element.activate`, `value.set`, `toggle.set`, `option.select`,
-`object.transform` and `app.open`. Equivalence for these routes is declared by Semwright
+`object.transform` and `app.open`. `element.activate` also lists `pointer.click_at` last: it
+needs a `win:` reference and a point in `value` (`{"x", "y", "capture"}`), and otherwise proposes
+`screen.capture_window` to find one. Equivalence for these routes is declared by Semwright
 (`equivalence: declared_by_semwright`), never by a provider's own metadata; caller candidates may
 be added to the same plan (`mixed`). `escalation.ladder` lists the eligible routes in the order an
 explicit escalation would follow. Nothing in it runs on its own: after a failure the agent plans or

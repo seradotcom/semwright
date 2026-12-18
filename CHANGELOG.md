@@ -15,6 +15,10 @@
 - On Windows a desktop `ui.snapshot` no longer fails as a whole when one window belongs to a
   process that exited or cannot be queried; that branch is skipped and the snapshot is marked
   partial.
+- Adopted projects are better protected: Godot path checks resolve `.`, empty segments,
+  backslashes, letter case and Windows trailing dots before deciding, `..` paths are refused, an
+  open add-on scene cannot be changed or saved, and Blender typed and curated commands never
+  change data linked from another file.
 - Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
   `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
   return a coverage map: what is edited with typed operations, which exported variables, signals,
@@ -23,6 +27,15 @@
   add-on files, native libraries and editor sidecars in Godot projects, to patch or delete nodes
   whose class comes from a GDExtension, and to delete Blender datablocks that are linked from
   another file or hold third-party add-on data. See `docs/adoption.md`.
+- Windows: `screen.capture_window` captures a window already listed by `window.list` without
+  the system picker, and MCP clients receive the image itself, not only a file path. It returns a
+  capture id. `pointer.click_at` and `pointer.drag` click, double-click or drag at a point inside
+  that window, in the capture's image pixels or in window pixels, exact on scaled and secondary
+  monitors. They refuse points outside the window, covered by another window, or in a window
+  that moved or was resized. The first capture of a window can be approved for the session, and
+  later captures of that window then run without asking; no other secret action can be. Semantic
+  routes remain preferred; `route.plan` lists `pointer.click_at` last for `element.activate`.
+  See `docs/permissions.md`.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
