@@ -324,7 +324,21 @@ impl Windows {
     fn list_windows(&self) -> Result<Value> {
         let mut out = Vec::new();
         for w in window::enumerate()? {
-            let reference = self.remember_window(&w)?;
+            // A window whose process exited during the listing, or whose process is
+            // protected, cannot be given a stable reference; leave it out instead of
+            // failing the whole list.
+            let reference = match self.remember_window(&w) {
+                Ok(reference) => reference,
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::StaleReference | ErrorCode::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut value = window::to_json(&w);
             value["ref"] = json!({"$ref": reference});
             out.push(value);
