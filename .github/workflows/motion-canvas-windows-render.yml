@@ -85,7 +85,7 @@ jobs:
         run: npm test
       - name: Install pinned Firefox and Chromium into the runtime bundle
         working-directory: integrations/motion-canvas/runtime
-        run: npx --no-install playwright install firefox chromium
+        run: npx --no-install playwright install firefox chromium chromium-headless-shell
       - name: Probe exact runtime outside the sandbox
         working-directory: integrations/motion-canvas/runtime
         run: npm run probe
