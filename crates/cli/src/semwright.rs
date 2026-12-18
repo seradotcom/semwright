@@ -117,12 +117,8 @@ fn setup_mcp_document(mcp: &Path) -> Result<String> {
 
 fn setup_result(cli: &Cli) -> Result<Value> {
     let config_dir = setup_config_directory()?;
-    if let Some(parent) = config_dir.parent()
-        && !cli.dry_run
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     if !cli.dry_run {
+        blender::create_config_parent(&config_dir)?;
         semwright_platform_services::private_directory(&config_dir)?;
     }
 
