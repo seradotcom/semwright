@@ -341,7 +341,25 @@ pub async fn drag(
             ));
         }
         input::place_cursor(screen_from.0, screen_from.1)?;
-        input::drag_through(&b, &geometry::drag_path(screen_from, screen_to, steps))
+        let origin = (frame.x, frame.y);
+        input::drag_through(
+            &b,
+            &geometry::drag_path(screen_from, screen_to, steps),
+            || {
+                // The release must land where the agent aimed: same window position, and the
+                // end point still belongs to the target window.
+                let now = window::frame_bounds(hwnd_of(raw))?;
+                if (now.x, now.y) != origin
+                    || !window::owns_point(hwnd_of(raw), screen_to.0, screen_to.1)
+                {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "The window moved or was covered during the drag; it was cancelled with Escape before release",
+                    ));
+                }
+                Ok(())
+            },
+        )
     })
     .await
     .map_err(|_| Error::new(ErrorCode::BackendFailed, "Pointer worker terminated"))??;
