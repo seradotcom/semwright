@@ -1,6 +1,8 @@
 //! Low-level Windows implementation details. Public Semwright contracts never expose HWND/HANDLE/SID.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports))]
 
+pub mod artifacts;
+pub mod geometry;
 pub mod pe;
 
 #[cfg(target_os = "windows")]
