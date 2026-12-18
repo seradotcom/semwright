@@ -31,6 +31,8 @@ for Figma.
 
 `ui.find` with `app: "pid:N"` starts its walk at that app's top-level windows on Windows, so a
 large Electron window is searched within its own budget instead of after the rest of the desktop.
+An app-scoped `ui.find` defaults to depth 32, because page and editor content sits more than eight
+levels below the window.
 
 ## Launching with the tree enabled
 

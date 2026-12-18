@@ -17,7 +17,9 @@
   partial. The desktop root itself, owned by the protected `csrss.exe` process, is now readable
   without elevation, and `window.list` skips windows it cannot give a stable reference.
 - On Windows `ui.find` scoped to an app (`app: "pid:N"`) walks only that app's windows, with its own
-  budget, instead of the whole desktop.
+  budget, instead of the whole desktop. An app-scoped `ui.find` now defaults to depth 32 (8 for the
+  whole desktop), so it reaches web content in Chromium and Electron apps; `semwright ui find`
+  gained `--max-depth`.
 - Adopted projects are better protected: Godot path checks resolve `.`, empty segments,
   backslashes, letter case and Windows trailing dots before deciding, `..` paths are refused, an
   open add-on scene cannot be changed or saved, and Blender typed and curated commands never
