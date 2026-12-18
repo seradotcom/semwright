@@ -168,7 +168,7 @@ impl Windows {
             identity: id.clone(),
             revision,
             fingerprint: id.trim_start_matches("win:").into(),
-            app: format!("pid:{}", w.pid),
+            app: process_app(w.pid),
         })
     }
 
@@ -212,6 +212,7 @@ impl Windows {
         for w in window::enumerate()? {
             let reference = self.remember_window(&w)?;
             let mut value = window::to_json(&w);
+            value["app"] = json!(process_app(w.pid));
             value["ref"] = json!({"$ref": reference});
             out.push(value);
         }
@@ -228,7 +229,7 @@ impl Windows {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             apps.entry((w.pid, image.clone()))
-                .or_insert_with(|| json!({"pid":w.pid,"image":image}));
+                .or_insert_with(|| app_row(w.pid, image));
         }
         Ok(json!({"apps":apps.into_values().collect::<Vec<_>>() }))
     }
@@ -587,6 +588,18 @@ impl Backend for Windows {
     }
 }
 
+/// Application identity for a Windows process, matching the `app` of its native targets.
+///
+/// Listing rows carry the same identity so that a configured `policy.apps` scope keeps the
+/// rows it names instead of filtering out every row that lacks the field.
+fn process_app(pid: u32) -> String {
+    format!("pid:{pid}")
+}
+
+fn app_row(pid: u32, image: String) -> Value {
+    json!({"pid": pid, "image": image, "app": process_app(pid)})
+}
+
 #[cfg(test)]
 mod contract_tests {
     use super::*;
@@ -602,6 +615,14 @@ mod contract_tests {
         assert_eq!(delta_arg(&json!({"dx": 2.6}), "dx", 10_000.0).unwrap(), 3);
         assert!(delta_arg(&json!({"dx": 10_001.0}), "dx", 10_000.0).is_err());
         assert!(delta_arg(&json!({"dx": f64::NAN}), "dx", 10_000.0).is_err());
+    }
+
+    #[test]
+    fn listed_apps_carry_the_identity_an_app_scope_names() {
+        let row = app_row(1888, "C:\\Apps\\Figma.exe".into());
+        assert_eq!(row["app"], "pid:1888");
+        assert_eq!(row["pid"], 1888);
+        assert_eq!(process_app(1888), "pid:1888");
     }
 
     #[test]
