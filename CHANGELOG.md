@@ -22,7 +22,10 @@
   that moved or was resized. The first capture of a window can be approved for the session, and
   later captures of that window then run without asking; no other secret action can be. Semantic
   routes remain preferred; `route.plan` lists `pointer.click_at` last for `element.activate`.
-  See `docs/permissions.md`.
+  See `docs/permissions.md`. Interactive acceptance on a real Windows desktop is still pending. The pixel
+  budget for Windows captures, including the picker-based `screen.capture`, rises from 4,194,304
+  (2048x2048) to 8,847,360 (4096x2160, a maximized window on a 4K monitor); each side is still at
+  most 4096.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
