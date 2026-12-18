@@ -37,6 +37,7 @@ const ReadbackOps = preload("res://addons/semwright/ops/readback_ops.gd")
 const SceneSaveOps = preload("res://addons/semwright/ops/scene_save_ops.gd")
 const RefOps = preload("res://addons/semwright/ops/ref_ops.gd")
 const VariantCodec = preload("res://addons/semwright/ops/variant_codec.gd")
+const AdoptionOps = preload("res://addons/semwright/ops/adoption_ops.gd")
 
 var _ws: WebSocketPeer
 var _phase := "disconnected"
@@ -289,7 +290,9 @@ func _handle_request(message: Dictionary) -> void:
     if id.is_empty() or typeof(args) != TYPE_DICTIONARY:
         _send_error(id, "invalid_argument", "malformed request")
         return
-    var result := _dispatch(op, args)
+    var result := _guard_protected_scene(op, args)
+    if result.is_empty():
+        result = _dispatch(op, args)
     if result.has("_error"):
         _send_error(id, str(result.get("_code", "backend_failed")), str(result["_error"]))
     else:
@@ -735,6 +738,9 @@ func _node_patch(args: Dictionary) -> Dictionary:
     var node := _resolve_node(str(args.get("target", "")))
     if node == null:
         return _error("not_found", "target node not found")
+    var opaque := AdoptionOps.opaque_class(node)
+    if not opaque.is_empty():
+        return _error("permission_denied", "Semwright does not modify %s nodes because their class comes from a native extension it cannot verify" % opaque)
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(args.get("target", ""))], "dry-run")
     for patch in args.get("properties", []):
@@ -752,6 +758,9 @@ func _node_remove(args: Dictionary) -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
     if node == null or node == root:
         return _error("invalid_argument", "cannot remove missing/root node")
+    var protected := AdoptionOps.first_opaque_in_subtree(node)
+    if protected != null:
+        return _error("permission_denied", "Semwright does not delete %s because it is a %s node from a native extension it cannot verify" % [str(root.get_path_to(protected)), protected.get_class()])
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(args.get("target", ""))], "dry-run")
     var path := str(root.get_path_to(node))
@@ -897,6 +906,34 @@ func _make_ref(kind: String, path: String, klass: String, current_stamp: Diction
         "class": klass,
         "scene": "" if root == null else str(root.scene_file_path),
     }
+
+# Mutating requests carry an `expect` stamp. These mutating operations never change the scene
+# open in the editor, so they stay available while a protected scene is open (the driver checks
+# their own file targets). Everything else would change and save the open scene.
+const SCENE_NEUTRAL_MUTATIONS := [
+    "scene.open", "scene.reload", "scene.create", "editor.selection.set", "editor.run.start",
+    "editor.run.stop", "assets.rescan", "asset.reimport", "asset.import.configure", "input.set",
+    "input.remove", "autoload.add", "autoload.remove", "project.main_scene",
+    "project.window.configure", "project.rendering.configure", "project.physics.configure",
+    "project.layers.set", "localization.configure", "export.preset.configure", "translation.create",
+    "translation.message.set", "translation.message.remove", "audio.bus.create",
+    "audio.bus.configure", "audio.bus.remove", "audio.effect.add", "audio.effect.remove",
+    "resource.create", "resource.patch", "resource.duplicate", "script.write", "shader.write",
+    "theme.configure", "tileset.configure", "tileset.atlas.create", "tileset.tile.create",
+    "meshlibrary.item.create", "meshlibrary.item.configure", "meshlibrary.item.remove",
+    "material.standard.configure", "environment.configure", "particles.material.configure",
+]
+
+func _guard_protected_scene(op: String, args: Dictionary) -> Dictionary:
+    if not args.has("expect") or op in SCENE_NEUTRAL_MUTATIONS:
+        return {}
+    var root := EditorInterface.get_edited_scene_root()
+    if root == null:
+        return {}
+    var reason := AdoptionOps.protected_reason(root.scene_file_path)
+    if reason.is_empty():
+        return {}
+    return _error("permission_denied", "Semwright does not modify %s because %s; open a project scene first" % [root.scene_file_path, reason])
 
 func _safe_res(path: String) -> bool:
     if not path.begins_with("res://") or path.contains("..") or path.contains("\\"):

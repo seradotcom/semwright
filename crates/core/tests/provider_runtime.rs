@@ -2007,6 +2007,7 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
             max_operations: 200,
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
+            window_capture: false,
         }),
     );
     let text = lines.join("\n");
@@ -2021,6 +2022,27 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
         semwright_core::approval_instructions("abc123", None),
         vec!["Type exactly: approve abc123".to_owned()]
     );
+}
+
+#[test]
+fn window_capture_console_offer_is_limited_to_that_window() {
+    let lines = semwright_core::approval_instructions(
+        "abc123",
+        Some(&semwright_core::GrantOffer {
+            provider: "windows".into(),
+            app: None,
+            risk: Risk::SecretAccess,
+            ttl_seconds: 1_800,
+            max_operations: 200,
+            max_operations_per_minute: 60,
+            max_items_per_operation: 25,
+            window_capture: true,
+        }),
+    );
+    let text = lines.join("\n");
+    assert!(text.contains("session-command abc123"));
+    assert!(text.contains("this same window"));
+    assert!(!text.contains("session-provider"));
 }
 
 #[tokio::test]
