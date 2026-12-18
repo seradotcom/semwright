@@ -313,13 +313,23 @@ fn uia_error(_: uiautomation::Error, message: &'static str) -> Error {
     Error::new(ErrorCode::BackendFailed, message)
 }
 
+/// Process generation recorded for elements whose owning process refuses a query handle.
+const PROTECTED_PROCESS_GENERATION: u64 = 0;
+
 fn stamp(element: &UIElement) -> Result<Stamp> {
     let pid = element
         .get_process_id()
         .map_err(|e| uia_error(e, "UIA process identity unavailable"))?;
     Ok(Stamp {
         pid,
-        process_start: process_creation_time(pid)?,
+        process_start: match process_creation_time(pid) {
+            Ok(start) => start,
+            // The desktop root and other elements of protected system processes stay
+            // readable. Their generation is unknown, so the RuntimeId alone pins them, and
+            // synthetic input to them is still blocked by UIPI.
+            Err(error) if error.code == ErrorCode::PermissionDenied => PROTECTED_PROCESS_GENERATION,
+            Err(error) => return Err(error),
+        },
         runtime_id: element
             .get_runtime_id()
             .map_err(|e| uia_error(e, "UIA RuntimeId unavailable"))?,
@@ -726,6 +736,7 @@ impl State {
                             if matches!(
                                 error.code,
                                 ErrorCode::StaleReference
+                                    | ErrorCode::PermissionDenied
                                     | ErrorCode::BackendFailed
                                     | ErrorCode::Timeout
                             ) =>
