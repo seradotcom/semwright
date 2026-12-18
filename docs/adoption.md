@@ -54,10 +54,16 @@ regenerated with `scripts/godot/gen_adoption_classes.py`.
 
 - Mutating commands that write a file refuse protected paths before the request reaches the
   editor: anything under `res://addons/`, `res://.godot/`, `project.godot`, native libraries and
-  packs, and `.import`/`.uid` sidecars. Reading or referencing those files still works, for
-  example instancing an add-on's scene or duplicating an add-on's resource into the project.
+  packs, and `.import`/`.uid` sidecars. Paths are compared after resolving `.` and empty segments,
+  backslashes, letter case and the trailing dots and spaces Windows ignores; a path that climbs
+  out with `..` is refused. Reading or referencing those files still works, for example
+  instancing an add-on's scene or duplicating an add-on's resource into the project.
+- While a protected scene, such as an add-on's, is open in the editor, the plugin refuses every
+  change to it, including saving. Opening another scene, project settings and file operations
+  that name their own target keep working.
 - The editor plugin refuses `node.patch` on a node whose class comes from a GDExtension, and
-  `node.remove` on any subtree that contains one.
+  `node.remove` on any subtree that contains one. A contract test loads a real GDExtension to
+  prove it (`integrations/godot/tests/adoption_contract.gd`).
 
 ## Blender
 
@@ -73,8 +79,12 @@ project with `driver.blender.file.open` first.
 
 ### Protection in Blender
 
-`driver.blender.semantic.datablock.remove` refuses datablocks that are linked from another file
-or that hold third-party add-on data.
+- No typed operation changes data linked from another `.blend` file. Blender lets Python change
+  linked data in memory, so Semwright checks the target of every typed change and of the curated
+  object, material and collection commands before running it.
+- `driver.blender.semantic.datablock.remove` and `driver.blender.object.delete` refuse datablocks
+  that are linked from another file or that hold third-party add-on data. Their typed settings stay
+  editable.
 
 ## What adoption does not do yet
 
@@ -82,4 +92,6 @@ or that hold third-party add-on data.
 - C# and `@tool` GDScript edits are not verified, so those files are protected.
 - Godot node protection depends on the class registry of the running editor; the offline scan
   can only infer GDExtension classes by name.
+- Protection covers the scene open in the editor and the files a command names. Changes that a
+  scene's own scripts make at run time are outside Semwright's control.
 - Blender modifier inputs report the modifier's name as their group, not the node group's panel.

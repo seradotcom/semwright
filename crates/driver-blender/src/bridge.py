@@ -27,6 +27,7 @@ sys.path.insert(0, runtime)
 from semwright_blender_runtime.commands import Commands  # noqa: E402
 from semwright_blender_runtime.validation import CommandError  # noqa: E402
 from semwright_blender_runtime.semantic import SemanticError, SemanticStore  # noqa: E402
+from semwright_blender_runtime import semantic as semantic_module  # noqa: E402
 from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa: E402
 from semwright_blender_runtime.operations import ProfessionalOperations  # noqa: E402
 
@@ -398,6 +399,32 @@ def summary():
         "arbitrary_python": False,
         "generic_operator_invoke": False,
     }
+
+
+# Curated commands that change a named datablock: the root collection and the argument naming
+# the target. Linked library data is never changed, and nothing Semwright does not understand is
+# deleted (see semantic.adoption_blocker).
+CURATED_WRITE_TARGETS = {
+    "driver.blender.object.delete": ("objects", "name"),
+    "driver.blender.object.transform": ("objects", "name"),
+    "driver.blender.material.assign": ("objects", "object"),
+    "driver.blender.collection.link": ("collections", "collection"),
+}
+
+
+def _require_curated_write_allowed(command, args):
+    target = CURATED_WRITE_TARGETS.get(command)
+    if target is None or not isinstance(args, dict):
+        return
+    root, key = target
+    name = args.get(key)
+    item = getattr(bpy.data, root).get(name) if isinstance(name, str) else None
+    if item is None:
+        return
+    if getattr(item, "library", None) is not None:
+        raise CommandError("PolicyDenied", "Semwright does not change data linked from another .blend file")
+    if command == "driver.blender.object.delete" and semantic_module.adoption_blocker(item) is not None:
+        raise CommandError("PolicyDenied", "Semwright does not delete data it cannot verify")
 
 
 def dispatch(command, args):
@@ -919,6 +946,7 @@ def dispatch(command, args):
     if command == "driver.blender.introspect.addons":
         return search_addons(args)
     if command.startswith("driver.blender."):
+        _require_curated_write_allowed(command, args)
         data = commands("blender." + command[len("driver.blender."):], args)
         if command in {
             "driver.blender.object.create", "driver.blender.object.delete",

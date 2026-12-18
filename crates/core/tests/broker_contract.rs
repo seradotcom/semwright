@@ -2152,8 +2152,12 @@ async fn route_plan_intent_keeps_stale_references_and_caller_candidates_apart() 
     let rows = plan["candidates"].as_array().unwrap();
     assert_eq!(rows[1]["command"], "ui.invoke");
     assert_eq!(rows[1]["status"], "stale_reference");
-    assert_eq!(rows[2]["proposed_by"], "caller");
-    assert_eq!(plan["selected"]["index"], 2);
+    // The pixel route needs a window reference; a ui: reference is not reused for it.
+    assert_eq!(rows[2]["command"], "pointer.click_at");
+    assert_eq!(rows[2]["status"], "needs_target");
+    assert_eq!(rows[2]["missing"], "ref");
+    assert_eq!(rows[3]["proposed_by"], "caller");
+    assert_eq!(plan["selected"]["index"], 3);
     assert_eq!(f.dispatched(), 0);
 }
 
