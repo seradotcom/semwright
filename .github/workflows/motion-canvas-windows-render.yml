@@ -111,6 +111,13 @@ jobs:
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'browser-dumps'
           New-Item -ItemType Directory -Force $dir | Out-Null
+          # Hosted runners ship with error reporting off; turn it on for this job only.
+          $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+          New-ItemProperty -Force -Path $wer -Name Disabled -PropertyType DWord -Value 0 | Out-Null
+          New-ItemProperty -Force -Path $wer -Name DontShowUI -PropertyType DWord -Value 1 | Out-Null
+          Set-Service WerSvc -StartupType Manual
+          Start-Service WerSvc
+          Get-Service WerSvc | Format-List Name, Status
           foreach ($exe in 'chrome-headless-shell.exe', 'firefox.exe') {
             $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe"
             New-Item -Force $key | Out-Null
