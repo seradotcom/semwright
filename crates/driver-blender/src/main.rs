@@ -1813,7 +1813,7 @@ fn operation_capabilities() -> Vec<Capability> {
                 }),
                 &["image_ref", "type", "width", "height", "packed"],
             ),
-            Risk::Mutating,
+            Risk::Destructive,
             BAKE_TIMEOUT_MS,
         ),
     ]
@@ -2652,6 +2652,7 @@ mod tests {
             "driver.blender.mesh.boolean",
             "driver.blender.object.join",
             "driver.blender.mesh.separate",
+            "driver.blender.bake.texture",
         ] {
             let capability = operations
                 .iter()

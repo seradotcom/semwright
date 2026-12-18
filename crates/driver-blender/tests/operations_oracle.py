@@ -176,6 +176,24 @@ twin = bpy.data.objects.new("Twin", a.data)
 bpy.context.scene.collection.objects.link(twin)
 expect_error("Conflict", ops.triangulate, ref("A"))
 
+# Join removes its sources, so a source carrying third-party add-on data is refused like object.delete.
+reset()
+
+
+class JoinAddonSettings(bpy.types.PropertyGroup):
+    weight: bpy.props.FloatProperty(default=1.0)
+
+
+bpy.utils.register_class(JoinAddonSettings)
+bpy.types.Object.join_addon = bpy.props.PointerProperty(type=JoinAddonSettings)
+a = cube("A")
+guarded = cube("Guarded", location=(3, 0, 0))
+guarded.join_addon.weight = 2.0
+expect_error("PolicyDenied", ops.join, ref("A"), [ref("Guarded")])
+assert bpy.data.objects.get("Guarded") is not None and len(a.data.polygons) == 6
+del bpy.types.Object.join_addon
+bpy.utils.unregister_class(JoinAddonSettings)
+
 # Origin and transform apply.
 reset()
 a = cube("A", location=(1, 2, 3))

@@ -69,18 +69,20 @@ agent never names an operator, a mode, a context or a file path.
 | `driver.blender.object.convert.mesh` | Convert Curve, Text, Surface or modified Mesh to plain Mesh | destructive |
 | `driver.blender.uv.unwrap` | Angle based, conformal, minimum stretch or smart project into an existing UV layer | mutating |
 | `driver.blender.uv.pack` | Pack UV islands of a UV layer | mutating |
-| `driver.blender.bake.texture` | Bake one Cycles pass (optionally selected-to-active from up to 16 sources) into an Image datablock and pack it | mutating |
+| `driver.blender.bake.texture` | Bake one Cycles pass (optionally selected-to-active from up to 16 sources) into an Image datablock and pack it, replacing its pixels | destructive |
 
 Shared rules:
 
-- Targets must be local (not library-linked), in the active view layer and visible.
+- Targets must be local (not library-linked), in the active view layer and visible. Join also refuses
+  sources that hold third-party add-on data, because joining removes them.
 - Geometry edits refuse Mesh data shared by several Objects instead of silently changing every user.
 - Inputs are capped at 2,000,000 faces; voxel remesh refuses grids above 2,048 cells per axis; separate
   refuses more than 1,024 resulting Objects; join accepts at most 64 sources; bakes are capped at
   8192 x 8192 pixels and 4,096 samples.
 - Selection, active object, Object mode, active UV layer, UV selection sync, 3D cursor, render engine,
   Cycles samples and the active shader node are restored after every call, including on failure.
-- Bakes always write into the given Image datablock and pack it into the .blend; output paths are never accepted.
+- Bakes always replace the pixels of the given Image datablock and pack it into the .blend; output paths
+  are never accepted.
 - Results return refreshed refs plus before/after vertex, edge and face counts where geometry changes.
 
 `crates/driver-blender/tests/operations_oracle.py` verifies every operation against real Blender 4.5 in CI.
