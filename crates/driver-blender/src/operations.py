@@ -14,6 +14,19 @@ from contextlib import contextmanager
 
 from .semantic import SemanticError, _finite, _text, adoption_blocker
 
+
+def _uses_nodes(material):
+    """True when a Material renders through its node tree on every supported Blender.
+
+    Blender 4.x honours `use_nodes`; Blender 5 always uses nodes and deprecates the flag (removal is
+    planned for 6.0), so it is read only where it still means something.
+    """
+    if material.node_tree is None:
+        return False
+    prop = material.bl_rna.properties.get("use_nodes")
+    return prop is None or getattr(prop, "is_deprecated", False) or bool(material.use_nodes)
+
+
 MAX_FACES = 2_000_000
 MAX_JOIN_SOURCES = 64
 MAX_SEPARATE_PARTS = 1024
@@ -662,7 +675,7 @@ class ProfessionalOperations:
         materials = [slot.material for slot in obj.material_slots]
         if not materials or any(material is None for material in materials):
             raise SemanticError("Conflict", "Every material slot on the bake target needs a material")
-        if any(not material.use_nodes or material.node_tree is None or material.library is not None for material in materials):
+        if any(not _uses_nodes(material) or material.library is not None for material in materials):
             raise SemanticError("Conflict", "Bake target materials must be local node-based materials")
 
         scene = self.bpy.context.scene
