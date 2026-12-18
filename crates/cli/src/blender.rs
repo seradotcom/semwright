@@ -1239,6 +1239,22 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// Create the folder that holds the broker configuration folder. On macOS that is Semwright's
+/// state folder (`~/Library/Application Support/Semwright`), which the broker requires to be
+/// owner-only, so a missing one is created that way rather than with the process umask.
+pub fn create_config_parent(config_dir: &Path) -> Result<()> {
+    let Some(parent) = config_dir.parent() else {
+        return Ok(());
+    };
+    if parent.exists() {
+        return Ok(());
+    }
+    if let Some(grandparent) = parent.parent() {
+        std::fs::create_dir_all(grandparent)?;
+    }
+    semwright_platform_services::private_data_directory(parent)
+}
+
 pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value> {
     let os = HostOs::current();
     let env = UserEnv::from_env();
@@ -1322,9 +1338,7 @@ pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value
         (Some(_), true, true) => "would-update",
         (Some(_), false, true) => "would-create",
         (Some(text), existed, false) => {
-            if let Some(parent) = config_dir.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
+            create_config_parent(config_dir)?;
             semwright_platform_services::private_directory(config_dir)?;
             backup = connect::write(&config, text, existing.as_deref())?;
             if existed { "updated" } else { "created" }
