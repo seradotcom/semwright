@@ -728,7 +728,7 @@ async function main() {
     failurePhase = 'frame_export'; notePhase();
     await fs.mkdir(path.join(output, 'frames'), {recursive:true});
     if (!['landlock-bwrap-v1','windows-appcontainer-job-v1'].includes(process.env.SEMWRIGHT_DRIVER_SANDBOX)) fail('renderer requires the Semwright Driver Host sandbox');
-    const profile = path.join(work, '.semwright-firefox-profile');
+    const profile = path.join(work, `.semwright-${engine}-profile`);
     failurePhase = 'browser_launch'; notePhase();
     const launchEnv = {
         ...process.env,
@@ -756,9 +756,11 @@ async function main() {
           chromiumSandbox:false,
           args:['--single-process','--no-zygote','--disable-gpu','--in-process-gpu',
             '--enable-features=NetworkServiceInProcess2','--disable-features=NetworkServiceSandbox',
-            '--disable-breakpad','--disable-crash-reporter','--no-first-run',
+            // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
+            // treats as fatal; crash reporting has no use inside the render sandbox anyway.
+            '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',
             '--disable-background-networking','--disable-component-update'],
-          env:launchEnv,
+          env:{...launchEnv,CHROME_HEADLESS:'1'},
         })
         : await firefox.launchPersistentContext(profile, {
           headless:true,
