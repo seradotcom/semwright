@@ -135,6 +135,15 @@ jobs:
           cargo test --locked -p semwright-adapters -p semwright-cli -- blender
       - name: Build CLI and broker
         run: cargo build --locked -p semwright-daemon --bin semwrightd -p semwright-cli --bin semwright
+      - name: Stage the macOS native host library beside the broker
+        if: runner.os == 'macOS'
+        run: |
+          # semwrightd loads libSemwrightNative.dylib from @executable_path/../Frameworks.
+          lib=$(find target/debug/build -path '*/semwright-platform-macos-*/out/libSemwrightNative.dylib' -print0 \
+            | xargs -0 ls -t | head -n 1)
+          test -n "$lib"
+          mkdir -p target/Frameworks
+          cp "$lib" target/Frameworks/
       - name: First task end to end on real Blender
         run: |
           "$PY" scripts/dev/blender_first_task_smoke.py \

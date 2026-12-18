@@ -1252,7 +1252,8 @@ pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value
     if !dry_run {
         std::fs::create_dir_all(&absolute)?;
     }
-    // Canonical form for the broker grant (the broker compares canonical paths exactly).
+    // Canonical form for the broker grant (the broker compares canonical paths exactly; on
+    // Windows it takes the plain drive form, never the verbatim `\\?\` form).
     let canonical = if workspace_existed || !dry_run {
         std::fs::canonicalize(&absolute)?
     } else {
@@ -1280,7 +1281,7 @@ pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value
         }
     }
     let workspace_text = utf8(&plain, "The workspace path")?;
-    let grant_text = utf8(&canonical, "The workspace path")?;
+    let grant_text = workspace_text.clone();
 
     // addon.json, beside the bridge endpoint file.
     let addon_json = endpoint_dir.join("addon.json");
