@@ -27,7 +27,7 @@ test('runtime dependencies use exact versions', () => {
   assert.equal(pkg.dependencies.playwright, '1.61.1');
 });
 
-test('render harness is bound to Driver Host, runtime-bundle Firefox, and local origin', () => {
+test('render harness is bound to Driver Host, runtime-bundle browser, and local origin', () => {
   assert.ok(render.includes('SEMWRIGHT_DRIVER_SANDBOX'));
   assert.ok(render.includes('landlock-bwrap-v1'));
   assert.ok(render.includes('windows-appcontainer-job-v1'));
@@ -43,7 +43,12 @@ test('render harness is bound to Driver Host, runtime-bundle Firefox, and local 
   assert.ok(render.includes("const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;"));
   assert.ok(render.includes("process.env.PLAYWRIGHT_BROWSERS_PATH = '0'"));
   assert.ok(render.includes("await import('playwright')"));
-  assert.ok(render.includes("containedFile(runtimeRoot, firefox.executablePath(), 'Firefox executable')"));
+  assert.ok(render.includes("containedFile(runtimeRoot, (engine === 'chromium' ? chromium : firefox).executablePath(), `${engine} executable`)"));
+  // Only the Windows AppContainer selects the single-process Chromium engine.
+  assert.ok(render.includes("const engine = process.platform === 'win32' ? 'chromium' : 'firefox';"));
+  assert.ok(render.includes('chromium.launchPersistentContext'));
+  assert.ok(render.includes("'--single-process'"));
+  assert.ok(render.includes('chromiumSandbox:false'));
   assert.ok(render.includes('executablePath:browser'));
   assert.ok(!render.includes('a.browser'));
   assert.ok(render.includes("'project-root'"));
@@ -53,10 +58,8 @@ test('render harness is bound to Driver Host, runtime-bundle Firefox, and local 
   assert.ok(render.includes('escapes runtime bundle'));
   assert.ok(render.includes("MOZ_DISABLE_CONTENT_SANDBOX:'1'"));
   assert.ok(render.includes("'dom.ipc.forkserver.enable':false"));
-  // Multi-process stays mandatory except inside the Windows AppContainer, where the browser
-  // cannot create its child-process IPC channels.
-  assert.equal(render.split('MOZ_FORCE_DISABLE_E10S').length, 2);
-  assert.ok(render.includes("...(process.platform==='win32'?{MOZ_FORCE_DISABLE_E10S:'1'}:{})"));
+  // Firefox stays multi-process; the single-process path is Chromium on Windows only.
+  assert.ok(!render.includes('MOZ_FORCE_DISABLE_E10S'));
   assert.ok(!render.includes('MOZ_WEBRENDER'));
   assert.ok(!render.includes('connectOverCDP'));
   assert.ok(render.includes('semwright.invalid'));
