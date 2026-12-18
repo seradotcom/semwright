@@ -27,6 +27,7 @@ sys.path.insert(0, runtime)
 from semwright_blender_runtime.commands import Commands  # noqa: E402
 from semwright_blender_runtime.validation import CommandError  # noqa: E402
 from semwright_blender_runtime.semantic import SemanticError, SemanticStore  # noqa: E402
+from semwright_blender_runtime import semantic as semantic_module  # noqa: E402
 from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa: E402
 
 commands = Commands(bpy, workspace)
@@ -359,6 +360,32 @@ def summary():
     }
 
 
+# Curated commands that change a named datablock: the root collection and the argument naming
+# the target. Linked library data is never changed, and nothing Semwright does not understand is
+# deleted (see semantic.adoption_blocker).
+CURATED_WRITE_TARGETS = {
+    "driver.blender.object.delete": ("objects", "name"),
+    "driver.blender.object.transform": ("objects", "name"),
+    "driver.blender.material.assign": ("objects", "object"),
+    "driver.blender.collection.link": ("collections", "collection"),
+}
+
+
+def _require_curated_write_allowed(command, args):
+    target = CURATED_WRITE_TARGETS.get(command)
+    if target is None or not isinstance(args, dict):
+        return
+    root, key = target
+    name = args.get(key)
+    item = getattr(bpy.data, root).get(name) if isinstance(name, str) else None
+    if item is None:
+        return
+    if getattr(item, "library", None) is not None:
+        raise CommandError("PolicyDenied", "Semwright does not change data linked from another .blend file")
+    if command == "driver.blender.object.delete" and semantic_module.adoption_blocker(item) is not None:
+        raise CommandError("PolicyDenied", "Semwright does not delete data it cannot verify")
+
+
 def dispatch(command, args):
     if not isinstance(command, str) or not isinstance(args, dict):
         raise CommandError("InvalidArgument", "Blender driver request is malformed")
@@ -383,6 +410,10 @@ def dispatch(command, args):
         if not isinstance(name, str) or semantic._root(root).get(name) is None:
             raise CommandError("NotFound", "Datablock does not exist in the open document")
         return {"ref": semantic._ref(root, name)}
+    if command == "driver.blender.adoption.scan":
+        if not set(args).issubset({"max_entries"}):
+            raise CommandError("InvalidArgument", "Adoption scan accepts only max_entries")
+        return semantic.adoption(args.get("max_entries", 512))
     if command == "driver.blender.semantic.state":
         if not set(args).issubset({"detail"}):
             raise CommandError("InvalidArgument", "Semantic state accepts only detail")
@@ -872,6 +903,7 @@ def dispatch(command, args):
     if command == "driver.blender.introspect.addons":
         return search_addons(args)
     if command.startswith("driver.blender."):
+        _require_curated_write_allowed(command, args)
         data = commands("blender." + command[len("driver.blender."):], args)
         if command in {
             "driver.blender.object.create", "driver.blender.object.delete",
