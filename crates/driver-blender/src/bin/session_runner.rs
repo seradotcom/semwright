@@ -82,6 +82,7 @@ mod linux {
     const EXPORT_SCOPE_PY: &str =
         include_str!("../../../../adapters/blender/semwright_blender/export_scope.py");
     const SEMANTIC_PY: &str = include_str!("../semantic.py");
+    const OPERATIONS_PY: &str = include_str!("../operations.py");
     const COMMANDS_PY: &str =
         include_str!("../../../../adapters/blender/semwright_blender/commands.py");
     const COMMANDS_JSON: &str =
@@ -244,6 +245,7 @@ mod linux {
         write_private(&package.join("commands.json"), COMMANDS_JSON.as_bytes())?;
         write_private(&package.join("validation.py"), VALIDATION_PY.as_bytes())?;
         write_private(&package.join("semantic.py"), SEMANTIC_PY.as_bytes())?;
+        write_private(&package.join("operations.py"), OPERATIONS_PY.as_bytes())?;
         write_private(
             &package.join("authoring_native.py"),
             AUTHORING_PY.as_bytes(),
