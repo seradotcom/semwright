@@ -20,8 +20,10 @@
   Window permissions have their own limits under `[policy.session_grants.window]`: 2 hours,
   1,000 uses and 15 minutes without use by default. The approval text says that a window
   permission covers whatever that window shows next.
-- On Windows, password managers, credential prompts and Semwright's own windows are never listed,
-  captured, read or controlled.
+- On Windows, windows of password managers, credential prompts and Semwright's own executables are
+  left out of `window.list`, and every command that takes a window reference (capture, text
+  recognition, window actions) refuses them. Protection goes by executable name. The UI Automation
+  tree (`ui.*`) is not filtered yet, so those apps can still be reached through `ui.*`.
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
