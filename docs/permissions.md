@@ -210,6 +210,10 @@ broker's approval window, `console` for the terminal), and `answer` is one of `a
 (no surface could show it). Counting records with a non-empty `shown` gives the number of
 prompts a person saw, rather than the number of decisions.
 
+During an [unattended run](unattended.md) no question is put to anyone: operations that would ask
+are deferred (decision `deferred`) and session permissions skip their idle limit, keeping their
+absolute end and budgets.
+
 Application scope, capability grants, filesystem roots and `policy.deny` are evaluated for
 every operation before a session permission is consulted. A session permission can only
 remove a repeated prompt; it cannot authorize anything that policy would deny.
