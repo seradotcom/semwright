@@ -1204,8 +1204,10 @@ fn validate_artifacts(
         "frames": manifest,
     }))?;
     let manifest_path = output.join("artifact-manifest.json");
-    fs::write(&manifest_path, &manifest_bytes)?;
-    std::fs::File::open(&manifest_path)?.sync_all()?;
+    // Flush through the writing handle: Windows refuses FlushFileBuffers on a read-only one.
+    let mut manifest_file = fs::File::create(&manifest_path)?;
+    std::io::Write::write_all(&mut manifest_file, &manifest_bytes)?;
+    manifest_file.sync_all()?;
     let first = entries
         .first()
         .unwrap()
