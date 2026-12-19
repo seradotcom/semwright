@@ -1538,7 +1538,10 @@ impl Broker {
     ) -> Result<Value> {
         let mut selector: Selector = serde_json::from_value(args["selector"].clone())?;
         let max_nodes = args["max_nodes"].as_u64().unwrap_or(500).min(2_000) as usize;
-        let max_depth = args["max_depth"].as_u64().unwrap_or(8).min(32) as usize;
+        // A search scoped to one app starts at that app's windows, so it can afford the full
+        // depth by default; web content in Chromium and Electron apps sits deeper than 8.
+        let default_depth = if selector.app.is_some() { 32 } else { 8 };
+        let max_depth = args["max_depth"].as_u64().unwrap_or(default_depth).min(32) as usize;
         let mut snapshot_args = json!({"max_nodes":max_nodes,"max_depth":max_depth});
         if let Some(app) = &selector.app {
             snapshot_args["app"] = json!(app);
