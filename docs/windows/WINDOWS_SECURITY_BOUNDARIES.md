@@ -30,4 +30,4 @@ Job Objects enforce lifetime process/memory/CPU constraints and expose cumulativ
 Ambient network is default-deny. Owner-authorized `network=true` materializes only the `internetClient` network capability and LPAC `registryRead` required for Winsock initialization. Native x64/ARM64 tests prove outbound Internet reachability, offline denial, restart stability, no direct arbitrary host loopback and no filesystem-authority increase. Host-mediated loopback is a separate authority.
 
 ## Interactive evidence
-Hosted native CI does not prove physical pixels, foreground input, capture-picker consent, UIPI, UAC secure desktop, mixed DPI/multi-monitor or lock/wake behavior. Those rows require the self-hosted/unlocked interactive harness and remain pending until evidence exists.
+Hosted native CI does not prove physical pixels, foreground input, capture-picker consent, UIPI, UAC secure desktop, mixed DPI/multi-monitor or lock/wake behavior. Those rows require the interactive harness run by hand on an unlocked desktop and remain pending until evidence exists.
