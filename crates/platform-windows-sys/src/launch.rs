@@ -2711,6 +2711,7 @@ impl SandboxLauncher for WindowsSandbox {
             "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
             "network": "internetClient_capability_only_when_requested",
             "registry_read": "lpac_registryRead_for_network_or_typed_host_tools",
+            "com_activation": "lpac_lpacCom_for_typed_host_tools",
             "sealed_tools": "host_mediated_driver_protocol_v4_plus",
             "driver_child_process_creation": "denied",
             "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
@@ -2741,7 +2742,7 @@ impl WindowsSandbox {
             .network
             .then(|| well_known_sid(WinCapabilityInternetClientSid))
             .transpose()?;
-        let mut capability_entries = Vec::with_capacity(2);
+        let mut capability_entries = Vec::with_capacity(4);
         if let Some(sid) = network_sid.as_ref() {
             capability_entries.push(SID_AND_ATTRIBUTES {
                 Sid: PSID(sid.as_ptr().cast_mut().cast()),
@@ -2771,6 +2772,21 @@ impl WindowsSandbox {
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;
         if let Some(sid) = network_registry_sid.as_ref() {
+            capability_entries.push(SID_AND_ATTRIBUTES {
+                Sid: PSID(sid.as_ptr().cast_mut().cast()),
+                Attributes: SE_GROUP_ENABLED as u32,
+            });
+        }
+        // LPAC also denies activation of the system COM servers that ordinary AppContainers
+        // reach. A browser engine hosted by a typed Host tool (the Motion Canvas renderer)
+        // activates them during startup and aborts with a release CHECK without them, in
+        // single- and multi-process mode alike. The documented lpacCom capability restores
+        // only that activation: the child stays LPAC, network-denied unless separately
+        // granted, and limited to its Host-selected mounts.
+        let com_activation_sid = (typed_host_tool && host_tool_child)
+            .then(|| named_capability_sid("lpacCom"))
+            .transpose()?;
+        if let Some(sid) = com_activation_sid.as_ref() {
             capability_entries.push(SID_AND_ATTRIBUTES {
                 Sid: PSID(sid.as_ptr().cast_mut().cast()),
                 Attributes: SE_GROUP_ENABLED as u32,

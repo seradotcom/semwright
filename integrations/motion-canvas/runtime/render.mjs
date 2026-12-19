@@ -692,9 +692,9 @@ async function main() {
   const motionCanvas = typeof motionCanvasModule === 'function' ? motionCanvasModule : motionCanvasModule.default;
   failureModule = 'playwright'; noteModule();
   const {firefox, chromium} = await import('playwright');
-  // Inside the Windows AppContainer a browser cannot create the helper processes and IPC
-  // channels a multi-process engine needs. Chromium can run every component in one process,
-  // so Windows renders with it; Linux keeps the Firefox engine its goldens were recorded on.
+  // Windows renders with the Chromium headless shell, which starts inside the Driver Host LPAC
+  // once the sandbox grants registryRead and lpacCom; Linux keeps the Firefox engine its
+  // goldens were recorded on.
   const engine = process.platform === 'win32' ? 'chromium' : 'firefox';
   failureModule = null;
   failurePhase = 'font_evidence'; notePhase();
