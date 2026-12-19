@@ -70,13 +70,13 @@ if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash.ToLowerInvaria
     throw 'Installed driver digest changed during copying; do not enable it.'
 }
 $manifest = [ordered]@{
-    manifest_version = 1; protocol = 2; id = 'figma'; version = '1.1.0'; publisher = 'semwright'
+    manifest_version = 1; protocol = 9; id = 'figma'; version = '1.1.0'; publisher = 'semwright'
     executable = $installed; sha256 = $expected
     application = @{ desktop_id = $null; process_names = @('figma', 'Figma'); supported_versions = @() }
     transport = 'stdio_v1'; mounts = @(); system_config = @(); network = $false; loopback_port = 38471
     resources = @{ open_files = 128; processes = 32; cpu_seconds = 60; address_space_bytes = 536870912; file_size_bytes = 16777216 }
     request_timeout_ms = 30000
-    interfaces = @{ dynamic_capabilities = $false; cooperative_cancellation = $false; events = $true; progress = $true; artifacts = $true; health = $true }
+    interfaces = @{ dynamic_capabilities = $false; cooperative_cancellation = $false; events = $true; progress = $true; artifacts = $true; health = $true; pairing = $true }
 }
 $manifestPath = Join-Path $destination 'driver.json'
 [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding($false)))
