@@ -401,20 +401,19 @@ fn segments(recognition: &Recognition) -> Vec<Segment> {
             if let Some(last) = current.last()
                 && word.bounds.x - last.bounds.right() > gap_limit
             {
-                out.push(make_segment(std::mem::take(&mut current), line_index));
+                out.extend(make_segment(std::mem::take(&mut current), line_index));
             }
             current.push(word);
         }
-        if !current.is_empty() {
-            out.push(make_segment(current, line_index));
-        }
+        out.extend(make_segment(current, line_index));
     }
     out.sort_by(|a, b| reading_order(&a.bounds, &b.bounds));
     out
 }
 
-fn make_segment(words: Vec<Word>, line_index: usize) -> Segment {
-    let bounds = Rect::union(words.iter().map(|w| &w.bounds)).expect("segment has words");
+/// `None` for an empty run of words, which has no box.
+fn make_segment(words: Vec<Word>, line_index: usize) -> Option<Segment> {
+    let bounds = Rect::union(words.iter().map(|w| &w.bounds))?;
     let text = words
         .iter()
         .map(|w| w.text.as_str())
@@ -426,14 +425,14 @@ fn make_segment(words: Vec<Word>, line_index: usize) -> Segment {
         .fold((1.0_f64, "engine"), |(c, s), (wc, ws)| {
             (c.min(wc), if ws == "estimated" { ws } else { s })
         });
-    Segment {
+    Some(Segment {
         text,
         bounds,
         words,
         confidence,
         confidence_source,
         line_index,
-    }
+    })
 }
 
 /// Top-to-bottom, then left-to-right; boxes whose vertical centers are within half a line
@@ -481,18 +480,32 @@ fn match_segment(segment: &Segment, query: &str, mode: MatchMode) -> Option<Cand
             3,
         ));
     }
-    // A run of whole words inside the segment: narrow the box to just those words.
-    let wanted_words: Vec<String> = wanted.split(' ').map(str::to_owned).collect();
-    let names: Vec<String> = segment
-        .words
-        .iter()
-        .map(|w| normalize_name(&w.text))
-        .collect();
+    // A run of whole words inside the segment: narrow the box to just those words. This finds
+    // a control the recognizer merged with its neighbors ("File Edit View"). With an exact
+    // query the run must also match letter case, so "File" is not taken from prose such as
+    // "a scratch file".
+    let exact = mode == MatchMode::Exact;
+    let word_name = |text: &str| {
+        if exact {
+            let trimmed = text.trim_matches(|c: char| !c.is_alphanumeric());
+            trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            normalize_name(text)
+        }
+    };
+    let wanted_words: Vec<String> = if exact {
+        query.split_whitespace().map(word_name).collect()
+    } else {
+        wanted.split(' ').map(str::to_owned).collect()
+    };
+    let names: Vec<String> = segment.words.iter().map(|w| word_name(&w.text)).collect();
     if wanted_words.len() < names.len() {
         for start in 0..=names.len() - wanted_words.len() {
             if names[start..start + wanted_words.len()] == wanted_words[..] {
                 let words = segment.words[start..start + wanted_words.len()].to_vec();
-                let bounds = Rect::union(words.iter().map(|w| &w.bounds)).expect("words");
+                let Some(bounds) = Rect::union(words.iter().map(|w| &w.bounds)) else {
+                    continue;
+                };
                 let (confidence, source) = words
                     .iter()
                     .map(word_confidence)
@@ -713,6 +726,46 @@ mod tests {
         assert_eq!(first["kind"], "text_span");
         assert_eq!(first["name"], "Save");
         assert_eq!(first["bounds"]["width"], 36);
+    }
+
+    #[test]
+    fn exact_query_takes_a_word_from_prose_only_with_the_same_letter_case() {
+        // Notepad on Windows: the menu bar and a sentence in the document, both recognized.
+        let recognition = Recognition {
+            engine: Engine::WindowsMediaOcr,
+            width: 800,
+            height: 600,
+            lines: vec![
+                line(vec![word("File", 10.0, 5.0, 28.0, None)]),
+                line(vec![
+                    word("a", 10.0, 80.0, 8.0, None),
+                    word("scratch", 22.0, 80.0, 50.0, None),
+                    word("file", 76.0, 80.0, 24.0, None),
+                ]),
+                line(vec![
+                    word("Save", 500.0, 560.0, 36.0, None),
+                    word("as", 541.0, 560.0, 16.0, None),
+                ]),
+            ],
+        };
+        let exact = |query: &str| {
+            let options = ReadOptions {
+                query: Some(query.into()),
+                match_mode: MatchMode::Exact,
+                ..Default::default()
+            };
+            build_elements(&recognition, None, &options)["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(exact("File"), ["File"]);
+        // A whole element still matches regardless of case; a span keeps its case.
+        assert_eq!(exact("file"), ["File", "file"]);
+        assert_eq!(exact("Save"), ["Save"]);
+        assert!(exact("save").is_empty());
     }
 
     #[test]

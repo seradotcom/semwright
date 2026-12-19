@@ -294,6 +294,7 @@ impl Drop for PendingConsent {
         }
     }
 }
+const TESSERACT_NOT_CONFIGURED: &str = "Text recognition on Linux runs an owner-pinned Tesseract; set text_recognition.tesseract (executable and sha256) in daemon.toml";
 pub struct Portal {
     connection: OnceCell<Connection>,
     session: Mutex<Option<Session>>,
@@ -304,6 +305,19 @@ pub struct Portal {
     restore_store: RestoreStore,
     transient_restore: Mutex<Option<RestoreRecord>>,
     bus_address: Option<String>,
+    /// Owner-pinned recognizer for `screen.read_elements`; never discovered on `PATH`.
+    tesseract: Option<PinnedTesseract>,
+}
+/// Canonical absolute path plus the SHA-256 the owner pinned; re-verified before every run.
+#[derive(Clone, Debug)]
+struct PinnedTesseract {
+    executable: PathBuf,
+    sha256: String,
+}
+impl PinnedTesseract {
+    fn verify(&self) -> Result<()> {
+        semwright_platform_services::verify_application_executable(&self.executable, &self.sha256)
+    }
 }
 impl Portal {
     pub fn new(artifacts: PathBuf, state: PathBuf) -> Result<Self> {
@@ -318,7 +332,38 @@ impl Portal {
             restore_store: RestoreStore::new(state)?,
             transient_restore: Mutex::new(None),
             bus_address: None,
+            tesseract: None,
         })
+    }
+    /// Pins the recognizer from owner configuration. The path must already be canonical and the
+    /// digest must match now; it is checked again before each recognition.
+    pub fn with_tesseract(
+        mut self,
+        tesseract: Option<semwright_platform_common::Application>,
+    ) -> Result<Self> {
+        let Some(app) = tesseract else {
+            return Ok(self);
+        };
+        if !app.args.is_empty() || app.cwd.is_some() {
+            return Err(Error::invalid(
+                "text_recognition.tesseract takes only executable and sha256; Semwright sets the arguments",
+            ));
+        }
+        let canonical = std::fs::canonicalize(&app.executable)
+            .map_err(|_| Error::unavailable("Configured Tesseract executable not found"))?;
+        if canonical != app.executable {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "Tesseract executable path must already be canonical",
+            ));
+        }
+        let pinned = PinnedTesseract {
+            executable: app.executable,
+            sha256: app.sha256,
+        };
+        pinned.verify()?;
+        self.tesseract = Some(pinned);
+        Ok(self)
     }
     #[cfg(test)]
     fn new_for_test(artifacts: PathBuf, state: PathBuf, bus_address: String) -> Result<Self> {
@@ -1736,6 +1781,9 @@ impl Portal {
     /// Recognizes text in a portal screenshot and returns it as named elements.
     async fn read_elements(&self, ctx: &Context, args: &Value) -> Result<Value> {
         use semwright_screen_text::{ReadOptions, build_elements, raster::Raster, tesseract};
+        let Some(pinned) = self.tesseract.clone() else {
+            return Err(Error::unavailable(TESSERACT_NOT_CONFIGURED));
+        };
         let options = ReadOptions::from_args(args)?;
         if args.get("ref").is_some() {
             return Err(Error::new(
@@ -1743,11 +1791,9 @@ impl Portal {
                 "Capturing a window by reference is not available through the screenshot portal; omit ref and choose the window in the portal dialog",
             ));
         }
-        let program = tesseract::executable().ok_or_else(|| {
-            Error::unavailable(
-                "Text recognition needs Tesseract; install the tesseract-ocr package",
-            )
-        })?;
+        // The bytes on disk must still be the ones the owner pinned.
+        pinned.verify()?;
+        let program = pinned.executable;
         let keep_image = args
             .get("keep_image")
             .and_then(Value::as_bool)
@@ -1940,19 +1986,19 @@ impl Backend for Portal {
             Feature {
                 backend: self.name().into(),
                 capability: "screen.read_elements".into(),
-                status: match (screenshot > 0, semwright_screen_text::tesseract::executable()) {
+                status: match (screenshot > 0, &self.tesseract) {
                     (true, Some(_)) => CapabilityStatus::SupportedWithConsent,
                     _ => CapabilityStatus::Unavailable,
                 },
-                reason: if semwright_screen_text::tesseract::executable().is_none() {
-                    "Text recognition uses Tesseract, which is not installed".into()
+                reason: if self.tesseract.is_none() {
+                    TESSERACT_NOT_CONFIGURED.into()
                 } else {
                     format!(
                         "Tesseract recognizes text in screenshot portal captures (portal version {screenshot}); results are inferred from pixels"
                     )
                 },
                 remediation:
-                    "Install the tesseract-ocr package (and tesseract language data for non-English text)"
+                    "Install the tesseract-ocr package (plus language data for non-English text) and set text_recognition.tesseract executable and sha256 in daemon.toml"
                         .into(),
             },
             Feature {
@@ -2032,6 +2078,82 @@ mod tests {
     use super::*;
     include!("portal_fixture_tests.rs");
 
+    fn fake_tesseract(dir: &std::path::Path) -> (PathBuf, String) {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("tesseract");
+        let bytes = b"\x7fELF fixture bytes, never executed";
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (
+            std::fs::canonicalize(&path).unwrap(),
+            hex::encode(Sha256::digest(bytes)),
+        )
+    }
+    fn pinned(executable: PathBuf, sha256: String) -> semwright_platform_common::Application {
+        semwright_platform_common::Application {
+            executable,
+            sha256,
+            args: vec![],
+            cwd: None,
+        }
+    }
+    #[test]
+    fn tesseract_is_used_only_when_the_owner_pins_it() {
+        let root = tempfile::tempdir().unwrap();
+        let portal = Portal::new(root.path().join("a"), root.path().join("s")).unwrap();
+        assert!(
+            portal.tesseract.is_none(),
+            "no PATH discovery without configuration"
+        );
+        let (path, digest) = fake_tesseract(root.path());
+        let portal = Portal::new(root.path().join("a"), root.path().join("s"))
+            .unwrap()
+            .with_tesseract(Some(pinned(path.clone(), digest.clone())))
+            .unwrap();
+        portal.tesseract.as_ref().unwrap().verify().unwrap();
+        // Changed bytes after start-up fail the per-run check.
+        std::fs::write(&path, b"\x7fELF replaced").unwrap();
+        assert!(portal.tesseract.as_ref().unwrap().verify().is_err());
+    }
+    #[test]
+    fn tesseract_pin_rejects_wrong_digest_extra_arguments_and_non_canonical_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, digest) = fake_tesseract(root.path());
+        let new = || Portal::new(root.path().join("a"), root.path().join("s")).unwrap();
+        assert!(
+            new()
+                .with_tesseract(Some(pinned(path.clone(), "0".repeat(64))))
+                .is_err()
+        );
+        let mut with_args = pinned(path.clone(), digest.clone());
+        with_args.args = vec!["--psm".into()];
+        assert!(new().with_tesseract(Some(with_args)).is_err());
+        let indirect = root.path().join("a").join("..").join("tesseract");
+        assert!(
+            new()
+                .with_tesseract(Some(pinned(indirect, digest)))
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn read_elements_without_a_pinned_tesseract_is_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        let portal = Portal::new(root.path().join("a"), root.path().join("s")).unwrap();
+        let error = portal
+            .read_elements(
+                &Context {
+                    session: "s".into(),
+                    request_id: "r".into(),
+                    cancellation: Default::default(),
+                },
+                &json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(error.message.contains("text_recognition.tesseract"));
+    }
     #[test]
     fn consent_cannot_be_skipped() {
         assert!(transition(ConsentState::NotRequested, "grant").is_err());

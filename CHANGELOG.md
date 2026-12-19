@@ -48,7 +48,9 @@
   split. Results are labeled as inferred from pixels. See `docs/screen-text.md`. Command line:
   `semwright screen read-elements`. On Windows it can read a window by `ref` without the picker
   and returns a capture id, so an element's center goes straight to `pointer.click_at`;
-  `route.plan` proposes this lookup before clicking a named element.
+  `route.plan` proposes this lookup before clicking a named element. On Linux the owner pins
+  Tesseract in `daemon.toml` (`[text_recognition.tesseract]`, path and SHA-256); it is never
+  looked up on `PATH` and runs with an empty environment.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop

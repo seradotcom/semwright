@@ -1622,7 +1622,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `screen.read_elements`
 
-Recognize text in a screen capture with the operating system's OCR and return it as named elements with boxes, centers and confidence. Inferred from pixels: prefer ui.* elements when they exist.
+Recognize text in a screen capture with the operating system's OCR (Tesseract pinned by the owner on Linux) and return it as named elements with boxes, centers and confidence. On Windows a window ref is captured without the picker, with the same approval as screen.capture_window; otherwise the user selects the capture. Inferred from pixels: prefer ui.* elements when they exist.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
