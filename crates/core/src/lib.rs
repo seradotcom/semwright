@@ -219,7 +219,7 @@ pub struct Broker {
     jobs: StdMutex<jobs::JobStore>,
     workflows: StdMutex<semwright_workflow::WorkflowManager>,
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
-    governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
+    governed_profiles: StdRwLock<Option<Arc<governed::GovernedController>>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
     environment: Value,
@@ -276,7 +276,7 @@ impl Broker {
             jobs: StdMutex::new(jobs::JobStore::default()),
             workflows: StdMutex::new(semwright_workflow::WorkflowManager::default()),
             project_graphs: StdMutex::new(None),
-            governed_blender: StdRwLock::new(None),
+            governed_profiles: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
                 history: VecDeque::new(),
@@ -328,38 +328,37 @@ impl Broker {
         }
     }
     /// Trusted host initialization from owner configuration; never reachable from a command.
-    pub fn configure_governed_blender(
-        &self,
-        config: governed::GovernedBlenderConfig,
-    ) -> Result<()> {
-        if !self
-            .policy
-            .config()
-            .filesystem
-            .iter()
-            .any(|root| root.name == config.root && root.read && root.write)
-        {
+    pub fn configure_governed(&self, profiles: Vec<governed::GovernedProfileConfig>) -> Result<()> {
+        let service = Arc::new(governed::GovernedController::new(profiles)?);
+        let filesystem = &self.policy.config().filesystem;
+        if let Some(profile) = service.profiles().find(|profile| {
+            !filesystem
+                .iter()
+                .any(|root| root.name == profile.root && root.read && root.write)
+        }) {
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
-                "Governed Blender root must be a readable and writable filesystem grant",
+                format!(
+                    "Governed profile {} root must be a readable and writable filesystem grant",
+                    profile.name
+                ),
             ));
         }
-        let service = Arc::new(governed::GovernedBlender::new(config)?);
         let mut state = self
-            .governed_blender
+            .governed_profiles
             .write()
             .map_err(|_| Error::new(ErrorCode::Internal, "Governed service lock poisoned"))?;
         if state.is_some() {
             return Err(Error::new(
                 ErrorCode::Conflict,
-                "Governed Blender service already configured",
+                "Governed profiles already configured",
             ));
         }
         *state = Some(service);
         Ok(())
     }
-    fn governed(&self) -> Option<Arc<governed::GovernedBlender>> {
-        self.governed_blender
+    fn governed(&self) -> Option<Arc<governed::GovernedController>> {
+        self.governed_profiles
             .read()
             .ok()
             .and_then(|state| state.as_ref().cloned())
@@ -1006,12 +1005,12 @@ impl Broker {
             audit.decision("deny");
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
-                "This upstream tool runs code in a live Blender session; use governed.blender.propose, which runs it on a shadow copy",
+                "This upstream tool runs code in a live application session; use governed.propose, which runs it on a shadow copy",
             ));
         }
         // Governed commands only orchestrate nested broker calls, each with its own policy,
         // approval and audit pass, so no gate is held across them.
-        if request.command.starts_with("governed.blender.") {
+        if request.command.starts_with("governed.") {
             *selected = "core".into();
             audit.backend(selected);
             audit.executed_provider("semwright-core", None);
@@ -1022,21 +1021,21 @@ impl Broker {
                 ));
             }
             let governed = self.governed().ok_or_else(|| {
-                Error::unavailable("Governed Blender is not configured by the owner")
+                Error::unavailable("No governed profile is configured by the owner")
             })?;
             let executor = self.session_executor(session);
             let output = match request.command.as_str() {
-                "governed.blender.propose" => {
+                "governed.propose" => {
                     governed
                         .propose(&executor, session, &request.args, cancellation)
                         .await?
                 }
-                "governed.blender.apply" => {
+                "governed.apply" => {
                     governed
                         .apply(&executor, session, &request.args, cancellation)
                         .await?
                 }
-                "governed.blender.adopt" => {
+                "governed.adopt" => {
                     if needs_confirmation {
                         let summary = governed.adoption_summary(session, &request.args)?;
                         // Same rule as every prompt: broker I/O waits while the operator decides.
@@ -1079,7 +1078,7 @@ impl Broker {
                         .adopt(&executor, session, &request.args, cancellation)
                         .await?
                 }
-                "governed.blender.discard" => governed.discard(session, &request.args)?,
+                "governed.discard" => governed.discard(session, &request.args)?,
                 _ => {
                     return Err(Error::new(
                         ErrorCode::Unsupported,

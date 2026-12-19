@@ -2799,7 +2799,7 @@ mod tests {
         let governed = governed
             .into_iter()
             .map(|descriptor| descriptor.name)
-            .filter(|name| name.starts_with("governed.blender."))
+            .filter(|name| name.starts_with("governed."))
             .collect::<std::collections::BTreeSet<_>>();
         let start = SEMANTIC_PY.find("# ADOPTION-OPS-BEGIN").unwrap();
         let end = SEMANTIC_PY.find("# ADOPTION-OPS-END").unwrap();
@@ -2812,7 +2812,7 @@ mod tests {
                     "{literal} is not a Blender capability"
                 );
                 checked += 1;
-            } else if literal.starts_with("governed.blender.") {
+            } else if literal.starts_with("governed.") {
                 assert!(
                     governed.contains(literal),
                     "{literal} is not a governed command"
