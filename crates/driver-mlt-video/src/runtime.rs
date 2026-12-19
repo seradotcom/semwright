@@ -2173,9 +2173,10 @@ pub fn bind_media_runtime_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Windows: the runtime bundle keeps executables and their DLLs in `bin`,
-/// MLT modules in `lib\mlt` and MLT data in `share\mlt`. PATH is only that
-/// `bin` plus System32; TEMP is the sandbox's private temporary directory.
+/// Windows: the runtime bundle keeps executables and their DLLs in `bin`.
+/// A relocatable Windows MLT loads modules from `lib\mlt` and data from
+/// `share\mlt` next to `melt.exe`, so both live under `bin`. PATH is only
+/// that `bin` plus System32; TEMP is the sandbox's private temporary directory.
 #[cfg(windows)]
 pub fn constrained_environment() -> BTreeMap<String, String> {
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -2196,15 +2197,15 @@ pub fn constrained_environment() -> BTreeMap<String, String> {
         );
         environment.insert(
             "MLT_REPOSITORY".into(),
-            root.join("lib").join("mlt").display().to_string(),
+            bin.join("lib").join("mlt").display().to_string(),
         );
         environment.insert(
             "MLT_DATA".into(),
-            root.join("share").join("mlt").display().to_string(),
+            bin.join("share").join("mlt").display().to_string(),
         );
         environment.insert(
             "MLT_PROFILES_PATH".into(),
-            root.join("share")
+            bin.join("share")
                 .join("mlt")
                 .join("profiles")
                 .display()
