@@ -46,23 +46,27 @@ jobs:
           staging="$RUNNER_TEMP/mlt-staging"
           bundle="$RUNNER_TEMP/mlt-runtime"
           7z x -y -bd -o"$staging" "$RUNNER_TEMP/mlt-bundle.zip" > /dev/null
-          mkdir -p "$bundle/bin" "$bundle/share"
+          # Relocatable Windows MLT reads lib\mlt and share\mlt beside melt.exe.
+          # Only the modules the curated renderer needs are kept.
+          mkdir -p "$bundle/bin/lib/mlt" "$bundle/bin/share"
           cp "$staging"/Shotcut/*.dll "$staging/Shotcut/qt.conf" "$bundle/bin/"
           cp "$staging/Shotcut/melt.exe" "$staging/Shotcut/ffmpeg.exe" "$staging/Shotcut/ffprobe.exe" "$bundle/bin/"
-          cp -R "$staging/Shotcut/lib" "$bundle/lib"
-          cp -R "$staging/Shotcut/share/mlt" "$bundle/share/mlt"
+          for module in core avformat xml resample plus; do
+            cp "$staging/Shotcut/lib/mlt/libmlt$module.dll" "$bundle/bin/lib/mlt/"
+          done
+          cp -R "$staging/Shotcut/share/mlt" "$bundle/bin/share/mlt"
           mkdir -p verification/mlt-windows
           sha256sum "$bundle"/bin/melt.exe "$bundle"/bin/ffmpeg.exe "$bundle"/bin/ffprobe.exe \
             | tee verification/mlt-windows/runtime-tools.sha256
       - name: Probe the runtime outside the sandbox
         env:
-          MLT_REPOSITORY: ${{ runner.temp }}\mlt-runtime\lib\mlt
-          MLT_DATA: ${{ runner.temp }}\mlt-runtime\share\mlt
-          MLT_PROFILES_PATH: ${{ runner.temp }}\mlt-runtime\share\mlt\profiles
+          MLT_REPOSITORY: ${{ runner.temp }}\mlt-runtime\bin\lib\mlt
+          MLT_DATA: ${{ runner.temp }}\mlt-runtime\bin\share\mlt
+          MLT_PROFILES_PATH: ${{ runner.temp }}\mlt-runtime\bin\share\mlt\profiles
         run: |
           "$RUNNER_TEMP/mlt-runtime/bin/melt.exe" -version 2>&1 | head -5 | tee verification/mlt-windows/melt-version.log
           "$RUNNER_TEMP/mlt-runtime/bin/ffprobe.exe" -version 2>&1 | head -3 | tee verification/mlt-windows/ffprobe-version.log
-          ls "$RUNNER_TEMP/mlt-runtime/lib/mlt" | tee verification/mlt-windows/mlt-modules.log
+          ls "$RUNNER_TEMP/mlt-runtime/bin/lib/mlt" | tee verification/mlt-windows/mlt-modules.log
           "$RUNNER_TEMP/mlt-runtime/bin/melt.exe" -query producers 2>&1 | tee verification/mlt-windows/melt-producers.log
       - name: MLT driver checks on Windows
         run: |
