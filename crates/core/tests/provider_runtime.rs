@@ -929,7 +929,10 @@ async fn driver_being_removed_is_not_recovered_while_it_shuts_down() {
             .code,
         ErrorCode::Conflict
     );
-    fixture.provider.shutdown_held.store(false, Ordering::SeqCst);
+    fixture
+        .provider
+        .shutdown_held
+        .store(false, Ordering::SeqCst);
     fixture.provider.shutdown_release.notify_one();
     tokio::time::timeout(Duration::from_secs(2), removal)
         .await
