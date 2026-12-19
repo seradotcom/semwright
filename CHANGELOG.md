@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The Blender add-on closes a connection that has not authenticated within two seconds, and
+  unauthenticated connections no longer take the slots that run commands. On Windows the broker
+  reads `bridge.json` through the handle it verified, and the add-on warns when
+  `SEMWRIGHT_BLENDER_ENDPOINT_DIR` points outside the user profile.
 - Chromium and Electron apps (Chrome, Edge, VS Code, Slack) are visible to
   `ui.snapshot` and `ui.find`. On Windows Semwright asks these apps for their web accessibility tree
   the way a screen reader does; on macOS it sets `AXManualAccessibility`. A launch key can also set

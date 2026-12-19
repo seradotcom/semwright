@@ -26,7 +26,8 @@ def real_temp(test):
     return Path(os.path.realpath(temp.name))
 sys.path.insert(0, str(ROOT / "adapters/blender"))
 from semwright_blender.host import (Server, Job, MAX_FRAME, read_frame, write_frame, private_directory,
-                                    client_proof, endpoint_directory, server_proof)
+                                    client_proof, endpoint_directory, endpoint_directory_warning, server_proof)
+import semwright_blender.host as bridge_host
 from semwright_blender.validation import CommandError, validate
 from semwright_blender.commands import Commands, Workspace, SCHEMAS
 
@@ -349,6 +350,15 @@ class EndpointDirectoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             endpoint_directory({"SEMWRIGHT_BLENDER_ENDPOINT_DIR": "relative"}, "linux")
 
+    def test_windows_warns_outside_the_profile(self):
+        environ = {"LOCALAPPDATA": r"C:\Users\user\AppData\Local", "USERPROFILE": r"C:\Users\user"}
+        self.assertIsNone(endpoint_directory_warning(r"C:\Users\user\AppData\Local\Semwright\blender", environ, "win32"))
+        self.assertIsNone(endpoint_directory_warning(r"c:\USERS\user\custom\endpoint", environ, "win32"))
+        for outside in (r"C:\Shared\endpoint", r"C:\Users\user", r"C:\Users\user\..\other\endpoint", r"C:\Users\tester\x"):
+            with self.subTest(outside=outside):
+                self.assertIn("Semwright endpoint directory", endpoint_directory_warning(outside, environ, "win32"))
+        self.assertIsNone(endpoint_directory_warning("/tmp/anything", {}, "linux"))
+
     def test_windows_uses_local_app_data(self):
         if not POSIX:
             local = os.environ["LOCALAPPDATA"]
@@ -434,6 +444,47 @@ class LoopbackTests(unittest.TestCase):
                 connection = self.connect()
                 write_frame(connection, {"type": "hello", "protocol": 2, "client_nonce": nonce})
                 self.assertEqual(connection.recv(1), b"")
+
+    def short_handshake(self, seconds=0.3):
+        original = bridge_host.HANDSHAKE_SECONDS
+        bridge_host.HANDSHAKE_SECONDS = seconds
+        self.addCleanup(setattr, bridge_host, "HANDSHAKE_SECONDS", original)
+
+    def test_silent_peers_are_dropped_and_do_not_hold_execution_slots(self):
+        self.short_handshake()
+        silent = [self.connect() for _ in range(bridge_host.PRE_AUTH_SLOTS)]
+        started = time.monotonic()
+        for connection in silent:
+            self.assertEqual(connection.recv(1), b"")
+        self.assertLess(time.monotonic() - started, 2)
+        connection = self.connect()
+        self.authenticate(connection)
+        self.assertEqual(read_frame(connection), {"type": "ready", "protocol": 2, "name": "blender"})
+
+    def test_trickling_peer_is_cut_off_by_the_overall_deadline(self):
+        self.short_handshake()
+        connection = self.connect()
+        frame = json.dumps({"type": "hello", "protocol": 2, "client_nonce": "11" * 16}).encode()
+        data = struct.pack(">I", len(frame)) + frame
+        started = time.monotonic()
+        closed = False
+        for byte in data:
+            try:
+                connection.sendall(bytes([byte]))
+            except OSError:
+                closed = True
+                break
+            time.sleep(0.05)
+            if time.monotonic() - started > 1:
+                break
+        if not closed:
+            connection.settimeout(2)
+            try:
+                closed = connection.recv(1) == b""
+            except OSError:
+                closed = True
+        self.assertTrue(closed)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_stop_removes_only_its_own_endpoint(self):
         self.server.stop()

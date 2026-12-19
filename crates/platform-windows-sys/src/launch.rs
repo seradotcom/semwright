@@ -550,6 +550,12 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
 }
 
 pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
+    read_private_data_file(path, max_bytes).map(drop)
+}
+
+/// Verifies a private data file and returns its bytes, read through the same handle whose
+/// owner, DACL, link count, size and identity were checked, so the path is opened only once.
+pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     if max_bytes == 0 || max_bytes > 16 * 1024 * 1024 {
         return Err(Error::invalid(
             "Windows private-file verification budget is invalid",
@@ -632,7 +638,7 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
             "Windows private data file changed while it was being verified",
         ));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn verify_windows_executable(
