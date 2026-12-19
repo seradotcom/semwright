@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Any app that ships an MCP server reached by URL can sit behind Semwright in one step:
+  `semwright mcp connect <url>` adds it, shows its tools with a suggested risk for each, and with
+  your consent grants Semwright permission to use it. `semwright mcp import` finds such servers in
+  the settings of Claude Desktop, Claude Code, Cursor, VS Code, Windsurf and Gemini CLI.
+- Remote MCP servers over Streamable HTTP: `https` anywhere, plain `http` only on this computer.
+  Bearer tokens live in their own owner-only file, are sent only to the configured origin (no
+  redirects are followed) and never appear in output. The broker connects in the background and
+  reconnects when the app restarts, so a closed app never blocks it.
+- Imported MCP tools can be reviewed per tool (`semwright mcp upstream review`). A tool reviewed as
+  `read_only` runs without an approval prompt; ordinary changes follow `confirm_mutations` like
+  driver operations; destructive and code-running tools still ask every time. A review is pinned to
+  everything the server said about the tool, so a changed tool asks every time again. Server
+  annotations only produce suggestions and never lower risk on their own.
 - The Blender add-on closes a connection that has not authenticated within two seconds, and
   unauthenticated connections no longer take the slots that run commands. On Windows the broker
   reads `bridge.json` through the handle it verified, and the add-on warns when

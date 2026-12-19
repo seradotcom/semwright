@@ -102,6 +102,7 @@ fn fixture_config(slug: &str) -> StdioUpstreamConfig {
         expected_version: Some("1.0.0".into()),
         request_timeout_ms: 5_000,
         enabled: true,
+        tools: vec![],
     }
 }
 
@@ -427,6 +428,7 @@ fn stdio_config_rejects_symlink_and_untrusted_identity() {
         expected_version: None,
         request_timeout_ms: 1000,
         enabled: true,
+        tools: vec![],
     };
     assert!(config.validate().is_err());
 }
