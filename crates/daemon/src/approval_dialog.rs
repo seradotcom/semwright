@@ -102,9 +102,11 @@ pub fn question(approval: &Approval) -> (String, String) {
 fn session_note(offer: &GrantOffer) -> String {
     if offer.window_capture {
         return format!(
-            "\"{APPROVE_SESSION}\" lets Semwright capture this same window and read its text again without asking, for up to {} uses or {} minutes in this session. Other windows and every other action still ask.",
+            "\"{APPROVE_SESSION}\" lets Semwright {} without asking, for up to {} uses, {} minutes or {} minutes without use in this session. Other windows and every other action still ask.",
+            semwright_core::window_permission_scope(offer),
             offer.max_operations,
             offer.ttl_seconds.div_ceil(60),
+            offer.idle_seconds.div_ceil(60),
         );
     }
     format!(
@@ -404,6 +406,8 @@ mod tests {
             max_operations_per_minute: 20,
             max_items_per_operation: 25,
             window_capture: false,
+            discloses_image: false,
+            idle_seconds: 600,
         }
     }
 
