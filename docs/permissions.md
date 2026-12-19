@@ -81,10 +81,13 @@ bound to a live `win:` reference from `window.list`; none of them can address th
   with Windows.Graphics.Capture, without the system picker. Windows draws its capture border
   around the window while the frame is taken. It is approved like any other `secret_access`
   action, with one difference: the approval window also offers **Approve for this session**, which
-  lets later captures of that same window reference in that session run without asking, within the
-  usual session permission limits. It is the only `secret_access` command a session permission can
-  cover; it never extends to another window, another command or another session, and a window
-  whose title or process changed gets a new reference and asks again. The PNG is reduced so its longest edge is at most `max_edge` (default
+  lets later captures of that same window, and `screen.read_elements` on that window, run without
+  asking in that session, within the usual session permission limits. These two commands only look
+  at the window the operator approved, so they share one window permission; it is the only kind of
+  `secret_access` permission a session can hold. It never extends to another window, another
+  command or another session. Listing windows again, or a title change such as an unsaved-changes
+  marker, keeps the same reference and the same permission; a window that closed, or a process
+  that restarted, gets a new reference and asks again. The PNG is reduced so its longest edge is at most `max_edge` (default
   1568 pixels), saved as a private artifact that is deleted after two minutes, and its SHA-256 is
   recorded. `semwright-mcp` hands the image to the model as MCP image content after checking the
   file against that size and hash; pass `include_image: false` to keep only the file. The audit
@@ -133,8 +136,9 @@ Only typed driver operations are eligible. Builtin commands such as raw keyboard
 input, generic UI automation, browser control, filesystem writes, recipes and workflow replay
 keep one prompt per operation: their effect depends on free-form arguments or on whatever
 currently holds focus, so one approval says little about the next call. Imported MCP tools
-and plugins are not eligible either. The one exception is `screen.capture_window`, described above: its permission is pinned to
-one window reference and covers no other command.
+and plugins are not eligible either. The one exception is looking at a window
+(`screen.capture_window` and `screen.read_elements` with a `ref`), described above: that permission
+is pinned to one window reference and covers no other command.
 
 The broker returns to the operator, with a fresh prompt, when any of these happens:
 
@@ -180,6 +184,13 @@ Every audit record of an operation that created or used a session permission car
 later covered operations as `allow_under_grant`, so the full extent of one operator decision
 can be reconstructed from the audit chain. The same decision string is returned to the
 client in `execution.policy_decision`.
+
+An operation that put a question to someone also carries `approval`: `shown` lists where the
+question actually went (`client` when it was delivered to the requesting client, `window` for the
+broker's approval window, `console` for the terminal), and `answer` is one of `approved_once`,
+`approved_in_client`, `approved_for_session`, `declined`, `expired`, `failed` or `not_shown`
+(no surface could show it). Counting records with a non-empty `shown` gives the number of
+prompts a person saw, rather than the number of decisions.
 
 Application scope, capability grants, filesystem roots and `policy.deny` are evaluated for
 every operation before a session permission is consulted. A session permission can only

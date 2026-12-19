@@ -141,6 +141,7 @@ impl Approver for Console {
             approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\n")
         );
         write(&fd, message.as_bytes()).await?;
+        approval.shown.mark("console");
         let answer = tokio::select! {
             _=cancellation.cancelled()=>Err(Error::new(ErrorCode::Cancelled,"Approval request cancelled before dispatch")),
             value=tokio::time::timeout(std::time::Duration::from_secs(120),line(&fd))=>value.unwrap_or_else(|_|Err(Error::new(ErrorCode::ConsentRequired,"Approval expired before dispatch"))),
