@@ -158,6 +158,8 @@ impl ClientQuestions {
             // The client cannot be asked; the broker's own window still can.
             return Some(Ok(ClientDecision::UseWindow));
         }
+        // Delivered to the client, which decides whether a person sees it.
+        approval.shown.mark("client");
         Some(tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(Error::new(
@@ -254,6 +256,7 @@ mod tests {
                 window_capture: false,
             }),
             escalation: None,
+            shown: Default::default(),
         }
     }
 

@@ -8,6 +8,7 @@
 //! These elements are inferred from pixels. They are less trustworthy than accessibility
 //! elements: the text may be misread, two controls may be merged, and nothing proves that a
 //! piece of text is interactive. Callers must prefer `ui.*` elements whenever they exist.
+pub mod cache;
 pub mod detect;
 pub mod raster;
 pub mod tesseract;
