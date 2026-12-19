@@ -94,7 +94,7 @@ impl System {
         semwright_platform_services::verify_application_executable(&app.executable, &app.sha256)?;
         let mut command = Command::new(&app.executable);
         command
-            .args(&app.args)
+            .args(app.launch_args())
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
         // These are desktop routing values, not an inherited arbitrary environment.
@@ -111,6 +111,10 @@ impl System {
             if let Some(v) = std::env::var_os(k) {
                 command.env(k, v);
             }
+        }
+        if app.chromium_accessibility {
+            // Electron reads this at startup in addition to the Chromium switch.
+            command.env("ACCESSIBILITY_ENABLED", "1");
         }
         if let Some(cwd) = &app.cwd {
             command.current_dir(cwd);
@@ -424,6 +428,7 @@ mod tests {
                 sha256,
                 args: vec![],
                 cwd: None,
+                chromium_accessibility: false,
             },
         )
     }
@@ -467,6 +472,7 @@ mod tests {
                 sha256,
                 args: vec!["30".into()],
                 cwd: None,
+                chromium_accessibility: false,
             },
         );
         let system = System::new(applications).expect("system backend");
