@@ -3650,7 +3650,7 @@ ADOPTION_ROOT_OPS = {
     "shape_keys": ("driver.blender.shape_key.add",),
     "movieclips": ("driver.blender.tracking.track.add",),
 }
-ADOPTION_CODE_OPS = ("governed.blender.propose", "governed.blender.apply")
+ADOPTION_CODE_OPS = ("governed.propose", "governed.apply")
 # ADOPTION-OPS-END
 ADOPTION_SCHEMA = "semwright-adoption-map/v1"
 ADOPTION_DEFAULT_ENTRIES = 512
@@ -3967,7 +3967,7 @@ def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
         "rules": [
             "The scan only reads the open file; it changed nothing.",
             "Protected datablocks are never deleted by Semwright, and linked data is never written.",
-            "Code changes go through governed.blender.propose on a shadow copy and are reviewed by their effect before they are applied.",
+            "Code changes go through governed.propose with the blender profile on a shadow copy and are reviewed by their effect before they are applied.",
             "Opaque content is preserved as is; it can become typed later without rewriting the file.",
         ],
     }
