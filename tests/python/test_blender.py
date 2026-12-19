@@ -1,4 +1,5 @@
 """Actual Python add-on transport/dispatcher tests; not a live Blender certification."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,18 @@ import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+POSIX = os.name != "nt"
+PEER_CREDENTIALS = hasattr(socket, "AF_UNIX") and hasattr(socket, "SO_PEERCRED")
+
+
+def real_temp(test):
+    """Temporary directory in canonical form (Windows runners expose 8.3 short names)."""
+    temp = tempfile.TemporaryDirectory()
+    test.addCleanup(temp.cleanup)
+    return Path(os.path.realpath(temp.name))
 sys.path.insert(0, str(ROOT / "adapters/blender"))
-from semwright_blender.host import Server, Job, MAX_FRAME, read_frame, write_frame, private_directory
+from semwright_blender.host import (Server, Job, MAX_FRAME, read_frame, write_frame, private_directory,
+                                    client_proof, endpoint_directory, server_proof)
 from semwright_blender.validation import CommandError, validate
 from semwright_blender.commands import Commands, Workspace, SCHEMAS
 
@@ -142,9 +153,7 @@ class ValidationTests(unittest.TestCase):
 
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = real_temp(self)
         self.workspace = Workspace(self.root)
 
     def test_clean_new_path(self):
@@ -160,7 +169,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "NotFound")
 
     def test_traversal_rejected(self):
-        for path in ("../x.blend", "/x.blend", "a/../x.blend", "./x.blend", "a//x.blend", "\x00.blend", ""):
+        for path in ("../x.blend", "/x.blend", "a/../x.blend", "./x.blend", "a//x.blend", "\x00.blend", "",
+                     "a\\x.blend", "..\\x.blend", "C:/x.blend", "C:x.blend", "x.blend:stream"):
             with self.subTest(path=path), self.assertRaises(CommandError):
                 self.workspace.path(path, ".blend")
 
@@ -168,11 +178,13 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(CommandError):
             self.workspace.path("x.py", ".blend")
 
+    @unittest.skipUnless(POSIX, "symlink creation needs a privilege on Windows")
     def test_leaf_symlink_rejected(self):
         (self.root / "link.blend").symlink_to("missing")
         with self.assertRaises(CommandError):
             self.workspace.path("link.blend", ".blend")
 
+    @unittest.skipUnless(POSIX, "symlink creation needs a privilege on Windows")
     def test_parent_symlink_rejected(self):
         (self.root / "real").mkdir()
         (self.root / "link").symlink_to("real", target_is_directory=True)
@@ -185,6 +197,7 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(CommandError):
             self.workspace.path("b.blend", ".blend")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFOs are POSIX-only")
     def test_fifo_rejected(self):
         os.mkfifo(self.root / "pipe.blend")
         with self.assertRaises(CommandError):
@@ -198,6 +211,19 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Workspace("/")
 
+    @unittest.skipUnless(hasattr(os, "symlink") and POSIX, "symlinks need privileges on Windows")
+    def test_root_through_a_link_is_canonicalized(self):
+        link = real_temp(self) / "linked-root"
+        os.symlink(self.root, link)
+        workspace = Workspace(str(link))
+        self.assertEqual(workspace.root, self.root.resolve())
+        self.assertEqual(workspace.path("scene.blend", ".blend"), str(self.root.resolve() / "scene.blend"))
+
+    def test_missing_root_rejected(self):
+        with self.assertRaises(ValueError):
+            Workspace(str(self.root / "missing"))
+
+    @unittest.skipUnless(POSIX, "POSIX modes; Windows directories inherit the profile ACL")
     def test_private_directory_rejects_modes(self):
         target = self.root / "private"
         target.mkdir(mode=0o755)
@@ -205,6 +231,7 @@ class WorkspaceTests(unittest.TestCase):
             private_directory(target)
 
 
+@unittest.skipUnless(PEER_CREDENTIALS, "peer-credentialed Unix sockets are Linux-only")
 class HostTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -305,6 +332,121 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.server.jobs.qsize(), 5)
 
 
+class EndpointDirectoryTests(unittest.TestCase):
+    def test_matches_the_broker_per_os(self):
+        cases = [
+            ({"SEMWRIGHT_BLENDER_ENDPOINT_DIR": "/x/override", "HOME": "/home/user"}, "linux", Path("/x/override")),
+            ({"HOME": "/home/user"}, "linux", Path("/home/user/.local/state/semwright/blender")),
+            ({"HOME": "/home/user", "XDG_STATE_HOME": "/state"}, "linux", Path("/state/semwright/blender")),
+            ({"HOME": "/Users/user"}, "darwin", Path("/Users/user/Library/Application Support/Semwright/blender")),
+        ]
+        for environ, platform, expected in cases:
+            with self.subTest(platform=platform, environ=environ):
+                if POSIX:
+                    self.assertEqual(endpoint_directory(environ, platform), expected)
+
+    def test_relative_override_is_refused(self):
+        with self.assertRaises(ValueError):
+            endpoint_directory({"SEMWRIGHT_BLENDER_ENDPOINT_DIR": "relative"}, "linux")
+
+    def test_windows_uses_local_app_data(self):
+        if not POSIX:
+            local = os.environ["LOCALAPPDATA"]
+            self.assertEqual(endpoint_directory({"LOCALAPPDATA": local}, "win32"),
+                             Path(local) / "Semwright" / "blender")
+        with self.assertRaises(ValueError):
+            endpoint_directory({}, "win32")
+
+
+class LoopbackTests(unittest.TestCase):
+    """Protocol 2: authenticated loopback TCP, the transport on every OS."""
+
+    def setUp(self):
+        self.directory = real_temp(self) / "endpoint"
+        self.endpoint = self.directory / "bridge.json"
+        self.calls = []
+        self.server = Server(None, self.dispatch, self.endpoint)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.document = json.loads(self.endpoint.read_text())
+        self.token = bytes.fromhex(self.document["token"])
+
+    def dispatch(self, command, args):
+        self.calls.append((threading.get_ident(), command, args))
+        return {"echo": args}
+
+    def connect(self):
+        connection = socket.create_connection(("127.0.0.1", self.document["port"]), timeout=2)
+        self.addCleanup(connection.close)
+        return connection
+
+    def authenticate(self, connection, token=None, client_nonce="11" * 16):
+        token = self.token if token is None else token
+        write_frame(connection, {"type": "hello", "protocol": 2, "client_nonce": client_nonce})
+        challenge = read_frame(connection)
+        self.assertEqual(set(challenge), {"type", "protocol", "server_nonce", "server_proof"})
+        self.assertEqual(challenge["server_proof"], server_proof(self.token, client_nonce, challenge["server_nonce"]))
+        write_frame(connection, {"type": "auth", "client_proof": client_proof(token, challenge["server_nonce"], client_nonce)})
+        return challenge
+
+    def test_shared_hmac_vector_matches_the_broker(self):
+        token = bytes(32)
+        self.assertEqual(server_proof(token, "11" * 16, "22" * 16),
+                         "c41752d2d8d0dda60ef2f71629cde3cb875c2859e5b4bcdebeaf229fa561247e")
+        self.assertEqual(client_proof(token, "22" * 16, "11" * 16),
+                         "3ad19b57964b8e1d4cbdeb29a2c3526fa62111a19fcd1dfd4d6a8ef4d7522b89")
+
+    def test_endpoint_document_is_exact_and_private(self):
+        self.assertEqual(set(self.document), {"version", "transport", "host", "port", "pid", "token"})
+        self.assertEqual((self.document["version"], self.document["transport"], self.document["host"]), (2, "tcp", "127.0.0.1"))
+        self.assertEqual(self.document["pid"], os.getpid())
+        self.assertRegex(self.document["token"], "^[0-9a-f]{64}$")
+        if POSIX:
+            self.assertEqual(stat.S_IMODE(self.endpoint.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
+
+    def test_authenticated_execute_runs_on_the_main_thread(self):
+        connection = self.connect()
+        self.authenticate(connection)
+        self.assertEqual(read_frame(connection), {"type": "ready", "protocol": 2, "name": "blender"})
+        write_frame(connection, {"type": "execute", "id": "b" * 32, "command": "echo", "args": {"x": 1}})
+        deadline = time.monotonic() + 2
+        while self.server.jobs.empty() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.server.drain()
+        self.assertEqual(read_frame(connection), {"id": "b" * 32, "ok": True, "data": {"echo": {"x": 1}}})
+        self.assertEqual(self.calls[0][0], threading.get_ident())
+
+    def test_wrong_token_is_refused_before_any_command(self):
+        connection = self.connect()
+        self.authenticate(connection, token=bytes(32))
+        self.assertEqual(connection.recv(1), b"")
+        self.assertTrue(self.server.jobs.empty())
+
+    def test_protocol_one_hello_is_refused_on_loopback(self):
+        connection = self.connect()
+        write_frame(connection, {"type": "hello", "protocol": 1})
+        self.assertEqual(connection.recv(1), b"")
+
+    def test_malformed_nonce_is_refused(self):
+        for nonce in ("AA" * 16, "1" * 31, 7):
+            with self.subTest(nonce=nonce):
+                connection = self.connect()
+                write_frame(connection, {"type": "hello", "protocol": 2, "client_nonce": nonce})
+                self.assertEqual(connection.recv(1), b"")
+
+    def test_stop_removes_only_its_own_endpoint(self):
+        self.server.stop()
+        self.assertFalse(self.endpoint.exists())
+        other = Server(None, self.dispatch, self.endpoint)
+        other.start()
+        self.addCleanup(other.stop)
+        replacement = json.loads(self.endpoint.read_text())
+        self.assertNotEqual(replacement["token"], self.document["token"])
+        self.server.stop()
+        self.assertTrue(self.endpoint.exists())
+
+
 class Items:
     def __init__(self, factory):
         self.values = {}
@@ -326,7 +468,7 @@ class Items:
 
 
 def object_factory(name):
-    return types.SimpleNamespace(name=name, type="EMPTY", location=[0, 0, 0], rotation_euler=[0, 0, 0], scale=[1, 1, 1], users_collection=[], data=types.SimpleNamespace(materials=[]), select_set=lambda value: None)
+    return types.SimpleNamespace(name=name, type="EMPTY", location=[0, 0, 0], rotation_euler=[0, 0, 0], scale=[1, 1, 1], users_collection=[], material_slots=[], data=types.SimpleNamespace(materials=[]), select_set=lambda value: None)
 
 
 def rna(**properties):
@@ -353,8 +495,8 @@ def mock_bpy(version=(4, 5, 0)):
 
 class DispatcherTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
+        self.root = real_temp(self)
+        self.temp = types.SimpleNamespace(name=str(self.root))
         self.bpy = mock_bpy()
         self.commands = Commands(self.bpy, self.temp.name)
 
@@ -574,7 +716,74 @@ class DispatcherTests(unittest.TestCase):
         self.bpy.ops.wm = types.SimpleNamespace(save_as_mainfile=save)
         self.commands("blender.file.save", {"path": "safe.blend"})
         self.assertIs(calls[0]["copy"], True)
-        self.assertEqual(stat.S_IMODE((Path(self.temp.name) / "safe.blend").stat().st_mode), 0o600)
+        if POSIX:
+            self.assertEqual(stat.S_IMODE((Path(self.temp.name) / "safe.blend").stat().st_mode), 0o600)
+
+    def saver(self, calls):
+        def save(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["filepath"]).write_bytes(b"BLENDER-fixture")
+            return {"FINISHED"}
+        self.bpy.ops.wm = types.SimpleNamespace(save_as_mainfile=save)
+
+    def test_save_new_writes_a_copy_and_reports_its_hash(self):
+        calls = []
+        self.saver(calls)
+        result = self.commands("blender.file.save_new", {"path": "task.blend"})
+        target = self.root / "task.blend"
+        self.assertEqual(target.read_bytes(), b"BLENDER-fixture")
+        self.assertEqual(result["sha256"], hashlib.sha256(b"BLENDER-fixture").hexdigest())
+        self.assertEqual(result["bytes"], len(b"BLENDER-fixture"))
+        self.assertIs(calls[0]["copy"], True)
+        self.assertNotEqual(Path(calls[0]["filepath"]), target)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
+
+    def test_save_new_never_replaces_a_file(self):
+        (self.root / "task.blend").write_bytes(b"keep")
+        calls = []
+        self.saver(calls)
+        with self.assertRaises(CommandError) as caught:
+            self.commands("blender.file.save_new", {"path": "task.blend"})
+        self.assertEqual(caught.exception.code, "Conflict")
+        self.assertEqual(calls, [])
+        self.assertEqual((self.root / "task.blend").read_bytes(), b"keep")
+
+    def test_save_new_loses_a_race_without_replacing(self):
+        def save(**kwargs):
+            Path(kwargs["filepath"]).write_bytes(b"new")
+            (self.root / "task.blend").write_bytes(b"other writer")
+            return {"FINISHED"}
+        self.bpy.ops.wm = types.SimpleNamespace(save_as_mainfile=save)
+        with self.assertRaises(CommandError) as caught:
+            self.commands("blender.file.save_new", {"path": "task.blend"})
+        self.assertEqual(caught.exception.code, "Conflict")
+        self.assertEqual((self.root / "task.blend").read_bytes(), b"other writer")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
+
+    def test_inspect_lists_names_without_opening(self):
+        (self.root / "task.blend").write_bytes(b"BLENDER-fixture")
+        opened = []
+
+        class Load:
+            def __init__(self, path, link):
+                opened.append((path, link))
+            def __enter__(self):
+                return types.SimpleNamespace(objects=["Cube"], materials=["Mat"]), types.SimpleNamespace()
+            def __exit__(self, *exc):
+                return False
+
+        self.bpy.data.libraries = types.SimpleNamespace(load=Load)
+        result = self.commands("blender.file.inspect", {"path": "task.blend"})
+        self.assertEqual(result["objects"], ["Cube"])
+        self.assertEqual(result["materials"], ["Mat"])
+        self.assertEqual(result["sha256"], hashlib.sha256(b"BLENDER-fixture").hexdigest())
+        self.assertEqual(opened, [(str(self.root / "task.blend"), False)])
+
+    def test_object_reports_material_slots(self):
+        obj = self.bpy.data.objects.new("a")
+        obj.material_slots = [types.SimpleNamespace(material=types.SimpleNamespace(name="m")),
+                              types.SimpleNamespace(material=None)]
+        self.assertEqual(self.commands("blender.object.get", {"name": "a"})["object"]["materials"], ["m"])
 
     def test_render_restores_settings(self):
         render = self.bpy.context.scene.render

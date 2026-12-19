@@ -35,6 +35,11 @@
   than 4.2 are refused. On Blender 5, Grease Pencil operations use the renamed `grease_pencils` root,
   the new `annotations` root is managed, and `blender.render.settings` accepts both `BLENDER_EEVEE`
   and `BLENDER_EEVEE_NEXT`.
+- The Blender bridge works on Windows and macOS. The add-on serves authenticated loopback
+  (`127.0.0.1`, token proven with HMAC-SHA256 in both directions, private `bridge.json`) on every
+  system and keeps the Linux Unix socket. New `blender.file.save_new` saves a copy that never
+  replaces a file, and `blender.file.inspect` lists the objects and materials of a saved `.blend`
+  without opening it. Object results now list their material slots.
 - Adopted projects are better protected: Godot path checks resolve `.`, empty segments,
   backslashes, letter case and Windows trailing dots before deciding, `..` paths are refused, an
   open add-on scene cannot be changed or saved, and Blender typed and curated commands never

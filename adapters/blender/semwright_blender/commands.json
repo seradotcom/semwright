@@ -322,5 +322,31 @@
       "path"
     ],
     "additionalProperties": false
+  },
+  "blender.file.save_new": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "additionalProperties": false
+  },
+  "blender.file.inspect": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "additionalProperties": false
   }
 }

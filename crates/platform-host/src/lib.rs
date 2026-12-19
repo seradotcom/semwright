@@ -1,4 +1,6 @@
 //! Desktop composition ONLY. The broker, policy and protocols are shared.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use semwright_adapters::blender::Blender;
 use semwright_adapters::chromium::BrowserConfig;
 use semwright_platform_api::DesktopHost;
 use semwright_platform_common::{Application, TextRecognition, fake::FakeDesktop};
@@ -22,6 +24,7 @@ pub async fn bootstrap(
     text_recognition: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     blender_socket: Option<PathBuf>,
+    blender_endpoint: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     if fake {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -42,6 +45,7 @@ pub async fn bootstrap(
         text_recognition,
         filesystem_grants,
         blender_socket,
+        blender_endpoint,
     )
     .await?;
     host.environment["root_fixture_only"] = serde_json::json!(false);
@@ -57,8 +61,9 @@ async fn native(
     t: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     s: Option<PathBuf>,
+    e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    semwright_platform_linux::bootstrap(r, state, a, b, t, filesystem_grants, s).await
+    semwright_platform_linux::bootstrap(r, state, a, b, t, filesystem_grants, s, e).await
 }
 
 /// Windows and macOS read text with the system OCR; a pinned Tesseract there would be ignored,
@@ -83,6 +88,7 @@ async fn native(
     t: TextRecognition,
     _filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
+    e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     reject_external_recognizer(&t)?;
     reject_browser_adapter(&b)?;
@@ -95,6 +101,8 @@ async fn native(
             a,
         )?));
     }
+    // macOS has no peer-credentialed Blender socket; the add-on uses authenticated loopback.
+    backends.push(Arc::new(Blender::new(None, e)));
     Ok(DesktopHost {
         backends,
         environment: serde_json::json!({"os":"macos","native_api":"public","minimum_os":"14.0","application_launch":launch,"linux_application_adapter_launch":"unavailable","third_party_driver_sandbox":"unavailable_fail_closed"}),
@@ -111,6 +119,7 @@ async fn native(
     t: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
+    e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     reject_external_recognizer(&t)?;
     let launch = application_launch(&a);
@@ -134,6 +143,8 @@ async fn native(
             a,
         )?));
     }
+    // Windows has no Unix socket; the add-on uses authenticated loopback.
+    backends.push(Arc::new(Blender::new(None, e)));
     Ok(DesktopHost {
         backends,
         environment: serde_json::json!({

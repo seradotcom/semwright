@@ -184,6 +184,7 @@ async fn run(args: Args) -> Result<()> {
         config.text_recognition.clone(),
         directory_filesystem_grants.clone(),
         config.blender_socket.clone(),
+        config.blender_endpoint.clone(),
     )
     .await?;
     let mut backends = platform.backends;
