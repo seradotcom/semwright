@@ -158,6 +158,11 @@ jobs:
           New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
           $rows = Import-Csv "$dir/trace.csv" | Where-Object { $_.'Process Name' -like 'chrome-headless-shell*' }
           "browser events: $($rows.Count)" | Tee-Object -FilePath $out
+          $rows | Select-Object 'Time of Day', PID, TID, Operation, Result, Path, Detail |
+            Export-Csv -NoTypeInformation verification/motion-canvas-windows/browser-events.csv
+          Import-Csv "$dir/trace.csv" | Where-Object { $_.Result -match 'DENIED|PRIVILEGE' } | Select-Object -Last 60 |
+            ForEach-Object { "any-process $($_.'Process Name') $($_.Operation) $($_.Result) $($_.Path)" } |
+            Tee-Object -Append -FilePath $out
           $rows | Where-Object { $_.Result -match 'DENIED|PRIVILEGE' } |
             Select-Object -Last 80 | ForEach-Object { "$($_.'Time of Day') $($_.PID) $($_.Operation) $($_.Result) $($_.Path) $($_.Detail)" } |
             Tee-Object -Append -FilePath $out
