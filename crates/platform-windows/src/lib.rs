@@ -237,6 +237,12 @@ impl Windows {
     pub fn new(artifacts: &Path) -> Result<Self> {
         semwright_platform_windows_sys::dll::harden_default_dll_search()?;
         semwright_platform_windows_sys::paths::ensure_owner_only_directory(artifacts)?;
+        // Remove capture files a previous broker left when it exited before their timer fired.
+        semwright_platform_windows_sys::artifacts::sweep_expired_captures(
+            artifacts,
+            pixels::IMAGE_TTL,
+            std::time::SystemTime::now(),
+        );
         let (signals, _) = broadcast::channel(512);
         Ok(Self {
             uia: UiaActor::start(signals.clone())?,

@@ -300,9 +300,35 @@ pub fn click_count(button: &str, count: u8) -> Result<()> {
     send(&batch)
 }
 
-/// Press `button`, travel through `path` (physical points), release at its last point.
-/// The button is always released, even when a move fails part-way.
-pub fn drag_through(button: &str, path: &[(i32, i32)]) -> Result<()> {
+fn escape_key() -> [INPUT; 2] {
+    let key = |key_up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    [key(false), key(true)]
+}
+
+/// Press `button`, travel through `path` (physical points), then run `before_release`. When the
+/// travel and the check succeed, release at the last point. Otherwise press Escape first, which
+/// cancels a drag in standard Windows drag loops, and then release. The button is always
+/// released.
+pub fn drag_through(
+    button: &str,
+    path: &[(i32, i32)],
+    before_release: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let (down, up) = button_flags(button)?;
     send(&[button_event(down)])?;
     let travel = (|| {
@@ -310,8 +336,11 @@ pub fn drag_through(button: &str, path: &[(i32, i32)]) -> Result<()> {
             place_cursor(*x, *y)?;
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
-        Ok(())
+        before_release()
     })();
+    if travel.is_err() {
+        let _ = send(&escape_key());
+    }
     let release = send(&[button_event(up)]);
     travel.and(release)
 }
