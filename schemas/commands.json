@@ -7639,6 +7639,9 @@
         "scope": {
           "type": "string",
           "maxLength": 80
+        },
+        "recognition_reused": {
+          "type": "boolean"
         }
       },
       "required": [

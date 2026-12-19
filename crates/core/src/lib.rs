@@ -21,8 +21,8 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE,
-    argument_items, confirmation_summary, displayed_summary_len, reject_reserved_arguments,
+    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, argument_items,
+    confirmation_summary, displayed_summary_len, is_window_view, reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
@@ -41,6 +41,42 @@ use std::{
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 
+/// Where an approval question was actually put in front of someone. Each approver marks the
+/// surface right before it shows the question, so the audit can tell a real prompt from a
+/// decision that never reached a person.
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalShown(Arc<StdMutex<Vec<&'static str>>>);
+impl ApprovalShown {
+    /// Record that the question is being shown on `surface` (`client`, `window`, `console`).
+    pub fn mark(&self, surface: &'static str) {
+        if let Ok(mut shown) = self.0.lock() {
+            shown.push(surface);
+        }
+    }
+    /// Surfaces marked so far, in order.
+    pub fn surfaces(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|shown| shown.iter().map(|surface| (*surface).to_owned()).collect())
+            .unwrap_or_default()
+    }
+    fn trace(&self, answer: &Result<ApprovalAnswer>) -> audit::ApprovalTrace {
+        let shown = self.surfaces();
+        let answer = match answer {
+            Ok(ApprovalAnswer::Once) => "approved_once",
+            Ok(ApprovalAnswer::ClientOnce) => "approved_in_client",
+            Ok(ApprovalAnswer::Session(_)) => "approved_for_session",
+            Ok(ApprovalAnswer::Declined) => "declined",
+            Err(_) if shown.is_empty() => "not_shown",
+            Err(error) if error.code == ErrorCode::ConsentRequired => "expired",
+            Err(_) => "failed",
+        };
+        audit::ApprovalTrace {
+            shown,
+            answer: answer.into(),
+        }
+    }
+}
 pub struct Approval {
     /// The broker session and request this question belongs to.
     pub session: String,
@@ -53,6 +89,8 @@ pub struct Approval {
     pub grant_offer: Option<GrantOffer>,
     /// Why an operation that a session grant would otherwise cover is being asked about.
     pub escalation: Option<&'static str>,
+    /// Filled by the approver with the surfaces it showed the question on.
+    pub shown: ApprovalShown,
 }
 /// The trusted operator's answer to one approval request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +152,12 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
             .unwrap_or_default();
         if offer.window_capture {
             lines.push(
-                "To let Semwright capture this same window again in this session without asking, type instead:"
+                "To let Semwright capture this same window and read its text again in this session without asking, type instead:"
                     .into(),
             );
             lines.push(format!("  session-command {challenge}"));
             lines.push(format!(
-                "That permission ends after {} captures, {} minutes or the end of the session. Other windows and other actions still ask.",
+                "That permission ends after {} uses, {} minutes or the end of the session. Other windows and other actions still ask.",
                 offer.max_operations,
                 offer.ttl_seconds.div_ceil(60),
             ));
@@ -1247,6 +1285,7 @@ impl Broker {
                         let summary = governed.adoption_summary(session, &request.args)?;
                         // Same rule as every prompt: broker I/O waits while the operator decides.
                         let prompt_gate = tokio::select! {biased; _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")), guard=self.execution_gate.write()=>guard};
+                        let shown = ApprovalShown::default();
                         let approved = self
                             .approver
                             .approve(
@@ -1261,11 +1300,13 @@ impl Broker {
                                     // for the rest of the session.
                                     grant_offer: None,
                                     escalation: None,
+                                    shown: shown.clone(),
                                 },
                                 cancellation.clone(),
                             )
                             .await;
                         drop(prompt_gate);
+                        audit.approval(shown.trace(&approved));
                         // Adoption replaces the user's file, so only the operator may approve it.
                         if matches!(
                             approved?,
@@ -1462,9 +1503,10 @@ impl Broker {
             // include raw input, generic UI automation, browser, filesystem and compound
             // recipe/workflow execution, whose effect depends on free-form arguments or on
             // whatever holds focus. Imported MCP tools and plugins are not eligible either.
-            // The one exception is a capture of a window the broker resolved itself: the
-            // grant is pinned to that window reference and its generation.
-            let window_capture_target = (request.command == WINDOW_CAPTURE)
+            // The one exception is looking at a window the broker resolved itself (capture
+            // or text recognition): the grant is pinned to that window reference and its
+            // generation, which listing windows does not change.
+            let window_capture_target = is_window_view(&request.command)
                 .then_some(reference.as_ref())
                 .flatten()
                 .filter(|reference| reference.target.kind == "win")
@@ -1540,6 +1582,7 @@ impl Broker {
                     None => None,
                 };
                 let offered = grant_offer.is_some();
+                let shown = ApprovalShown::default();
                 let answer = self
                     .approver
                     .approve(
@@ -1552,10 +1595,13 @@ impl Broker {
                             risk: descriptor.risk,
                             grant_offer,
                             escalation,
+                            shown: shown.clone(),
                         },
                         cancellation.clone(),
                     )
-                    .await?;
+                    .await;
+                audit.approval(shown.trace(&answer));
+                let answer = answer?;
                 let client_may_approve =
                     matches!(descriptor.risk, Risk::MutatingReversible | Risk::Mutating);
                 match answer {

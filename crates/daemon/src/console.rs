@@ -156,6 +156,7 @@ impl Approver for Console {
             approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\n")
         );
         write(&fd, message.as_bytes()).await?;
+        approval.shown.mark("console");
         let answer = wait_for_answer(&fd, &cancellation).await;
         // SAFETY: flushing unread input on this controlling terminal prevents an expired response
         // from being interpreted as approval for a later, different operation.
