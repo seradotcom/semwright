@@ -988,7 +988,9 @@ impl Broker {
         };
         let answer = match gate {
             Some(_gate) => {
-                self.approver
+                let shown = ApprovalShown::default();
+                let answer = self
+                    .approver
                     .approve(
                         Approval {
                             session: String::new(),
@@ -1000,10 +1002,13 @@ impl Broker {
                             grant_offer: None,
                             escalation: None,
                             pairing: Some(prompt.clone()),
+                            shown: shown.clone(),
                         },
                         cancellation.clone(),
                     )
-                    .await
+                    .await;
+                audit.approval(shown.trace(&answer));
+                answer
             }
             None => Err(Error::new(
                 ErrorCode::Cancelled,
