@@ -4,6 +4,7 @@ mod catalog;
 pub mod governed;
 mod jobs;
 mod project_graph;
+pub mod project_policy;
 pub use project_graph::RebuildCatalogSnapshot;
 mod native_reads;
 mod operation_permits;
@@ -22,8 +23,8 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE,
-    argument_items, confirmation_summary, displayed_summary_len, is_window_view,
+    Authorization, Decision, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
+    WINDOW_CAPTURE, argument_items, confirmation_summary, displayed_summary_len, is_window_view,
     reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
@@ -308,6 +309,7 @@ pub struct Broker {
     jobs: StdMutex<jobs::JobStore>,
     workflows: StdMutex<semwright_workflow::WorkflowManager>,
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
+    project_policies: StdRwLock<Option<Arc<project_policy::ProjectPolicies>>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
@@ -372,6 +374,7 @@ impl Broker {
             jobs: StdMutex::new(jobs::JobStore::default()),
             workflows: StdMutex::new(semwright_workflow::WorkflowManager::default()),
             project_graphs: StdMutex::new(None),
+            project_policies: StdRwLock::new(None),
             governed_blender: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
@@ -400,6 +403,81 @@ impl Broker {
             Ok(jobs) => jobs.has_live(session),
             Err(_) => true,
         }
+    }
+    /// Trusted host initialization: keep project permission policies in `directory`, which
+    /// must be outside every folder granted to applications.
+    pub fn configure_project_policies(&self, directory: &std::path::Path) -> Result<()> {
+        for grant in &self.policy.config().filesystem {
+            let overlaps = |left: &std::path::Path, right: &std::path::Path| {
+                left.starts_with(right) || right.starts_with(left)
+            };
+            let resolved = std::fs::canonicalize(&grant.path).ok();
+            let resolved_directory = std::fs::canonicalize(directory).ok();
+            if overlaps(directory, &grant.path)
+                || matches!((&resolved, &resolved_directory), (Some(grant), Some(directory)) if overlaps(directory, grant))
+            {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "Project permission policies overlap an application filesystem grant",
+                ));
+            }
+        }
+        let mut projects = self
+            .project_policies
+            .write()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Project policy lock poisoned"))?;
+        *projects = Some(Arc::new(project_policy::ProjectPolicies::new(directory)));
+        Ok(())
+    }
+    /// Project permission policies, when the host configured them.
+    pub fn projects(&self) -> Option<Arc<project_policy::ProjectPolicies>> {
+        self.project_policies.read().ok()?.clone()
+    }
+    /// Decide one operation under the global policy and the project the session works in.
+    /// It records nothing and changes nothing, so asking what would happen and executing
+    /// take the same path.
+    pub fn decide(
+        &self,
+        session: &str,
+        descriptor: &CommandDescriptor,
+        metadata: &semwright_registry::Metadata,
+        args: &Value,
+        application: Option<&str>,
+        provider: Option<&str>,
+    ) -> project_policy::ProjectDecision {
+        let global = self.policy.check(descriptor, args, application);
+        match self.projects() {
+            Some(projects) => projects.decide(
+                global,
+                projects.active(session),
+                descriptor,
+                metadata,
+                args,
+                application,
+                provider.or(Some(metadata.provider.as_str())),
+                &self.policy.config().filesystem,
+            ),
+            None => project_policy::ProjectDecision {
+                combined: global.clone(),
+                global,
+                project: None,
+                resolved: None,
+                active: None,
+            },
+        }
+    }
+    /// Remove a remembered rule of a project for good.
+    pub fn revoke_project_rule(&self, project: &str, rule: &str) -> Result<()> {
+        self.projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?
+            .revoke_rule(project, rule)
+            .map(|_| ())
+    }
+    /// Stop a remembered rule of a project without removing it.
+    pub fn suspend_project_rule(&self, project: &str, rule: &str, reason: &str) -> Result<()> {
+        self.projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?
+            .suspend_rule(project, rule, reason)
     }
     pub fn revoke_session(&self, session: &str) {
         let pending = {
@@ -436,6 +514,9 @@ impl Broker {
             && let Some(project_graphs) = project_graphs.as_mut()
         {
             project_graphs.revoke_session(session);
+        }
+        if let Some(projects) = self.projects() {
+            projects.revoke_session(session);
         }
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
@@ -1314,22 +1395,57 @@ impl Broker {
                 .map_err(Error::uncertain)?;
             return Ok(output);
         }
-        let needs_confirmation = match self.policy.enforce(
+        let decision = self.decide(
+            session,
             descriptor,
+            &capability.metadata,
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
-        ) {
-            Ok(value) => value,
-            Err(error) => {
+            dynamic_provider
+                .as_ref()
+                .map(|provider| provider.identity.id.as_str()),
+        );
+        if let Some(trace) = decision.trace() {
+            audit.project(trace);
+        }
+        let needs_confirmation = match &decision.combined {
+            Decision::Allow => false,
+            Decision::RequireConfirmation => true,
+            Decision::Deny(reason) => {
                 audit.decision("deny");
-                return Err(error);
+                // A project denial explains itself; a global one keeps its own reason.
+                let message = match (&decision.global, &decision.project) {
+                    (Decision::Deny(_), _) | (_, None) => (*reason).to_string(),
+                    (_, Some(outcome)) => outcome.reason.clone(),
+                };
+                return Err(Error::new(ErrorCode::PolicyDenied, message));
             }
         };
+        // The project policy removed a question the global policy would have asked.
+        let relaxed_by_project =
+            !needs_confirmation && decision.global == Decision::RequireConfirmation;
+        // An effect the owner told this project to ask about, or a policy on hold, is not
+        // covered by a session permission given for the command or the provider.
+        let project_question = needs_confirmation
+            && decision.project.as_ref().is_some_and(|outcome| {
+                matches!(
+                    outcome.source,
+                    semwright_policy::Source::Effect(_) | semwright_policy::Source::Held
+                )
+            });
         audit.decision(if needs_confirmation {
             "require_confirmation"
+        } else if relaxed_by_project {
+            "allow_under_project_policy"
         } else {
             "allow"
         });
+        if relaxed_by_project
+            && let (Some(projects), Some(trace)) = (self.projects(), decision.trace())
+            && let Some(rule) = &trace.rule
+        {
+            projects.record_use(&trace.project, rule, event_time() / 1000);
+        }
         if self
             .governed()
             .is_some_and(|governed| governed.denies(&request.command))
@@ -1601,8 +1717,9 @@ impl Broker {
                         reference.backend, reference.target.identity, reference.target.revision
                     )
                 });
-            let grant_eligible =
-                capability.metadata.source == SourceKind::Driver || window_capture_target.is_some();
+            let grant_eligible = !project_question
+                && (capability.metadata.source == SourceKind::Driver
+                    || window_capture_target.is_some());
             let grant_request = grant_eligible.then(|| GrantRequest {
                 session,
                 provider: selected_provider
