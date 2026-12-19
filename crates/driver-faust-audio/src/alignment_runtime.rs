@@ -1,4 +1,4 @@
-//! Proposed ACC007 producer. Installing/admitting its profile is a separate owner action.
+//! Voice alignment producer. Installing or admitting its profile is a separate owner action.
 use crate::{
     alignment_candidate::{self, ValidatedRequest},
     analysis_driver::DRIVER_SCOPE,
@@ -280,7 +280,7 @@ mod tests {
         let digest = semwright_driver_sdk::descriptor_digest(&capability.descriptor)
             .expect("descriptor digest");
         assert_eq!(digest.len(), 64);
-        println!("ACC007_DESCRIPTOR_SHA256={digest}");
+        println!("ALIGNMENT_DESCRIPTOR_SHA256={digest}");
     }
 
     #[test]

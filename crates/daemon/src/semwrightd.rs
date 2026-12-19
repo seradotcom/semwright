@@ -326,6 +326,9 @@ async fn run(args: Args) -> Result<()> {
             environment,
             args.fake,
         )?;
+        broker.configure_remembered_devices(
+            &state.join("pairing").join("remembered-devices.json"),
+        )?;
         broker.configure_project_graphs(
             &state.join("projects"),
             semwright_platform_services::current_user_principal()?,

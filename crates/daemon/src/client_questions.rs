@@ -19,8 +19,9 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_dialog::{APPROVAL_TIMEOUT, describe};
 
 /// Only ordinary changes may be approved from the client, and only one at a time.
+/// A plugin pairing question is never put to a client: the agent's own client could answer it.
 pub fn client_may_answer(approval: &Approval) -> bool {
-    matches!(approval.risk, Risk::MutatingReversible | Risk::Mutating)
+    approval.pairing.is_none() && matches!(approval.risk, Risk::MutatingReversible | Risk::Mutating)
 }
 
 struct Route {
@@ -256,6 +257,7 @@ mod tests {
                 window_capture: false,
             }),
             escalation: None,
+            pairing: None,
             shown: Default::default(),
         }
     }
@@ -303,6 +305,19 @@ mod tests {
         ] {
             assert!(!client_may_answer(&approval(risk)), "{risk:?}");
         }
+    }
+
+    #[test]
+    fn a_pairing_question_is_never_put_to_a_client() {
+        let mut question = approval(Risk::MutatingReversible);
+        question.pairing = Some(semwright_types::PairingPrompt {
+            id: "0123456789abcdef".into(),
+            client: "Figma plugin".into(),
+            detail: String::new(),
+            comparison_code: "482913".into(),
+            remembered: None,
+        });
+        assert!(!client_may_answer(&question));
     }
 
     #[test]

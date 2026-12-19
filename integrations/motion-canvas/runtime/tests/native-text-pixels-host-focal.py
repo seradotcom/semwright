@@ -74,7 +74,7 @@ def main():
         'disk_floor_bytes': FLOOR, 'maximum_new_disk_bytes': GROWTH, 'deadline_seconds': 300,
         'maximum_bytes_per_stream': LOG_LIMIT, 'expected_tests': EXPECTED_TESTS,
         'prior_four_ABI_tests_reused': True, 'prior_twenty_DOM_draws_reused': True,
-        'Native_calls': 0, 'automatic_retry': False, 'G2_accepted': False, 'F_accepted': False}
+        'Native_calls': 0, 'automatic_retry': False}
     retain('intake.original.json', state)
     start, reason, child = time.monotonic(), None, None
     counts, descriptors = {'stdout': 0, 'stderr': 0}, {}
