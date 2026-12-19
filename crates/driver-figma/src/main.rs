@@ -1990,6 +1990,7 @@ impl Driver for FigmaDriver {
             progress: true,
             artifacts: true,
             health: true,
+            pairing: true,
             ..DriverInterfaces::default()
         }
     }

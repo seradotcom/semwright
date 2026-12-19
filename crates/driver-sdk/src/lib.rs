@@ -10,8 +10,8 @@ use semwright_platform_api::launch::{
 use semwright_protocol::{read_frame, write_frame};
 use semwright_types::provider::canonical_slug;
 use semwright_types::{
-    CommandDescriptor, Error, ErrorCode, JobArtifact, JobProgress, NativeTarget, ProviderIdentity,
-    Result, SourceKind, unique_id,
+    CommandDescriptor, DeviceToken, Error, ErrorCode, JobArtifact, JobProgress, NativeTarget,
+    PairingAnswer, PairingPrompt, ProviderIdentity, Result, SourceKind, unique_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const DRIVER_MANIFEST_VERSION: u32 = 1;
 pub const DRIVER_PROTOCOL_MIN_VERSION: u32 = 1;
-pub const DRIVER_PROTOCOL_VERSION: u32 = 8;
+pub const DRIVER_PROTOCOL_VERSION: u32 = 9;
 
 const MAX_TOOL_ARGS: usize = 32;
 const MAX_TOOL_ARG_BYTES: usize = 4 * 1024;
@@ -381,6 +381,9 @@ pub struct DriverInterfaces {
     /// Protocol v4: driver may request Host-mediated execution of owner-pinned sealed tools.
     #[serde(default)]
     pub host_tools: bool,
+    /// Protocol v9: an in-application plugin may ask the person, through the broker, to connect.
+    #[serde(default)]
+    pub pairing: bool,
 }
 fn default_health() -> bool {
     true
@@ -751,6 +754,12 @@ impl Manifest {
         if self.interfaces.host_tools && self.tools.is_empty() {
             return Err(Error::invalid(
                 "Host-mediated sealed tools require at least one owner-pinned tool",
+            ));
+        }
+        if self.protocol < 9 && self.interfaces.pairing {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Plugin pairing approval requires driver protocol v9",
             ));
         }
         if self.publisher.is_empty()
@@ -1376,6 +1385,11 @@ pub enum Request {
     Shutdown {
         id: String,
     },
+    /// Protocol v9: the person's answer to a `PairingRequest`. Only the broker sends it.
+    PairingDecision {
+        id: String,
+        answer: PairingAnswer,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1493,6 +1507,14 @@ pub enum Response {
         kind: String,
         payload: Value,
     },
+    /// Protocol v9: a plugin asks to connect. The broker asks the person, never an agent.
+    PairingRequest {
+        prompt: PairingPrompt,
+    },
+    /// Protocol v9: the plugin holding this token disconnected on purpose; forget it.
+    PairingForget {
+        token: DeviceToken,
+    },
     CapabilitiesChanged,
     Progress {
         id: String,
@@ -1505,8 +1527,50 @@ pub enum Response {
 #[derive(Debug, Clone)]
 pub enum DriverChildEvent {
     CapabilitiesChanged,
-    Event { kind: String, payload: Value },
+    Event {
+        kind: String,
+        payload: Value,
+    },
+    /// Ask the person to let a plugin connect. The answer arrives on `decision`; it is dropped,
+    /// which reads as a refusal, when the host did not negotiate pairing or the request is invalid.
+    PairingRequested {
+        prompt: PairingPrompt,
+        decision: PairingDecision,
+    },
+    /// The person disconnected a remembered plugin: it must be approved again next time.
+    PairingForgotten {
+        token: DeviceToken,
+    },
 }
+
+/// The sending half of one pairing answer. Cloning shares it: the first answer wins.
+#[derive(Clone)]
+pub struct PairingDecision(Arc<std::sync::Mutex<Option<oneshot::Sender<PairingAnswer>>>>);
+
+impl PairingDecision {
+    pub fn channel() -> (Self, oneshot::Receiver<PairingAnswer>) {
+        let (sender, receiver) = oneshot::channel();
+        (
+            Self(Arc::new(std::sync::Mutex::new(Some(sender)))),
+            receiver,
+        )
+    }
+
+    /// The sender, if no one has answered yet. The driver host takes it to deliver the
+    /// person's answer; a driver has no reason to answer its own question.
+    pub fn take(&self) -> Option<oneshot::Sender<PairingAnswer>> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+impl std::fmt::Debug for PairingDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairingDecision")
+    }
+}
+
+/// At most this many pairing questions wait for an answer at once per driver.
+const MAX_PENDING_PAIRINGS: usize = 4;
 
 #[derive(Clone)]
 pub struct DriverExecutionContext {
@@ -2548,7 +2612,8 @@ async fn serve_v1<D: Driver>(
             | Request::ToolSessionStarted { .. }
             | Request::ToolSessionFrame { .. }
             | Request::ToolSessionClosed { .. }
-            | Request::ToolSessionFailure { .. } => {
+            | Request::ToolSessionFailure { .. }
+            | Request::PairingDecision { .. } => {
                 return Err(Error::new(
                     ErrorCode::ProtocolMismatch,
                     "Driver protocol v1 received a newer-protocol or duplicate request",
@@ -2572,6 +2637,9 @@ async fn serve_v2<D: Driver>(
     let tool_calls: ToolCallWaiters = Arc::new(Mutex::new(BTreeMap::new()));
     let tool_jobs: ToolJobWaiters = Arc::new(Mutex::new(BTreeMap::new()));
     let tool_sessions: ToolSessionWaiters = Arc::new(Mutex::new(BTreeMap::new()));
+    let pairings: Arc<Mutex<BTreeMap<String, oneshot::Sender<PairingAnswer>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let pairing_negotiated = protocol >= 9 && interfaces.pairing;
     let (responses, mut response_rx) = mpsc::unbounded_channel::<Response>();
 
     let writer = tokio::spawn(async move {
@@ -2583,6 +2651,7 @@ async fn serve_v2<D: Driver>(
 
     let event_task = child_events.take().map(|mut events| {
         let responses = responses.clone();
+        let pairings = pairings.clone();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 let response = match event {
@@ -2607,6 +2676,30 @@ async fn serve_v2<D: Driver>(
                             continue;
                         }
                         Response::Event { kind, payload }
+                    }
+                    DriverChildEvent::PairingRequested { prompt, decision } => {
+                        // Dropping the sender refuses: an unnegotiated host or malformed request
+                        // must never leave the plugin waiting for an answer that cannot come.
+                        let Some(sender) = decision.take() else {
+                            continue;
+                        };
+                        if !pairing_negotiated || prompt.validate().is_err() {
+                            continue;
+                        }
+                        let mut waiting = pairings.lock().await;
+                        waiting.retain(|_, pending| !pending.is_closed());
+                        if waiting.len() >= MAX_PENDING_PAIRINGS || waiting.contains_key(&prompt.id)
+                        {
+                            continue;
+                        }
+                        waiting.insert(prompt.id.clone(), sender);
+                        Response::PairingRequest { prompt }
+                    }
+                    DriverChildEvent::PairingForgotten { token } => {
+                        if !pairing_negotiated || token.validate().is_err() {
+                            continue;
+                        }
+                        Response::PairingForget { token }
                     }
                 };
                 if responses.send(response).is_err() {
@@ -2945,6 +3038,18 @@ async fn serve_v2<D: Driver>(
                     .send(Response::Shutdown { id })
                     .map_err(|_| Error::unavailable("Driver protocol writer is closed"))?;
                 break;
+            }
+            Request::PairingDecision { id, answer } => {
+                if !pairing_negotiated || answer.validate().is_err() {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolMismatch,
+                        "Driver received an unnegotiated pairing decision",
+                    ));
+                }
+                // An answer for a request that already ended (the plugin left) is ignored.
+                if let Some(sender) = pairings.lock().await.remove(&id) {
+                    let _ = sender.send(answer);
+                }
             }
             Request::Hello { .. } => {
                 return Err(Error::new(

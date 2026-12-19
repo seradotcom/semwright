@@ -19,8 +19,9 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_dialog::{APPROVAL_TIMEOUT, describe};
 
 /// A client may decline any question; it may never approve one.
-pub fn client_may_answer(_approval: &Approval) -> bool {
-    true
+/// A plugin pairing question is never put to a client: the agent's own client could answer it.
+pub fn client_may_answer(approval: &Approval) -> bool {
+    approval.pairing.is_none()
 }
 
 struct Route {
@@ -280,6 +281,7 @@ mod tests {
                 idle_seconds: 600,
             }),
             escalation: None,
+            pairing: None,
             shown: Default::default(),
         }
     }
@@ -340,6 +342,23 @@ mod tests {
         ] {
             assert!(client_may_answer(&approval(risk)), "{risk:?}");
         }
+    }
+
+    #[test]
+    fn a_pairing_question_is_never_put_to_a_client() {
+        let mut question = approval(Risk::MutatingReversible);
+        question.pairing = Some(semwright_types::PairingPrompt {
+            id: "0123456789abcdef".into(),
+            client: "Figma plugin".into(),
+            detail: String::new(),
+            comparison_code: "482913".into(),
+            remembered: None,
+        });
+        assert!(!client_may_answer(&question));
+    }
+
+    #[test]
+    fn a_client_answer_can_only_decline() {
         assert_eq!(client_answer(ClientDecision::ApproveOnce), None);
         assert_eq!(
             client_answer(ClientDecision::Decline),

@@ -121,6 +121,6 @@ describe("authenticated loopback bridge",()=>{
   expect(ui).toContain("clearReconnect()");
  });
  it("answers server heartbeats",()=>expect(ui).toContain('m.type==="ping")socket.send(JSON.stringify({type:"pong",nonce:m.nonce}))'));
- it("stops retrying before first authentication instead of looping forever",()=>{expect(ui).toContain("authenticatedOnce=false,preReadyFailures=0");expect(ui).toContain("if(preReadyFailures>=3)");expect(ui).toContain("Enter a fresh pairing code and press Connect.");});
+ it("stops retrying before first authentication instead of looping forever",()=>{expect(ui).toContain("authenticatedOnce=false,preReadyFailures=0");expect(ui).toContain("if(preReadyFailures>=3)");expect(ui).toContain("Press Connect to Semwright to connect again.");});
  it("keeps transient reconnect automatic only after a successful ready",()=>{expect(ui).toContain("authenticatedOnce=true;preReadyFailures=0");expect(ui).toContain("if(!authenticatedOnce)");});
 });
