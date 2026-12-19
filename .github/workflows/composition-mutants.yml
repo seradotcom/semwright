@@ -90,7 +90,9 @@ jobs:
       matrix:
         id: ${{ fromJSON(needs.scope.outputs.mutant_ids) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # The motion lane tests about 250 critical mutants; at two jobs that takes
+    # 20 to 25 minutes on hosted runners, so 25 left no margin.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -141,7 +143,11 @@ jobs:
           names=[value for value in sys.argv[1].split(';') if value]
           if not names:
               raise SystemExit('critical mutation symbol list is empty')
-          print('('+'|'.join(re.escape(value) for value in names)+')')
+          # Mutant names end in "in <function>" or start "replace <function> -> / with".
+          # Anchor on that function position: an unanchored name would also match file
+          # paths (measure in measurement.rs) and every function sharing a prefix.
+          alternatives='|'.join(re.escape(value) for value in names)
+          print(f': replace ({alternatives})( -> | with )| in ({alternatives})$')
           PY
           )
           printf 'MUTATION_REGEX=%s\n' "$regex" >> "$GITHUB_ENV"
