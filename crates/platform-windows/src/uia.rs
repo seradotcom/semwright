@@ -1057,13 +1057,22 @@ impl State {
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<Value> {
-        self.request_chromium_trees(None);
         let root = match target {
-            Some(t) => self.resolve(&t)?,
-            None => self
-                .automation
-                .get_root_element()
-                .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?,
+            Some(t) => {
+                let element = self.resolve(&t)?;
+                // Only the top-level window that holds the target gets the screen-reader
+                // requests (and their first-time wait), not every Chromium window.
+                if let Some(top) = self.top_level_hwnd(&element) {
+                    self.request_chromium_trees(Some(top));
+                }
+                element
+            }
+            None => {
+                self.request_chromium_trees(None);
+                self.automation
+                    .get_root_element()
+                    .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?
+            }
         };
         self.snapshot_element(root, max_nodes, max_depth)
     }
@@ -1081,6 +1090,21 @@ impl State {
             .element_from_handle(Handle::from(hwnd))
             .map_err(|e| uia_error(e, "UIA could not resolve the revalidated HWND"))?;
         self.snapshot_element(root, max_nodes, max_depth)
+    }
+
+    /// The native handle of the desktop-level window that contains `element`, if any.
+    fn top_level_hwnd(&self, element: &UIElement) -> Option<isize> {
+        let root = self.automation.get_root_element().ok()?;
+        let mut current = element.clone();
+        for _ in 0..MAX_DEPTH * 4 {
+            let parent = self.walker.get_parent(&current).ok()?;
+            if self.automation.compare_elements(&parent, &root).ok()? {
+                let handle: isize = current.get_native_window_handle().ok()?.into();
+                return (handle != 0).then_some(handle);
+            }
+            current = parent;
+        }
+        None
     }
 
     /// Chromium and Electron windows publish their web content to UI Automation only
@@ -1559,6 +1583,27 @@ fn dispatch(state: &mut State, call: Call) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_child_branch_marks_the_snapshot_partial() {
+        let marker = |id: &str| json!({"kind":"ui","identity":id,"revision":1,"fingerprint":id,"app":"pid:1"});
+        let tree = json!({
+            "$ref": marker("root"),
+            "role": "window",
+            "children_count": 2,
+            "children": [
+                {"$ref": marker("child"), "role": "pane", "children": []},
+                // A child whose process is protected or exited mid-walk.
+                {"truncated": true}
+            ]
+        });
+        let mut nodes = Vec::new();
+        let mut partial = false;
+        State::flatten_snapshot_node(tree, None, &mut nodes, &mut partial).unwrap();
+        assert!(partial);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["children_count"], json!(2));
+    }
 
     fn target(identity: &str) -> NativeTarget {
         NativeTarget {
