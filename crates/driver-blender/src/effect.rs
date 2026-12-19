@@ -369,7 +369,7 @@ impl TypedChange {
                 value,
             } => DriverCall {
                 command: "driver.blender.semantic.property.set",
-                args: json!({"property":property,"value":value}),
+                args: json!({"property":property,"value":value,"allow_shared":true}),
                 refs: vec![("ref", Some(id.clone()))],
             },
             Self::SetPointer {
@@ -378,7 +378,7 @@ impl TypedChange {
                 target,
             } => DriverCall {
                 command: "driver.blender.semantic.relation.set",
-                args: json!({"property":property}),
+                args: json!({"property":property,"allow_shared":true}),
                 refs: vec![("ref", Some(id.clone())), ("target_ref", target.clone())],
             },
             Self::Link {
@@ -387,7 +387,7 @@ impl TypedChange {
                 member,
             } => DriverCall {
                 command: "driver.blender.semantic.relation.link",
-                args: json!({"property":property}),
+                args: json!({"property":property,"allow_shared":true}),
                 refs: vec![
                     ("ref", Some(id.clone())),
                     ("target_ref", Some(member.clone())),
@@ -399,7 +399,7 @@ impl TypedChange {
                 member,
             } => DriverCall {
                 command: "driver.blender.semantic.relation.unlink",
-                args: json!({"property":property}),
+                args: json!({"property":property,"allow_shared":true}),
                 refs: vec![
                     ("ref", Some(id.clone())),
                     ("target_ref", Some(member.clone())),
@@ -1050,6 +1050,8 @@ mod tests {
         );
         let call = changes[1].driver_call();
         assert_eq!(call.command, "driver.blender.semantic.relation.set");
+        assert_eq!(call.args["allow_shared"], true);
+        assert_eq!(changes[0].driver_call().args["allow_shared"], true);
         assert_eq!(
             call.refs,
             vec![
@@ -1382,6 +1384,19 @@ mod replay_tests {
         fn file(&self, path: &str) -> Doc {
             self.files.lock().unwrap()[path].clone()
         }
+        /// Replays reproduce an exact target state, so they must opt out of the shared data
+        /// guard, like the real bridge requires.
+        fn require_allow_shared(args: &Value) -> Result<()> {
+            if args.get("allow_shared") == Some(&Value::Bool(true)) {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Material 'Shared' is shared by 2 objects",
+                ))
+            }
+        }
+
         fn snapshot(doc: &Doc, detail: &[DatablockId], truncated: bool) -> Value {
             let ids: Vec<_> = doc
                 .iter()
@@ -1474,6 +1489,7 @@ mod replay_tests {
                     Ok(json!({"ref":format!("ref:{}:{}", key.root, key.name)}))
                 }
                 "driver.blender.semantic.property.set" => {
+                    Self::require_allow_shared(&args)?;
                     let key = target("ref")?.unwrap();
                     let property = args["property"].as_str().unwrap().to_owned();
                     if property == "locked" {
@@ -1484,6 +1500,7 @@ mod replay_tests {
                     Ok(json!({"changed":true}))
                 }
                 "driver.blender.semantic.relation.set" => {
+                    Self::require_allow_shared(&args)?;
                     let key = target("ref")?.unwrap();
                     let to = target("target_ref")?;
                     let item = open.get_mut(&key).unwrap();
@@ -1495,6 +1512,7 @@ mod replay_tests {
                 }
                 "driver.blender.semantic.relation.link"
                 | "driver.blender.semantic.relation.unlink" => {
+                    Self::require_allow_shared(&args)?;
                     let key = target("ref")?.unwrap();
                     let member = RelationTarget::Datablock(target("target_ref")?.unwrap());
                     let item = open.get_mut(&key).unwrap();
