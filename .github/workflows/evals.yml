@@ -50,6 +50,9 @@ jobs:
             sha256: b7d09d1aa7c346fed1e56390e815dbf1589d47324734fbad9e2007fe75ca0b8d
     env:
       BLENDER: /usr/local/blender-${{ matrix.blender }}-linux-x64/blender
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Harness unit tests
@@ -83,6 +86,9 @@ jobs:
       BLENDER: /usr/local/blender-5.3.1-linux-x64/blender
       ANTHROPIC_API_KEY: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_API_KEY || '' }}
       OPENAI_API_KEY: ${{ inputs.provider == 'openai' && secrets.OPENAI_API_KEY || '' }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Install verified Blender
