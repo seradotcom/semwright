@@ -16,6 +16,17 @@ use std::{
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+/// One approval question as it actually happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalTrace {
+    /// Surfaces the question reached, in order (`client`, `window`, `console`). Empty means
+    /// no surface could show it, for example when no approver is configured.
+    pub shown: Vec<String>,
+    /// `approved_once`, `approved_in_client`, `approved_for_session`, `declined`, `expired`,
+    /// `failed`, or `not_shown` when no surface could show the question.
+    pub answer: String,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -32,6 +43,10 @@ pub struct Record {
     /// Operator-issued session grant this operation created or ran under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// Present only when this operation put an approval question to someone: where it was
+    /// actually shown and what came back. Lets a reviewer count real prompts, not decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalTrace>,
     pub ok: Option<bool>,
     pub error_code: Option<ErrorCode>,
     pub outcome_known: bool,
@@ -269,6 +284,7 @@ impl Audit {
             provenance,
             decision: "not_evaluated".into(),
             grant: None,
+            approval: None,
             ok: None,
             error_code: None,
             outcome_known: true,
@@ -313,6 +329,9 @@ impl Scope {
     }
     pub fn decision(&mut self, decision: &str) {
         self.record.decision = decision.into();
+    }
+    pub fn approval(&mut self, trace: ApprovalTrace) {
+        self.record.approval = Some(trace);
     }
     pub fn grant(&mut self, grant: &str) {
         self.record.grant = Some(grant.into());

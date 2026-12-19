@@ -1634,6 +1634,7 @@ impl semwright_core::Approver for ScriptedApprover {
         _: CancellationToken,
     ) -> Result<semwright_core::ApprovalAnswer> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
+        approval.shown.mark("window");
         self.offers.lock().unwrap().push(approval.grant_offer);
         self.escalations.lock().unwrap().push(approval.escalation);
         Ok(self.answer)
@@ -1755,6 +1756,64 @@ async fn provider_session_grant_stops_repeated_prompts_and_is_audited() {
     assert_eq!(fixture.approver.prompts(), 1);
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 6);
     fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_records_only_the_approval_questions_actually_shown() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    let asked = fixture.audit.tail(1).unwrap()[0].approval.clone().unwrap();
+    assert_eq!(asked.shown, vec!["window".to_owned()]);
+    assert_eq!(asked.answer, "approved_for_session");
+    // Covered by the grant: no question, so no approval trace.
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.audit.tail(1).unwrap()[0].approval.is_none());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_question_no_surface_could_show_is_recorded_as_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+    let provider = FixtureProvider::new();
+    for descriptor in provider.commands.lock().unwrap().iter_mut() {
+        if descriptor.name.ends_with("count") {
+            descriptor.risk = Risk::PrivilegeSensitive;
+            descriptor.input_schema = json!({"type":"object"});
+        }
+    }
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [provider.identity.id.clone()].into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![],
+        audit.clone(),
+        Arc::new(semwright_core::NoApprover),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(provider.clone()).await.unwrap();
+    let refused = call(
+        broker.clone(),
+        "driver.fixture.count".into(),
+        json!({}),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!refused.ok);
+    let trace = audit.tail(1).unwrap()[0].approval.clone().unwrap();
+    assert!(trace.shown.is_empty());
+    assert_eq!(trace.answer, "not_shown");
+    broker.shutdown().await;
 }
 
 #[tokio::test]

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fewer approval prompts when an agent looks at one window. On Windows, listing windows no longer
+  gives every window a new reference, and a title change keeps the window's reference, so an
+  approval for that window keeps working. `screen.read_elements` on a window `ref` shares the
+  window permission of `screen.capture_window`: one **Approve for this session** covers both for
+  that window. Reading an unchanged window again reuses the previous text recognition
+  (`recognition_reused: true`) instead of running OCR again.
+- Audit records now say which approval questions were actually shown and where (`approval.shown`)
+  and how each one ended (`approval.answer`), so prompts can be counted exactly.
 - The Blender add-on closes a connection that has not authenticated within two seconds, and
   unauthenticated connections no longer take the slots that run commands. On Windows the broker
   reads `bridge.json` through the handle it verified, and the add-on warns when
