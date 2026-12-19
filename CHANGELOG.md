@@ -11,6 +11,15 @@
   also those beyond `max_elements`. Windows results add `window_center` and `image_scale` so a
   full-size read and a reduced `screen.capture_window` agree on coordinates, and capturing a
   minimized window fails at once instead of timing out.
+- Blender generic writes no longer change shared data silently. `semantic.property.set/reset`,
+  `semantic.relation.set/link/unlink` and `node.add/remove/link/unlink` refuse with `Conflict` when
+  the datablock they change is used by two or more Objects, for example a color inside a Material
+  that several Objects use, or a Mesh shared by several Objects. The message names up to eight of
+  those Objects and says how to proceed; pass `allow_shared: true` to change all of them. Writes to
+  an Object's own state are not affected, and effect replays pass `allow_shared`. The new
+  `driver.blender.semantic.datablock.copy` copies a datablock under a new exact name, so one Object
+  can get its own copy of a shared Material. See
+  [Shared data guard](docs/blender/CAPABILITIES.md#shared-data-guard).
 - Fewer approval prompts when an agent looks at one window. On Windows, listing windows no longer
   gives every window a new reference, and a title change keeps the window's reference, so an
   approval for that window keeps working. `screen.read_elements` on a window `ref` shares the
