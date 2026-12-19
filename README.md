@@ -98,12 +98,14 @@ three ideas:
   material, a Godot node, a Figma frame) instead of free-form scripts. Semwright prefers application
   APIs, with semantic desktop interfaces and explicit input/capture fallbacks where needed. Discovering
   an operation does not grant permission to run it.
-- **Know the consequences.** Before a change is applied, Semwright reports what it will touch: which
-  objects and properties, in which document, and what it cannot explain. Agent, CLI and application requests share
-  the same permissions and approval checks, and an agent cannot approve its own sensitive request.
-- **Independent verification.** After a change, Semwright reads the application state back and compares
-  it with what was planned. Evidence comes from the application, not from the agent's report. Missing
-  evidence stays unknown; it is never reported as success.
+- **Know the consequences.** Every operation has a risk class, a dry run and an approval check before
+  it runs; agent, CLI and application requests share the same permissions, and an agent cannot approve
+  its own sensitive request. Where a driver can plan a change (today the governed Blender route),
+  Semwright reports which objects and properties it will touch and what it cannot explain, before
+  anything is applied.
+- **Independent verification.** Operations that declare a readback compare the application's state with
+  what was requested, using evidence from the application rather than the agent's report. Where there is
+  no readback, the result is reported as unknown, never as success.
 
 An operation follows this path:
 
