@@ -6,6 +6,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+pub mod blender;
 pub mod connect;
 
 #[derive(Parser, Debug)]
@@ -66,6 +67,12 @@ pub enum Command {
         /// Print the entry to paste by hand and change nothing.
         #[arg(long, conflicts_with_all = ["detected", "remove"])]
         print: bool,
+    },
+    /// Find a local Blender, install the Semwright add-on, prepare a workspace, launch Blender
+    /// and run a first verified task. Works with the Blender you already have (4.2 or newer).
+    Blender {
+        #[command(subcommand)]
+        command: blender::BlenderCommand,
     },
     Doctor,
     #[command(visible_alias = "capability")]
@@ -1381,6 +1388,7 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
         } => ("audit.tail".into(), json!({"limit":limit})),
         Command::Setup
         | Command::Connect { .. }
+        | Command::Blender { .. }
         | Command::Watch { .. }
         | Command::Driver { .. }
         | Command::Mcp { .. }
