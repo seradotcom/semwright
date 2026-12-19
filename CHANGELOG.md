@@ -11,6 +11,12 @@
   the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
   changes) wait until three seconds after the last input. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
+  first task, the Blender Preservation Challenge. A model recolors one chair whose material is
+  shared with three other objects, once with arbitrary Python and once with Semwright's typed
+  commands, and an independent checker reads the saved file to confirm nothing else changed. CI
+  runs reference plans on Blender 5.3.1 and 4.5.17; model runs are manual. See
+  [Semwright Evals](evals/README.md).
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
