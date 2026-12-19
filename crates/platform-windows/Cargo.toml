@@ -18,7 +18,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 semwright-backend-api.workspace = true
 semwright-platform-api.workspace = true
+semwright-platform-common.workspace = true
 semwright-platform-windows-sys.workspace = true
+uuid.workspace = true
+semwright-screen-text.workspace = true
 semwright-types.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

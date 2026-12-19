@@ -82,21 +82,53 @@ pub const WRITE_TARGETS: &[(&str, &str)] = &[
     ("driver.godot.translation.message.set", "path"),
 ];
 
-/// Reason a `res://` path is protected from writes, or `None` when the driver may write it.
+/// Canonical lowercase form of a `res://` path, or `None` when it cannot be resolved inside the
+/// project (`..`). Empty and `.` segments are dropped, `\\` counts as a separator, and trailing
+/// dots and spaces are trimmed from each segment because Windows ignores them.
+fn canonical_res_path(path: &str) -> Option<String> {
+    let relative = path.get(..6)?;
+    if !relative.eq_ignore_ascii_case("res://") {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for raw in path[6..].split(['/', '\\']) {
+        let segment = raw.trim_end_matches(['.', ' ']);
+        if segment.is_empty() {
+            // "", "." and " " name the current folder; ".." and longer runs of dots leave it.
+            if raw.contains("..") {
+                return None;
+            }
+            continue;
+        }
+        segments.push(segment.to_ascii_lowercase());
+    }
+    Some(segments.join("/"))
+}
+
+/// Reason a `res://` path is protected, or `None` when the driver may write it.
 ///
 /// This is decided from the path alone so that it holds even when no scan has run: add-ons are
 /// third-party code, `.godot/` is the editor's cache, native libraries and packs are opaque
-/// binaries and `.import`/`.uid` sidecars belong to the editor's import pipeline.
+/// binaries and `.import`/`.uid` sidecars belong to the editor's import pipeline. Paths that do
+/// not resolve inside the project are protected too.
 pub fn protected_res_path(path: &str) -> Option<&'static str> {
-    let relative = path.strip_prefix("res://")?;
-    let lower = relative.to_ascii_lowercase();
-    if lower.starts_with("addons/") {
+    let is_res = path
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("res://"));
+    if !is_res {
+        return None;
+    }
+    let Some(lower) = canonical_res_path(path) else {
+        return Some("it does not resolve to a single place inside the project");
+    };
+    if lower == "addons" || lower.starts_with("addons/") {
         return Some("it belongs to an add-on");
     }
-    if lower.starts_with(".godot/") || lower == "project.godot" {
+    if lower == ".godot" || lower.starts_with(".godot/") || lower == "project.godot" {
         return Some("it is managed by the Godot editor");
     }
-    let extension = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
     if NATIVE_EXTENSIONS.contains(&extension) {
         return Some("it is native code or packed content Semwright does not understand");
     }
@@ -1364,7 +1396,7 @@ struct AddonSummary {
     has_plugin_cfg: bool,
 }
 
-/// Scan a project root. Never writes; reads at most [`MAX_FILES`] files and parses text files up
+/// Scan a project root. Never writes; reads at most `MAX_FILES` files and parses text files up
 /// to 2 MiB each.
 pub fn scan(project: &str, root: &Path, max_entries: usize) -> Result<Value> {
     let root = root.canonicalize()?;

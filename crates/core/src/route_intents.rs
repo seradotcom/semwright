@@ -263,6 +263,41 @@ fn ui_invoke(target: &IntentTarget, _: &Value) -> Proposal {
     )
 }
 
+/// Last-resort click at a point of a window. The point comes from the intent's value
+/// (`{"x", "y", "capture"?}`), normally read off a `screen.capture_window` image. Without one,
+/// the route proposes finding it: when the target names the element, `screen.read_elements`
+/// locates that text in the window and returns its center with the capture id; otherwise it
+/// proposes the capture itself.
+fn window_click(target: &IntentTarget, value: &Value) -> Proposal {
+    let Some(window) = target.reference_of(&["win"]) else {
+        return Proposal::NeedsTarget {
+            missing: "ref",
+            resolve_with: Some(("window.list", json!({}))),
+        };
+    };
+    let (Some(x), Some(y)) = (
+        value.get("x").and_then(Value::as_f64),
+        value.get("y").and_then(Value::as_f64),
+    ) else {
+        let lookup = match target.name.as_deref() {
+            Some(name) => (
+                "screen.read_elements",
+                json!({"ref": window, "query": name, "match": "exact"}),
+            ),
+            None => ("screen.capture_window", json!({ "ref": window })),
+        };
+        return Proposal::NeedsTarget {
+            missing: "point",
+            resolve_with: Some(lookup),
+        };
+    };
+    let mut args = json!({"ref":window,"x":x,"y":y,"button":"left"});
+    if let Some(capture) = value.get("capture").and_then(Value::as_str) {
+        args["capture"] = json!(capture);
+    }
+    Proposal::Ready(args)
+}
+
 // ---- value.set ---------------------------------------------------------------------------------
 
 fn ui_set_value(target: &IntentTarget, value: &Value) -> Proposal {
@@ -443,6 +478,14 @@ static INTENTS: &[Intent] = &[
                 level: RouteLevel::Accessibility,
                 build: ui_invoke,
                 note: None,
+            },
+            IntentRoute {
+                command: "pointer.click_at",
+                level: RouteLevel::PixelInput,
+                build: window_click,
+                note: Some(
+                    "Clicks a position, not an element; use it only when no element route exists, and confirm the effect afterwards",
+                ),
             },
         ],
     },
@@ -681,6 +724,60 @@ mod tests {
                 resolve_with: Some((
                     "browser.semantic.query",
                     json!({"ref":tab,"name":"Save","exact_name":true,"action":"click","role":"button"})
+                )),
+            }
+        );
+    }
+
+    #[test]
+    fn window_click_needs_a_window_and_a_point_from_a_capture() {
+        let win = "win:0123456789abcdef0123456789abcdef";
+        let cap = "cap:0123456789abcdef0123456789abcdef";
+        let last = |target: &IntentTarget, value: &Value| {
+            proposals("element.activate", target, value).pop().unwrap()
+        };
+        assert_eq!(
+            last(&target(json!({"ref":UI})), &Value::Null),
+            (
+                "pointer.click_at",
+                Proposal::NeedsTarget {
+                    missing: "ref",
+                    resolve_with: Some(("window.list", json!({}))),
+                }
+            )
+        );
+        assert_eq!(
+            last(&target(json!({"ref":win})), &Value::Null).1,
+            Proposal::NeedsTarget {
+                missing: "point",
+                resolve_with: Some(("screen.capture_window", json!({"ref":win}))),
+            }
+        );
+        assert_eq!(
+            last(
+                &target(json!({"ref":win})),
+                &json!({"x":120,"y":48.5,"capture":cap})
+            )
+            .1,
+            Proposal::Ready(json!({"ref":win,"x":120.0,"y":48.5,"button":"left","capture":cap}))
+        );
+    }
+
+    #[test]
+    fn a_named_element_is_located_on_screen_with_ocr_before_clicking() {
+        let win = "win:0123456789abcdef0123456789abcdef";
+        let routes = proposals(
+            "element.activate",
+            &target(json!({"ref":win,"name":"Export"})),
+            &Value::Null,
+        );
+        assert_eq!(
+            routes.last().unwrap().1,
+            Proposal::NeedsTarget {
+                missing: "point",
+                resolve_with: Some((
+                    "screen.read_elements",
+                    json!({"ref":win,"query":"Export","match":"exact"})
                 )),
             }
         );

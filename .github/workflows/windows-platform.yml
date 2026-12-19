@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - 'crates/platform-*/**'
+      - 'crates/adapters/**'
       - 'crates/protocol/**'
       - 'crates/daemon/**'
       - 'crates/cli/**'
@@ -93,6 +94,7 @@ jobs:
           -p semwright-platform-windows
           -p semwright-platform-services
           -p semwright-platform-host
+          -p semwright-adapters
           -p semwright-protocol
           -p semwright-core
           -p semwright-driver-host
@@ -113,6 +115,7 @@ jobs:
           -p semwright-platform-windows
           -p semwright-platform-services
           -p semwright-platform-host
+          -p semwright-adapters
           -p semwright-protocol
           -p semwright-core
           -p semwright-driver-host
@@ -147,11 +150,20 @@ jobs:
           -p semwright-platform-windows
           -p semwright-platform-services
           -p semwright-platform-host
+          -p semwright-adapters
           -p semwright-protocol
           -p semwright-core
           -p semwright-driver-host
           -p semwright-plugin-host
           -p semwright-daemon
+      - name: Real Chromium adapter, owned profile, loopback fixture
+        if: matrix.arch == 'x64'
+        run: |
+          set -euo pipefail
+          CHROME='C:\Program Files\Google\Chrome\Application\chrome.exe'
+          test -f "$CHROME"
+          pwsh -NoProfile -NonInteractive -Command "(Get-Item '$CHROME').VersionInfo.ProductVersion" | tee verification/platform-ci/windows-browser-version.log
+          SEMWRIGHT_TEST_CHROMIUM="$CHROME" cargo test --locked -p semwright-adapters --test chromium_live real_chromium_ -- --ignored --nocapture --test-threads=1 2>&1 | tee verification/platform-ci/windows-chromium.log
       - name: Foreground Windows approval with private console fixtures
         run: |
           cargo build --locked -p semwright-daemon --bin semwrightd -p semwright-cli --bin semwright

@@ -37,6 +37,7 @@ reis.workspace = true
 xkbcommon-dl.workspace = true
 xkeysym.workspace = true
 pipewire.workspace = true
+semwright-screen-text.workspace = true
 png.workspace = true
 url.workspace = true
 

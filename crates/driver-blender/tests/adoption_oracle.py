@@ -60,7 +60,8 @@ modifier = boat.modifiers.new("Ocean", "NODES")
 modifier.node_group = waves
 
 paint = bpy.data.materials.new("HullPaint")
-paint.use_nodes = True
+if paint.node_tree is None:  # Blender 4.x; Blender 5 materials always have nodes
+    paint.use_nodes = True
 paint.node_tree.nodes.new("ShaderNodeScript")
 
 ocean = bpy.data.materials.new("OceanPlain")
@@ -162,6 +163,28 @@ for root, name in (("objects", "Rigged"),):
     assert bpy.data.objects.get(name) is not None
 store.datablock_remove(store._ref("materials", "OceanPlain"))
 assert bpy.data.materials.get("OceanPlain") is None
+
+# Linked library data is never changed, through any typed operation.
+linked_ref = store._ref("objects", "SharedRock")
+for attempt in (
+    lambda: store.property_set(linked_ref, "hide_render", True),
+    lambda: store.custom_set(linked_ref, "note", 1),
+    lambda: store.modifier_add(linked_ref, "Smooth", "SMOOTH"),
+    lambda: store.rename(reference=linked_ref, new_name="Stolen"),
+    lambda: store.datablock_remove(linked_ref),
+):
+    try:
+        attempt()
+    except semantic.SemanticError as error:
+        assert error.code == "PolicyDenied", error.code
+    else:
+        raise AssertionError("a typed operation changed linked data")
+shared_rock = bpy.data.objects["SharedRock"]
+assert shared_rock.library is not None and not shared_rock.hide_render and not shared_rock.modifiers
+assert "note" not in shared_rock.keys()
+# Local data next to it stays editable, including linking the linked object into a local collection.
+store.property_set(store._ref("objects", "Boat"), "hide_render", True)
+assert bpy.data.objects["Boat"].hide_render
 
 limited = store.adoption(2)
 assert len(limited["entries"]) == 2 and limited["omitted"] == limited["summary"]["entries"] - 2
