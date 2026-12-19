@@ -32,8 +32,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-            LogicalToPhysicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
-            SystemParametersInfoForDpi,
+            SetThreadDpiAwarenessContext, SystemParametersInfoForDpi,
         },
         Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
@@ -310,6 +309,8 @@ struct Card {
     /// Client-area rectangles, computed by layout.
     button_rects: Vec<RECT>,
     body_rect: RECT,
+    /// Where the card was placed on screen, in the coordinates this thread used to place it.
+    screen_rect: RECT,
     body_height: i32,
     scroll: i32,
     /// The button under a real press, until release.
@@ -357,46 +358,28 @@ fn real_click(seen: Option<HookClick>) -> bool {
     })
 }
 
-/// Whether a low-level hook point lies on the visible card. The card's rectangle is tested
-/// directly: called from inside the hook, `WindowFromPoint` returned no window over the card's
-/// buttons on a scaled display. The rectangle is also tested in physical pixels, in case the
-/// hook and this thread's window queries disagree on scaling.
+/// Whether a low-level hook point lies on the visible card. Called from inside the hook,
+/// `WindowFromPoint` and `GetWindowRect` answered in scaled coordinates on a 125% display while
+/// the hook reported per-monitor-aware ones, so the rectangle the card was placed at is tested
+/// first, then the window's own rectangle.
 fn on_card(ui: &Ui, point: POINT) -> bool {
     let window = ui.card_window;
-    if window.is_null() || ui.card.is_none() {
+    let Some(card) = ui.card.as_ref() else {
+        return false;
+    };
+    // SAFETY: a plain query on the card window this thread owns.
+    if window.is_null() || unsafe { IsWindowVisible(window) } == 0 {
         return false;
     }
-    let mut rect = RECT::default();
-    // SAFETY: plain queries on the card window this thread owns.
-    if unsafe { IsWindowVisible(window) } == 0 || unsafe { GetWindowRect(window, &mut rect) } == 0 {
-        return false;
-    }
-    if contains(&rect, point) {
+    // The placement rectangle is in the per-monitor-aware coordinates the hook reports; the
+    // window query below can answer in scaled coordinates inside the hook.
+    if contains(&card.screen_rect, point) {
         return true;
     }
-    let mut top_left = POINT {
-        x: rect.left,
-        y: rect.top,
-    };
-    let mut bottom_right = POINT {
-        x: rect.right,
-        y: rect.bottom,
-    };
-    // SAFETY: converts points in place for the card's monitor; failure leaves them unused.
-    let converted = unsafe {
-        LogicalToPhysicalPointForPerMonitorDPI(window, &mut top_left) != 0
-            && LogicalToPhysicalPointForPerMonitorDPI(window, &mut bottom_right) != 0
-    };
-    converted
-        && contains(
-            &RECT {
-                left: top_left.x,
-                top: top_left.y,
-                right: bottom_right.x,
-                bottom: bottom_right.y,
-            },
-            point,
-        )
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a RECT the call fills.
+    let placed = unsafe { GetWindowRect(window, &mut rect) } != 0;
+    placed && contains(&rect, point)
 }
 
 thread_local! {
@@ -656,6 +639,7 @@ fn drain_commands() {
                         waiting,
                         button_rects: Vec::new(),
                         body_rect: RECT::default(),
+                        screen_rect: RECT::default(),
                         body_height: 0,
                         scroll: 0,
                         pressed: None,
@@ -828,12 +812,14 @@ fn place_card() {
         }
         card.button_rects = rects;
         let margin = scale(MARGIN, dpi);
-        Some((
-            work.right - width - margin,
-            work.bottom - height - margin,
-            width,
-            height,
-        ))
+        let (x, y) = (work.right - width - margin, work.bottom - height - margin);
+        card.screen_rect = RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        };
+        Some((x, y, width, height))
     })
     .flatten();
     if let Some((x, y, width, height)) = geometry {
