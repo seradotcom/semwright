@@ -88,24 +88,36 @@ async fn native(
     _state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
-    _filesystem_grants: Vec<FilesystemGrant>,
+    filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    if !a.is_empty() || !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
+    if !a.is_empty() {
         return Err(Error::new(
             ErrorCode::Unsupported,
-            "Configured application/Chromium launch is currently available only on Linux",
+            "Configured application launch is currently available only on Linux",
         ));
     }
     let principal = semwright_platform_services::current_principal()?;
+    let browser_configured = !b.executable.as_os_str().is_empty();
+    // Same contract as Linux: disabled until the owner pins an executable and digest; the
+    // backend owns a disposable profile and a loopback CDP endpoint, never the user's browser.
+    let chromium = semwright_adapters::chromium::Chromium::new_with_grants(
+        b,
+        r.join("browser"),
+        &filesystem_grants,
+    )?;
     Ok(DesktopHost {
-        backends: vec![Arc::new(semwright_platform_windows::Windows::new(
-            &r.join("artifacts"),
-        )?)],
+        backends: vec![
+            Arc::new(semwright_platform_windows::Windows::new(
+                &r.join("artifacts"),
+            )?),
+            Arc::new(chromium),
+        ],
         environment: serde_json::json!({
             "os":"windows","native_api":"public","minimum_os":"Windows 11",
             "identity":principal,"interactive_session":"required_for_desktop_actions",
             "uia":"actor_thread","send_input":"uipi_respected","capture":"wgc_system_picker_bounded_readback",
+            "browser_cdp":if browser_configured {"owner_pinned_private_profile"} else {"disabled_until_configured"},
             "third_party_driver_sandbox":"unavailable_fail_closed"
         }),
         keepalive: Box::new(()),
