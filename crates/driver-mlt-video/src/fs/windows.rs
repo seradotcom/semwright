@@ -40,10 +40,9 @@ use windows_sys::{
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
             FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-            FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-            FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, GetDiskFreeSpaceExW,
-            GetFileInformationByHandle, GetFileInformationByHandleEx, SYNCHRONIZE,
-            SetFileInformationByHandle,
+            FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+            FileBasicInfo, FileDispositionInfo, GetDiskFreeSpaceExW, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -187,7 +186,9 @@ fn open_relative(
 }
 
 fn directory_access(write: bool) -> u32 {
-    let base = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+    // No FILE_TRAVERSE: a read-only grant carries FILE_GENERIC_READ only, and
+    // the sandbox token bypasses traverse checks for relative opens.
+    let base = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
     if write {
         base | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
     } else {
@@ -277,7 +278,7 @@ pub fn beneath(dir: &File, path: &str, access: Access) -> Result<File> {
 
 fn open_path_no_reparse(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_LIST_DIRECTORY | SYNCHRONIZE)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE)
         .share_mode(SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
