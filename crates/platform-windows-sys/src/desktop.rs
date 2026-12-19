@@ -329,9 +329,27 @@ struct Ui {
     keyboard_hook: HHOOK,
     shortcut: bool,
     own_process: u32,
-    real_down: Option<(Instant, POINT)>,
-    real_up: Option<Instant>,
+    /// The latest left-button press and release the low-level hook saw, anywhere on the
+    /// screen, and whether Windows marked it as injected. The card consumes these.
+    last_down: Option<HookClick>,
+    last_up: Option<HookClick>,
     last_report: Option<Instant>,
+}
+
+/// One left-button event as the low-level mouse hook saw it.
+#[derive(Clone, Copy)]
+struct HookClick {
+    at: Instant,
+    injected: bool,
+}
+
+/// Whether the card may treat its own button message as a person's click: the hook must
+/// have seen the matching event moments ago, not injected. The hook's point is not compared
+/// with the card, because Windows can hand the hook and the window different coordinate
+/// spaces when display scaling is on; a synthetic click still fails, since the hook marks it
+/// injected, and a posted message fails, since the hook saw no event for it.
+fn real_click(seen: Option<HookClick>) -> bool {
+    seen.is_some_and(|click| !click.injected && click.at.elapsed() < REAL_CLICK_WINDOW)
 }
 
 thread_local! {
@@ -476,8 +494,8 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             shortcut,
             // SAFETY: no preconditions.
             own_process: unsafe { GetCurrentProcessId() },
-            real_down: None,
-            real_up: None,
+            last_down: None,
+            last_up: None,
             last_report: None,
         })
     });
@@ -971,9 +989,7 @@ unsafe extern "system" fn card_procedure(
         WM_LBUTTONDOWN => {
             let point = point_from(lparam);
             with_ui(|ui| {
-                let real = ui
-                    .real_down
-                    .is_some_and(|(at, _)| at.elapsed() < REAL_CLICK_WINDOW);
+                let real = real_click(ui.last_down.take());
                 if let Some(card) = ui.card.as_mut() {
                     card.pressed = if real { button_at(card, point) } else { None };
                 }
@@ -983,9 +999,7 @@ unsafe extern "system" fn card_procedure(
         WM_LBUTTONUP => {
             let point = point_from(lparam);
             let pressed = with_ui(|ui| {
-                let real = ui
-                    .real_up
-                    .is_some_and(|at| at.elapsed() < REAL_CLICK_WINDOW);
+                let real = real_click(ui.last_up.take());
                 let card = ui.card.as_mut()?;
                 let pressed = card.pressed.take()?;
                 (real && button_at(card, point) == Some(pressed)).then_some((card.id, pressed))
@@ -1132,6 +1146,16 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let injected = info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
         let message = wparam as u32;
+        if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+            let click = HookClick {
+                at: Instant::now(),
+                injected,
+            };
+            with_ui(|ui| match message {
+                WM_LBUTTONDOWN => ui.last_down = Some(click),
+                _ => ui.last_up = Some(click),
+            });
+        }
         let button = matches!(
             message,
             WM_LBUTTONDOWN
@@ -1151,14 +1175,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 )
             };
             let report = with_ui(|ui| {
-                if !target.is_null() && target == ui.card_window {
-                    match message {
-                        WM_LBUTTONDOWN => ui.real_down = Some((Instant::now(), info.pt)),
-                        WM_LBUTTONUP => ui.real_up = Some(Instant::now()),
-                        _ => {}
-                    }
-                    false
-                } else if own_window(ui, target) {
+                if own_window(ui, target) {
                     false
                 } else {
                     report_activity(ui)
@@ -1196,6 +1213,27 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_recent_person_click_counts() {
+        let now = Instant::now();
+        assert!(real_click(Some(HookClick {
+            at: now,
+            injected: false
+        })));
+        assert!(!real_click(Some(HookClick {
+            at: now,
+            injected: true
+        })));
+        assert!(!real_click(None));
+        let old = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+        if old != now {
+            assert!(!real_click(Some(HookClick {
+                at: old,
+                injected: false
+            })));
+        }
+    }
 
     #[test]
     fn tooltips_are_truncated_and_terminated() {
