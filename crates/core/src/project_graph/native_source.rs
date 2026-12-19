@@ -681,7 +681,13 @@ mod tests {
     #[test]
     fn reconciliation_is_monotone_and_retains_one_native_locator_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let directory = std::fs::canonicalize(dir.path()).unwrap().join("graph");
+        // Unix requires the canonical spelling; on Windows canonicalize returns a
+        // verbatim \\?\ path, which private data files reject by design.
+        #[cfg(unix)]
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        #[cfg(not(unix))]
+        let base = dir.path().to_path_buf();
+        let directory = base.join("graph");
         let principal = PrincipalBinding::Named("graph-source-test-owner".into());
         let project = g::ProjectId::new();
         let owner = Owner {

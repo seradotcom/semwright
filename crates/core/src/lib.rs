@@ -11,6 +11,7 @@ mod operation_permits;
 mod owner_operation_process_tests;
 mod provider_mounts;
 mod providers;
+mod route_intents;
 mod routes;
 use provider_mounts::BoundProvider;
 mod workflows;
@@ -20,8 +21,8 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, argument_items,
-    confirmation_summary, displayed_summary_len, reject_reserved_arguments,
+    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE,
+    argument_items, confirmation_summary, displayed_summary_len, reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
@@ -59,6 +60,10 @@ pub enum ApprovalAnswer {
     Declined,
     /// This operation only.
     Once,
+    /// This operation only, approved in the requesting client's own form. A client can answer
+    /// a form automatically, so this answer counts only for ordinary changes and is recorded
+    /// apart from an operator's approval.
+    ClientOnce,
     /// This operation, plus a bounded session grant of the given scope. Ignored unless
     /// the request carried a grant offer.
     Session(GrantScope),
@@ -107,6 +112,19 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
             .as_deref()
             .map(|app| format!(" in application {}", escape(app)))
             .unwrap_or_default();
+        if offer.window_capture {
+            lines.push(
+                "To let Semwright capture this same window again in this session without asking, type instead:"
+                    .into(),
+            );
+            lines.push(format!("  session-command {challenge}"));
+            lines.push(format!(
+                "That permission ends after {} captures, {} minutes or the end of the session. Other windows and other actions still ask.",
+                offer.max_operations,
+                offer.ttl_seconds.div_ceil(60),
+            ));
+            return lines;
+        }
         lines.push("To stop being asked for similar changes in this session, type instead:".into());
         lines.push(format!(
             "  session-command {challenge}   (this command only)"
@@ -294,6 +312,14 @@ impl Broker {
             .map_err(|_| Error::new(ErrorCode::Internal, "Command registry lock poisoned"))?
             .describe(command)?
             .clone())
+    }
+    /// Whether the session owns queued or running jobs. A poisoned lock reports live work so
+    /// callers never revoke a session they could not inspect.
+    pub fn session_has_live_jobs(&self, session: &str) -> bool {
+        match self.jobs.lock() {
+            Ok(jobs) => jobs.has_live(session),
+            Err(_) => true,
+        }
     }
     pub fn revoke_session(&self, session: &str) {
         let pending = self
@@ -1240,7 +1266,11 @@ impl Broker {
                             )
                             .await;
                         drop(prompt_gate);
-                        if approved? == ApprovalAnswer::Declined {
+                        // Adoption replaces the user's file, so only the operator may approve it.
+                        if matches!(
+                            approved?,
+                            ApprovalAnswer::Declined | ApprovalAnswer::ClientOnce
+                        ) {
                             return Err(Error::new(
                                 ErrorCode::PolicyDenied,
                                 "Operator declined or approval expired",
@@ -1432,7 +1462,20 @@ impl Broker {
             // include raw input, generic UI automation, browser, filesystem and compound
             // recipe/workflow execution, whose effect depends on free-form arguments or on
             // whatever holds focus. Imported MCP tools and plugins are not eligible either.
-            let grant_eligible = capability.metadata.source == SourceKind::Driver;
+            // The one exception is a capture of a window the broker resolved itself: the
+            // grant is pinned to that window reference and its generation.
+            let window_capture_target = (request.command == WINDOW_CAPTURE)
+                .then_some(reference.as_ref())
+                .flatten()
+                .filter(|reference| reference.target.kind == "win")
+                .map(|reference| {
+                    format!(
+                        "{}:{}#{}",
+                        reference.backend, reference.target.identity, reference.target.revision
+                    )
+                });
+            let grant_eligible =
+                capability.metadata.source == SourceKind::Driver || window_capture_target.is_some();
             let grant_request = grant_eligible.then(|| GrantRequest {
                 session,
                 provider: selected_provider
@@ -1447,6 +1490,7 @@ impl Broker {
                 command: descriptor.name.as_str(),
                 risk: descriptor.risk,
                 items: argument_items(&request.args),
+                target: window_capture_target.as_deref(),
             });
             let grant_lock = || {
                 self.grants
@@ -1512,6 +1556,8 @@ impl Broker {
                         cancellation.clone(),
                     )
                     .await?;
+                let client_may_approve =
+                    matches!(descriptor.risk, Risk::MutatingReversible | Risk::Mutating);
                 match answer {
                     ApprovalAnswer::Declined => {
                         return Err(Error::new(
@@ -1519,7 +1565,13 @@ impl Broker {
                             "Operator declined or approval expired",
                         ));
                     }
-                    ApprovalAnswer::Once => {}
+                    ApprovalAnswer::ClientOnce if !client_may_approve => {
+                        return Err(Error::new(
+                            ErrorCode::PolicyDenied,
+                            "Only the operator can approve this action",
+                        ));
+                    }
+                    ApprovalAnswer::Once | ApprovalAnswer::ClientOnce => {}
                     ApprovalAnswer::Session(scope) => {
                         if offered
                             && let Some(grant_request) = &grant_request
@@ -1537,7 +1589,11 @@ impl Broker {
                         }
                     }
                 }
-                audit.decision("allow_after_confirmation");
+                audit.decision(if answer == ApprovalAnswer::ClientOnce {
+                    "allow_after_client_confirmation"
+                } else {
+                    "allow_after_confirmation"
+                });
             }
         }
         if let Some(bound) = &bound {
@@ -1849,7 +1905,10 @@ impl Broker {
     ) -> Result<Value> {
         let mut selector: Selector = serde_json::from_value(args["selector"].clone())?;
         let max_nodes = args["max_nodes"].as_u64().unwrap_or(500).min(2_000) as usize;
-        let max_depth = args["max_depth"].as_u64().unwrap_or(8).min(32) as usize;
+        // A search scoped to one app starts at that app's windows, so it can afford the full
+        // depth by default; web content in Chromium and Electron apps sits deeper than 8.
+        let default_depth = if selector.app.is_some() { 32 } else { 8 };
+        let max_depth = args["max_depth"].as_u64().unwrap_or(default_depth).min(32) as usize;
         let mut snapshot_args = json!({"max_nodes":max_nodes,"max_depth":max_depth});
         if let Some(app) = &selector.app {
             snapshot_args["app"] = json!(app);

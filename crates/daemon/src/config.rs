@@ -1,7 +1,7 @@
 use semwright_adapters::chromium::BrowserConfig;
 use semwright_driver_sdk::Manifest as DriverManifest;
 use semwright_federation::StdioUpstreamConfig;
-use semwright_platform_common::Application;
+use semwright_platform_common::{Application, TextRecognition};
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::PolicyConfig;
 #[cfg(unix)]
@@ -27,7 +27,14 @@ pub struct Config {
     pub applications: BTreeMap<String, Application>,
     #[serde(default)]
     pub browser: BrowserConfig,
+    /// Owner-pinned recognizer for `screen.read_elements` on Linux.
+    #[serde(default)]
+    pub text_recognition: TextRecognition,
+    /// Linux-only peer-credentialed Blender socket (protocol 1), used while it exists.
     pub blender_socket: Option<PathBuf>,
+    /// Blender add-on loopback endpoint file (protocol 2). Defaults per OS when unset.
+    #[serde(default)]
+    pub blender_endpoint: Option<PathBuf>,
     /// Trusted executables explicitly selected by the owner. Tool calls remain policy-gated.
     #[serde(default)]
     pub trusted_mcp_stdio_upstreams: Vec<StdioUpstreamConfig>,
@@ -55,6 +62,13 @@ pub struct Config {
     pub audit_max_bytes: u64,
     #[serde(default = "retention")]
     pub audit_retention: usize,
+    /// Concurrently retained IPC sessions. Connected sessions and sessions with unfinished
+    /// work are never evicted, so raising this only helps many simultaneous clients.
+    #[serde(default = "max_sessions")]
+    pub max_sessions: usize,
+}
+fn max_sessions() -> usize {
+    crate::server::DEFAULT_MAX_SESSIONS
 }
 fn audit_bytes() -> u64 {
     8 * 1024 * 1024
@@ -68,7 +82,9 @@ impl Default for Config {
             policy: PolicyConfig::default(),
             applications: BTreeMap::new(),
             browser: BrowserConfig::default(),
+            text_recognition: TextRecognition::default(),
             blender_socket: None,
+            blender_endpoint: None,
             trusted_mcp_stdio_upstreams: vec![],
             governed_blender: None,
             plugins: vec![],
@@ -80,6 +96,7 @@ impl Default for Config {
             mcp_network: false,
             audit_max_bytes: audit_bytes(),
             audit_retention: retention(),
+            max_sessions: max_sessions(),
         }
     }
 }
@@ -119,10 +136,22 @@ pub fn owner_text(path: &Path, max: usize) -> Result<String> {
 }
 pub fn load(path: Option<&Path>) -> Result<Config> {
     match path {
-        Some(path) => toml::from_str(&owner_text(path, 1_048_576)?)
-            .map_err(|_| Error::invalid("Invalid owner configuration; unknown keys are rejected")),
+        Some(path) => parse(&owner_text(path, 1_048_576)?),
         None => Ok(Config::default()),
     }
+}
+fn parse(text: &str) -> Result<Config> {
+    let config: Config = toml::from_str(text)
+        .map_err(|_| Error::invalid("Invalid owner configuration; unknown keys are rejected"))?;
+    let range = crate::server::MIN_MAX_SESSIONS..=crate::server::MAX_MAX_SESSIONS;
+    if !range.contains(&config.max_sessions) {
+        return Err(Error::invalid(format!(
+            "max_sessions must be between {} and {}",
+            range.start(),
+            range.end()
+        )));
+    }
+    Ok(config)
 }
 /// Parsed manifest and exact UTF-8 bytes from one bounded owner-controlled read.
 /// This is source custody, not a Host profile observation or execution authority.
@@ -189,6 +218,20 @@ pub fn directory_filesystem_grants(
     Ok(grants)
 }
 
+/// `canonicalize`, in the form grants are written in. On Windows that is the plain drive form
+/// (`C:\work`): Windows confinement refuses verbatim `\\?\` roots, and both sides of every
+/// comparison below go through this function so they stay comparable.
+fn canonical_root(path: &Path) -> Result<PathBuf> {
+    let root = std::fs::canonicalize(path)?;
+    #[cfg(target_os = "windows")]
+    if let Some(rest) = root.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(root)
+}
+
 pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     for grant in &config.policy.filesystem {
         #[cfg(target_os = "windows")]
@@ -197,15 +240,14 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
             grant.read,
             grant.write,
         )?;
-        let root = std::fs::canonicalize(&grant.path)?;
-        #[cfg(not(target_os = "windows"))]
+        let root = canonical_root(&grant.path)?;
         if root != grant.path {
             return Err(Error::invalid(
                 "Filesystem grant must be canonical; links in its path are not accepted",
             ));
         }
         for private in protected {
-            let private = std::fs::canonicalize(private)?;
+            let private = canonical_root(private)?;
             if root.starts_with(&private) || private.starts_with(&root) {
                 return Err(Error::new(
                     ErrorCode::PolicyDenied,
@@ -578,6 +620,36 @@ trust_everything = true
     }
 
     #[test]
+    fn text_recognition_takes_an_owner_pinned_tesseract() {
+        let parsed: Config = toml::from_str(
+            r#"
+[text_recognition.tesseract]
+executable = "/opt/ocr/tesseract"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#,
+        )
+        .unwrap();
+        let pinned = parsed.text_recognition.tesseract.unwrap();
+        assert_eq!(pinned.executable, PathBuf::from("/opt/ocr/tesseract"));
+        assert!(
+            toml::from_str::<Config>("")
+                .unwrap()
+                .text_recognition
+                .tesseract
+                .is_none()
+        );
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+[text_recognition]
+search_path = true
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn governed_blender_configuration_is_explicit_and_strict() {
         let parsed: Config = toml::from_str(
             r#"
@@ -741,5 +813,18 @@ trust_driver_everything = true
         assert!(check(grant("nested", &home_path.join(".ssh/nested"), false)).is_err());
         assert!(check(grant("key", &home_path.join(".ssh/driver_key"), false)).is_ok());
         assert!(check(grant("project", &home_path.join("projects/demo"), true)).is_ok());
+    }
+
+    #[test]
+    fn max_sessions_defaults_and_is_bounded() {
+        assert_eq!(parse("").unwrap().max_sessions, 32);
+        assert_eq!(parse("max_sessions = 64").unwrap().max_sessions, 64);
+        for value in [0, 3, 129, 4096] {
+            let Err(error) = parse(&format!("max_sessions = {value}")) else {
+                panic!("max_sessions = {value} was accepted");
+            };
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(error.message.contains("max_sessions"));
+        }
     }
 }

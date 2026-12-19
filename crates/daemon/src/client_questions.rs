@@ -203,7 +203,7 @@ impl RoutedApprover {
 /// What a client's decision allows. A client can never grant a session permission.
 pub fn client_answer(decision: ClientDecision) -> Option<ApprovalAnswer> {
     match decision {
-        ClientDecision::ApproveOnce => Some(ApprovalAnswer::Once),
+        ClientDecision::ApproveOnce => Some(ApprovalAnswer::ClientOnce),
         ClientDecision::Decline => Some(ApprovalAnswer::Declined),
         ClientDecision::UseWindow => None,
     }
@@ -251,6 +251,7 @@ mod tests {
                 max_operations: 50,
                 max_operations_per_minute: 20,
                 max_items_per_operation: 25,
+                window_capture: false,
             }),
             escalation: None,
         }
@@ -305,7 +306,7 @@ mod tests {
     fn a_client_can_never_grant_a_session_permission() {
         assert_eq!(
             client_answer(ClientDecision::ApproveOnce),
-            Some(ApprovalAnswer::Once)
+            Some(ApprovalAnswer::ClientOnce)
         );
         assert_eq!(
             client_answer(ClientDecision::Decline),
@@ -324,7 +325,7 @@ mod tests {
             .approve(approval(Risk::MutatingReversible), CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(answer, ApprovalAnswer::Once);
+        assert_eq!(answer, ApprovalAnswer::ClientOnce);
         assert_eq!(window.load(Ordering::SeqCst), 0);
         drop(guard);
         drop(approver);

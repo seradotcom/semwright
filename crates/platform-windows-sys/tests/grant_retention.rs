@@ -3,6 +3,11 @@
 use semwright_platform_windows_sys::filesystem::retain_grant_path;
 use semwright_types::ErrorCode;
 use std::os::windows::fs::OpenOptionsExt;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+    SE_PRIVILEGE_REMOVED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+};
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -113,8 +118,44 @@ fn file_grant_without_read_or_write_is_refused() {
     assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
 }
 
+/// Elevated hosted runners hold backup and restore privileges, and directory
+/// enumeration opens with backup intent, so a listing-deny ACE would not bind this
+/// process. Removing both privileges makes the deny fixture meaningful.
+fn remove_backup_and_restore_privileges() {
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo process handle is valid and `token` is writable for the call.
+    unsafe {
+        windows::Win32::System::Threading::OpenProcessToken(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES,
+            &mut token,
+        )
+    }
+    .expect("open process token");
+    for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+        let mut luid = LUID::default();
+        // SAFETY: `name` is a static wide string and `luid` is writable for the call.
+        unsafe { LookupPrivilegeValueW(None, name, &mut luid) }.expect("privilege LUID");
+        let state = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_REMOVED,
+            }],
+        };
+        // SAFETY: the token was opened for privilege adjustment and `state` is a
+        // correctly sized single-entry TOKEN_PRIVILEGES. A privilege the token does
+        // not hold is reported as not assigned, which leaves it absent as required.
+        unsafe { AdjustTokenPrivileges(token, false, Some(&state), 0, None, None) }
+            .expect("remove privilege");
+    }
+    // SAFETY: `token` was opened above and is closed exactly once.
+    unsafe { CloseHandle(token) }.expect("close process token");
+}
+
 #[test]
 fn write_only_directory_grant_does_not_require_listing() {
+    remove_backup_and_restore_privileges();
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("write-only-directory");
     let moved = temp.path().join("write-only-directory-moved");

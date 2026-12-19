@@ -141,6 +141,7 @@ async fn run(args: Args) -> Result<()> {
         None => default_endpoint(if args.fake { "fake" } else { "broker" })?,
     };
     let config = config::load(args.config.as_deref())?;
+    let max_sessions = config.max_sessions;
     #[cfg(feature = "private-host-stdin-custody")]
     let mut stdin_custody =
         host_stdin_custody::Bootstrap::prepare(&args.stdin_custody, args.fake, &config.drivers)?;
@@ -267,8 +268,10 @@ async fn run(args: Args) -> Result<()> {
             &state,
             config.applications.clone(),
             config.browser.clone(),
+            config.text_recognition.clone(),
             directory_filesystem_grants.clone(),
             config.blender_socket.clone(),
+            config.blender_endpoint.clone(),
         )
         .await?;
         let mut backends = platform.backends;
@@ -479,10 +482,18 @@ async fn run(args: Args) -> Result<()> {
             "broker ready; authorization defaults deny side effects"
         );
         #[cfg(target_os = "windows")]
-        let result = server::serve_reserved_windows_endpoint(endpoint, broker, questions, stop.clone()).await;
+        let result = server::serve_reserved_windows_endpoint(
+            endpoint,
+            broker,
+            questions,
+            stop.clone(),
+            max_sessions,
+        )
+        .await;
         #[cfg(not(target_os = "windows"))]
         let result =
-            server::serve_with_questions(&socket, broker, questions, stop.clone()).await;
+            server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions)
+                .await;
         stop.cancel();
         for task in recovery_tasks {
             task.abort();

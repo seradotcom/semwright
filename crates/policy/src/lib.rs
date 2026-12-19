@@ -5,7 +5,7 @@ mod grants;
 pub use filesystem::{Root, validate_relative_path};
 pub use grants::{
     Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
-    argument_items,
+    WINDOW_CAPTURE, argument_items,
 };
 use semwright_types::{
     CommandDescriptor, Error, ErrorCode, NATIVE_RESOURCE_READ_REQUIREMENT, Result,
