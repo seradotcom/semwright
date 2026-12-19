@@ -128,9 +128,11 @@ fn protected_image(image: Option<&Path>) -> bool {
         })
 }
 
-/// Whether a window belongs to a protected process, including the broker's own.
+/// Whether a window belongs to a protected process. The broker's own windows (its approval
+/// window) are covered by its executable name; matching by process id instead would also hide
+/// windows of any program that embeds the backend, such as a test fixture.
 fn protected_window(w: &window::NativeWindow) -> bool {
-    w.pid == std::process::id() || protected_image(w.image.as_deref())
+    protected_image(w.image.as_deref())
 }
 
 fn protected_error() -> Error {
