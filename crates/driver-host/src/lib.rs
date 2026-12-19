@@ -226,6 +226,8 @@ async fn spawn_linux_broker_tool(
     })?
 }
 
+// Only the Linux and Windows host-tool launchers read the arguments.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 enum HostToolArgs {
     Raw(Vec<String>),
     Typed(Vec<RuntimeToolArg>),

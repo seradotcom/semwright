@@ -2,12 +2,14 @@
 //! UI Automation lives on one dedicated COM thread; no UIA interface crosses into Tokio.
 #![cfg(target_os = "windows")]
 pub mod events;
+pub mod pixels;
 pub mod roles;
 pub mod uia;
 
 use async_trait::async_trait;
 use semwright_backend_api::{Backend, Context, ProviderSignal, feature};
-use semwright_platform_windows_sys::{capture, clipboard, input, window};
+use semwright_platform_common::keys::{self, Key, Modifier};
+use semwright_platform_windows_sys::{capture, clipboard, geometry, input, ocr, window};
 use semwright_types::{
     CapabilityStatus, Error, ErrorCode, Feature, NativeTarget, Result, Selector,
 };
@@ -41,11 +43,16 @@ pub const COMMANDS: &[&str] = &[
     "ui.toggle",
     "ui.select",
     "ui.expand",
+    "input.key",
     "input.type",
     "pointer.move",
     "pointer.click",
     "pointer.scroll",
+    "pointer.click_at",
+    "pointer.drag",
     "screen.capture",
+    "screen.capture_window",
+    "screen.read_elements",
     "clipboard.read",
     "clipboard.write",
 ];
@@ -65,6 +72,7 @@ pub struct Windows {
     windows: Arc<Mutex<BTreeMap<String, WindowStamp>>>,
     next_revision: Arc<Mutex<u64>>,
     signals: broadcast::Sender<ProviderSignal>,
+    captures: pixels::CaptureStore,
 }
 
 fn hash_window(pid: u32, start: u64, hwnd: isize, title: &str) -> String {
@@ -114,10 +122,128 @@ fn delta_arg(args: &Value, key: &str, limit: f64) -> Result<i32> {
     Ok(value.round() as i32)
 }
 
+enum Chord {
+    Keys {
+        modifiers: Vec<input::VirtualKey>,
+        key: input::VirtualKey,
+    },
+    /// A character with no key on the active layout and no modifiers: typed as Unicode.
+    Text(String),
+}
+
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+
+fn plain(code: u16) -> input::VirtualKey {
+    input::VirtualKey {
+        code,
+        extended: false,
+    }
+}
+
+fn extended(code: u16) -> input::VirtualKey {
+    input::VirtualKey {
+        code,
+        extended: true,
+    }
+}
+
+/// Translate the portable `input.key` arguments to virtual keys. Shell shortcuts that
+/// would act outside the focused window are refused before anything is sent.
+fn key_chord(args: &Value) -> Result<Chord> {
+    let keysym = args
+        .get("keysym")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::invalid("keysym required"))?;
+    let key = keys::key_from_keysym(keysym)?;
+    let mut modifiers = keys::parse_modifiers(args)?;
+    let named = |code| Ok((code, None::<input::LayoutShift>));
+    let (virtual_key, layout) = match key {
+        Key::Enter => named(plain(0x0d)),
+        Key::Tab => named(plain(0x09)),
+        Key::Escape => named(plain(0x1b)),
+        Key::Backspace => named(plain(0x08)),
+        Key::Delete => named(extended(0x2e)),
+        Key::Insert => named(extended(0x2d)),
+        Key::Home => named(extended(0x24)),
+        Key::End => named(extended(0x23)),
+        Key::PageUp => named(extended(0x21)),
+        Key::PageDown => named(extended(0x22)),
+        Key::Left => named(extended(0x25)),
+        Key::Up => named(extended(0x26)),
+        Key::Right => named(extended(0x27)),
+        Key::Down => named(extended(0x28)),
+        Key::Function(n) if (1..=24).contains(&n) => named(plain(0x70 + u16::from(n) - 1)),
+        Key::Function(_) => Err(Error::invalid("Function key outside F1-F24")),
+        Key::Char(' ') => named(plain(0x20)),
+        Key::Char(c) if c.is_ascii_alphabetic() => {
+            // An uppercase keysym is the shifted key, as on X11.
+            if c.is_ascii_uppercase() && !modifiers.contains(&Modifier::Shift) {
+                modifiers.push(Modifier::Shift);
+            }
+            named(plain(c.to_ascii_uppercase() as u16))
+        }
+        Key::Char(c) if c.is_ascii_digit() => named(plain(c as u16)),
+        Key::Char(c) => {
+            let mut units = [0u16; 2];
+            let encoded = c.encode_utf16(&mut units);
+            match (encoded.len(), input::layout_key(units[0])) {
+                (1, Some((virtual_key, shift))) => Ok((virtual_key, Some(shift))),
+                _ if modifiers.is_empty() => return Ok(Chord::Text(c.to_string())),
+                _ => Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "This character has no key on the active keyboard layout, so it cannot carry modifiers",
+                )),
+            }
+        }
+    }?;
+    if let Some(shift) = layout {
+        for (needed, modifier) in [
+            (shift.shift, Modifier::Shift),
+            (shift.ctrl, Modifier::Ctrl),
+            (shift.alt, Modifier::Alt),
+        ] {
+            if needed && !modifiers.contains(&modifier) {
+                modifiers.push(modifier);
+            }
+        }
+    }
+    modifiers.sort();
+    if keys::windows_shell_shortcut(&modifiers, key) {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "This shortcut acts on the Windows shell, not the focused window; use window.focus or window.close instead",
+        ));
+    }
+    let modifiers = modifiers
+        .into_iter()
+        .map(|modifier| match modifier {
+            Modifier::Ctrl => Ok(plain(VK_CONTROL)),
+            Modifier::Shift => Ok(plain(VK_SHIFT)),
+            Modifier::Alt => Ok(plain(VK_MENU)),
+            Modifier::Meta => Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Windows-key shortcuts act on the shell and are not sent",
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Chord::Keys {
+        modifiers,
+        key: virtual_key,
+    })
+}
+
 impl Windows {
     pub fn new(artifacts: &Path) -> Result<Self> {
         semwright_platform_windows_sys::dll::harden_default_dll_search()?;
         semwright_platform_windows_sys::paths::ensure_owner_only_directory(artifacts)?;
+        // Remove capture files a previous broker left when it exited before their timer fired.
+        semwright_platform_windows_sys::artifacts::sweep_expired_captures(
+            artifacts,
+            pixels::IMAGE_TTL,
+            std::time::SystemTime::now(),
+        );
         let (signals, _) = broadcast::channel(512);
         Ok(Self {
             uia: UiaActor::start(signals.clone())?,
@@ -125,7 +251,14 @@ impl Windows {
             windows: Arc::new(Mutex::new(BTreeMap::new())),
             next_revision: Arc::new(Mutex::new(0)),
             signals,
+            captures: pixels::CaptureStore::default(),
         })
+    }
+
+    /// A window capture taken earlier in `session`, by its `cap:` id. Lets other Windows
+    /// commands (for example text recognition) work on the exact image the agent saw.
+    pub fn stored_capture(&self, session: &str, id: &str) -> Result<pixels::StoredCapture> {
+        self.captures.get(session, id)
     }
 
     fn remember_window(&self, w: &window::NativeWindow) -> Result<NativeTarget> {
@@ -198,7 +331,21 @@ impl Windows {
     fn list_windows(&self) -> Result<Value> {
         let mut out = Vec::new();
         for w in window::enumerate()? {
-            let reference = self.remember_window(&w)?;
+            // A window whose process exited during the listing, or whose process is
+            // protected, cannot be given a stable reference; leave it out instead of
+            // failing the whole list.
+            let reference = match self.remember_window(&w) {
+                Ok(reference) => reference,
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::StaleReference | ErrorCode::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut value = window::to_json(&w);
             value["ref"] = json!({"$ref": reference});
             out.push(value);
@@ -274,7 +421,24 @@ impl Backend for Windows {
 
     async fn probe(&self) -> Vec<Feature> {
         COMMANDS.iter().map(|c| {
-            if *c == "screen.capture" {
+            if *c == "screen.capture_window" {
+                let supported = capture::capture_supported();
+                let mut f = feature(
+                    "windows",
+                    c,
+                    supported,
+                    if supported {
+                        "Windows.Graphics.Capture window capture is available"
+                    } else {
+                        "Windows.Graphics.Capture is unavailable on this session"
+                    },
+                    "Captures only a window reference already resolved by window.list; Windows draws a border while capturing",
+                );
+                if !supported {
+                    f.status = CapabilityStatus::Unavailable;
+                }
+                f
+            } else if *c == "screen.capture" {
                 let supported = capture::capture_supported();
                 let mut f = feature(
                     "windows",
@@ -288,6 +452,26 @@ impl Backend for Windows {
                     "Capture requires explicit end-user selection in an interactive Windows session",
                 );
                 if !supported {
+                    f.status = CapabilityStatus::Unavailable;
+                }
+                f
+            } else if *c == "screen.read_elements" {
+                let capture = capture::capture_supported();
+                let recognizer = ocr_available();
+                let mut f = feature(
+                    "windows",
+                    c,
+                    capture && recognizer,
+                    if !recognizer {
+                        "No Windows OCR language pack is installed for this user"
+                    } else if !capture {
+                        "Windows.Graphics.Capture is unavailable on this session"
+                    } else {
+                        "Windows.Media.Ocr recognizes text in a window given by ref (no picker, same approval as screen.capture_window) or in a capture the user selects; results are inferred from pixels"
+                    },
+                    "Add an OCR-capable language in Settings > Time & language > Language; capture requires an interactive Windows session",
+                );
+                if !(capture && recognizer) {
                     f.status = CapabilityStatus::Unavailable;
                 }
                 f
@@ -426,6 +610,16 @@ impl Backend for Windows {
                 )?;
                 Ok(json!({"sent":true}))
             }
+            "input.key" => {
+                let t = target(args)?;
+                let chord = key_chord(args)?;
+                self.ensure_synthetic_target_focused(&t)?;
+                match chord {
+                    Chord::Keys { modifiers, key } => input::key_chord(&modifiers, key)?,
+                    Chord::Text(text) => input::type_unicode(&text)?,
+                }
+                Ok(json!({"sent":true}))
+            }
             "pointer.move" => {
                 let t = target(args)?;
                 self.ensure_synthetic_target_focused(&t)?;
@@ -451,6 +645,31 @@ impl Backend for Windows {
                 let dy = delta_arg(args, "dy", 1_000.0)?;
                 input::scroll(dx, dy)?;
                 Ok(json!({"sent":true}))
+            }
+            "pointer.click_at" | "pointer.drag" => {
+                let t = target(args)?;
+                if !t.identity.starts_with("win:") {
+                    return Err(Error::invalid(
+                        "Pointer coordinates are relative to a window; pass a win: reference",
+                    ));
+                }
+                self.ensure_synthetic_target_focused(&t)?;
+                let raw = self.resolve_window(&t)?.0 as isize;
+                if command == "pointer.click_at" {
+                    pixels::click_at(&self.captures, ctx, &t, raw, args).await
+                } else {
+                    pixels::drag(&self.captures, ctx, &t, raw, args).await
+                }
+            }
+            "screen.capture_window" => {
+                let t = target(args)?;
+                if !t.identity.starts_with("win:") {
+                    return Err(Error::invalid(
+                        "screen.capture_window needs a win: reference from window.list",
+                    ));
+                }
+                let raw = self.resolve_window(&t)?.0 as isize;
+                pixels::capture_window(&self.captures, &self.artifacts, ctx, &t, raw, args).await
             }
             "clipboard.read" => {
                 let max_bytes = args
@@ -511,6 +730,7 @@ impl Backend for Windows {
                     "warning": "The user-selected capture may contain sensitive content; image bytes are never audited"
                 }))
             }
+            "screen.read_elements" => self.read_elements(ctx, args).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Windows operation is not implemented",
@@ -533,6 +753,137 @@ impl Backend for Windows {
     }
 }
 
+/// OCR language availability is a per-user setting; probe it once per process.
+fn ocr_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(ocr::ocr_supported)
+}
+
+impl Windows {
+    /// Recognizes text in a window (`ref`, no picker), an earlier capture (`cap:` id from
+    /// `screen.capture_window`, or a `screen.capture` artifact) or a new user-selected capture,
+    /// and returns it as named elements in that capture's image pixels.
+    async fn read_elements(&self, ctx: &Context, args: &Value) -> Result<Value> {
+        use semwright_screen_text::{
+            ReadOptions, build_elements, owned_capture_path, raster::Raster,
+        };
+        let options = ReadOptions::from_args(args)?;
+        let keep_image = args
+            .get("keep_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Where the image comes from, and the capture id clicks can be aimed with.
+        let mut capture_id: Option<String> = None;
+        let (path, caller_owned) = if let Some(reference) = args.get("ref") {
+            if args.get("capture").is_some() {
+                return Err(Error::invalid("Pass either ref or capture, not both"));
+            }
+            let t: NativeTarget = serde_json::from_value(
+                args.get("_target")
+                    .cloned()
+                    .unwrap_or_else(|| reference.clone()),
+            )
+            .map_err(|_| Error::invalid("ref must be a win: reference from window.list"))?;
+            if !t.identity.starts_with("win:") {
+                return Err(Error::invalid(
+                    "ref must be a win: reference from window.list",
+                ));
+            }
+            let raw = self.resolve_window(&t)?.0 as isize;
+            // Full resolution: downscaling would cost recognition accuracy.
+            let captured = pixels::capture_window(
+                &self.captures,
+                &self.artifacts,
+                ctx,
+                &t,
+                raw,
+                &json!({"max_edge": geometry::MAX_IMAGE_EDGE, "include_image": false}),
+            )
+            .await?;
+            capture_id = captured["capture"].as_str().map(str::to_owned);
+            let path = captured["path"]
+                .as_str()
+                .map(PathBuf::from)
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "Capture path missing"))?;
+            // The capture store owns this image and deletes it on its own schedule.
+            (path, true)
+        } else {
+            match args.get("capture").and_then(Value::as_str) {
+                Some(id) if id.starts_with("cap:") => {
+                    let stored = self.stored_capture(&ctx.session, id)?;
+                    capture_id = Some(id.to_owned());
+                    (stored.path, true)
+                }
+                Some(given) => (
+                    owned_capture_path(&self.artifacts, given, &["capture-"])?,
+                    true,
+                ),
+                None => {
+                    let artifacts = self.artifacts.clone();
+                    let cancellation = ctx.cancellation.clone();
+                    let artifact = tokio::task::spawn_blocking(move || {
+                        capture::pick_and_capture_artifact(
+                            &artifacts,
+                            Duration::from_secs(110),
+                            || cancellation.is_cancelled(),
+                        )
+                    })
+                    .await
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::BackendFailed,
+                            "Windows capture worker terminated unexpectedly",
+                        )
+                    })??;
+                    (artifact.path, false)
+                }
+            }
+        };
+        let discard = !caller_owned && !keep_image;
+        let work_path = path.clone();
+        let languages = options.languages.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let raster = Raster::from_png_file(&work_path)?;
+            let recognition = ocr::recognize(&raster, &languages)?;
+            Ok::<_, Error>((raster, recognition))
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Text recognition worker stopped unexpectedly",
+            )
+        });
+        if discard {
+            let _ = tokio::fs::remove_file(&path).await;
+        } else if !caller_owned {
+            let cleanup = path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let _ = tokio::fs::remove_file(cleanup).await;
+            });
+        }
+        let (raster, recognition) = outcome??;
+        ctx.check_cancelled()?;
+        let mut result = build_elements(&recognition, Some(&raster), &options);
+        if let Some(id) = capture_id {
+            // Pass this id with an element's center to pointer.click_at.
+            result["capture"] = json!({"id": id});
+            result["coordinate_space"] = json!("capture_image_pixels");
+        } else if !discard {
+            result["capture"] = json!({"artifact": path});
+        }
+        result["scope"] = json!(if args.get("ref").is_some() {
+            "window_reference"
+        } else if caller_owned {
+            "caller_supplied_capture"
+        } else {
+            "system_content_picker"
+        });
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod contract_tests {
     use super::*;
@@ -550,9 +901,64 @@ mod contract_tests {
         assert!(delta_arg(&json!({"dx": f64::NAN}), "dx", 10_000.0).is_err());
     }
 
+    fn chord(args: Value) -> Result<(Vec<u16>, u16)> {
+        match key_chord(&args)? {
+            Chord::Keys { modifiers, key } => {
+                Ok((modifiers.iter().map(|m| m.code).collect(), key.code))
+            }
+            Chord::Text(_) => Err(Error::invalid("text")),
+        }
+    }
+
     #[test]
-    fn unsupported_virtual_key_command_is_not_advertised() {
-        assert!(!COMMANDS.contains(&"input.key"));
+    fn shortcuts_map_to_virtual_keys_in_canonical_order() {
+        assert_eq!(
+            chord(json!({"keysym": 0x73, "modifiers": ["ctrl"]})).unwrap(),
+            (vec![VK_CONTROL], 0x53)
+        );
+        assert_eq!(
+            chord(json!({"keysym": 0x50, "modifiers": ["ctrl"]})).unwrap(),
+            (vec![VK_CONTROL, VK_SHIFT], 0x50)
+        );
+        assert_eq!(chord(json!({"keysym": 0xff0d})).unwrap(), (vec![], 0x0d));
+        assert_eq!(
+            chord(json!({"keysym": 0xffc9, "modifiers": ["alt"]})).unwrap(),
+            (vec![VK_MENU], 0x7b)
+        );
+        assert!(matches!(
+            key_chord(&json!({"keysym": 0xff53})).unwrap(),
+            Chord::Keys {
+                key: input::VirtualKey {
+                    code: 0x27,
+                    extended: true
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shell_shortcuts_are_refused_before_sending() {
+        for args in [
+            json!({"keysym": 0xff09, "modifiers": ["alt"]}),
+            json!({"keysym": 0xffc1, "modifiers": ["alt"]}),
+            json!({"keysym": 0x72, "modifiers": ["meta"]}),
+            json!({"keysym": 0xff1b, "modifiers": ["ctrl", "shift"]}),
+        ] {
+            assert_eq!(
+                key_chord(&args).err().unwrap().code,
+                ErrorCode::PolicyDenied
+            );
+        }
+        assert_eq!(
+            key_chord(&json!({"keysym": 0xffe3})).err().unwrap().code,
+            ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn keyboard_and_pointer_commands_are_advertised() {
+        assert!(COMMANDS.contains(&"input.key"));
         assert!(COMMANDS.contains(&"input.type"));
         assert!(COMMANDS.contains(&"pointer.move"));
         assert!(COMMANDS.contains(&"pointer.click"));

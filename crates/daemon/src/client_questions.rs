@@ -252,6 +252,7 @@ mod tests {
                 max_operations: 50,
                 max_operations_per_minute: 20,
                 max_items_per_operation: 25,
+                window_capture: false,
             }),
             escalation: None,
             pairing: None,
