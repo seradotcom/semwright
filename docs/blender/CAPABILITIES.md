@@ -1,6 +1,6 @@
 # Blender semantic capabilities
 
-The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The driver exposes **171 Blender capabilities total**: semantic/introspection/authoring descriptors, 16 fixed professional operations and the curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
+The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The driver exposes **172 Blender capabilities total**: semantic/introspection/authoring descriptors, 16 fixed professional operations and the curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
 
 ## Generic semantic substrate
 
@@ -17,10 +17,47 @@ The catalog deliberately avoids one tool per Blender property. Broad coverage co
 - `driver.blender.semantic.rename`
 - `driver.blender.semantic.custom.list/get/set/remove`
 - `driver.blender.semantic.object.create`
-- `driver.blender.semantic.datablock.create/remove`
+- `driver.blender.semantic.datablock.create/copy/remove`
 - `driver.blender.asset.load`
 
 Refs are generation-bound; semantic mutation rotates the generation and stale refs fail closed.
+
+### Shared data guard
+
+A generic write lands in one persistent datablock, and every Object that uses it sees the change:
+setting a color inside the node tree of Material `Wood` recolors every chair that uses `Wood`, and
+editing a Mesh shared by three Objects changes all three. `semantic.property.set/reset`,
+`semantic.relation.set/link/unlink` and `node.add/remove/link/unlink` therefore find the datablock
+the write changes and refuse with `Conflict` when two or more Objects use it, directly or through
+other datablocks:
+
+- The owning datablock is the nearest persistent ID on the ref path. Embedded data such as a
+  Material's node tree belongs to the Material; a path through an Object's `data` writes into the
+  Mesh, not the Object. Setting `material` on a material slot whose `link` is `DATA` writes into
+  the Object data.
+- Affected Objects are found through `bpy.data.user_map`, following users until Objects are reached
+  (at most 8 levels and 4,096 datablocks; past those bounds the write is refused). Fake users do
+  not count.
+- Writes owned by an Object (its transform, visibility, modifiers, material slot `link`) are never
+  guarded.
+- The refusal names up to eight affected Objects, also listed as error `candidates`, and says how to
+  proceed. Pass `allow_shared: true` to change all of them deliberately. Effect replays always pass
+  it, because they reproduce an exact target state.
+
+`driver.blender.semantic.datablock.copy` takes a root datablock ref and a new exact name (existing
+names are refused, nothing is suffixed) and returns the copy's ref. The copy starts with no users.
+It refuses linked library data, datablocks holding third-party add-on data, and Objects, Scenes and
+shape keys. To give one Object its own version of a shared Material:
+
+1. `driver.blender.semantic.datablock.copy` `{ref: <materials/Wood>, name: "Wood.Chair002"}`.
+2. `driver.blender.semantic.property.set` on the copy's node socket (reached through
+   `semantic.relations` `node_tree` -> `nodes` -> `inputs`), e.g. `default_value` of `Base Color`.
+3. `driver.blender.semantic.property.set` `{ref: <objects/Chair.002 material_slots[0]>, property: "link", value: "OBJECT"}`.
+4. `driver.blender.semantic.relation.set` `{ref: <the same slot>, property: "material", target_ref: <the copy>}`.
+
+The shared Mesh and the other Objects are left unchanged. Object data cannot be reassigned through
+generic semantics (`Object.data` is domain-specific), so a shared Mesh can only be changed for all
+its users with `allow_shared: true`.
 
 ## High-level authoring overlays
 

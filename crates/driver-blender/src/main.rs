@@ -417,11 +417,21 @@ fn semantic_state_capability(value: &Value) -> Capability {
     capability
 }
 
+/// Generic content writes refuse a datablock used by two or more Objects unless this is true.
+fn allow_shared_schema() -> Value {
+    json!({
+        "type":"boolean",
+        "default":false,
+        "description":"Change a datablock even when two or more Objects use it, so all of them change. Without it the write is refused with a Conflict that names the affected Objects."
+    })
+}
+
 fn semantic_capabilities() -> Vec<Capability> {
     let property = semantic_property_descriptor_schema();
     let value = semantic_value_schema();
     let property_id =
         json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"});
+    let allow_shared = allow_shared_schema();
     vec![
         semantic_descriptor(
             "driver.blender.semantic.summary",
@@ -593,6 +603,14 @@ fn semantic_capabilities() -> Vec<Capability> {
             Idempotency::NonIdempotent,
         ),
         semantic_descriptor(
+            "driver.blender.semantic.datablock.copy",
+            "Copy one local root Blender datablock under a new exact name; the copy starts unassigned, so a change to it affects no other user",
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","minLength":1,"maxLength":128}},"required":["ref","name"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"root":semantic_root_schema(),"name":{"type":"string","maxLength":128},"rna_type":{"type":"string","maxLength":256},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","root","name","rna_type","changed","generation"],"additionalProperties":false}),
+            Risk::MutatingReversible,
+            Idempotency::NonIdempotent,
+        ),
+        semantic_descriptor(
             "driver.blender.semantic.datablock.remove",
             "Remove one root Blender datablock through its revision-bound semantic ref",
             json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
@@ -603,7 +621,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.relation.link",
             "Link one referenced datablock into an RNA collection relation exposing Blender link semantics",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema()},"required":["ref","property","target_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref","property","target_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -611,7 +629,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.relation.unlink",
             "Unlink one referenced datablock from an RNA collection relation exposing Blender unlink semantics",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema()},"required":["ref","property","target_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref","property","target_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -619,7 +637,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.relation.set",
             "Set one safe RNA pointer relation to another revision-bound semantic ref or null",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]}},"required":["ref","property","target_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]},"allow_shared":allow_shared.clone()},"required":["ref","property","target_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -1399,7 +1417,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.add",
             "Create one bounded non-script node inside a referenced Blender NodeTree",
-            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"type":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z][A-Za-z0-9_]*$"},"name":{"type":"string","minLength":1,"maxLength":128}},"required":["tree_ref","type"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"type":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z][A-Za-z0-9_]*$"},"name":{"type":"string","minLength":1,"maxLength":128},"allow_shared":allow_shared.clone()},"required":["tree_ref","type"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","maxLength":128},"node_type":{"type":"string","maxLength":256},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","name","node_type","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -1407,7 +1425,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.remove",
             "Remove one revision-bound node from its Blender NodeTree",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["tree_ref","changed","generation"],"additionalProperties":false}),
             Risk::Destructive,
             Idempotency::Destructive,
@@ -1415,7 +1433,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.link",
             "Create one typed link between two NodeSocket refs in the same NodeTree",
-            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"from_socket_ref":semantic_ref_schema(),"to_socket_ref":semantic_ref_schema()},"required":["tree_ref","from_socket_ref","to_socket_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"from_socket_ref":semantic_ref_schema(),"to_socket_ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["tree_ref","from_socket_ref","to_socket_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -1423,7 +1441,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.unlink",
             "Remove one revision-bound NodeLink",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["tree_ref","changed","generation"],"additionalProperties":false}),
             Risk::Destructive,
             Idempotency::Destructive,
@@ -1439,7 +1457,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.property.set",
             "Set one RNA property through the bounded typed semantic codec and rotate generation",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"value":value.clone()},"required":["ref","property","value"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"value":value.clone(),"allow_shared":allow_shared.clone()},"required":["ref","property","value"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"value":value.clone(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","value","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -1447,7 +1465,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.property.reset",
             "Reset one generically managed RNA property to its Blender default and rotate generation",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone()},"required":["ref","property"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"allow_shared":allow_shared},"required":["ref","property"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id,"value":value,"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","value","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -1903,6 +1921,88 @@ fn capability(command: &str) -> Result<Capability> {
         .find(|capability| capability.descriptor.name == command)
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "Blender capability is not registered"))
 }
+/// Structured detail of a write refused because the datablock it changes is used by several
+/// Objects. Names are untrusted file content: bounded, control characters replaced.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedDataDetail {
+    rna_type: String,
+    name: String,
+    objects: Vec<String>,
+    count: u32,
+    complete: bool,
+    hint: String,
+}
+
+const SHARED_NAMED_OBJECTS: usize = 8;
+
+fn shared_name(value: &str) -> Option<String> {
+    (!value.is_empty() && value.chars().count() <= 256).then(|| {
+        value
+            .chars()
+            .map(|ch| if ch.is_control() { '?' } else { ch })
+            .collect()
+    })
+}
+
+fn shared_data_conflict(value: &Value) -> Result<Error> {
+    let mismatch = || {
+        Error::new(
+            ErrorCode::ProtocolMismatch,
+            "Blender shared-data refusal exceeds its fixed schema",
+        )
+    };
+    let detail: SharedDataDetail = serde_json::from_value(value.clone()).map_err(|_| mismatch())?;
+    let hint = match detail.hint.as_str() {
+        "copy" => {
+            "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+        }
+        "object_data" => {
+            "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them."
+        }
+        "slot_link" => {
+            "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them."
+        }
+        _ => return Err(mismatch()),
+    };
+    let rna_type = (!detail.rna_type.is_empty()
+        && detail.rna_type.len() <= 64
+        && detail
+            .rna_type
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    .then_some(detail.rna_type)
+    .ok_or_else(mismatch)?;
+    let name = shared_name(&detail.name).ok_or_else(mismatch)?;
+    let objects = detail
+        .objects
+        .iter()
+        .map(|object| shared_name(object))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(mismatch)?;
+    let named = objects.len();
+    let count = usize::try_from(detail.count).map_err(|_| mismatch())?;
+    if named > SHARED_NAMED_OBJECTS
+        || count < named
+        || count > 4096
+        || (named < SHARED_NAMED_OBJECTS.min(count))
+        || (detail.complete && count < 2)
+    {
+        return Err(mismatch());
+    }
+    let mut names = objects.join(", ");
+    if count > named {
+        names.push_str(", ...");
+    }
+    let qualifier = if detail.complete { "" } else { " or more" };
+    let mut error = Error::new(
+        ErrorCode::Conflict,
+        format!("{rna_type} '{name}' is shared by {count}{qualifier} objects ({names}). {hint}"),
+    );
+    error.candidates = objects;
+    Ok(error)
+}
+
 fn bridge_error_code(value: &str) -> ErrorCode {
     match value {
         "NotFound" => ErrorCode::NotFound,
@@ -2026,18 +2126,24 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
                 failure.native_diagnostic = Some(Box::new(diagnostic));
                 return Err(failure);
             }
-            if error.len() != 1 {
-                return Err(Error::new(
-                    ErrorCode::ProtocolMismatch,
-                    "Blender error response exceeds its fixed schema",
-                ));
-            }
             let code = error.get("code").and_then(Value::as_str).ok_or_else(|| {
                 Error::new(
                     ErrorCode::ProtocolMismatch,
                     "Blender error response lacks a code",
                 )
             })?;
+            if code == "Conflict"
+                && error.len() == 2
+                && let Some(shared) = error.get("shared")
+            {
+                return Err(shared_data_conflict(shared)?);
+            }
+            if error.len() != 1 {
+                return Err(Error::new(
+                    ErrorCode::ProtocolMismatch,
+                    "Blender error response exceeds its fixed schema",
+                ));
+            }
             Err(Error::new(
                 bridge_error_code(code),
                 "Blender rejected the typed operation",
@@ -2733,6 +2839,7 @@ mod tests {
         assert!(names.contains("driver.blender.introspect.operator.describe"));
         assert!(names.contains("driver.blender.semantic.property.set"));
         assert!(names.contains("driver.blender.semantic.type.describe"));
+        assert!(names.contains("driver.blender.semantic.datablock.copy"));
         assert!(!names.iter().any(|name| name.contains("python")));
         assert!(!names.iter().any(|name| name.ends_with("operator.invoke")));
         for capability in capabilities {
@@ -3154,6 +3261,87 @@ mod tests {
         ] {
             assert!(decode_bridge_response(malformed).is_err());
         }
+    }
+
+    #[test]
+    fn shared_data_refusal_names_the_affected_objects() {
+        let error = decode_bridge_response(
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["Chair.001","Chair.002","Chair.003"],"count":3,"complete":true,"hint":"copy"}}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            error.message,
+            "Material 'Wood' is shared by 3 objects (Chair.001, Chair.002, Chair.003). Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+        );
+        assert_eq!(error.candidates, ["Chair.001", "Chair.002", "Chair.003"]);
+
+        let names = (0..8)
+            .map(|i| format!("\"S.{i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many = format!(
+            r#"{{"ok":false,"error":{{"code":"Conflict","shared":{{"rna_type":"Mesh","name":"Seat\nMesh","objects":[{names}],"count":12,"complete":true,"hint":"object_data"}}}}}}"#
+        );
+        let error = decode_bridge_response(many.as_bytes()).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("Mesh 'Seat?Mesh' is shared by 12 objects (S.0, S.1, S.2, S.3, S.4, S.5, S.6, S.7, ...). Generic semantics"),
+            "{}",
+            error.message
+        );
+
+        for malformed in [
+            // Detail is only accepted on a Conflict, with its fixed fields and known hints.
+            br#"{"ok":false,"error":{"code":"NotFound","shared":{"rna_type":"Material","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"rm -rf"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"copy","message":"leak"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Mat erial","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A"],"count":3,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A"],"count":1,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"","objects":["A","B"],"count":2,"complete":true,"hint":"copy"}}}"#.as_slice(),
+        ] {
+            let error = decode_bridge_response(malformed).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn content_writes_accept_allow_shared() {
+        for command in [
+            "driver.blender.semantic.property.set",
+            "driver.blender.semantic.property.reset",
+            "driver.blender.semantic.relation.set",
+            "driver.blender.semantic.relation.link",
+            "driver.blender.semantic.relation.unlink",
+            "driver.blender.node.add",
+            "driver.blender.node.remove",
+            "driver.blender.node.link",
+            "driver.blender.node.unlink",
+        ] {
+            let schema = &capability(command).unwrap().descriptor.input_schema;
+            assert_eq!(
+                schema["properties"]["allow_shared"]["type"], "boolean",
+                "{command}"
+            );
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == "allow_shared"),
+                "{command}"
+            );
+        }
+        let copy = capability("driver.blender.semantic.datablock.copy").unwrap();
+        assert_eq!(copy.descriptor.risk, Risk::MutatingReversible);
+        assert_eq!(copy.descriptor.idempotency, Idempotency::NonIdempotent);
+        assert!(
+            copy.descriptor.input_schema["properties"]
+                .get("allow_shared")
+                .is_none()
+        );
     }
 }
 
