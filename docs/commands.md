@@ -2352,6 +2352,7 @@ Idempotency: `idempotent`. Dry run: `true`.
       "type": "string",
       "enum": [
         "CYCLES",
+        "BLENDER_EEVEE",
         "BLENDER_EEVEE_NEXT"
       ]
     },
