@@ -108,7 +108,7 @@ fn session_note(offer: &GrantOffer) -> String {
         );
     }
     format!(
-        "\"{APPROVE_SESSION}\" lets this command run again without asking, for up to {} operations or {} minutes. Changes to more than {} items at once, and destructive, secret, code-execution and privilege-sensitive actions, always ask.",
+        "\"{APPROVE_SESSION}\" lets this command run again without asking, for up to {} operations or {} minutes, for every conversation that reaches Semwright through the same app connection. Changes to more than {} items at once, and destructive, secret, code-execution and privilege-sensitive actions, always ask.",
         offer.max_operations,
         offer.ttl_seconds.div_ceil(60),
         offer.max_items_per_operation,
@@ -448,6 +448,7 @@ mod tests {
         assert_eq!(heading, "Allow driver.figma.frame.delete?");
         assert!(body.contains("up to 50 operations or 15 minutes"));
         assert!(body.contains("more than 25 items"));
+        assert!(body.contains("every conversation that reaches Semwright through the same app"));
     }
 
     #[cfg(target_os = "linux")]
