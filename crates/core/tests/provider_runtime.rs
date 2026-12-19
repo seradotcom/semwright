@@ -50,6 +50,9 @@ struct FixtureProvider {
     validated: AtomicUsize,
     entered: Notify,
     release: Notify,
+    shutdown_held: AtomicBool,
+    shutdown_entered: Notify,
+    shutdown_release: Notify,
 }
 struct BuiltinEventBackend {
     signal: broadcast::Sender<ProviderSignal>,
@@ -121,6 +124,9 @@ impl FixtureProvider {
             validated: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
+            shutdown_held: AtomicBool::new(false),
+            shutdown_entered: Notify::new(),
+            shutdown_release: Notify::new(),
         })
     }
 
@@ -145,6 +151,9 @@ impl FixtureProvider {
             validated: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
+            shutdown_held: AtomicBool::new(false),
+            shutdown_entered: Notify::new(),
+            shutdown_release: Notify::new(),
         })
     }
 }
@@ -302,6 +311,10 @@ impl Provider for FixtureProvider {
     async fn shutdown(&self) -> Result<()> {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
         self.closed.cancel();
+        if self.shutdown_held.load(Ordering::SeqCst) {
+            self.shutdown_entered.notify_one();
+            self.shutdown_release.notified().await;
+        }
         Ok(())
     }
 }
@@ -886,6 +899,43 @@ async fn recovery_rejects_other_identity_and_owner_removal() {
             .code,
         ErrorCode::Conflict
     );
+    assert!(fixture.broker.describe("driver.fixture.count").is_err());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn driver_being_removed_is_not_recovered_while_it_shuts_down() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let previous: Arc<dyn Provider> = fixture.provider.clone();
+    fixture.provider.shutdown_held.store(true, Ordering::SeqCst);
+    let broker = fixture.broker.clone();
+    let removal = tokio::spawn(async move { broker.remove_provider("driver:fixture").await });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.provider.shutdown_entered.notified(),
+    )
+    .await
+    .unwrap();
+    // The process has exited and the entry is still registered while removal waits.
+    wait_inactive(&fixture.broker).await;
+    assert!(!fixture.broker.provider_recovery_eligible(&previous));
+    assert_eq!(
+        fixture
+            .broker
+            .replace_disconnected_provider(&previous, FixtureProvider::new())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    fixture.provider.shutdown_held.store(false, Ordering::SeqCst);
+    fixture.provider.shutdown_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), removal)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(fixture.broker.describe("driver.fixture.count").is_err());
     fixture.broker.shutdown().await;
 }
