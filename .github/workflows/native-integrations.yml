@@ -619,7 +619,8 @@ jobs:
           cargo build --locked -p semwright-plugin-host --bin semwright-sandbox \
             -p semwright-mlt-video-driver --bin semwright-mlt-video-driver \
             -p semwright-kicad-driver --bin semwright-kicad-driver
-          cargo test --locked -p semwright-mlt-video-driver real_mlt_video_driver_runs_inside_sandbox -- --ignored --nocapture 2>&1 | tee verification/native-ci/mlt-driver-live.log
+          # The live MLT sandbox test needs an externally prepared evidence root and
+          # Motion runtime; it runs in mlt-runtime-tools.yml, which provides both.
           cargo test --locked -p semwright-kicad-driver fake_kicad_ipc_runs_through_real_sandboxed_driver_host -- --ignored --nocapture 2>&1 | tee verification/native-ci/kicad-driver-live.log
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()

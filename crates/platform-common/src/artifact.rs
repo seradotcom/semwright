@@ -402,7 +402,8 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    // Windows and Linux scoped roots publish without replacement; macOS does not yet.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn no_replace_owned_handoff_refuses_without_modifying_destination() {
         let source = tempdir().unwrap();
@@ -453,7 +454,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[tokio::test]
     async fn no_replace_owned_handoff_preserves_winner_and_legacy_replacement() {
         let source = tempdir().unwrap();

@@ -124,6 +124,10 @@ impl Autostart {
         // The child is intentionally not awaited: it outlives this MCP session
         // like a user service and is reused by every later client.
         let child = command.spawn()?;
+        // Bind this session's connections to the broker it started. If the handle
+        // cannot be retained, connections still get the same-user, same-session check.
+        #[cfg(target_os = "windows")]
+        let _ = semwright_protocol::retain_spawned_broker(&child);
         drop(child);
         Ok(true)
     }

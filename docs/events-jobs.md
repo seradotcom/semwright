@@ -57,6 +57,12 @@ The current development implementation bounds retained state to:
 When a completed result exceeds the retention budget, lifecycle state remains available but
 the result body is omitted rather than retained unboundedly.
 
+The broker also reserves each submitted request ID per session for its current process lifetime.
+Reusing the same ID in that session returns `Conflict` with an uncertain outcome; inspect the
+original result before issuing another effect. The bounded fence fails closed at 65,536 IDs and
+does not provide durable idempotency across broker restarts or detect retries using a new ID.
+Revocation or cancellation does not roll back an effect that may already have been dispatched.
+
 Job lifecycle events include queued, started, cancellation-requested and terminal states.
 Those events are audience-scoped to the owning session.
 

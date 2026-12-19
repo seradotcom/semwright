@@ -13,9 +13,9 @@ use semwright_platform_api::launch::{
     ExecutableVerifier, MaterializedMount, MaterializedTool, Mount, MountClass,
     SANDBOX_HOST_TOOL_CHILD_ENV, SANDBOX_HOST_TOOL_CWD_ENV, SANDBOX_HOST_TOOL_TYPED_ARGS_ENV,
     SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV, SandboxChildControl, SandboxCpuAccounting,
-    SandboxLauncher, SandboxProcess, SandboxSpec, SealedToolSource, decode_materialized_mounts,
-    decode_materialized_tools, encode_materialized_mounts, encode_materialized_tools,
-    resolve_host_tool_args,
+    SandboxLauncher, SandboxProcess, SandboxSpec, SealedToolSource, WorkspaceMountBinding,
+    decode_materialized_mounts, decode_materialized_tools, encode_materialized_mounts,
+    encode_materialized_tools, resolve_host_tool_args,
 };
 use semwright_types::{Error, ErrorCode, Result, unique_id};
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path},
     sync::Arc,
@@ -47,18 +47,20 @@ use windows::Win32::{
         Authorization::{
             ConvertSidToStringSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
             GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
-            SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+            SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
             TRUSTEE_IS_USER, TRUSTEE_W,
         },
         CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName,
         EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+        INHERIT_ONLY_ACE,
         Isolation::{
             CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
         },
         NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
         SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        WinBuiltinAdministratorsSid, WinCapabilityInternetClientSid, WinLocalSystemSid,
+        WinBuiltinAdministratorsSid, WinCapabilityInternetClientSid, WinCreatorOwnerRightsSid,
+        WinLocalSystemSid,
         WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
             WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
@@ -98,6 +100,9 @@ use windows::Win32::{
     },
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
+
+mod workspace_mount_binding;
+use workspace_mount_binding::WindowsWorkspaceMountState;
 
 const MAX_EXECUTABLE: u64 = 64 * 1024 * 1024;
 const MAX_APPLICATION_EXECUTABLE: u64 = 512 * 1024 * 1024;
@@ -327,12 +332,9 @@ fn sid_matches(sid: PSID, expected: &[u8]) -> bool {
     unsafe { EqualSid(sid, PSID(expected.as_ptr().cast_mut().cast())).is_ok() }
 }
 
-/// Access bits that only trusted principals may hold on a pinned executable (and, for private
-/// data, any read access as well). The write side deliberately avoids `FILE_GENERIC_WRITE`: it
-/// includes `READ_CONTROL` and `SYNCHRONIZE`, which every ordinary read-and-execute grant
-/// (`0x1200a9`, e.g. BUILTIN\Users on Program Files) also carries, and would make every
-/// installed application look writable by Users.
-fn restricted_file_rights(private_data: bool) -> u32 {
+fn untrusted_acl_restricted_mask(private_data: bool, directory: bool) -> u32 {
+    // FILE_GENERIC_WRITE also contains READ_CONTROL and SYNCHRONIZE, which
+    // occur in ordinary read-only ACEs. Check its write-specific bits instead.
     let mutation = FILE_WRITE_DATA.0
         | FILE_APPEND_DATA.0
         | FILE_WRITE_EA.0
@@ -342,17 +344,24 @@ fn restricted_file_rights(private_data: bool) -> u32 {
         | WRITE_OWNER.0
         | GENERIC_WRITE.0
         | GENERIC_ALL.0;
-    // Private data stays as strict as before: any read grant, including the composite
-    // FILE_GENERIC_READ (attributes, extended attributes, security descriptor), is refused.
     let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
-    if private_data {
+    let mut restricted = if private_data {
         mutation | confidential
     } else {
         mutation
+    };
+    if directory {
+        restricted |= FILE_DELETE_CHILD.0;
     }
+    restricted
 }
 
-fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Result<()> {
+fn verify_trusted_file_acl(
+    file: &File,
+    kind: &str,
+    private_data: bool,
+    directory: bool,
+) -> Result<()> {
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -395,6 +404,12 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
             format!("Windows {kind} owner is not the current user, SYSTEM or Administrators"),
         ));
     }
+    // OWNER RIGHTS denotes the independently verified owner, not an arbitrary group.
+    let owner_rights = if directory || private_data {
+        Some(well_known_sid(WinCreatorOwnerRightsSid)?)
+    } else {
+        None
+    };
 
     let mut acl_info = ACL_SIZE_INFORMATION::default();
     // SAFETY: the DACL points into the live security descriptor retained by the RAII guard,
@@ -420,7 +435,7 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
         ));
     }
 
-    let restricted = restricted_file_rights(private_data);
+    let restricted = untrusted_acl_restricted_mask(private_data, directory);
 
     for index in 0..acl_info.AceCount {
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -440,6 +455,9 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
         }
         // SAFETY: GetAce returned storage owned by the live DACL/security descriptor.
         let header = unsafe { &*(raw.cast::<ACE_HEADER>()) };
+        if directory && !private_data && u32::from(header.AceFlags) & INHERIT_ONLY_ACE.0 != 0 {
+            continue;
+        }
         let ace_type = header.AceType as u32;
         if matches!(
             ace_type,
@@ -467,7 +485,10 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
                 ));
             }
             let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-            if !trusted.iter().any(|expected| sid_matches(sid, expected)) {
+            let trusted_owner_rights = owner_rights
+                .as_ref()
+                .is_some_and(|expected| sid_matches(sid, expected));
+            if !trusted.iter().any(|expected| sid_matches(sid, expected)) && !trusted_owner_rights {
                 return Err(Error::new(
                     ErrorCode::PermissionDenied,
                     format!(
@@ -549,14 +570,25 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verify path, identity, ACL, link count and size without reading the contents, so
+/// the size bound may exceed the in-memory read budget (for example a database).
 pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
-    read_private_data_file(path, max_bytes).map(drop)
+    read_verified_private_data_file(path, max_bytes, false, false).map(|_| ())
 }
 
 /// Verifies a private data file and returns its bytes, read through the same handle whose
 /// owner, DACL, link count, size and identity were checked, so the path is opened only once.
 pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
-    if max_bytes == 0 || max_bytes > 16 * 1024 * 1024 {
+    read_verified_private_data_file(path, max_bytes, false, true)
+}
+
+fn read_verified_private_data_file(
+    path: &Path,
+    max_bytes: u64,
+    allow_empty: bool,
+    read_contents: bool,
+) -> Result<Vec<u8>> {
+    if (max_bytes == 0 && !allow_empty) || (read_contents && max_bytes > 16 * 1024 * 1024) {
         return Err(Error::invalid(
             "Windows private-file verification budget is invalid",
         ));
@@ -605,12 +637,12 @@ pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
             "Windows private data source identity changed during validation",
         ));
     }
-    verify_trusted_file_acl(&file, "private data file", true)?;
+    verify_trusted_file_acl(&file, "private data file", true, false)?;
     let size = (u64::from(before.nFileSizeHigh) << 32) | u64::from(before.nFileSizeLow);
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
         || before.nNumberOfLinks != 1
-        || size == 0
+        || (size == 0 && !allow_empty)
         || size > max_bytes
     {
         return Err(Error::new(
@@ -618,10 +650,13 @@ pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
             "Unsafe Windows private data file type, link count or size",
         ));
     }
+    if !read_contents {
+        return Ok(Vec::new());
+    }
 
     let mut bytes = Vec::with_capacity(size as usize);
     file.by_ref().take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+    if (bytes.is_empty() && !allow_empty) || bytes.len() as u64 > max_bytes {
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
             "Windows private data file exceeds verification budget",
@@ -639,6 +674,76 @@ pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// Read owner-controlled data from the same handle whose identity and ACL were verified.
+/// The selected parent and its ancestors remain retained for the duration of the read.
+pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::invalid("Owner data file requires a parent directory"))?;
+    let _guard = retain_private_setup_directory(parent)?;
+    read_verified_private_data_file(&path, max_bytes, true, true)
+}
+
+/// Retain the selected setup directory and its ancestors while setup writes.
+/// Existing ACLs are verified rather than modified.
+pub struct PrivateSetupDirectory {
+    _directories: Vec<File>,
+}
+
+pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirectory> {
+    crate::paths::validate_private_data_directory(path)?;
+    let mut ancestors = path.ancestors().collect::<Vec<_>>();
+    ancestors.reverse();
+    let count = ancestors.len();
+    let mut retained = Vec::with_capacity(count);
+    for (index, ancestor) in ancestors.into_iter().enumerate() {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0);
+        let file = options.open(ancestor).map_err(|_| {
+            Error::new(
+                ErrorCode::PermissionDenied,
+                "Setup directory ancestry could not be safely retained",
+            )
+        })?;
+        let metadata = info(&file)?;
+        if metadata.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || metadata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "Setup directory ancestry must be non-reparse directories",
+            ));
+        }
+        // The volume anchor is retained against deletion/rename; its owner and
+        // DACL belong to the system rather than to the selected setup folder.
+        if index != 0 {
+            verify_trusted_file_acl(&file, "setup directory", index + 1 == count, true).map_err(
+                |mut error| {
+                    error.message = format!(
+                        "{} (setup path component {} of {})",
+                        error.message,
+                        index,
+                        count - 1
+                    );
+                    error
+                },
+            )?;
+        }
+        retained.push(file);
+    }
+    Ok(PrivateSetupDirectory {
+        _directories: retained,
+    })
 }
 
 fn verify_windows_executable(
@@ -667,7 +772,7 @@ fn verify_windows_executable(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     let mut file = options.open(path)?;
     let before = info(&file)?;
-    verify_trusted_file_acl(&file, "executable", false)?;
+    verify_trusted_file_acl(&file, "executable", false, false)?;
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.nNumberOfLinks != 1
         || before.nFileSizeHigh != 0
@@ -735,6 +840,13 @@ unsafe impl Send for NativeHandle {}
 impl NativeHandle {
     fn raw(&self) -> HANDLE {
         self.0
+    }
+
+    fn into_owned_handle(mut self) -> OwnedHandle {
+        let raw = self.0.0;
+        self.0 = HANDLE::default();
+        // SAFETY: ownership of this live HANDLE transfers to the standard owned guard.
+        unsafe { OwnedHandle::from_raw_handle(raw) }
     }
 
     fn into_file(mut self) -> File {
@@ -1179,14 +1291,23 @@ fn dacl_has_sid(path: &[u16], sid: PSID) -> Result<bool> {
         }
         // SAFETY: GetAce returned storage owned by the live DACL/security descriptor.
         let header = unsafe { &*(raw.cast::<ACE_HEADER>()) };
-        if header.AceType as u32 != ACCESS_ALLOWED_ACE_TYPE
-            || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
-        {
-            continue;
-        }
-        // SAFETY: a simple access-allowed ACE is at least ACCESS_ALLOWED_ACE bytes.
-        let ace = unsafe { &*(raw.cast::<ACCESS_ALLOWED_ACE>()) };
-        let ace_sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+        let ace_sid = match u32::from(header.AceType) {
+            ACCESS_ALLOWED_ACE_TYPE
+                if usize::from(header.AceSize) >= std::mem::size_of::<ACCESS_ALLOWED_ACE>() =>
+            {
+                // SAFETY: this live simple ACE includes the ACCESS_ALLOWED_ACE fields.
+                let ace = unsafe { &*(raw.cast::<ACCESS_ALLOWED_ACE>()) };
+                PSID((&ace.SidStart as *const u32).cast_mut().cast())
+            }
+            ACCESS_DENIED_ACE_TYPE
+                if usize::from(header.AceSize) >= std::mem::size_of::<ACCESS_DENIED_ACE>() =>
+            {
+                // SAFETY: this live simple ACE includes the ACCESS_DENIED_ACE fields.
+                let ace = unsafe { &*(raw.cast::<ACCESS_DENIED_ACE>()) };
+                PSID((&ace.SidStart as *const u32).cast_mut().cast())
+            }
+            _ => continue,
+        };
         // SAFETY: both SIDs are live for this comparison.
         if unsafe { EqualSid(ace_sid, sid).is_ok() } {
             return Ok(true);
@@ -1328,7 +1449,14 @@ fn dacl_has_deny(
 }
 
 fn revoke_mount_sid(path: &[u16], sid: PSID) -> Result<()> {
-    set_mount_ace(path, sid, REVOKE_ACCESS, 0, NO_INHERITANCE)?;
+    let (dacl, _descriptor) = named_dacl(path)?;
+    // REVOKE_ACCESS removes ALLOW, not DENY. Replace this SID's entries with a
+    // zero-rights ALLOW in a private ACL, then remove that entry in another private
+    // ACL. Apply only the final ACL, preserving other trustees and their flags.
+    // No intermediate DACL without the original DENY is exposed on the object.
+    let replaced = mount_acl_with_ace(dacl, sid, SET_ACCESS, 0, NO_INHERITANCE)?;
+    let removed = mount_acl_with_ace(replaced.0, sid, REVOKE_ACCESS, 0, NO_INHERITANCE)?;
+    apply_mount_acl(path, &removed)?;
     if dacl_has_sid(path, sid)? {
         return Err(Error::new(
             ErrorCode::SandboxDenied,
@@ -1346,6 +1474,17 @@ fn set_mount_ace(
     inheritance: windows::Win32::Security::ACE_FLAGS,
 ) -> Result<()> {
     let (dacl, _descriptor) = named_dacl(path)?;
+    let updated = mount_acl_with_ace(dacl, sid, access_mode, permissions, inheritance)?;
+    apply_mount_acl(path, &updated)
+}
+
+fn mount_acl_with_ace(
+    dacl: *mut ACL,
+    sid: PSID,
+    access_mode: windows::Win32::Security::Authorization::ACCESS_MODE,
+    permissions: u32,
+    inheritance: windows::Win32::Security::ACE_FLAGS,
+) -> Result<LocalAcl> {
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: permissions,
         grfAccessMode: access_mode,
@@ -1368,8 +1507,11 @@ fn set_mount_ace(
             "Windows sandbox mount ACE could not be constructed",
         ));
     }
-    let updated = LocalAcl(updated);
-    // SAFETY: path is NUL-terminated and updated contains a valid ACL allocated above.
+    Ok(LocalAcl(updated))
+}
+
+fn apply_mount_acl(path: &[u16], updated: &LocalAcl) -> Result<()> {
+    // SAFETY: path is NUL-terminated and updated owns a valid SetEntriesInAclW ACL.
     let status = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path.as_ptr()),
@@ -1471,6 +1613,7 @@ fn validate_mount_tree(root: &Path) -> Result<(FileIdentity, bool)> {
 }
 
 struct PreparedMountGrant {
+    workspace_mount: Option<Mount>,
     path: Vec<u16>,
     identity: FileIdentity,
     materialized: MaterializedMount,
@@ -1531,6 +1674,7 @@ fn prepare_mount_grant(mount: &Mount) -> Result<PreparedMountGrant> {
             | DELETE.0;
     }
     Ok(PreparedMountGrant {
+        workspace_mount: (mount.class == MountClass::Workspace).then(|| mount.clone()),
         path: wide_null(mount.source.as_os_str())?,
         identity,
         materialized: MaterializedMount {
@@ -1567,6 +1711,7 @@ fn prepare_tool_staging_traverse(staging_root: &Path) -> Result<PreparedMountGra
         .ok_or_else(|| Error::invalid("Windows sealed-tool staging root must be Unicode"))?
         .to_owned();
     Ok(PreparedMountGrant {
+        workspace_mount: None,
         path: wide_null(staging_root.as_os_str())?,
         identity,
         materialized: MaterializedMount {
@@ -1592,6 +1737,7 @@ fn prepare_tool_staging_traverse(staging_root: &Path) -> Result<PreparedMountGra
 }
 
 struct WindowsMountGrant {
+    workspace_binding: Result<Option<Arc<WindowsWorkspaceMountState>>>,
     path: Vec<u16>,
     sid: Vec<u8>,
     active: bool,
@@ -1601,6 +1747,7 @@ struct WindowsMountGrant {
 impl WindowsMountGrant {
     fn grant(prepared: &PreparedMountGrant, sid: PSID) -> Result<Self> {
         let sid_bytes = copy_sid_bytes(sid)?;
+        let workspace_binding = WindowsWorkspaceMountState::prepare(prepared, &sid_bytes);
         let owned_sid = PSID(sid_bytes.as_ptr().cast_mut().cast());
         if dacl_has_sid(&prepared.path, owned_sid)? {
             return Err(Error::new(
@@ -1661,7 +1808,15 @@ impl WindowsMountGrant {
                 "Windows sandbox mount allow/deny ACE verification failed",
             ));
         }
+        // A capsule failure grants no owner authority but does not change ordinary launch.
+        let workspace_binding = workspace_binding.and_then(|binding| {
+            if let Some(state) = &binding {
+                state.activate()?;
+            }
+            Ok(binding)
+        });
         Ok(Self {
+            workspace_binding,
             path: prepared.path.clone(),
             sid: sid_bytes,
             active: true,
@@ -1683,6 +1838,7 @@ impl WindowsMountGrant {
             prepared.inheritance,
         )?;
         Ok(Self {
+            workspace_binding: Ok(None),
             path: prepared.path.clone(),
             sid: sid_bytes,
             active: true,
@@ -1691,6 +1847,9 @@ impl WindowsMountGrant {
     }
 
     fn revoke(&mut self) -> Result<()> {
+        if let Ok(Some(binding)) = &self.workspace_binding {
+            binding.invalidate();
+        }
         if !self.active {
             return Ok(());
         }
@@ -2256,6 +2415,19 @@ impl SandboxChildControl for NativeSandboxChild {
         Some(self.pid)
     }
 
+    fn workspace_mount_bindings(&self) -> Result<Vec<Arc<dyn WorkspaceMountBinding>>> {
+        if self.exited {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Sandbox process has already exited",
+            ));
+        }
+        workspace_mount_binding::capture_workspace_mount_bindings(
+            &self.mount_grants,
+            self.process.raw(),
+        )
+    }
+
     async fn kill(&mut self) -> Result<()> {
         if self.observed_exit()? {
             return Ok(());
@@ -2708,23 +2880,39 @@ mod verifier_tests {
     fn read_and_execute_grants_are_not_restricted_rights() {
         // The mask Windows writes for "RX" on Program Files (BUILTIN\Users, app packages).
         let read_execute = 0x0012_00a9;
-        assert_eq!(read_execute & restricted_file_rights(false), 0);
+        assert_eq!(
+            read_execute & untrusted_acl_restricted_mask(false, false),
+            0
+        );
         // Read access to private data is still confidential.
-        assert_ne!(read_execute & restricted_file_rights(true), 0);
-        for write in [
+        assert_ne!(read_execute & untrusted_acl_restricted_mask(true, false), 0);
+        assert_ne!(
+            FILE_GENERIC_WRITE.0 & untrusted_acl_restricted_mask(false, false),
+            0
+        );
+    }
+
+    #[test]
+    fn read_only_ancestor_rights_do_not_grant_mutation() {
+        let ancestor = untrusted_acl_restricted_mask(false, true);
+        assert_eq!(ancestor & FILE_GENERIC_READ.0, 0);
+        for right in [
             FILE_WRITE_DATA.0,
             FILE_APPEND_DATA.0,
             FILE_WRITE_EA.0,
             FILE_WRITE_ATTRIBUTES.0,
+            FILE_DELETE_CHILD.0,
             DELETE.0,
             WRITE_DAC.0,
             WRITE_OWNER.0,
             GENERIC_WRITE.0,
             GENERIC_ALL.0,
-            FILE_GENERIC_WRITE.0,
         ] {
-            assert_ne!(write & restricted_file_rights(false), 0);
+            assert_ne!(ancestor & right, 0, "mutation right {right:#x}");
         }
+        let private = untrusted_acl_restricted_mask(true, true);
+        assert_ne!(private & FILE_READ_DATA.0, 0);
+        assert_ne!(private & GENERIC_READ.0, 0);
     }
 
     #[test]

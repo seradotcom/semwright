@@ -2,6 +2,8 @@
 //! There is no client receipt admission route and no alternate execution scheduler.
 //! Durable owner identity is supplied once by the trusted host from the OS user principal;
 //! request sessions remain ephemeral and are never persisted as ownership.
+mod native_source;
+
 use super::*;
 use g::composition::{self as c, Digest, Owner, PrincipalBinding};
 use semwright_platform_api::filesystem::ScopedFilesystem;
@@ -23,6 +25,16 @@ struct ProjectBoundary {
     root: String,
     root_binding: Digest,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeProvenanceSelection {
+    provider: String,
+    resource: String,
+    stable_id: String,
+    #[serde(default)]
+    dependency_causes: bool,
+}
+
 pub(super) struct ProjectGraphs {
     home: PathBuf,
     principal: PrincipalBinding,
@@ -238,6 +250,46 @@ impl ProjectGraphs {
         }
         Ok(())
     }
+    /// Reuse the same private Graph owner/root boundary for an explicit native
+    /// resource association supplied by trusted PolicyConfig. The native ID is
+    /// never parsed as a Graph ID and file_scope does not infer native membership.
+    pub(super) fn authorize_native_read(
+        &mut self,
+        policy: &Policy,
+        context: &Context,
+        mapping: &semwright_policy::NativeResourceReadPolicy,
+    ) -> Result<()> {
+        context.check_cancelled()?;
+        let root = policy
+            .config()
+            .filesystem
+            .iter()
+            .find(|root| root.name == mapping.root && root.read)
+            .ok_or_else(|| Error::new(ErrorCode::PolicyDenied, "Native resource access denied"))?;
+        let id = g::ProjectId::parse(mapping.project.clone()).map_err(graph_error)?;
+        self.open_existing(&id, root)?;
+        let access = g::ProjectAccess::authorized(
+            Owner {
+                session: context.session.clone(),
+                principal: self.principal.clone(),
+            },
+            id.clone(),
+            None,
+            false,
+            Digest::parse(policy.grant_fingerprint())
+                .map_err(|_| Error::invalid("Grant fingerprint"))?,
+        )
+        .map_err(graph_error)?;
+        self.stores
+            .get(&id)
+            .ok_or_else(|| Error::new(ErrorCode::PolicyDenied, "Native resource access denied"))?
+            .graph()
+            .map_err(graph_error)?
+            .file_scope(&access, &root.name)
+            .map_err(graph_error)?;
+        context.check_cancelled()
+    }
+
     fn execute(
         &mut self,
         policy: &Policy,
@@ -259,7 +311,33 @@ impl ProjectGraphs {
                 json!({"project":id,"graph_schema":1,"result":{"created":true,"snapshot":0}}),
             );
         }
-        let id = project_id(args)?;
+        let native_selection = if command == "project.asset.provenance" {
+            args.get("native")
+                .map(decode::<NativeProvenanceSelection>)
+                .transpose()?
+        } else {
+            None
+        };
+        let id = if let Some(selection) = &native_selection {
+            if args.get("project").is_some() || args.get("asset").is_some() {
+                return Err(Error::invalid(
+                    "Choose one Project Graph provenance selector",
+                ));
+            }
+            let mapping = policy
+                .native_read_mapping(&selection.provider, &selection.resource)
+                .filter(|mapping| {
+                    mapping.root == root_name
+                        && !policy
+                            .config()
+                            .deny
+                            .contains(semwright_types::NATIVE_RESOURCE_READ_REQUIREMENT)
+                })
+                .ok_or_else(|| Error::new(ErrorCode::PolicyDenied, "Project access denied"))?;
+            g::ProjectId::parse(mapping.project.clone()).map_err(graph_error)?
+        } else {
+            project_id(args)?
+        };
         self.open_existing(&id, root)?;
         let owner = Owner {
             session: context.session.clone(),
@@ -288,11 +366,37 @@ impl ProjectGraphs {
             .stores
             .get_mut(&id)
             .ok_or_else(|| Error::new(ErrorCode::Internal, "Project store unavailable"))?;
-        let scoped = store
-            .graph()
-            .map_err(graph_error)?
-            .file_scope(&full, root_name)
-            .map_err(graph_error)?;
+        let graph = store.graph().map_err(graph_error)?;
+        let scoped = if command == "project.asset.provenance" {
+            // Read-only owner mappings are explicit; a native locator never
+            // inherits visibility from a file path or an identically named ID.
+            let config = policy.config();
+            let native_resources = config
+                .native_resource_reads
+                .iter()
+                .filter(|_| {
+                    !config
+                        .deny
+                        .contains(semwright_types::NATIVE_RESOURCE_READ_REQUIREMENT)
+                })
+                .flat_map(|provider| {
+                    provider
+                        .resources
+                        .iter()
+                        .filter(|mapping| {
+                            mapping.root == root_name && mapping.project == id.as_str()
+                        })
+                        .map(|mapping| c::ResourceKey {
+                            provider: provider.provider.clone(),
+                            resource: mapping.resource.clone(),
+                        })
+                })
+                .collect();
+            graph.provenance_scope(&full, root_name, &native_resources)
+        } else {
+            graph.file_scope(&full, root_name)
+        }
+        .map_err(graph_error)?;
         let result = match command {
             "project.asset.register" => {
                 let limit = byte_limit(args)?;
@@ -339,17 +443,95 @@ impl ProjectGraphs {
                     .inspect(&scoped, &asset_id(args)?)
                     .map_err(graph_error)?,
             )?,
-            "project.asset.provenance" => serde_json::to_value(
-                store
-                    .graph()
-                    .map_err(graph_error)?
+            "project.asset.provenance" => {
+                let graph = store.graph().map_err(graph_error)?;
+                let native = native_selection.is_some();
+                let with_causes = native_selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dependency_causes);
+                let asset = match native_selection {
+                    Some(selection) => graph
+                        .native_provenance_asset(
+                            &scoped,
+                            &c::ResourceKey {
+                                provider: selection.provider,
+                                resource: selection.resource,
+                            },
+                            &selection.stable_id,
+                        )
+                        .map_err(graph_error)?,
+                    None => asset_id(args)?,
+                };
+                let provenance = graph
                     .provenance(
                         &scoped,
-                        &asset_id(args)?,
+                        &asset,
                         args["limit"].as_u64().unwrap_or(64) as usize,
                     )
-                    .map_err(graph_error)?,
-            )?,
+                    .map_err(graph_error)?;
+                if native {
+                    let inputs = provenance
+                        .producer
+                        .iter()
+                        .flat_map(|producer| &producer.inputs)
+                        .map(|pin| {
+                            let source = graph.inspect(&scoped, &pin.asset).map_err(graph_error)?;
+                            Ok(json!({
+                                "asset": pin.asset,
+                                "label": source.asset.label,
+                                "used_revision": pin.revision,
+                                "observed_revision": source.latest_revision,
+                                "requires_reconcile": source.knowledge.requires_reconcile
+                            }))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let observed = graph
+                        .native_observed_state(&scoped, &asset)
+                        .map_err(graph_error)?;
+                    let revision = observed.and_then(|(_, revision, _)| match revision {
+                        c::Revision::Counter(revision) => Some(revision.to_string()),
+                        _ => None,
+                    });
+                    // The mount maps the source into the owner's Graph. Only
+                    // a produced master with an observed byte fingerprint can
+                    // identify the output independently of the selected UUID.
+                    let master_digest = if provenance.producer.is_some()
+                        && matches!(
+                            &provenance.asset.asset.locator,
+                            Some(g::DurableLocator::Native { resolver, resolver_version: 1, .. })
+                                if resolver == "motionwright-saved-master"
+                        ) {
+                        observed.and_then(|(_, _, fingerprint)| fingerprint.bytes.as_ref())
+                    } else {
+                        None
+                    };
+                    let mut response = json!({
+                        "schema": "semwright.native-graph-provenance/1",
+                        "subject_generation": observed.map(|(generation, _, _)| generation),
+                        "subject_revision": revision,
+                        "view": provenance,
+                        "inputs": inputs
+                    });
+                    if let Some(digest) = master_digest {
+                        response["subject_sha256"] = json!(digest);
+                    }
+                    if with_causes
+                        && provenance
+                            .reasons
+                            .iter()
+                            .any(|reason| matches!(reason, g::ProvenanceReason::InputStale { .. }))
+                    {
+                        response["dependency_causes"] = serde_json::to_value(
+                            graph
+                                .stale_dependency_causes(&scoped, &asset)
+                                .map_err(graph_error)?,
+                        )?;
+                    }
+                    response
+                } else {
+                    serde_json::to_value(provenance)?
+                }
+            }
             "project.asset.rename" => {
                 let asset = asset_id(args)?;
                 let label = arg_str(args, "label")?.to_owned();
@@ -810,6 +992,14 @@ fn prospective_canonical_directory(directory: &Path) -> Result<PathBuf> {
         Err(error) => Err(error.into()),
     }
 }
+/// Commands whose action re-enters `Broker::execute` and so must run without the execution gate.
+pub(super) fn reenters_broker(command: &str) -> bool {
+    matches!(
+        command,
+        native_source::RECONCILE | native_source::NATIVE_ORIGIN | native_source::RECORD_MASTER
+    )
+}
+
 impl Broker {
     /// Trusted host registration only. This creates no command route and grants no authority.
     pub fn register_rebuild_preparation_relation(
@@ -938,6 +1128,19 @@ impl Broker {
         command: String,
         args: Value,
     ) -> Result<Value> {
+        #[cfg(test)]
+        if reenters_broker(&command) && self.execution_gate.try_write().is_err() {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "Native project command entered while the execution gate was held",
+            ));
+        }
+        match command.as_str() {
+            native_source::RECONCILE => return self.reconcile_native_source(context, args).await,
+            native_source::NATIVE_ORIGIN => return self.native_origin(context, args).await,
+            native_source::RECORD_MASTER => return self.record_native_master(context, args).await,
+            _ => {}
+        }
         let broker = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             context.check_cancelled()?;
