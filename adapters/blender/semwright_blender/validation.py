@@ -43,3 +43,30 @@ def validate(value, schema, depth=0):
     elif kind in ("integer", "number"):
         if not schema.get("minimum", -math.inf) <= value <= schema.get("maximum", math.inf):
             raise CommandError("InvalidArgument", "Number outside bounds")
+
+
+# Blender version compatibility helpers shared by the add-on and the sandboxed driver runtime.
+
+def _live_property(owner, name):
+    """Return the RNA property if it exists and is not deprecated in this Blender build."""
+    prop = owner.bl_rna.properties.get(name)
+    if prop is None or getattr(prop, "is_deprecated", False):
+        return None
+    return prop
+
+
+def uses_nodes(owner):
+    """True when a Material/World renders through its node tree.
+
+    Blender 4.x honours `use_nodes`; Blender 5 always uses nodes, deprecates `use_nodes` and removes
+    it in 6.0, so the flag is read only where it still means something.
+    """
+    if owner.node_tree is None:
+        return False
+    return _live_property(owner, "use_nodes") is None or bool(owner.use_nodes)
+
+
+def ensure_nodes(owner):
+    """Give a Material/World its node tree on every supported Blender version."""
+    if _live_property(owner, "use_nodes") is not None and not owner.use_nodes:
+        owner.use_nodes = True

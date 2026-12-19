@@ -68,7 +68,8 @@ scene.collection.objects.link(anchor)
 props = bpy.data.collections.new("Props")
 scene.collection.children.link(props)
 material = bpy.data.materials.new("Paint")
-material.use_nodes = True
+if material.node_tree is None:  # Blender 4.x; Blender 5 materials always have nodes
+    material.use_nodes = True
 body.data.materials.append(material)
 
 base = snapshot()
