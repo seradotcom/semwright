@@ -11,6 +11,15 @@
   the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
   changes) wait until three seconds after the last input. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
+  dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
+  recognition pass over a flattened, high-contrast copy of the image adds words the first pass
+  missed, such as light-gray values in dark fields. The estimated Windows confidence now marks
+  repeated-letter and shuffled letter/digit noise as weak and ignores interface glyphs such as a
+  panel's `>`, so `min_confidence` drops noise instead of labels. `ambiguous` counts every match,
+  also those beyond `max_elements`. Windows results add `window_center` and `image_scale` so a
+  full-size read and a reduced `screen.capture_window` agree on coordinates, and capturing a
+  minimized window fails at once instead of timing out.
 - Blender generic writes no longer change shared data silently. `semantic.property.set/reset`,
   `semantic.relation.set/link/unlink` and `node.add/remove/link/unlink` refuse with `Conflict` when
   the datablock they change is used by two or more Objects, for example a color inside a Material

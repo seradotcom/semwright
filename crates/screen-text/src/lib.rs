@@ -169,6 +169,65 @@ impl Recognition {
     }
 }
 
+impl Recognition {
+    /// Adds the lines of a second pass over the same image (for example on
+    /// [`raster::flatten_background`]) whose words the first pass did not already cover.
+    ///
+    /// A word is new when its box overlaps no word of `self` by more than a third of the
+    /// smaller box; overlapping words keep the first pass reading. Only whole new words are
+    /// added, grouped into new lines, so a reading never mixes the two passes.
+    pub fn merge_missing(mut self, other: Recognition) -> Self {
+        let overlaps = |a: &Rect, b: &Rect| {
+            let w = a.right().min(b.right()) - a.x.max(b.x);
+            let h = a.bottom().min(b.bottom()) - a.y.max(b.y);
+            if w <= 0.0 || h <= 0.0 {
+                return false;
+            }
+            let smaller = (a.width * a.height).min(b.width * b.height).max(1.0);
+            w * h > smaller / 3.0
+        };
+        let known: Vec<Rect> = self
+            .lines
+            .iter()
+            .flat_map(|l| {
+                if l.words.is_empty() {
+                    vec![l.bounds]
+                } else {
+                    l.words.iter().map(|w| w.bounds).collect()
+                }
+            })
+            .collect();
+        for line in other.lines {
+            let words: Vec<Word> = line
+                .words
+                .into_iter()
+                .filter(|w| {
+                    !w.text.trim().is_empty() && !known.iter().any(|k| overlaps(k, &w.bounds))
+                })
+                .collect();
+            let Some(bounds) = Rect::union(words.iter().map(|w| &w.bounds)) else {
+                continue;
+            };
+            let text = words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let confidence = words
+                .iter()
+                .map(|w| w.confidence)
+                .try_fold(1.0_f64, |acc, c| c.map(|c| acc.min(c)));
+            self.lines.push(Line {
+                text,
+                bounds,
+                confidence,
+                words,
+            });
+        }
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchMode {
     Contains,
@@ -294,17 +353,32 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
+/// Interface glyphs that engines read as stand-alone tokens: disclosure arrows, separators,
+/// bullets and check marks. They say nothing about how well the label next to them was read.
+const UI_GLYPHS: &str = "<>›»‹«▸▾▶▼◂◀|•·✓✔×✕☐☑";
+
+fn is_ui_glyph(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty() && t.chars().count() <= 2 && t.chars().all(|c| UI_GLYPHS.contains(c))
+}
+
 /// Heuristic stand-in for engines that report no confidence (Windows.Media.Ocr).
-/// Text that looks like ordinary words scores higher than symbol soup; it never exceeds 0.85
-/// so an estimated value cannot outrank a strong engine-reported value.
+///
+/// Text that looks like ordinary words scores higher than symbol soup, a run of one repeated
+/// letter ("oooooooo", a color palette read as text) or letters and digits shuffled together
+/// ("c9v"). It never exceeds 0.85 so an estimated value cannot outrank a strong
+/// engine-reported value.
 pub fn estimate_confidence(text: &str) -> f64 {
     let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
     if chars.is_empty() {
         return 0.0;
     }
+    if is_ui_glyph(text) {
+        return 0.5;
+    }
     let plausible = chars
         .iter()
-        .filter(|c| c.is_alphanumeric() || ".,:;'\"!?()-&/%+@#$€£…".contains(**c))
+        .filter(|c| c.is_alphanumeric() || ".,:;'\"!?()-&/%+@#$€£…°".contains(**c))
         .count() as f64;
     let ratio = plausible / chars.len() as f64;
     let length = match chars.len() {
@@ -312,7 +386,68 @@ pub fn estimate_confidence(text: &str) -> f64 {
         2 => 0.8,
         _ => 1.0,
     };
-    (0.85 * ratio * length).clamp(0.0, 0.85)
+    let letters: Vec<char> = chars
+        .iter()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let mut distinct = letters.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let repetition = if letters.len() >= 4 && distinct.len() <= 2 {
+        0.35
+    } else {
+        1.0
+    };
+    // Letter/digit switches inside one token: "52.1" or "10px" switch at most once, noise
+    // such as "c9v" or "t2z4" switches more often.
+    let shuffled = text
+        .split_whitespace()
+        .map(|token| {
+            let kinds: Vec<bool> = token
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .map(|c| c.is_ascii_digit())
+                .collect();
+            kinds.windows(2).filter(|w| w[0] != w[1]).count()
+        })
+        .max()
+        .unwrap_or(0);
+    let mixing = if shuffled > 1 { 0.6 } else { 1.0 };
+    (0.85 * ratio * length * repetition * mixing).clamp(0.0, 0.85)
+}
+
+/// Confidence of a run of words. Engine-reported values combine by minimum: one weak word
+/// makes the whole label doubtful. Estimated values are a character-weighted mean that leaves
+/// out lone interface glyphs ("> Shading" is as good as "Shading"), because the estimate of
+/// one short token is too coarse to veto the rest.
+fn combined_confidence(words: &[Word]) -> (f64, &'static str) {
+    let scored: Vec<(&Word, f64, &'static str)> = words
+        .iter()
+        .map(|w| {
+            let (c, s) = word_confidence(w);
+            (w, c, s)
+        })
+        .collect();
+    if scored.iter().all(|(_, _, s)| *s == "engine") {
+        let min = scored.iter().map(|(_, c, _)| *c).fold(1.0_f64, f64::min);
+        return (if scored.is_empty() { 0.0 } else { min }, "engine");
+    }
+    let meaningful: Vec<&(&Word, f64, &'static str)> = scored
+        .iter()
+        .filter(|(w, _, _)| !is_ui_glyph(&w.text))
+        .collect();
+    let pool: Vec<&(&Word, f64, &'static str)> = if meaningful.is_empty() {
+        scored.iter().collect()
+    } else {
+        meaningful
+    };
+    let (sum, weight) = pool.iter().fold((0.0, 0.0), |(sum, weight), (w, c, _)| {
+        let n = w.text.chars().filter(|c| !c.is_whitespace()).count().max(1) as f64;
+        (sum + c * n, weight + n)
+    });
+    let mean = if weight > 0.0 { sum / weight } else { 0.0 };
+    (mean.clamp(0.0, 0.85), "estimated")
 }
 
 /// Resolves a capture path returned earlier by this backend's own capture commands.
@@ -420,12 +555,7 @@ fn make_segment(words: Vec<Word>, line_index: usize) -> Option<Segment> {
         .map(|w| w.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let (confidence, confidence_source) = words
-        .iter()
-        .map(word_confidence)
-        .fold((1.0_f64, "engine"), |(c, s), (wc, ws)| {
-            (c.min(wc), if ws == "estimated" { ws } else { s })
-        });
+    let (confidence, confidence_source) = combined_confidence(&words);
     Some(Segment {
         text,
         bounds,
@@ -507,12 +637,7 @@ fn match_segment(segment: &Segment, query: &str, mode: MatchMode) -> Option<Cand
                 let Some(bounds) = Rect::union(words.iter().map(|w| &w.bounds)) else {
                     continue;
                 };
-                let (confidence, source) = words
-                    .iter()
-                    .map(word_confidence)
-                    .fold((1.0_f64, "engine"), |(c, s), (wc, ws)| {
-                        (c.min(wc), if ws == "estimated" { ws } else { s })
-                    });
+                let (confidence, source) = combined_confidence(&words);
                 let text = words
                     .iter()
                     .map(|w| w.text.as_str())
@@ -574,6 +699,10 @@ pub fn build_elements(
     });
     let total = candidates.len();
     let truncated = total > options.max_elements;
+    // Ambiguity is decided on every match, before truncation: with max_elements = 1 a second
+    // equally good match must still make the answer ambiguous.
+    let best = candidates.first().map(|c| c.score);
+    let tied = candidates.iter().filter(|c| Some(c.score) == best).count();
     candidates.truncate(options.max_elements);
     let elements: Vec<Value> = candidates
         .iter()
@@ -634,8 +763,6 @@ pub fn build_elements(
     });
     if options.query.is_some() {
         // Ambiguous when more than one element shares the best match quality.
-        let best = candidates.first().map(|c| c.score);
-        let tied = candidates.iter().filter(|c| Some(c.score) == best).count();
         result["matches"] = json!(total);
         result["ambiguous"] = json!(tied > 1);
     }
@@ -800,6 +927,120 @@ mod tests {
             assert!(e["confidence"].as_f64().unwrap() <= 0.85);
         }
         assert!(estimate_confidence("Save") > estimate_confidence("~|~"));
+    }
+
+    #[test]
+    fn estimated_confidence_separates_noise_from_labels() {
+        // Windows test (Paint, Blender): a palette read as "oooooooooo" scored 0.85 and a
+        // collapsed panel header "> Shading" scored 0.0, so filtering kept noise and dropped
+        // labels.
+        let mut rec = Recognition {
+            engine: Engine::WindowsMediaOcr,
+            width: 800,
+            height: 600,
+            lines: vec![
+                line(vec![word("oooooooooo", 10.0, 5.0, 120.0, None)]),
+                line(vec![
+                    word(">", 10.0, 60.0, 8.0, None),
+                    word("Shading", 22.0, 60.0, 50.0, None),
+                ]),
+                line(vec![word("c9v", 10.0, 120.0, 24.0, None)]),
+                line(vec![word("Location", 10.0, 180.0, 60.0, None)]),
+            ],
+        };
+        let out = build_elements(&rec, None, &ReadOptions::default());
+        let confidence = |name: &str| {
+            out["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == name)
+                .unwrap()["confidence"]
+                .as_f64()
+                .unwrap()
+        };
+        assert!(confidence("oooooooooo") < 0.4);
+        assert!(confidence("> Shading") >= 0.8);
+        assert!(confidence("c9v") < 0.6);
+        assert!(confidence("Location") >= 0.8);
+        // A filter at 0.6 now keeps the labels and drops the noise.
+        let filtered = build_elements(
+            &rec,
+            None,
+            &ReadOptions {
+                min_confidence: 0.6,
+                ..Default::default()
+            },
+        );
+        let names: Vec<&str> = filtered["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["> Shading", "Location"]);
+        // Units and versions are not noise.
+        assert!(estimate_confidence("10px") >= 0.8);
+        assert!(estimate_confidence("52.1") >= 0.8);
+        assert!(estimate_confidence("0°") >= 0.6);
+        // Engine-reported values are left alone.
+        rec.lines[0].words[0].confidence = Some(0.9);
+        let out = build_elements(&rec, None, &ReadOptions::default());
+        assert_eq!(out["elements"][0]["confidence_source"], "engine");
+        assert_eq!(out["elements"][0]["confidence"], 0.9);
+    }
+
+    #[test]
+    fn ambiguity_counts_matches_beyond_max_elements() {
+        let rec = Recognition {
+            engine: Engine::Tesseract,
+            width: 800,
+            height: 600,
+            lines: vec![
+                line(vec![word("Save", 10.0, 5.0, 36.0, Some(0.9))]),
+                line(vec![word("Save", 10.0, 300.0, 36.0, Some(0.9))]),
+            ],
+        };
+        let options = ReadOptions {
+            query: Some("Save".into()),
+            match_mode: MatchMode::Exact,
+            max_elements: 1,
+            ..Default::default()
+        };
+        let out = build_elements(&rec, None, &options);
+        assert_eq!(out["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(out["matches"], 2);
+        assert_eq!(out["ambiguous"], true);
+        assert_eq!(out["truncated"], true);
+    }
+
+    #[test]
+    fn a_second_pass_only_adds_words_the_first_one_missed() {
+        let first = Recognition {
+            engine: Engine::Tesseract,
+            width: 400,
+            height: 100,
+            lines: vec![line(vec![
+                word("1.0(", 10.0, 10.0, 30.0, Some(0.9)),
+                word("48", 100.0, 10.0, 14.0, Some(0.9)),
+            ])],
+        };
+        let second = Recognition {
+            lines: vec![line(vec![
+                word("1.000", 9.0, 10.0, 34.0, Some(0.95)),
+                word("48", 100.0, 10.0, 14.0, Some(0.9)),
+                word("72", 150.0, 10.0, 14.0, Some(0.8)),
+            ])],
+            ..first.clone()
+        };
+        let merged = first.merge_missing(second);
+        let words: Vec<&str> = merged
+            .lines
+            .iter()
+            .flat_map(|l| l.words.iter().map(|w| w.text.as_str()))
+            .collect();
+        assert_eq!(words, ["1.0(", "48", "72"]);
+        assert_eq!(merged.lines[1].confidence, Some(0.8));
     }
 
     #[test]
