@@ -1,12 +1,13 @@
 <h1 align="center"><img src="./docs/assets/semwright-mark.svg" alt="" width="44" height="44" />&nbsp;semwright</h1>
 
 <p align="center">
-  <strong>Use real software from your AI agent.</strong>
+  <strong>Typed operations for real software.</strong>
 </p>
 
 <p align="center">
-  Semwright connects MCP-compatible agents to desktop and professional applications.<br />
-  Work with application objects, control what can run, and inspect the result.
+  Know what a change will do before it runs, and verify it after.<br />
+  Semwright connects MCP-compatible agents to desktop and professional applications through typed operations,<br />
+  shows the consequences of a change first, and checks the result against the application itself.
 </p>
 
 <p align="center">
@@ -20,6 +21,7 @@
 
 <p align="center">
   <a href="#get-started"><strong>Get started</strong></a> ·
+  <a href="#why-not-use-blender-mcp-directly"><strong>Why not Blender MCP directly?</strong></a> ·
   <a href="#mcp-and-semwright"><strong>MCP and Semwright</strong></a> ·
   <a href="https://semwright.com/docs/"><strong>Documentation</strong></a> ·
   <a href="#choose-an-application"><strong>Applications</strong></a> ·
@@ -88,11 +90,20 @@ Next, [choose the application you want to use](#choose-an-application). If the c
 
 ## Why Semwright?
 
-Semwright is an open runtime that runs locally between your agent and your software.
+Semwright is an open runtime that runs locally between your agent and your software. An agent that
+edits a real scene or document should not be trusted on its own word, so Semwright is built around
+three ideas:
 
-- **Work with application objects.** Use typed operations for scenes, documents and other objects. Semwright prefers application APIs, with semantic desktop interfaces and explicit input/capture fallbacks where needed.
-- **Keep access explicit.** Agent, CLI and application requests share the same permissions and approval checks. Discovering an operation does not grant permission to run it.
-- **Inspect what happened.** Readback and execution evidence distinguish what was requested from what was observed. Missing evidence stays unknown.
+- **Typed operations.** Agents call named, schema-checked operations on application objects (a Blender
+  material, a Godot node, a Figma frame) instead of free-form scripts. Semwright prefers application
+  APIs, with semantic desktop interfaces and explicit input/capture fallbacks where needed. Discovering
+  an operation does not grant permission to run it.
+- **Know the consequences.** Before a change is applied, Semwright reports what it will touch: which
+  objects and properties, in which document, and what it cannot explain. Agent, CLI and application requests share
+  the same permissions and approval checks, and an agent cannot approve its own sensitive request.
+- **Independent verification.** After a change, Semwright reads the application state back and compares
+  it with what was planned. Evidence comes from the application, not from the agent's report. Missing
+  evidence stays unknown; it is never reported as success.
 
 An operation follows this path:
 
@@ -105,6 +116,20 @@ flowchart LR
 ```
 
 Observations describe the available evidence; they do not automatically prove that every intended change succeeded. [Read how it works →](docs/architecture.md)
+
+## Why not use Blender MCP directly?
+
+Blender MCP servers usually run Python you have to trust line by line: approving the tool approves the
+code, not its effect. Semwright can put that same tool behind a governed path:
+
+1. **Propose.** The script runs on a shadow copy of your `.blend`, never on the real file.
+2. **See the consequences.** The Blender driver turns the result into typed changes and lists the
+   opaque residue it could not explain.
+3. **Apply.** Only the typed changes you approve are replayed, and only if the real file still matches
+   the version the plan started from.
+4. **Verify.** The file is saved only when the result matches the planned state, and is read back.
+
+[Governed Blender code tools →](docs/mcp-federation.md#governed-blender-code-tools)
 
 ## MCP and Semwright
 
