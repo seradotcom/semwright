@@ -10,6 +10,7 @@ default = []
 test-tools = []
 
 [dependencies]
+base64.workspace = true
 hex.workspace = true
 semwright-platform-api.workspace = true
 semwright-platform-services.workspace = true
@@ -25,6 +26,9 @@ tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true
 libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

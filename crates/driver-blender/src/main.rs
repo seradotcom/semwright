@@ -10,7 +10,11 @@ use semwright_driver_sdk::{
 };
 use semwright_types::{CommandDescriptor, Error, ErrorCode, Idempotency, Result, Risk};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 mod authoring_runtime;
 
@@ -417,11 +421,21 @@ fn semantic_state_capability(value: &Value) -> Capability {
     capability
 }
 
+/// Generic content writes refuse a datablock used by two or more Objects unless this is true.
+fn allow_shared_schema() -> Value {
+    json!({
+        "type":"boolean",
+        "default":false,
+        "description":"Change a datablock even when two or more Objects use it, so all of them change. Without it the write is refused with a Conflict that names the affected Objects."
+    })
+}
+
 fn semantic_capabilities() -> Vec<Capability> {
     let property = semantic_property_descriptor_schema();
     let value = semantic_value_schema();
     let property_id =
         json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"});
+    let allow_shared = allow_shared_schema();
     vec![
         semantic_descriptor(
             "driver.blender.semantic.summary",
@@ -593,6 +607,14 @@ fn semantic_capabilities() -> Vec<Capability> {
             Idempotency::NonIdempotent,
         ),
         semantic_descriptor(
+            "driver.blender.semantic.datablock.copy",
+            "Copy one local root Blender datablock under a new exact name; the copy starts unassigned, so a change to it affects no other user",
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","minLength":1,"maxLength":128}},"required":["ref","name"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"root":semantic_root_schema(),"name":{"type":"string","maxLength":128},"rna_type":{"type":"string","maxLength":256},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","root","name","rna_type","changed","generation"],"additionalProperties":false}),
+            Risk::MutatingReversible,
+            Idempotency::NonIdempotent,
+        ),
+        semantic_descriptor(
             "driver.blender.semantic.datablock.remove",
             "Remove one root Blender datablock through its revision-bound semantic ref",
             json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
@@ -603,7 +625,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.relation.link",
             "Link one referenced datablock into an RNA collection relation exposing Blender link semantics",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema()},"required":["ref","property","target_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref","property","target_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -611,7 +633,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.relation.unlink",
             "Unlink one referenced datablock from an RNA collection relation exposing Blender unlink semantics",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema()},"required":["ref","property","target_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref","property","target_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -619,7 +641,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.relation.set",
             "Set one safe RNA pointer relation to another revision-bound semantic ref or null",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]}},"required":["ref","property","target_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]},"allow_shared":allow_shared.clone()},"required":["ref","property","target_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -1399,7 +1421,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.add",
             "Create one bounded non-script node inside a referenced Blender NodeTree",
-            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"type":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z][A-Za-z0-9_]*$"},"name":{"type":"string","minLength":1,"maxLength":128}},"required":["tree_ref","type"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"type":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z][A-Za-z0-9_]*$"},"name":{"type":"string","minLength":1,"maxLength":128},"allow_shared":allow_shared.clone()},"required":["tree_ref","type"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","maxLength":128},"node_type":{"type":"string","maxLength":256},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","name","node_type","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -1407,7 +1429,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.remove",
             "Remove one revision-bound node from its Blender NodeTree",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["tree_ref","changed","generation"],"additionalProperties":false}),
             Risk::Destructive,
             Idempotency::Destructive,
@@ -1415,7 +1437,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.link",
             "Create one typed link between two NodeSocket refs in the same NodeTree",
-            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"from_socket_ref":semantic_ref_schema(),"to_socket_ref":semantic_ref_schema()},"required":["tree_ref","from_socket_ref","to_socket_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"from_socket_ref":semantic_ref_schema(),"to_socket_ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["tree_ref","from_socket_ref","to_socket_ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
@@ -1423,7 +1445,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.node.unlink",
             "Remove one revision-bound NodeLink",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["ref"],"additionalProperties":false}),
             json!({"type":"object","properties":{"tree_ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["tree_ref","changed","generation"],"additionalProperties":false}),
             Risk::Destructive,
             Idempotency::Destructive,
@@ -1439,7 +1461,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.property.set",
             "Set one RNA property through the bounded typed semantic codec and rotate generation",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"value":value.clone()},"required":["ref","property","value"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"value":value.clone(),"allow_shared":allow_shared.clone()},"required":["ref","property","value"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"value":value.clone(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","value","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -1447,7 +1469,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.property.reset",
             "Reset one generically managed RNA property to its Blender default and rotate generation",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone()},"required":["ref","property"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"allow_shared":allow_shared},"required":["ref","property"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id,"value":value,"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","value","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -1903,6 +1925,88 @@ fn capability(command: &str) -> Result<Capability> {
         .find(|capability| capability.descriptor.name == command)
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "Blender capability is not registered"))
 }
+/// Structured detail of a write refused because the datablock it changes is used by several
+/// Objects. Names are untrusted file content: bounded, control characters replaced.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedDataDetail {
+    rna_type: String,
+    name: String,
+    objects: Vec<String>,
+    count: u32,
+    complete: bool,
+    hint: String,
+}
+
+const SHARED_NAMED_OBJECTS: usize = 8;
+
+fn shared_name(value: &str) -> Option<String> {
+    (!value.is_empty() && value.chars().count() <= 256).then(|| {
+        value
+            .chars()
+            .map(|ch| if ch.is_control() { '?' } else { ch })
+            .collect()
+    })
+}
+
+fn shared_data_conflict(value: &Value) -> Result<Error> {
+    let mismatch = || {
+        Error::new(
+            ErrorCode::ProtocolMismatch,
+            "Blender shared-data refusal exceeds its fixed schema",
+        )
+    };
+    let detail: SharedDataDetail = serde_json::from_value(value.clone()).map_err(|_| mismatch())?;
+    let hint = match detail.hint.as_str() {
+        "copy" => {
+            "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+        }
+        "object_data" => {
+            "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them."
+        }
+        "slot_link" => {
+            "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them."
+        }
+        _ => return Err(mismatch()),
+    };
+    let rna_type = (!detail.rna_type.is_empty()
+        && detail.rna_type.len() <= 64
+        && detail
+            .rna_type
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    .then_some(detail.rna_type)
+    .ok_or_else(mismatch)?;
+    let name = shared_name(&detail.name).ok_or_else(mismatch)?;
+    let objects = detail
+        .objects
+        .iter()
+        .map(|object| shared_name(object))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(mismatch)?;
+    let named = objects.len();
+    let count = usize::try_from(detail.count).map_err(|_| mismatch())?;
+    if named > SHARED_NAMED_OBJECTS
+        || count < named
+        || count > 4096
+        || (named < SHARED_NAMED_OBJECTS.min(count))
+        || (detail.complete && count < 2)
+    {
+        return Err(mismatch());
+    }
+    let mut names = objects.join(", ");
+    if count > named {
+        names.push_str(", ...");
+    }
+    let qualifier = if detail.complete { "" } else { " or more" };
+    let mut error = Error::new(
+        ErrorCode::Conflict,
+        format!("{rna_type} '{name}' is shared by {count}{qualifier} objects ({names}). {hint}"),
+    );
+    error.candidates = objects;
+    Ok(error)
+}
+
 fn bridge_error_code(value: &str) -> ErrorCode {
     match value {
         "NotFound" => ErrorCode::NotFound,
@@ -2026,18 +2130,24 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
                 failure.native_diagnostic = Some(Box::new(diagnostic));
                 return Err(failure);
             }
-            if error.len() != 1 {
-                return Err(Error::new(
-                    ErrorCode::ProtocolMismatch,
-                    "Blender error response exceeds its fixed schema",
-                ));
-            }
             let code = error.get("code").and_then(Value::as_str).ok_or_else(|| {
                 Error::new(
                     ErrorCode::ProtocolMismatch,
                     "Blender error response lacks a code",
                 )
             })?;
+            if code == "Conflict"
+                && error.len() == 2
+                && let Some(shared) = error.get("shared")
+            {
+                return Err(shared_data_conflict(shared)?);
+            }
+            if error.len() != 1 {
+                return Err(Error::new(
+                    ErrorCode::ProtocolMismatch,
+                    "Blender error response exceeds its fixed schema",
+                ));
+            }
             Err(Error::new(
                 bridge_error_code(code),
                 "Blender rejected the typed operation",
@@ -2050,14 +2160,117 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
     }
 }
 
+// One monotonic budget covers the entire composition call, including session
+// discovery already spent before the first authoring request. The enclosing
+// Host descriptor/manifest remains authoritative; this does not enlarge it.
+const COMPOSITION_REPLY_AND_CLOSE_RESERVE_MS: u64 = 8_000;
+
+#[derive(Clone, Copy, Debug)]
+struct NativeRequestDeadline {
+    end: std::time::Instant,
+}
+
+impl NativeRequestDeadline {
+    fn for_descriptor(start: std::time::Instant, descriptor_ms: u64) -> Result<Self> {
+        let usable_ms = descriptor_ms
+            .checked_sub(COMPOSITION_REPLY_AND_CLOSE_RESERVE_MS)
+            .filter(|value| *value != 0)
+            .ok_or_else(|| Error::invalid("composition timeout has no bounded native budget"))?;
+        let end = start
+            .checked_add(Duration::from_millis(usable_ms))
+            .ok_or_else(|| Error::invalid("composition deadline cannot be represented"))?;
+        Ok(Self { end })
+    }
+
+    fn timeout_ms(&self, requested_ms: u64) -> Result<u64> {
+        self.timeout_ms_at(std::time::Instant::now(), requested_ms)
+    }
+
+    fn timeout_ms_at(&self, now: std::time::Instant, requested_ms: u64) -> Result<u64> {
+        let remaining_ms = self.end.saturating_duration_since(now).as_millis();
+        // Do not round a sub-millisecond remainder up: exchange's defensive
+        // minimum must never turn an expired composition into another request.
+        if remaining_ms == 0 || requested_ms == 0 {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "composition native budget exhausted; no further request was sent",
+            ));
+        }
+        Ok(remaining_ms.min(u128::from(requested_ms)) as u64)
+    }
+}
+
+// Only a Timeout observed from the Host transport invalidates this handle.
+// A local budget rejection occurs before the callback, and a typed native
+// rejection arrives inside a successful frame and cannot set this marker.
+async fn bounded_native_request<F, Fut>(
+    deadline: &NativeRequestDeadline,
+    requested_ms: u64,
+    transport_timed_out: &AtomicBool,
+    exchange: F,
+) -> Result<Value>
+where
+    F: FnOnce(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let timeout_ms = deadline.timeout_ms(requested_ms)?;
+    let response = exchange(timeout_ms).await;
+    if response
+        .as_ref()
+        .is_err_and(|error| error.code == ErrorCode::Timeout)
+    {
+        transport_timed_out.store(true, Ordering::Relaxed);
+    }
+    decode_bridge_response(&response?)
+}
+
 // This wrapper carries no filesystem or process authority; all exchange and cleanup use
 // the authenticated Execute context and its opaque Host-owned runtime handle.
 struct NativeSession<'a> {
     context: &'a DriverExecutionContext,
     session: &'a RuntimeToolSession,
+    deadline: NativeRequestDeadline,
+    transport_timed_out: AtomicBool,
 }
 impl NativeSession<'_> {
     async fn request(&self, command: &str, args: Value, seconds: u64) -> Result<Value> {
+        bounded_native_request(
+            &self.deadline,
+            seconds.saturating_mul(1000),
+            &self.transport_timed_out,
+            |timeout_ms| {
+                BlenderDriver::exchange_transport(
+                    self.context,
+                    self.session,
+                    command,
+                    args,
+                    timeout_ms,
+                )
+            },
+        )
+        .await
+    }
+    async fn close(&self) -> Result<()> {
+        self.context.close_runtime_tool_session(self.session).await
+    }
+}
+
+/// Effect plan/apply bridge. Effect commands keep their own per-call bounds and do
+/// not share the composition deadline used by managed authoring.
+struct EffectSession<'a> {
+    context: &'a DriverExecutionContext,
+    session: &'a RuntimeToolSession,
+}
+
+#[async_trait]
+impl effect::EffectBridge for EffectSession<'_> {
+    async fn call(&self, command: &str, args: Value) -> Result<Value> {
+        self.context.check_cancelled()?;
+        let seconds: u64 = if command == "driver.blender.semantic.state" {
+            120
+        } else {
+            62
+        };
         BlenderDriver::exchange(
             self.context,
             self.session,
@@ -2067,25 +2280,9 @@ impl NativeSession<'_> {
         )
         .await
     }
-    async fn close(&self) -> Result<()> {
-        self.context.close_runtime_tool_session(self.session).await
-    }
 }
 
-#[async_trait]
-impl effect::EffectBridge for NativeSession<'_> {
-    async fn call(&self, command: &str, args: Value) -> Result<Value> {
-        self.context.check_cancelled()?;
-        let seconds = if command == "driver.blender.semantic.state" {
-            120
-        } else {
-            62
-        };
-        self.request(command, args, seconds).await
-    }
-}
-
-async fn execute_effect(channel: &NativeSession<'_>, command: &str, args: Value) -> Result<Value> {
+async fn execute_effect(channel: &EffectSession<'_>, command: &str, args: Value) -> Result<Value> {
     match command {
         "driver.blender.effect.plan" => {
             let input: effect::EffectPlanInput = serde_json::from_value(args)?;
@@ -2283,6 +2480,18 @@ impl BlenderDriver {
         args: Value,
         timeout_ms: u64,
     ) -> Result<Value> {
+        let response =
+            Self::exchange_transport(context, session, command, args, timeout_ms).await?;
+        decode_bridge_response(&response)
+    }
+
+    async fn exchange_transport(
+        context: &DriverExecutionContext,
+        session: &RuntimeToolSession,
+        command: &str,
+        args: Value,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>> {
         let payload = serde_json::to_vec(&json!({"command":command,"args":args}))?;
         if payload.is_empty() || payload.len() > 256 * 1024 {
             return Err(Error::new(
@@ -2290,19 +2499,19 @@ impl BlenderDriver {
                 "Blender session request exceeds its bounded contract",
             ));
         }
-        let response = context
+        context
             .runtime_tool_session_request(
                 session,
                 payload,
                 Duration::from_millis(timeout_ms.max(1)),
             )
-            .await?;
-        decode_bridge_response(&response)
+            .await
     }
 
     async fn ensure_session(
         &mut self,
         context: &DriverExecutionContext,
+        deadline: Option<&NativeRequestDeadline>,
     ) -> Result<RuntimeToolSession> {
         if let Some(session) = self.sessions.get(context.session()) {
             return Ok(session.clone());
@@ -2325,13 +2534,20 @@ impl BlenderDriver {
             )
             .await?;
 
-        let summary = match Self::exchange(
-            context,
-            &session,
-            "driver.blender.introspect.summary",
-            json!({}),
-            20_000,
-        )
+        let summary = match async {
+            let timeout_ms = match deadline {
+                Some(deadline) => deadline.timeout_ms(20_000)?,
+                None => 20_000,
+            };
+            Self::exchange(
+                context,
+                &session,
+                "driver.blender.introspect.summary",
+                json!({}),
+                timeout_ms,
+            )
+            .await
+        }
         .await
         {
             Ok(summary) => summary,
@@ -2433,6 +2649,7 @@ impl Driver for BlenderDriver {
         args: Value,
         context: DriverExecutionContext,
     ) -> Result<Value> {
+        let started = std::time::Instant::now();
         context.check_cancelled()?;
         let capability = Self::validate_call(command, digest, &args)?;
         if self
@@ -2444,7 +2661,15 @@ impl Driver for BlenderDriver {
                 "Native attempt has an uncertain outcome; reconnect and reconcile",
             ));
         }
-        let session = self.ensure_session(&context).await?;
+        let deadline = if authoring_runtime::handles(command) {
+            Some(NativeRequestDeadline::for_descriptor(
+                started,
+                capability.descriptor.timeout_ms,
+            )?)
+        } else {
+            None
+        };
+        let session = self.ensure_session(&context, deadline.as_ref()).await?;
         let profile = self
             .runtimes
             .get(context.session())
@@ -2456,10 +2681,12 @@ impl Driver for BlenderDriver {
                 )
             })?;
         profile.check_command(command)?;
-        if authoring_runtime::handles(command) {
+        if let Some(deadline) = deadline {
             let channel = NativeSession {
                 context: &context,
                 session: &session,
+                deadline,
+                transport_timed_out: AtomicBool::new(false),
             };
             let state = self
                 .authoring
@@ -2467,16 +2694,24 @@ impl Driver for BlenderDriver {
                 .or_default();
             let result =
                 authoring_runtime::execute(state, &channel, command, digest, args, &context).await;
-            if state.poisoned() {
+            let poisoned = state.poisoned();
+            let transport_timed_out = channel.transport_timed_out.load(Ordering::Relaxed);
+            if poisoned || transport_timed_out {
                 self.sessions.remove(context.session());
                 self.runtimes.remove(context.session());
+            }
+            if transport_timed_out && !poisoned {
+                // apply's unknown-outcome branch already attempted its one close.
+                // An observation timeout also discards the reaped or uncertain
+                // handle; this cleanup never retries the authoring operation.
+                let _ = channel.close().await;
             }
             let value = result.map_err(|error| profile.annotate(error))?;
             Self::validate_output(&capability, &value)?;
             return Ok(value);
         }
         let result = if command.starts_with("driver.blender.effect.") {
-            let channel = NativeSession {
+            let channel = EffectSession {
                 context: &context,
                 session: &session,
             };
@@ -2733,6 +2968,7 @@ mod tests {
         assert!(names.contains("driver.blender.introspect.operator.describe"));
         assert!(names.contains("driver.blender.semantic.property.set"));
         assert!(names.contains("driver.blender.semantic.type.describe"));
+        assert!(names.contains("driver.blender.semantic.datablock.copy"));
         assert!(!names.iter().any(|name| name.contains("python")));
         assert!(!names.iter().any(|name| name.ends_with("operator.invoke")));
         for capability in capabilities {
@@ -3155,6 +3391,87 @@ mod tests {
             assert!(decode_bridge_response(malformed).is_err());
         }
     }
+
+    #[test]
+    fn shared_data_refusal_names_the_affected_objects() {
+        let error = decode_bridge_response(
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["Chair.001","Chair.002","Chair.003"],"count":3,"complete":true,"hint":"copy"}}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            error.message,
+            "Material 'Wood' is shared by 3 objects (Chair.001, Chair.002, Chair.003). Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+        );
+        assert_eq!(error.candidates, ["Chair.001", "Chair.002", "Chair.003"]);
+
+        let names = (0..8)
+            .map(|i| format!("\"S.{i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many = format!(
+            r#"{{"ok":false,"error":{{"code":"Conflict","shared":{{"rna_type":"Mesh","name":"Seat\nMesh","objects":[{names}],"count":12,"complete":true,"hint":"object_data"}}}}}}"#
+        );
+        let error = decode_bridge_response(many.as_bytes()).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("Mesh 'Seat?Mesh' is shared by 12 objects (S.0, S.1, S.2, S.3, S.4, S.5, S.6, S.7, ...). Generic semantics"),
+            "{}",
+            error.message
+        );
+
+        for malformed in [
+            // Detail is only accepted on a Conflict, with its fixed fields and known hints.
+            br#"{"ok":false,"error":{"code":"NotFound","shared":{"rna_type":"Material","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"rm -rf"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"copy","message":"leak"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Mat erial","name":"Wood","objects":["A","B"],"count":2,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A"],"count":3,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["A"],"count":1,"complete":true,"hint":"copy"}}}"#.as_slice(),
+            br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"","objects":["A","B"],"count":2,"complete":true,"hint":"copy"}}}"#.as_slice(),
+        ] {
+            let error = decode_bridge_response(malformed).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn content_writes_accept_allow_shared() {
+        for command in [
+            "driver.blender.semantic.property.set",
+            "driver.blender.semantic.property.reset",
+            "driver.blender.semantic.relation.set",
+            "driver.blender.semantic.relation.link",
+            "driver.blender.semantic.relation.unlink",
+            "driver.blender.node.add",
+            "driver.blender.node.remove",
+            "driver.blender.node.link",
+            "driver.blender.node.unlink",
+        ] {
+            let schema = &capability(command).unwrap().descriptor.input_schema;
+            assert_eq!(
+                schema["properties"]["allow_shared"]["type"], "boolean",
+                "{command}"
+            );
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == "allow_shared"),
+                "{command}"
+            );
+        }
+        let copy = capability("driver.blender.semantic.datablock.copy").unwrap();
+        assert_eq!(copy.descriptor.risk, Risk::MutatingReversible);
+        assert_eq!(copy.descriptor.idempotency, Idempotency::NonIdempotent);
+        assert!(
+            copy.descriptor.input_schema["properties"]
+                .get("allow_shared")
+                .is_none()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3170,5 +3487,182 @@ mod authoring_transport_tests {
         ] {
             assert!(source.contains(flag), "Host runner must retain {flag}");
         }
+    }
+
+    /// The eval harness (evals/blender) offers these driver commands to a model as tools without
+    /// starting the Rust driver, so its catalog must stay identical to the real descriptors.
+    /// Regenerate with SEMWRIGHT_WRITE_EVAL_TOOLS=1.
+    #[test]
+    fn eval_tool_catalog_matches_driver_descriptors() {
+        use super::{Value, capabilities, json};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evals/blender/semwright-tools.json");
+        let catalog: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let capabilities = capabilities().unwrap();
+        let mut regenerated = Vec::new();
+        for entry in catalog["tools"].as_array().unwrap() {
+            let command = entry["command"].as_str().unwrap();
+            let capability = capabilities
+                .iter()
+                .find(|capability| capability.descriptor.name == command)
+                .unwrap_or_else(|| panic!("eval tool {command} is not a driver command"));
+            regenerated.push(json!({
+                "command": command,
+                "description": capability.descriptor.description,
+                "risk": capability.descriptor.risk,
+                "input_schema": capability.descriptor.input_schema,
+            }));
+        }
+        let expected = json!({"schema_version": 1, "tools": regenerated});
+        if std::env::var_os("SEMWRIGHT_WRITE_EVAL_TOOLS").is_some() {
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&expected).unwrap() + "\n",
+            )
+            .unwrap();
+            return;
+        }
+        assert_eq!(
+            catalog, expected,
+            "evals/blender/semwright-tools.json is stale; rerun with SEMWRIGHT_WRITE_EVAL_TOOLS=1"
+        );
+    }
+}
+
+#[cfg(test)]
+mod composition_deadline_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn composition_subrequests_share_startup_and_prior_request_elapsed_time() {
+        let start = Instant::now();
+        let deadline = NativeRequestDeadline::for_descriptor(start, 60_000).unwrap();
+        assert_eq!(deadline.timeout_ms_at(start, 62_000).unwrap(), 52_000);
+        // A new helper request after startup and prior work receives only the
+        // remainder; a per-request 62-second timeout cannot reset this budget.
+        assert_eq!(
+            deadline
+                .timeout_ms_at(start + Duration::from_secs(10), 62_000)
+                .unwrap(),
+            42_000
+        );
+        assert_eq!(
+            deadline
+                .timeout_ms_at(start + Duration::from_millis(51_500), 62_000)
+                .unwrap(),
+            500
+        );
+        assert_eq!(
+            deadline
+                .timeout_ms_at(start + Duration::from_secs(52), 62_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::Timeout
+        );
+    }
+
+    #[test]
+    fn composition_keeps_shorter_helper_limit_and_caps_large_requested_timeout() {
+        let start = Instant::now();
+        let deadline = NativeRequestDeadline::for_descriptor(start, 60_000).unwrap();
+        assert_eq!(deadline.timeout_ms_at(start, 1_000).unwrap(), 1_000);
+        assert_eq!(deadline.timeout_ms_at(start, u64::MAX).unwrap(), 52_000);
+    }
+
+    #[test]
+    fn composition_rejects_expired_submillisecond_and_zero_request_budgets() {
+        let start = Instant::now();
+        let deadline = NativeRequestDeadline::for_descriptor(start, 60_000).unwrap();
+        for now in [
+            deadline.end - Duration::from_micros(999),
+            deadline.end,
+            deadline.end + Duration::from_secs(1),
+        ] {
+            assert_eq!(
+                deadline.timeout_ms_at(now, 1_000).unwrap_err().code,
+                ErrorCode::Timeout
+            );
+        }
+        assert_eq!(
+            deadline.timeout_ms_at(start, 0).unwrap_err().code,
+            ErrorCode::Timeout
+        );
+    }
+
+    #[test]
+    fn composition_requires_room_for_reply_and_close_without_unsigned_underflow() {
+        let start = Instant::now();
+        for invalid in [
+            0,
+            1,
+            COMPOSITION_REPLY_AND_CLOSE_RESERVE_MS - 1,
+            COMPOSITION_REPLY_AND_CLOSE_RESERVE_MS,
+        ] {
+            assert!(NativeRequestDeadline::for_descriptor(start, invalid).is_err());
+        }
+        let shortest = NativeRequestDeadline::for_descriptor(
+            start,
+            COMPOSITION_REPLY_AND_CLOSE_RESERVE_MS + 1,
+        )
+        .unwrap();
+        assert_eq!(shortest.timeout_ms_at(start, 10).unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod composition_transport_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_expiration_never_calls_host_or_invalidates_the_session() {
+        let deadline = NativeRequestDeadline {
+            end: std::time::Instant::now(),
+        };
+        let sent = AtomicBool::new(false);
+        let invalidated = AtomicBool::new(false);
+        let error = bounded_native_request(&deadline, 62_000, &invalidated, |_| {
+            sent.store(true, Ordering::Relaxed);
+            async { Ok(br#"{"ok":true,"data":{}}"#.to_vec()) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.outcome_known);
+        assert!(!sent.load(Ordering::Relaxed));
+        assert!(!invalidated.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn host_transport_timeout_marks_the_session_without_reissuing() {
+        let deadline =
+            NativeRequestDeadline::for_descriptor(std::time::Instant::now(), 60_000).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let invalidated = AtomicBool::new(false);
+        let error = bounded_native_request(&deadline, 62_000, &invalidated, |timeout_ms| {
+            assert!((1..=52_000).contains(&timeout_ms));
+            calls.fetch_add(1, Ordering::Relaxed);
+            async { Err(Error::new(ErrorCode::Timeout, "synthetic Host timeout")) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(invalidated.load(Ordering::Relaxed));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn typed_native_timeout_is_not_a_host_transport_timeout() {
+        let deadline =
+            NativeRequestDeadline::for_descriptor(std::time::Instant::now(), 60_000).unwrap();
+        let invalidated = AtomicBool::new(false);
+        let error = bounded_native_request(&deadline, 62_000, &invalidated, |_| async {
+            Ok(br#"{"ok":false,"error":{"code":"Timeout"}}"#.to_vec())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(!invalidated.load(Ordering::Relaxed));
     }
 }
