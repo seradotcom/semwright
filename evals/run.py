@@ -30,6 +30,8 @@ from blender.runtime import REPO, ArmProcess, BlenderCommand  # noqa: E402
 from blender.preservation import references  # noqa: E402
 
 PRESERVATION = EVALS / "blender/preservation"
+# Every run is billed by the provider; a typo in --repeat should not be.
+MAX_REPEAT = 20
 
 
 def tested_sha() -> tuple[str | None, bool | None]:
@@ -120,6 +122,8 @@ def preservation(args) -> int:
     else:
         if not args.provider or not args.model:
             raise SystemExit("pass --reference, or --provider and --model")
+        if not 1 <= args.repeat <= MAX_REPEAT:
+            raise SystemExit(f"--repeat must be between 1 and {MAX_REPEAT}")
         for index in range(1, args.repeat + 1):
             for arm in args.arms.split(","):
                 for prompt in args.prompts.split(","):

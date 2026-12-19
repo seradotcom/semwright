@@ -49,6 +49,12 @@ results; they prove the task and the checker on every Blender version CI runs:
 
 ## Running
 
+> **The plain arm executes model-written Python inside Blender with your full user privileges and
+> outside any sandbox.** It can read, change or delete anything your account can. Run model evals
+> on a disposable machine or a CI runner, not on a workstation with data you care about. The
+> harness starts Blender with an allow-listed environment (no API keys or tokens), but that does
+> not limit what the code can reach on disk or on the network.
+
 The harness needs Python 3.10+ and either a Blender executable or a Python that can `import bpy`
 (for example `pip install bpy==5.3.*` on Python 3.13). Linux and macOS are supported; the arms talk
 to Blender over a Unix socket.
@@ -60,7 +66,7 @@ python3 evals/run.py preservation --blender /path/to/blender --reference all --o
 # A model, every arm and prompt three times
 export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY with --provider openai
 python3 evals/run.py preservation --blender /path/to/blender \
-  --provider anthropic --model MODEL_ID --repeat 3 --out out/models
+  --provider anthropic --model MODEL_ID --repeat 3 --out out/models   # --repeat is capped at 20
 
 python3 evals/run.py summarize out/models --markdown out/models/summary.md
 ```
@@ -72,7 +78,8 @@ prompt and model. It does not compute a score.
 
 In CI, `.github/workflows/evals.yml` runs the unit tests and the reference plans on Blender 5.3.1
 and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`) and read
-`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from repository secrets.
+`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from repository secrets, set only on the step that calls
+the model.
 
 ## How faithful the Semwright arm is
 

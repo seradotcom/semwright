@@ -61,8 +61,19 @@ def _post(url: str, headers: dict, body: dict) -> dict:
             if error.code in (429, 500, 502, 503, 529) and attempt < 4:
                 time.sleep(2 ** attempt * 5)
                 continue
-            raise RuntimeError(f"model API returned HTTP {error.code}: {error.read()[:500]!r}") from error
+            # Only the provider's error type is kept: the body can echo request details and the
+            # message ends up in run records that CI uploads.
+            raise RuntimeError(f"model API returned HTTP {error.code} ({_error_type(error)})") from None
     raise RuntimeError("model API kept failing")
+
+
+def _error_type(error: urllib.error.HTTPError) -> str:
+    try:
+        body = json.loads(error.read(65536))
+        kind = body.get("error", {}).get("type") if isinstance(body, dict) else None
+    except (ValueError, OSError, AttributeError):
+        kind = None
+    return kind if isinstance(kind, str) and kind.replace("_", "").isalnum() and len(kind) <= 64 else "unknown error"
 
 
 class AnthropicProvider:
