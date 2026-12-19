@@ -51,6 +51,7 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
   (no graphical session, no `zenity`), the broker still starts; ordinary changes can then be
   approved only in a client form (below) and every other approval is refused.
+  On Windows the question appears as a card instead; see [the approval card](#the-approval-card-windows).
 - `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
   its terminal. This mode also offers `session-provider`.
 
@@ -68,8 +69,40 @@ including Semwright's own desktop input, is blocked while the question is open, 
 cannot use Semwright to answer it. No `confirmed:true`, `--yes` or recipe input substitutes for
 this decision, and an MCP elicitation response counts only as the single ordinary approval
 described above. A tool outside Semwright that controls the same
-desktop could still press the window's buttons; use the console mode when that matters. A
-systemd user service has no approval console and returns `ConsentRequired`.
+desktop could still press the window's buttons on macOS and Linux; use the console mode when
+that matters. A systemd user service has no approval console and returns `ConsentRequired`.
+
+### The approval card (Windows)
+
+On Windows, `--approval-dialog` shows each question as a card in the bottom-right corner of the
+primary screen. The card never takes keyboard focus, so typing in another app is never
+interrupted and a keystroke can never answer it. A quiet notification also announces it.
+
+- **One card at a time.** Questions wait in arrival order; the card shows how many more are
+  waiting. A shown card waits four minutes for an answer, then declines (the broker ends every
+  request after five minutes). A queued question whose request is cancelled leaves the queue
+  without a card. Only a visible card is recorded in `approval.shown`.
+- **Only real clicks answer.** A button counts only when Windows reports a real mouse press and
+  release over it. Synthetic input from any program (`SendInput`, Semwright's own included),
+  posted window messages and accessibility Invoke calls cannot press it: the card has no
+  invokable child controls. This closes the gap the task dialog has with other desktop tools.
+- **Notification area icon.** It shows whether Semwright is idle, working, waiting for an
+  approval or paused, and its menu offers **Pause agent** / **Resume agent** and
+  **Stop all agent work**.
+- **Stop shortcut: Ctrl+Alt+Shift+S.** Stop, from the shortcut or the menu, declines every shown
+  and queued card, cancels every running request and revokes every session's references, jobs
+  and session permissions. Clients reconnect with fresh references. A pause set from the menu
+  stays set after a stop. If another program owns the shortcut, the broker logs a warning and
+  the menu still works.
+- **Pause while you use the computer.** While you press keys or mouse buttons outside Semwright's
+  own windows, and for three seconds after, requests that control the desktop (`input.*`,
+  `pointer.*`, `window.*` and `ui.*` commands that change something) wait instead of running, so
+  the agent never types or clicks over you. Reads and driver operations (for example Blender or
+  Figma edits through their drivers) keep running. Only real input counts; the broker records
+  that input happened, never which key or where you typed.
+
+If the card cannot start (for example Windows refuses the input hook), the broker falls back
+to the modal approval window.
 
 ## Last-resort pixel route (Windows)
 

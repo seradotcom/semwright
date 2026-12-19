@@ -99,7 +99,8 @@ pub fn question(approval: &Approval) -> (String, String) {
     (heading, body)
 }
 
-fn session_note(offer: &GrantOffer) -> String {
+/// What \"Approve for this session\" covers, shared by the window and the card.
+pub fn session_note(offer: &GrantOffer) -> String {
     if offer.window_capture {
         return format!(
             "\"{APPROVE_SESSION}\" lets Semwright capture this same window and read its text again without asking, for up to {} uses or {} minutes in this session. Other windows and every other action still ask.",
