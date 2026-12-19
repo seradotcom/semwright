@@ -3359,4 +3359,44 @@ mod authoring_transport_tests {
             assert!(source.contains(flag), "Host runner must retain {flag}");
         }
     }
+
+    /// The eval harness (evals/blender) offers these driver commands to a model as tools without
+    /// starting the Rust driver, so its catalog must stay identical to the real descriptors.
+    /// Regenerate with SEMWRIGHT_WRITE_EVAL_TOOLS=1.
+    #[test]
+    fn eval_tool_catalog_matches_driver_descriptors() {
+        use super::{Value, capabilities, json};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evals/blender/semwright-tools.json");
+        let catalog: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let capabilities = capabilities().unwrap();
+        let mut regenerated = Vec::new();
+        for entry in catalog["tools"].as_array().unwrap() {
+            let command = entry["command"].as_str().unwrap();
+            let capability = capabilities
+                .iter()
+                .find(|capability| capability.descriptor.name == command)
+                .unwrap_or_else(|| panic!("eval tool {command} is not a driver command"));
+            regenerated.push(json!({
+                "command": command,
+                "description": capability.descriptor.description,
+                "risk": capability.descriptor.risk,
+                "input_schema": capability.descriptor.input_schema,
+            }));
+        }
+        let expected = json!({"schema_version": 1, "tools": regenerated});
+        if std::env::var_os("SEMWRIGHT_WRITE_EVAL_TOOLS").is_some() {
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&expected).unwrap() + "\n",
+            )
+            .unwrap();
+            return;
+        }
+        assert_eq!(
+            catalog, expected,
+            "evals/blender/semwright-tools.json is stale; rerun with SEMWRIGHT_WRITE_EVAL_TOOLS=1"
+        );
+    }
 }
