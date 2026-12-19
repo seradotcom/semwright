@@ -458,6 +458,7 @@ impl Driver for Fixture {
             health: true,
             native_refs: false,
             host_tools: std::env::var_os("SEMWRIGHT_DRIVER_HOST_TOOLS").is_some(),
+            pairing: false,
         }
     }
     async fn capabilities(&mut self) -> Result<Vec<Capability>> {

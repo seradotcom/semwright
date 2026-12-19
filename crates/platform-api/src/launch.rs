@@ -607,6 +607,28 @@ impl SandboxSpec {
 pub type SandboxStdin = Box<dyn AsyncWrite + Send + Unpin>;
 pub type SandboxStdout = Box<dyn AsyncRead + Send + Unpin>;
 
+/// In-process evidence retained by the platform that created the sandbox.
+/// Never deserialize this from provider output or caller configuration.
+pub trait WorkspaceMountBinding: Send + Sync {
+    fn mount(&self) -> &Mount;
+    /// Revalidate both the owner path and this sandbox's mounted instance.
+    /// A caller must additionally require the same active Broker ProviderLease.
+    fn validate_current(&self) -> Result<()>;
+    /// Opaque directory-instance evidence from this capsule's retained native root.
+    /// Implementations use the same encoding as ScopedRoot::root_instance_identity
+    /// and revalidate the original grant, process and mounted instance around it.
+    /// This is a validation fence, not an uninterrupted revocation reservation.
+    /// The caller still requires the same current Core ProviderLease and owner policy.
+    /// Paths and identity strings do not authorize opening a local filesystem root.
+    /// File-backed mounts and unsupported native backends fail closed.
+    fn root_instance_identity(&self) -> Result<String> {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "This workspace binding does not expose a retained directory identity",
+        ))
+    }
+}
+
 /// Monotonic cumulative CPU accounting for every process inside one sandbox authority boundary.
 ///
 /// Implementations must include CPU consumed by descendants that have already exited so a child
@@ -618,6 +640,12 @@ pub trait SandboxCpuAccounting: Send + Sync {
 #[async_trait]
 pub trait SandboxChildControl: Send {
     fn id(&self) -> Option<u32>;
+    fn workspace_mount_bindings(&self) -> Result<Vec<Arc<dyn WorkspaceMountBinding>>> {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "This platform does not expose authenticated sandbox workspace bindings",
+        ))
+    }
     async fn kill(&mut self) -> Result<()>;
     async fn wait(&mut self) -> Result<()>;
     fn exit_code(&self) -> Option<i32> {
@@ -737,6 +765,10 @@ impl SandboxProcess {
         self.cpu_accounting.clone()
     }
 
+    pub fn workspace_mount_bindings(&self) -> Result<Vec<Arc<dyn WorkspaceMountBinding>>> {
+        self.control.workspace_mount_bindings()
+    }
+
     pub fn take_stdin(&mut self) -> Result<SandboxStdin> {
         self.stdin.take().ok_or_else(|| {
             Error::new(
@@ -837,6 +869,70 @@ pub trait SandboxLauncher: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct UnsupportedStderrLauncher(std::sync::atomic::AtomicUsize);
+
+    impl SandboxLauncher for UnsupportedStderrLauncher {
+        fn command(&self, _: &SandboxSpec) -> Result<Command> {
+            panic!("selected observation must not fall back to command().spawn()");
+        }
+        fn spawn(&self, _: &SandboxSpec) -> Result<SandboxProcess> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(Error::new(
+                ErrorCode::SandboxDenied,
+                "original platform failure",
+            ))
+        }
+        fn available(&self, _: &Path) -> bool {
+            true
+        }
+        fn mechanism(&self) -> &'static str {
+            "fixture"
+        }
+    }
+
+    struct UnusedStderrObserver;
+    impl SandboxStderrObserver for UnusedStderrObserver {
+        fn started(&self) {
+            panic!("no child was launched");
+        }
+        fn bytes(&self, _: &[u8]) {
+            panic!("no child was launched");
+        }
+        fn terminal(&self, _: SandboxStderrTerminal) {
+            panic!("no child was launched");
+        }
+    }
+
+    #[test]
+    fn startup_stderr_default_rejects_selection_and_preserves_disabled_spawn() {
+        let launcher = UnsupportedStderrLauncher(std::sync::atomic::AtomicUsize::new(0));
+        let spec = SandboxSpec {
+            kind: SandboxKind::Driver,
+            staged_executable: PathBuf::from("unused"),
+            helper: PathBuf::from("unused"),
+            mounts: vec![],
+            args: vec![],
+            environment: vec![],
+            sealed_tools: vec![],
+            network: false,
+            nvidia_gpu: false,
+            limits: None,
+        };
+        let error = launcher
+            .spawn_with_stderr_observer(&spec, Some(Arc::new(UnusedStderrObserver)))
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert_eq!(launcher.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let error = launcher
+            .spawn_with_stderr_observer(&spec, None)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::SandboxDenied);
+        assert_eq!(error.message, "original platform failure");
+        assert_eq!(launcher.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     fn materialized(name: &str, path: &str) -> MaterializedMount {
         MaterializedMount {
@@ -1079,5 +1175,37 @@ mod tests {
         spec.kind = SandboxKind::Driver;
         spec.environment.push((NVIDIA_GPU_ENV.into(), "1".into()));
         assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+}
+
+#[cfg(test)]
+mod workspace_root_identity_tests {
+    use super::*;
+
+    struct LegacyBinding(Mount);
+    impl WorkspaceMountBinding for LegacyBinding {
+        fn mount(&self) -> &Mount {
+            &self.0
+        }
+        fn validate_current(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn directory_identity_defaults_to_unsupported_despite_current_binding() {
+        // A legacy implementation's currentness cannot invent native identity.
+        let binding = LegacyBinding(Mount {
+            source: PathBuf::from("unused-by-this-default-contract-test"),
+            class: MountClass::Workspace,
+            logical_name: "media".into(),
+            read_only: true,
+            execute: false,
+        });
+        binding.validate_current().unwrap();
+        assert_eq!(
+            binding.root_instance_identity().unwrap_err().code,
+            ErrorCode::Unsupported
+        );
     }
 }

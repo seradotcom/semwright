@@ -1,11 +1,11 @@
 //! Linux openat2 confinement. No canonicalize-then-open race for relative operations.
 //! Kernel < 5.6 / blocked openat2 fails closed. No fallback to unsafe string paths.
-use semwright_platform_api::filesystem::MAX_SCOPED_BINARY_BYTES;
+use semwright_platform_api::filesystem::{MAX_SCOPED_BINARY_BYTES, MAX_SCOPED_COPY_BYTES};
 use semwright_types::{Error, ErrorCode, Result};
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
@@ -84,6 +84,55 @@ fn open_beneath(dir: &OwnedFd, path: &Path, flags: i32, mode: u32) -> Result<Own
     // SAFETY: successful openat2 returns a new fd owned uniquely by this function.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
+/// Shared identity encoding for retained local roots and Host mount capsules.
+/// fstat works on the actual O_PATH descriptor; no pathname is reopened here.
+pub(crate) fn retained_directory_identity(fd: BorrowedFd<'_>) -> Result<String> {
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fd is borrowed from a live owner; metadata has the native stat size
+    // and remains writable for this synchronous syscall.
+    if unsafe { libc::fstat(fd.as_raw_fd(), metadata.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: successful fstat initialized the complete stat structure.
+    let metadata = unsafe { metadata.assume_init() };
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "A retained directory instance is required",
+        ));
+    }
+    Ok(format!(
+        "linux-directory-instance-v1:{:016x}:{:016x}",
+        metadata.st_dev, metadata.st_ino
+    ))
+}
+
+fn file_stamp(
+    m: &std::fs::Metadata,
+) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<std::time::SystemTime>,
+) {
+    (
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.nlink(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.created().ok(),
+    )
+}
+
 pub struct Root {
     fd: OwnedFd,
     pub readable: bool,
@@ -155,6 +204,54 @@ impl Root {
         }
         Ok(bytes)
     }
+    fn copy_file_exact_to(
+        &self,
+        path: &Path,
+        expected_bytes: u64,
+        destination: &mut dyn Write,
+    ) -> Result<()> {
+        if !self.readable {
+            return Err(Error::new(ErrorCode::PolicyDenied, "Root is not readable"));
+        }
+        if !(1..=MAX_SCOPED_COPY_BYTES).contains(&expected_bytes) {
+            return Err(Error::invalid(
+                "Copy size exceeds the scoped streaming budget",
+            ));
+        }
+        let open =
+            || open_beneath(&self.fd, path, libc::O_RDONLY | libc::O_NONBLOCK, 0).map(File::from);
+        let mut file = open()?;
+        let before = file.metadata()?;
+        if !before.is_file() || before.nlink() != 1 {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Only regular single-link files may be copied",
+            ));
+        }
+        if before.len() != expected_bytes {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "File length differs from the copy request",
+            ));
+        }
+        let copied = std::io::copy(
+            &mut Read::by_ref(&mut file).take(expected_bytes),
+            destination,
+        )?;
+        let after = file.metadata()?;
+        let current = open()?.metadata()?;
+        if copied != expected_bytes
+            || file_stamp(&before) != file_stamp(&after)
+            || file_stamp(&after) != file_stamp(&current)
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "File changed during the confined copy",
+            ));
+        }
+        Ok(())
+    }
+
     /// openat2-confined instance observation. Revalidation is best effort, not CAS.
     pub fn observe_file(
         &self,
@@ -210,21 +307,8 @@ impl Root {
             0,
         )?)
         .metadata()?;
-        let stamp = |m: &std::fs::Metadata| {
-            (
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.nlink(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-                m.created().ok(),
-            )
-        };
-        if stamp(&before) != stamp(&after)
-            || stamp(&after) != stamp(&current)
+        if file_stamp(&before) != file_stamp(&after)
+            || file_stamp(&after) != file_stamp(&current)
             || bytes.len() as u64 != after.len()
         {
             return Err(Error::new(
@@ -401,6 +485,9 @@ impl Root {
     }
 }
 impl semwright_platform_api::filesystem::ScopedRoot for Root {
+    fn root_instance_identity(&self) -> Result<String> {
+        retained_directory_identity(self.fd.as_fd())
+    }
     fn observe_file(
         &self,
         path: &Path,
@@ -413,6 +500,14 @@ impl semwright_platform_api::filesystem::ScopedRoot for Root {
     }
     fn read(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         Root::read(self, path, limit)
+    }
+    fn copy_file_exact_to(
+        &self,
+        path: &Path,
+        bytes: u64,
+        destination: &mut dyn Write,
+    ) -> Result<()> {
+        Root::copy_file_exact_to(self, path, bytes, destination)
     }
     fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         Root::write_atomic(self, path, bytes)
@@ -525,6 +620,77 @@ mod tests {
         let r = Root::open(b.path(), true, false).unwrap();
         assert!(r.read(Path::new("link"), 10).is_err());
     }
+    #[test]
+    fn confined_exact_copy_checks_source_scope_and_length() {
+        use semwright_platform_api::filesystem::ScopedRoot;
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path(), true, false).unwrap();
+        let root: &dyn ScopedRoot = &root;
+        std::fs::write(dir.path().join("checkpoint"), b"original").unwrap();
+        std::os::unix::fs::symlink("checkpoint", dir.path().join("alias")).unwrap();
+        let mut copied = Vec::new();
+        for (name, size) in [
+            ("checkpoint", 0),
+            ("checkpoint", 7),
+            ("checkpoint", 9),
+            ("alias", 8),
+            ("../checkpoint", 8),
+        ] {
+            assert!(
+                root.copy_file_exact_to(Path::new(name), size, &mut copied)
+                    .is_err()
+            );
+            assert!(copied.is_empty());
+        }
+        let write_only = Root::open(dir.path(), false, true).unwrap();
+        assert!(
+            write_only
+                .copy_file_exact_to(Path::new("checkpoint"), 8, &mut copied)
+                .is_err()
+        );
+        assert!(copied.is_empty());
+        root.copy_file_exact_to(Path::new("checkpoint"), 8, &mut copied)
+            .unwrap();
+        assert_eq!(copied, b"original");
+    }
+
+    #[test]
+    fn confined_exact_copy_rejects_path_replacement_during_copy() {
+        struct ReplaceDuringCopy<'a>(&'a Path);
+
+        impl Write for ReplaceDuringCopy<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::fs::rename(self.0.join("checkpoint"), self.0.join("retained-original"))?;
+                std::fs::write(self.0.join("checkpoint"), b"replaced")?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("checkpoint"), b"original").unwrap();
+        let root = Root::open(dir.path(), true, false).unwrap();
+        let error = root
+            .copy_file_exact_to(
+                Path::new("checkpoint"),
+                8,
+                &mut ReplaceDuringCopy(dir.path()),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(
+            std::fs::read(dir.path().join("retained-original")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("checkpoint")).unwrap(),
+            b"replaced"
+        );
+    }
+
     fn no_temporary_files(path: &Path) {
         assert!(std::fs::read_dir(path).unwrap().all(|e| {
             !e.unwrap()
@@ -732,4 +898,57 @@ mod tests {
         );
     }
     proptest! {#[test]fn parent_prefix_never_passes(s in "[a-z]{1,100}"){let path = format!("../{s}"); prop_assert!(validate_relative_path(Path::new(&path)).is_err());}}
+}
+
+#[cfg(test)]
+mod retained_directory_identity_tests {
+    use super::*;
+    use semwright_platform_api::filesystem::{ScopedFilesystem, ScopedRoot};
+
+    #[test]
+    fn retained_identity_and_reads_survive_rename_but_replacement_open_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("workspace");
+        let retained = directory.path().join("retained-workspace");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("source.bin"), b"original").unwrap();
+        let owned = Root::open(&original, true, false).unwrap();
+        let expected = owned.root_instance_identity().unwrap();
+        assert!(expected.starts_with("linux-directory-instance-v1:"));
+        let matched = LinuxFilesystem
+            .open_root_with_identity(&original, true, false, &expected)
+            .unwrap();
+        assert_eq!(matched.root_instance_identity().unwrap(), expected);
+        std::fs::rename(&original, &retained).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("source.bin"), b"replacement").unwrap();
+        let replacement =
+            LinuxFilesystem.open_root_with_identity(&original, true, false, &expected);
+        let Err(error) = replacement else {
+            panic!("a different directory must not match the retained identity")
+        };
+        assert_eq!(error.code, ErrorCode::StaleReference);
+        assert_eq!(owned.root_instance_identity().unwrap(), expected);
+        assert_eq!(matched.root_instance_identity().unwrap(), expected);
+        assert_eq!(
+            matched.read(Path::new("source.bin"), 64).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(original.join("source.bin")).unwrap(),
+            b"replacement"
+        );
+    }
+
+    #[test]
+    fn directory_identity_rejects_a_regular_file_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("not-a-directory");
+        std::fs::write(&path, b"file").unwrap();
+        let file = File::open(path).unwrap();
+        assert_eq!(
+            retained_directory_identity(file.as_fd()).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+    }
 }

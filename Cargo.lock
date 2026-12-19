@@ -287,6 +287,20 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "bytes"
@@ -925,6 +939,15 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "font-types"
+version = "0.12.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "form_urlencoded"
@@ -2578,6 +2601,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-fonts"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+dependencies = [
+ "bytemuck",
+ "foldhash",
+ "font-types",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3101,6 +3138,7 @@ dependencies = [
  "proptest",
  "semwright-backend-api",
  "semwright-backends",
+ "semwright-driver-host",
  "semwright-platform-api",
  "semwright-platform-services",
  "semwright-plugin-host",
@@ -3154,6 +3192,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3261,6 +3300,7 @@ name = "semwright-driver-host"
 version = "1.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "hex",
  "libc",
  "semwright-backend-api",
@@ -3309,6 +3349,7 @@ dependencies = [
  "libc",
  "png",
  "proptest",
+ "read-fonts",
  "regex",
  "roxmltree",
  "rustix",
@@ -3433,13 +3474,16 @@ name = "semwright-faust-audio-driver"
 version = "1.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "hex",
+ "libc",
  "semwright-audio-domain",
  "semwright-backend-api",
  "semwright-core",
  "semwright-driver-host",
  "semwright-driver-sdk",
  "semwright-policy",
+ "semwright-protocol",
  "semwright-types",
  "serde",
  "serde_json",
@@ -3537,8 +3581,10 @@ dependencies = [
  "async-trait",
  "hex",
  "libc",
+ "semwright-audio-domain",
  "semwright-backend-api",
  "semwright-driver-host",
+ "semwright-driver-motion-canvas",
  "semwright-driver-sdk",
  "semwright-policy",
  "semwright-types",
