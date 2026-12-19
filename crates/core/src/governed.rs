@@ -570,9 +570,9 @@ impl GovernedBlender {
     pub fn discard(&self, session: &str, args: &Value) -> Result<Value> {
         let plan_id = text(args, "plan_id")?;
         let mut plans = self.plans()?;
-        if !plans
+        if plans
             .get(plan_id)
-            .is_some_and(|plan| plan.session == session)
+            .is_none_or(|plan| plan.session != session)
         {
             return Err(Error::new(ErrorCode::NotFound, "Unknown governed plan"));
         }

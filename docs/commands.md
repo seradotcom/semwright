@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-170 built-in descriptors. A descriptor is not proof of live backend support.
+176 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -170,6 +170,9 @@ for many backends at this stage; strengthening them is a release gate.
 | `project.asset.inspect` | `filesystem.read:root` | read_only | 10000 ms | core |
 | `project.asset.rename` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
 | `project.asset.reconcile` | `filesystem.read:root`, `project.manage` | mutating | 20000 ms | core |
+| `project.asset.native_origin` | `filesystem.read:root` | read_only | 45000 ms | core |
+| `project.asset.reconcile_native` | `filesystem.read:root`, `project.manage` | mutating | 45000 ms | core |
+| `project.asset.record_native_master` | `filesystem.read:root`, `project.manage` | mutating | 45000 ms | core |
 | `project.asset.rebind` | `filesystem.read:root`, `project.manage` | mutating | 20000 ms | core |
 | `project.asset.tombstone` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
 | `project.query` | `filesystem.read:root` | read_only | 10000 ms | core |
@@ -181,6 +184,9 @@ for many backends at this stage; strengthening them is a release gate.
 | `project.asset.provenance` | `filesystem.read:root` | read_only | 10000 ms | core |
 | `project.gc.preview` | `filesystem.read:root` | read_only | 10000 ms | core |
 | `project.gc.collect` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
+| `providers.release_bound` | `providers.release_bound` | mutating | 15000 ms | core |
+| `providers.mount.observe` | `filesystem.read` | read_only | 10000 ms | core |
+| `providers.execute_bound` | `providers.execute_bound` | mutating | 300000 ms | core |
 
 ## `doctor`
 
@@ -4909,6 +4915,151 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 }
 ```
 
+## `project.asset.native_origin`
+
+Corroborate the selected saved Motionwright master against its original Broker mux in the same authenticated session. Returns unknown when the bounded audit lacks proof.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "resource": {
+      "type": "string",
+      "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  },
+  "required": [
+    "root",
+    "binding_ref",
+    "resource",
+    "generation",
+    "revision",
+    "receipt_id"
+  ]
+}
+```
+
+## `project.asset.reconcile_native`
+
+Observe and retain the selected saved Motionwright revision under an owner-authorized provider binding.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "resource": {
+      "type": "string",
+      "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "root",
+    "binding_ref",
+    "resource",
+    "generation",
+    "revision"
+  ]
+}
+```
+
+## `project.asset.record_native_master`
+
+Record the saved master and its two input revisions from an already verified owner mux in one Project Graph transaction.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "resource": {
+      "type": "string",
+      "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  },
+  "required": [
+    "root",
+    "binding_ref",
+    "resource",
+    "generation",
+    "revision",
+    "receipt_id"
+  ]
+}
+```
+
 ## `project.asset.rebind`
 
 Explicitly bind an existing logical asset to a replacement scoped file generation and reconcile it.
@@ -5412,12 +5563,59 @@ Idempotency: `read_only`. Dry run: `true`.
       "type": "integer",
       "minimum": 1,
       "maximum": 256
+    },
+    "native": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "stable_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "dependency_causes": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "provider",
+        "resource",
+        "stable_id"
+      ]
     }
   },
   "required": [
-    "root",
-    "project",
-    "asset"
+    "root"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "project",
+        "asset"
+      ],
+      "properties": {
+        "native": false
+      }
+    },
+    {
+      "required": [
+        "native"
+      ],
+      "properties": {
+        "project": false,
+        "asset": false
+      }
+    }
   ]
 }
 ```
@@ -5491,5 +5689,194 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "project",
     "assets"
   ]
+}
+```
+
+## `providers.release_bound`
+
+Release an exact active provider generation bound by the same authenticated session mount. Reject a missing, expired, foreign or changed binding. Drain admitted operations and await actual ProviderLease shutdown; never infer child process closure or media success from this receipt.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "provider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    }
+  },
+  "required": [
+    "provider",
+    "root",
+    "binding_ref"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `providers.mount.observe`
+
+Observe the actual DriverHost workspace instance and issue a short-lived session binding. Optional media-ro-output-rw pairs bind both native directory instances on the same live provider lease. Supplying binding_ref instead revalidates that exact original admission without renewing its TTL; provider/root must match and new pair/profile selectors are forbidden. Paths, flags and identities are facts, not local filesystem capabilities or project ACLs.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "provider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "profile": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "name": {
+          "const": "voice-alignment"
+        },
+        "require_execution": {
+          "type": "boolean",
+          "description": "Require the original Host to admit execution before returning an analysis-input reference."
+        }
+      },
+      "required": [
+        "version",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "pair": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "name": {
+          "const": "media-ro-output-rw"
+        }
+      },
+      "required": [
+        "version",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    }
+  },
+  "required": [
+    "provider",
+    "root"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "not": {
+        "required": [
+          "binding_ref",
+          "profile"
+        ]
+      }
+    },
+    {
+      "not": {
+        "required": [
+          "binding_ref",
+          "pair"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "pair"
+        ]
+      },
+      "then": {
+        "properties": {
+          "root": {
+            "const": "media"
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+## `providers.execute_bound`
+
+Execute one original direct DriverHost command against an opaque live mount binding. Original policy, confirmation, audit, uncertainty and non-retry semantics remain authoritative. Paired admissions revalidate both original roots and return their completion evidence. A known completed result may have expired or closing admission; that evidence grants no later local capture or adoption authority and is not an uninterrupted reservation.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "command"
+      ],
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "args": {
+          "type": "object",
+          "maxProperties": 128
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "backend": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "binding_ref",
+    "request"
+  ],
+  "additionalProperties": false
 }
 ```

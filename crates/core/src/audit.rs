@@ -16,6 +16,58 @@ use std::{
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+pub(super) const NATIVE_MUX: &str = "driver.mlt-video.av.mux";
+const MLT_PROVIDER: &str = "driver:mlt-video";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeMuxCompletion {
+    args_sha256: String,
+    result_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_tools_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_inputs: Option<NativeMuxInputs>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NativeMuxInputs {
+    pub video_sha256: String,
+    pub audio_sha256: String,
+}
+
+fn matched_mux_input(
+    request: &serde_json::Value,
+    result: &serde_json::Value,
+    key: &str,
+) -> Option<String> {
+    let original = request.get(key)?.as_str()?;
+    (original.len() == 64
+        && original
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && result.get(key)?.as_str()? == original)
+        .then(|| original.to_owned())
+}
+
+pub(super) struct VerifiedNativeMux {
+    pub descriptor_sha256: String,
+    pub completed_unix_ms: u64,
+    pub sealed_tools_sha256: Option<String>,
+    pub media_inputs: Option<NativeMuxInputs>,
+}
+
+fn mux_digest(value: &serde_json::Value) -> Option<String> {
+    semwright_project_graph::composition::canonical_digest(value)
+        .ok()
+        .map(|digest| digest.as_str().to_owned())
+}
+
 /// One approval question as it actually happened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,10 +88,14 @@ pub struct Record {
     pub phase: String,
     pub command: String,
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_request_id: Option<String>,
     pub session_tag: String,
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<InvocationProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_mux_completion: Option<NativeMuxCompletion>,
     pub decision: String,
     /// Operator-issued session grant this operation created or ran under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +320,54 @@ impl Audit {
             .cloned()
             .collect())
     }
+    pub(super) fn verified_native_mux(
+        &self,
+        session: &str,
+        request_id: &str,
+        args_sha256: &str,
+        result_sha256: &str,
+        artifact_sha256: &str,
+    ) -> Result<Option<VerifiedNativeMux>> {
+        if request_id.len() != 32 || !request_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Audit lock poisoned"))?;
+        let session_digest = hex::encode(Sha256::digest(session.as_bytes()));
+        let session_tag = &session_digest[..16];
+        let mut records = state
+            .tail
+            .iter()
+            .filter(|row| row.session_tag == session_tag && row.request_id == request_id);
+        let (Some(start), Some(finish), None) = (records.next(), records.next(), records.next())
+        else {
+            return Ok(None);
+        };
+        let proof = finish.native_mux_completion.as_ref().filter(|proof| {
+            start.command == NATIVE_MUX
+                && start.phase == "start"
+                && finish.command == NATIVE_MUX
+                && finish.phase == "finish"
+                && finish.backend == MLT_PROVIDER
+                && finish.outcome_known
+                && finish.ok == Some(true)
+                && proof.args_sha256 == args_sha256
+                && proof.result_sha256 == result_sha256
+                && proof.artifact_sha256.as_deref() == Some(artifact_sha256)
+                && proof.session_sha256.as_deref() == Some(session_digest.as_str())
+        });
+        Ok(proof.and_then(|proof| {
+            let provenance = finish.provenance.as_ref()?;
+            Some(VerifiedNativeMux {
+                descriptor_sha256: provenance.descriptor_sha256.clone(),
+                completed_unix_ms: finish.unix_ms,
+                sealed_tools_sha256: proof.sealed_tools_sha256.clone(),
+                media_inputs: proof.media_inputs.clone(),
+            })
+        }))
+    }
     pub fn begin(self: &Arc<Self>, command: &str, id: &str, session: &str) -> Result<Scope> {
         self.begin_with_provenance(command, id, session, None)
     }
@@ -274,15 +378,27 @@ impl Audit {
         session: &str,
         provenance: Option<InvocationProvenance>,
     ) -> Result<Scope> {
+        self.begin_with_parent_provenance(command, id, session, provenance, None)
+    }
+    pub fn begin_with_parent_provenance(
+        self: &Arc<Self>,
+        command: &str,
+        id: &str,
+        session: &str,
+        provenance: Option<InvocationProvenance>,
+        parent_request_id: Option<&str>,
+    ) -> Result<Scope> {
         let record = Record {
             sequence: 0,
             unix_ms: now(),
             phase: "start".into(),
             command: command.into(),
             request_id: safe_id(id),
+            parent_request_id: parent_request_id.map(safe_id),
             session_tag: tag(session),
             backend: "unselected".into(),
             provenance,
+            native_mux_completion: None,
             decision: "not_evaluated".into(),
             grant: None,
             approval: None,
@@ -298,6 +414,9 @@ impl Audit {
             audit: self.clone(),
             record,
             start: Instant::now(),
+            native_mux_session: (command == NATIVE_MUX)
+                .then(|| hex::encode(Sha256::digest(session.as_bytes()))),
+            native_mux_tools: None,
             finished: false,
         })
     }
@@ -313,6 +432,8 @@ pub struct Scope {
     audit: Arc<Audit>,
     record: Record,
     start: Instant,
+    native_mux_session: Option<String>,
+    native_mux_tools: Option<String>,
     finished: bool,
 }
 impl Scope {
@@ -343,6 +464,69 @@ impl Scope {
     pub fn policy_decision(&self) -> &str {
         &self.record.decision
     }
+    pub(super) fn observe_native_mux_tools(&mut self, digest: String) {
+        self.native_mux_tools = Some(digest);
+    }
+
+    pub(super) fn finish_dispatch(
+        &mut self,
+        request: &ExecuteRequest,
+        result: &Result<serde_json::Value>,
+    ) -> Result<()> {
+        // Qualify only the provider result returned after the Broker's normal
+        // policy and output checks. A record of success alone cannot attest
+        // which bytes were delivered in that invocation.
+        if request.command == NATIVE_MUX
+            && self.record.command == NATIVE_MUX
+            && !request.dry_run
+            && self.record.backend == MLT_PROVIDER
+            && self.record.request_id != "invalid-id"
+            && matches!(
+                self.record.decision.as_str(),
+                "allow" | "allow_after_confirmation"
+            )
+            && self.record.provenance.as_ref().is_some_and(|source| {
+                source.source == SourceKind::Driver
+                    && source.provider == MLT_PROVIDER
+                    && source.execution_provider.as_deref() == Some(MLT_PROVIDER)
+                    && source.provider_generation.is_some()
+            })
+            && let Ok(output) = result
+            && let Some(session_sha256) = self.native_mux_session.take()
+            && let (Some(args_sha256), Some(result_sha256), Some(artifact_sha256)) = (
+                mux_digest(&request.args),
+                mux_digest(output),
+                output
+                    .pointer("/artifact/sha256")
+                    .and_then(serde_json::Value::as_str),
+            )
+            && artifact_sha256.len() == 64
+            && artifact_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            let media_inputs = match (
+                matched_mux_input(&request.args, output, "video_sha256"),
+                matched_mux_input(&request.args, output, "audio_sha256"),
+            ) {
+                (Some(video_sha256), Some(audio_sha256)) => Some(NativeMuxInputs {
+                    video_sha256,
+                    audio_sha256,
+                }),
+                _ => None,
+            };
+            self.record.native_mux_completion = Some(NativeMuxCompletion {
+                args_sha256,
+                result_sha256,
+                artifact_sha256: Some(artifact_sha256.into()),
+                session_sha256: Some(session_sha256),
+                sealed_tools_sha256: self.native_mux_tools.take(),
+                media_inputs,
+            });
+        }
+        self.finish(result)
+    }
+
     pub fn finish(&mut self, result: &Result<serde_json::Value>) -> Result<()> {
         self.record.phase = "finish".into();
         self.record.unix_ms = now();
@@ -364,6 +548,7 @@ impl Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         if !self.finished {
+            self.record.native_mux_completion = None;
             self.record.phase = "abandoned".into();
             self.record.ok = Some(false);
             self.record.error_code = Some(ErrorCode::Cancelled);
@@ -399,6 +584,178 @@ mod tests {
         drop(first);
         assert!(Audit::open(&dir, 65536, 2).is_ok());
     }
+
+    #[test]
+    fn completed_mlts_bind_arguments_and_result_across_audit_reopen() {
+        const COMMAND: &str = "driver.mlt-video.av.mux";
+        const PROVIDER: &str = "driver:mlt-video";
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("audit");
+        let request = ExecuteRequest {
+            command: COMMAND.into(),
+            args: serde_json::json!({
+                "output_path":"private-mux-selector.mp4",
+                "video_sha256":"1".repeat(64),
+                "audio_sha256":"2".repeat(64)
+            }),
+            dry_run: false,
+            backend: Some(PROVIDER.into()),
+        };
+        let output = serde_json::json!({
+            "artifact":{"path":"private-output.mp4","sha256":"a".repeat(64)},
+            "video_sha256":"1".repeat(64),
+            "audio_sha256":"2".repeat(64)
+        });
+        assert!(matched_mux_input(&request.args, &output, "video_sha256").is_some());
+        let mut swapped = output.clone();
+        swapped["video_sha256"] = serde_json::json!("2".repeat(64));
+        assert!(matched_mux_input(&request.args, &swapped, "video_sha256").is_none());
+        let provenance = InvocationProvenance {
+            provider: PROVIDER.into(),
+            source: SourceKind::Driver,
+            provider_version: "1".into(),
+            capability_version: "1".into(),
+            descriptor_sha256: "b".repeat(64),
+            untrusted_metadata: true,
+            catalog_revision: 1,
+            execution_provider: None,
+            provider_generation: None,
+        };
+        let original = unique_id();
+        let unknown = unique_id();
+        {
+            let audit = Audit::open(&directory, 65536, 2).unwrap();
+            let start = |id: &str, backend: &str| {
+                let mut scope = audit
+                    .begin_with_provenance(COMMAND, id, "owner-session", Some(provenance.clone()))
+                    .unwrap();
+                scope.backend(backend);
+                scope.executed_provider(backend, Some(1));
+                scope.decision("allow");
+                scope
+            };
+            let mut completed = start(&original, PROVIDER);
+            completed.observe_native_mux_tools("e".repeat(64));
+            completed
+                .finish_dispatch(&request, &Ok(output.clone()))
+                .unwrap();
+            start(&unknown, PROVIDER)
+                .finish_dispatch(
+                    &request,
+                    &Err(Error::unavailable("Lost native result").uncertain()),
+                )
+                .unwrap();
+            start(&unique_id(), "driver:other")
+                .finish_dispatch(&request, &Ok(output.clone()))
+                .unwrap();
+            start(&unique_id(), PROVIDER)
+                .finish_dispatch(
+                    &ExecuteRequest {
+                        dry_run: true,
+                        ..request.clone()
+                    },
+                    &Ok(output.clone()),
+                )
+                .unwrap();
+        }
+        let audit = Audit::open(&directory, 65536, 2).unwrap();
+        let rows = audit.tail(16).unwrap();
+        let bound = rows
+            .iter()
+            .filter_map(|row| row.native_mux_completion.as_ref().map(|proof| (row, proof)))
+            .collect::<Vec<_>>();
+        assert_eq!(bound.len(), 1);
+        let (row, proof) = bound[0];
+        assert_eq!(row.request_id, original);
+        assert_eq!(row.phase, "finish");
+        assert!(row.outcome_known);
+        assert_eq!(proof.args_sha256, mux_digest(&request.args).unwrap());
+        assert_eq!(proof.result_sha256, mux_digest(&output).unwrap());
+        assert_ne!(
+            proof.result_sha256,
+            mux_digest(&serde_json::json!({
+                "artifact":{"path":"private-output.mp4","sha256":"c".repeat(64)}
+            }))
+            .unwrap()
+        );
+        let matches = |session: &str, request: &str, args: &str, result: &str, artifact: &str| {
+            audit
+                .verified_native_mux(session, request, args, result, artifact)
+                .unwrap()
+                .is_some()
+        };
+        let artifact = "a".repeat(64);
+        let verified = audit
+            .verified_native_mux(
+                "owner-session",
+                &original,
+                &proof.args_sha256,
+                &proof.result_sha256,
+                &artifact,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.sealed_tools_sha256, Some("e".repeat(64)));
+        let media = verified.media_inputs.unwrap();
+        assert_eq!(media.video_sha256, "1".repeat(64));
+        assert_eq!(media.audio_sha256, "2".repeat(64));
+        let wrong = "f".repeat(64);
+        assert!(matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "other-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &unknown,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &wrong,
+            &proof.result_sha256,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &wrong,
+            &artifact
+        ));
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &wrong
+        ));
+        let bytes = std::fs::read_to_string(directory.join("audit.jsonl")).unwrap();
+        assert!(
+            !bytes.contains("private-mux-selector.mp4") && !bytes.contains("private-output.mp4")
+        );
+        // A later abandoned dispatch cannot be settled by the earlier completion.
+        drop(audit.begin(COMMAND, &original, "owner-session").unwrap());
+        assert!(!matches(
+            "owner-session",
+            &original,
+            &proof.args_sha256,
+            &proof.result_sha256,
+            &artifact
+        ));
+    }
     #[test]
     fn restart_verifies_chain() {
         let d = tempfile::tempdir().unwrap();
@@ -431,6 +788,256 @@ mod tests {
         std::fs::write(p, s).unwrap();
         assert!(Audit::open(&d.path().join("audit"), 65536, 2).is_err());
     }
+    #[test]
+    fn legacy_parentless_row_reopens_and_new_parent_link_is_hash_chained() {
+        // Fixed legacy schema bytes, independently hashed without the new optional field.
+        const LEGACY: &str = concat!(
+            r#"{"sequence":1,"unix_ms":1,"phase":"finish","command":"doctor","request_id":"11111111111111111111111111111111","session_tag":"0123456789abcdef","backend":"unselected","decision":"not_evaluated","ok":true,"error_code":null,"outcome_known":true,"duration_ms":0,"previous":"","hash":"5869866073cad869a451f0124d91a987040ab1cf55c6d2f0466eaf703546d8c5"}"#,
+            "\n"
+        );
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        private_directory(&directory).unwrap();
+        let path = directory.join("audit.jsonl");
+        {
+            let mut file = open(&path).unwrap();
+            file.write_all(LEGACY.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        {
+            let a = Audit::open(&directory, 65536, 2).unwrap();
+            let rows = a.tail(8).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].parent_request_id.is_none());
+            assert_eq!(
+                rows[0].hash,
+                "5869866073cad869a451f0124d91a987040ab1cf55c6d2f0466eaf703546d8c5"
+            );
+            let mut scope = a
+                .begin_with_parent_provenance(
+                    "driver.fixture.ping",
+                    "22222222222222222222222222222222",
+                    "test-session",
+                    None,
+                    Some("33333333333333333333333333333333"),
+                )
+                .unwrap();
+            scope.finish(&Ok(serde_json::json!({}))).unwrap();
+        }
+        {
+            let a = Audit::open(&directory, 65536, 2).unwrap();
+            let rows = a.tail(8).unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1].previous, rows[0].hash);
+            assert_eq!(rows[2].previous, rows[1].hash);
+            assert_eq!(
+                rows[2].parent_request_id.as_deref(),
+                Some("33333333333333333333333333333333")
+            );
+        }
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        assert!(bytes.starts_with(LEGACY));
+        assert_eq!(
+            bytes
+                .matches("\"parent_request_id\":\"33333333333333333333333333333333\"")
+                .count(),
+            2
+        );
+        let tampered = bytes.replace(
+            "\"parent_request_id\":\"33333333333333333333333333333333\"",
+            "\"parent_request_id\":\"44444444444444444444444444444444\"",
+        );
+        std::fs::write(&path, tampered).unwrap();
+        assert!(matches!(
+            Audit::open(&directory, 65536, 2),
+            Err(error) if error.code == ErrorCode::Conflict
+        ));
+    }
+    fn restore_audit_test_file(directory: &Path, name: &str, bytes: &[u8]) {
+        private_directory(directory).unwrap();
+        let path = directory.join(name);
+        assert!(
+            !path.exists(),
+            "restore fixture must never replace an existing file"
+        );
+        let mut file = open(&path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    fn canonical_audit_test_segment(directory: &Path, bytes: &[u8]) -> Vec<Record> {
+        // Audit::open currently reads only its active filename. This disposable
+        // byte-identical copy exercises that same canonical reader for a retained
+        // segment; it is not a new reader or an automatic archive validation API.
+        restore_audit_test_file(directory, "audit.jsonl", bytes);
+        let audit = Audit::open(directory, 65536, 2).unwrap();
+        let rows = audit.tail(500).unwrap();
+        assert_eq!(
+            rows.len(),
+            bytes.iter().filter(|byte| **byte == b'\n').count()
+        );
+        drop(audit);
+        assert_eq!(std::fs::read(directory.join("audit.jsonl")).unwrap(), bytes);
+        rows
+    }
+
+    #[test]
+    fn retained_parent_links_survive_real_rotation_restore_and_typed_validation() {
+        const PARENT: &str = "11111111111111111111111111111111";
+        const ABANDONED: &str = "22222222222222222222222222222222";
+        const FINISHED: &str = "33333333333333333333333333333333";
+        const APPENDED: &str = "44444444444444444444444444444444";
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("original");
+        let audit = Audit::open(&source, 65536, 2).unwrap();
+        drop(
+            audit
+                .begin_with_parent_provenance(
+                    "driver.fixture.mutate",
+                    ABANDONED,
+                    "original-session",
+                    None,
+                    Some(PARENT),
+                )
+                .unwrap(),
+        );
+        let mut completed = audit
+            .begin_with_parent_provenance(
+                "driver.fixture.read",
+                FINISHED,
+                "original-session",
+                None,
+                Some(PARENT),
+            )
+            .unwrap();
+        completed.finish(&Ok(serde_json::json!({}))).unwrap();
+        drop(completed);
+
+        // Reach the real minimum rotation budget with real ordinary scopes.
+        // Do not edit State.bytes or manually fabricate a rotated filename.
+        for number in 0..256_u32 {
+            let mut ordinary = audit
+                .begin(
+                    "doctor",
+                    &format!("{:032x}", number + 1000),
+                    "original-session",
+                )
+                .unwrap();
+            ordinary.finish(&Ok(serde_json::json!({}))).unwrap();
+            drop(ordinary);
+            if source.join("audit.jsonl.1").exists() {
+                break;
+            }
+        }
+        drop(audit);
+        assert!(source.join("audit.jsonl.1").exists());
+        assert!(!source.join("audit.jsonl.2").exists());
+        let active_bytes = std::fs::read(source.join("audit.jsonl")).unwrap();
+        let retained_bytes = std::fs::read(source.join("audit.jsonl.1")).unwrap();
+        assert!(retained_bytes.len() >= 65536);
+        assert!(!active_bytes.is_empty());
+        let retained = canonical_audit_test_segment(
+            &temporary.path().join("compatible-retained-reader"),
+            &retained_bytes,
+        );
+        assert_eq!(retained[0].sequence, 1);
+        for (index, child, phase, known, ok) in [
+            (0, ABANDONED, "start", true, None),
+            (1, ABANDONED, "abandoned", false, Some(false)),
+            (2, FINISHED, "start", true, None),
+            (3, FINISHED, "finish", true, Some(true)),
+        ] {
+            let row = &retained[index];
+            assert_eq!(row.request_id, child);
+            assert_eq!(row.parent_request_id.as_deref(), Some(PARENT));
+            assert_eq!(row.phase, phase);
+            assert_eq!(row.outcome_known, known);
+            assert_eq!(row.ok, ok);
+        }
+        assert_eq!(retained[1].error_code, Some(ErrorCode::Cancelled));
+
+        // Restore the complete retained inventory, not a new-state rollback.
+        let restored = temporary.path().join("restored-original-state");
+        restore_audit_test_file(&restored, "audit.jsonl.1", &retained_bytes);
+        restore_audit_test_file(&restored, "audit.jsonl", &active_bytes);
+        let reopened = Audit::open(&restored, 65536, 2).unwrap();
+        let active = reopened.tail(500).unwrap();
+        assert!(active.iter().all(|row| row.parent_request_id.is_none()));
+        assert_eq!(active[0].previous, retained.last().unwrap().hash);
+        assert_eq!(active[0].sequence, retained.last().unwrap().sequence + 1);
+        let previous = active.last().unwrap().clone();
+        let mut appended = reopened
+            .begin("doctor", APPENDED, "restored-session")
+            .unwrap();
+        appended.finish(&Ok(serde_json::json!({}))).unwrap();
+        drop(appended);
+        drop(reopened);
+        let reopened = Audit::open(&restored, 65536, 2).unwrap();
+        let rows = reopened.tail(2).unwrap();
+        assert_eq!(rows[0].sequence, previous.sequence + 1);
+        assert_eq!(rows[0].previous, previous.hash);
+        assert_eq!(rows[1].sequence, rows[0].sequence + 1);
+        assert_eq!(rows[1].previous, rows[0].hash);
+        assert_eq!(rows[1].request_id, APPENDED);
+        assert_eq!(rows[1].phase, "finish");
+        drop(reopened);
+        assert!(
+            std::fs::read(restored.join("audit.jsonl"))
+                .unwrap()
+                .starts_with(&active_bytes)
+        );
+        assert_eq!(
+            std::fs::read(restored.join("audit.jsonl.1")).unwrap(),
+            retained_bytes
+        );
+
+        let original_text = std::str::from_utf8(&retained_bytes).unwrap();
+        let field = format!(",\"parent_request_id\":\"{PARENT}\"");
+        assert_eq!(original_text.matches(field.as_str()).count(), 4);
+        for (case, replacement) in [
+            (
+                "changed-parent",
+                ",\"parent_request_id\":\"55555555555555555555555555555555\"",
+            ),
+            ("removed-parent", ""),
+        ] {
+            // Only the parent field changes. The original stored hashes, sequence
+            // and previous fields are deliberately retained, never repaired.
+            let tampered = original_text.replacen(field.as_str(), replacement, 1);
+            assert!(tampered.contains(format!("\"hash\":\"{}\"", retained[0].hash).as_str()));
+            let case_directory = temporary.path().join(case);
+            restore_audit_test_file(&case_directory, "audit.jsonl.1", tampered.as_bytes());
+            restore_audit_test_file(&case_directory, "audit.jsonl", &active_bytes);
+
+            // Opening only the active file does not validate retained history.
+            drop(Audit::open(&case_directory, 65536, 2).unwrap());
+            let checked_segment = case_directory.join("retained-segment-reader");
+            restore_audit_test_file(&checked_segment, "audit.jsonl", tampered.as_bytes());
+            assert!(matches!(
+                Audit::open(&checked_segment, 65536, 2),
+                Err(error) if error.code == ErrorCode::Conflict
+            ));
+            assert_eq!(
+                std::fs::read(checked_segment.join("audit.jsonl")).unwrap(),
+                tampered.as_bytes()
+            );
+            assert_eq!(
+                std::fs::read(case_directory.join("audit.jsonl.1")).unwrap(),
+                tampered.as_bytes()
+            );
+        }
+        assert_eq!(
+            std::fs::read(source.join("audit.jsonl")).unwrap(),
+            active_bytes
+        );
+        assert_eq!(
+            std::fs::read(source.join("audit.jsonl.1")).unwrap(),
+            retained_bytes
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn shared_existing_directory_is_rejected() {
