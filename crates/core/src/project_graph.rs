@@ -992,6 +992,14 @@ fn prospective_canonical_directory(directory: &Path) -> Result<PathBuf> {
         Err(error) => Err(error.into()),
     }
 }
+/// Commands whose action re-enters `Broker::execute` and so must run without the execution gate.
+pub(super) fn reenters_broker(command: &str) -> bool {
+    matches!(
+        command,
+        native_source::RECONCILE | native_source::NATIVE_ORIGIN | native_source::RECORD_MASTER
+    )
+}
+
 impl Broker {
     /// Trusted host registration only. This creates no command route and grants no authority.
     pub fn register_rebuild_preparation_relation(
@@ -1120,6 +1128,13 @@ impl Broker {
         command: String,
         args: Value,
     ) -> Result<Value> {
+        #[cfg(test)]
+        if reenters_broker(&command) && self.execution_gate.try_write().is_err() {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "Native project command entered while the execution gate was held",
+            ));
+        }
         match command.as_str() {
             native_source::RECONCILE => return self.reconcile_native_source(context, args).await,
             native_source::NATIVE_ORIGIN => return self.native_origin(context, args).await,

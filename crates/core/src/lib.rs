@@ -211,13 +211,33 @@ struct Events {
     history: VecDeque<Event>,
 }
 
-// Request IDs are retained for the broker lifetime, not in a durable journal.
-const MAX_RECORDED_REQUEST_IDS: usize = 65_536;
+// Client request IDs are fenced per session while the session lives, not in a durable
+// journal. Only the newest window is kept, so one session cannot exhaust the fence for others
+// and a long-lived session never reaches a hard capacity.
+const MAX_RECORDED_REQUEST_IDS_PER_SESSION: usize = 4_096;
+
+#[derive(Default)]
+struct SessionRequestIds {
+    order: VecDeque<[u8; 32]>,
+    seen: BTreeSet<[u8; 32]>,
+}
+
+impl SessionRequestIds {
+    fn record(&mut self, fingerprint: [u8; 32]) {
+        if self.order.len() >= MAX_RECORDED_REQUEST_IDS_PER_SESSION
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.order.push_back(fingerprint);
+        self.seen.insert(fingerprint);
+    }
+}
 
 #[derive(Default)]
 struct ActiveCallRegistry {
     calls: BTreeMap<String, BTreeMap<String, CancellationToken>>,
-    request_ids: BTreeSet<[u8; 32]>,
+    request_ids: BTreeMap<String, SessionRequestIds>,
 }
 
 fn request_fingerprint(session: &str, request_id: &str) -> [u8; 32] {
@@ -360,13 +380,15 @@ impl Broker {
         }
     }
     pub fn revoke_session(&self, session: &str) {
-        let pending = self
-            .active_calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .calls
-            .remove(session)
-            .unwrap_or_default();
+        let pending = {
+            let mut active = self
+                .active_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A revoked session cannot submit again, so its request IDs need no fence.
+            active.request_ids.remove(session);
+            active.calls.remove(session).unwrap_or_default()
+        };
         for cancellation in pending.into_values() {
             cancellation.cancel();
         }
@@ -926,10 +948,12 @@ impl Broker {
                 "Active execution registry is unavailable",
             )
         })?;
-        if fingerprint
-            .as_ref()
-            .is_some_and(|id| active.request_ids.contains(id))
-        {
+        if fingerprint.as_ref().is_some_and(|id| {
+            active
+                .request_ids
+                .get(session)
+                .is_some_and(|fence| fence.seen.contains(id))
+        }) {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Request ID was already submitted in this broker session; inspect the original result before any new effect",
@@ -954,13 +978,11 @@ impl Broker {
             }
         }
         if let Some(fingerprint) = fingerprint {
-            if active.request_ids.len() >= MAX_RECORDED_REQUEST_IDS {
-                return Err(Error::new(
-                    ErrorCode::ResourceExhausted,
-                    "Broker request-ID replay fence reached its capacity; reconcile work before restart",
-                ));
-            }
-            active.request_ids.insert(fingerprint);
+            active
+                .request_ids
+                .entry(session.to_owned())
+                .or_default()
+                .record(fingerprint);
         }
         active
             .calls
@@ -987,6 +1009,35 @@ impl Broker {
         // Reserve before the future is first polled so dropped or concurrent
         // submissions cannot be replayed with the same session and ID.
         let tracked = self.track_active_call(&session, Some(&id), &cancellation);
+        Box::pin(async move {
+            let (_active_call, session_cancellation) = match tracked {
+                Ok(tracked) => tracked,
+                Err(error) => {
+                    return Envelope::finish(
+                        id,
+                        request.command,
+                        "core".into(),
+                        Duration::ZERO,
+                        request.dry_run,
+                        Err(error),
+                    );
+                }
+            };
+            self.execute_inner(session, id, request, session_cancellation, None)
+                .await
+        })
+    }
+    /// Broker-originated calls (recipe, workflow and governed steps, nested observations) carry
+    /// a fresh ID that no client chose or sees before it runs, so they do not consume the
+    /// client request-ID fence. Jobs keep the fence: their ID is returned to the client.
+    pub(crate) fn execute_internal(
+        self: Arc<Self>,
+        session: String,
+        id: String,
+        request: ExecuteRequest,
+        cancellation: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Envelope> + Send>> {
+        let tracked = self.track_active_call(&session, None, &cancellation);
         Box::pin(async move {
             let (_active_call, session_cancellation) = match tracked {
                 Ok(tracked) => tracked,
@@ -1474,7 +1525,7 @@ impl Broker {
             );
             write_guard = None;
         }
-        let _guards = (read_guard, write_guard);
+        let mut execution_guards = Some((read_guard, write_guard));
         if let Some(bound) = &bound {
             self.check_bound_provider(session, bound, selected_provider.as_ref())?;
         }
@@ -1765,6 +1816,12 @@ impl Broker {
             selected_provider.as_ref(),
             bound.as_ref(),
         )?;
+        // These commands observe their source through a nested Broker::execute, which takes its
+        // own gate pass. Holding this gate across that call would wait on itself, and a queued
+        // writer would block the nested read of a read-only one. Approval, if any, is done.
+        if project_graph::reenters_broker(&request.command) {
+            drop(execution_guards.take());
+        }
         let effect_started = std::sync::atomic::AtomicBool::new(false);
         let mux_tools = std::sync::OnceLock::new();
         let action = async {
@@ -2322,7 +2379,7 @@ impl Executor for BrokerSessionExecutor {
     ) -> Result<Value> {
         self.require_live_lease()?;
         let call_cancellation = cancellation.child_token();
-        let pending = self.broker.clone().execute(
+        let pending = self.broker.clone().execute_internal(
             self.session.clone(),
             unique_id(),
             request,
