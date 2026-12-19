@@ -4,7 +4,7 @@
 //! case: sealed driver, Host-mediated runtime runner, Host-sealed melt/ffprobe/
 //! ffmpeg from a pinned runtime bundle, artifacts published in the output root.
 use semwright_backend_api::{Context, ProvidedCapability, Provider};
-use semwright_driver_host::DriverProvider;
+use semwright_driver_host::{DriverProvider, DriverStartupStderrCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
     Transport,
@@ -445,15 +445,30 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         grant("ffmpeg-root", &tools.ffmpeg, false),
     ];
     let helper = std::env::current_exe().expect("current test executable");
-    let provider = DriverProvider::connect(
-        manifest(executable.clone(), &tools),
+    let selected = manifest(executable.clone(), &tools);
+    let original: std::sync::Arc<[u8]> = serde_json::to_vec(&selected).unwrap().into();
+    let startup = DriverStartupStderrCustody::for_manifest(&selected).unwrap();
+    let connected = DriverProvider::connect_with_gpu_and_retained_manifest_observed(
+        (selected, original),
         state.path(),
         &helper,
         &grants,
         false,
+        false,
+        (None, startup.clone()),
     )
-    .await
-    .expect("Windows Driver Host connection");
+    .await;
+    let provider = match connected {
+        Ok(provider) => provider,
+        Err(error) => {
+            let snapshot = startup.snapshot();
+            panic!(
+                "Windows Driver Host connection: {error:?}\ndriver stderr: {}\n{:#}",
+                String::from_utf8_lossy(snapshot.prefix()),
+                snapshot.metadata()
+            );
+        }
+    };
     let caps = Provider::capabilities(provider.as_ref()).await.unwrap();
 
     let doctor = must(&provider, &caps, "driver.mlt-video.doctor", json!({})).await;
