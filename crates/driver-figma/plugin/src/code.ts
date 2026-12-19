@@ -850,6 +850,7 @@ function startBridgeRuntime() {
     documentId?: unknown;
     ensureDocumentIdentity?: unknown;
     documentIdentityCandidate?: unknown;
+    token?: unknown;
   }) => {
     if (message.type === "bridge-request" && message.request) {
       figma.ui.postMessage({type: "bridge-response", response: await handle(message.request)});
