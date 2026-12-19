@@ -73,7 +73,7 @@ pub async fn supervise(
             if stop.is_cancelled() {
                 return;
             }
-            let replacement: Arc<dyn Provider> = match restarted {
+            let replacement: Arc<DriverProvider> = match restarted {
                 Ok(provider) => provider,
                 Err(error) => {
                     tracing::warn!(provider=%identity.id, attempt=attempts, code=?error.code,
@@ -91,13 +91,13 @@ pub async fn supervise(
                 }
             };
             match broker
-                .replace_disconnected_provider(&current, replacement.clone())
+                .replace_disconnected_driver_provider(&current, replacement.clone())
                 .await
             {
                 Ok(revision) => {
                     tracing::info!(provider=%identity.id, attempt=attempts, revision,
                         "Owner-pinned driver reconnected with a new generation");
-                    current = replacement;
+                    current = replacement as Arc<dyn Provider>;
                     continue 'connected;
                 }
                 Err(error) => {

@@ -48,7 +48,8 @@ Use the component workflow rather than inferring support from the generic matrix
   route also use `.github/workflows/native-sdk-host.yml`. The manual full-portability input expands
   the portable SDK lane to Ubuntu x64/ARM64, Windows x64/ARM64 and macOS arm64/x64.
 - Windows platform changes use `.github/workflows/windows-platform.yml`. Interactive unlocked-desktop
-  certification is deliberately separate in `.github/workflows/windows-interactive.yml`.
+  certification is run by hand with `scripts/windows/run-interactive-certification.ps1`; no CI
+  workflow runs it.
 - Application-driver changes route through `.github/workflows/native-integrations.yml` and any
   application-specific workflow selected by `scripts/dev/ci-affected-areas.py`.
 - Portable release-layout changes use `.github/workflows/v1-distribution.yml` and the packaging /
