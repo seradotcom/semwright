@@ -11,10 +11,10 @@ on:
   workflow_dispatch:
     inputs:
       provider:
-        description: "Model provider for model runs (leave empty to run reference plans only)"
+        description: "Model provider for model runs, or none to run reference plans only"
         type: choice
-        options: ["", "anthropic", "openai"]
-        default: ""
+        options: ["none", "anthropic", "openai"]
+        default: "none"
       model:
         description: "Model id as the provider names it"
         type: string
@@ -78,7 +78,7 @@ jobs:
 
   models:
     name: Preservation model runs (${{ inputs.provider }} ${{ inputs.model }})
-    if: github.event_name == 'workflow_dispatch' && inputs.provider != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.provider != 'none'
     needs: references
     runs-on: ubuntu-24.04
     timeout-minutes: 120
