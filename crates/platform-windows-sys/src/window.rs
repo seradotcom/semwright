@@ -10,8 +10,8 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-            GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, WM_CLOSE,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, WM_CLOSE,
         },
     },
     core::{BOOL, PWSTR},
@@ -284,6 +284,13 @@ pub fn virtual_desktop() -> Result<crate::geometry::Rect> {
 }
 
 /// DPI scale of the monitor the window is on (1.0 = 96 DPI).
+/// True when the window is minimized. Windows.Graphics.Capture delivers no frame for a
+/// minimized window, so callers refuse it instead of waiting for one.
+pub fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: IsIconic only reads window state; an invalid handle returns false.
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
 pub fn dpi_scale(hwnd: HWND) -> f64 {
     // SAFETY: GetDpiForWindow returns 0 for an invalid window and has no other effects.
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };

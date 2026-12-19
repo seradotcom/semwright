@@ -935,6 +935,24 @@ impl Windows {
             // Pass this id with an element's center to pointer.click_at.
             result["capture"] = json!({"id": id});
             result["coordinate_space"] = json!("capture_image_pixels");
+            // The same point in window frame pixels, which pointer.click_at also takes without
+            // a capture id. A capture reduced by screen.capture_window (image_scale < 1) and a
+            // full-size read then agree on where an element is.
+            let mapping = self.stored_capture(&ctx.session, &id)?.mapping;
+            result["image_scale"] = json!(mapping.image_scale());
+            if let Some(elements) = result["elements"].as_array_mut() {
+                for element in elements {
+                    let (Some(x), Some(y)) = (
+                        element["center"]["x"].as_f64(),
+                        element["center"]["y"].as_f64(),
+                    ) else {
+                        continue;
+                    };
+                    if let Ok((wx, wy)) = mapping.image_to_window(x, y) {
+                        element["window_center"] = json!({"x": wx, "y": wy});
+                    }
+                }
+            }
         } else if !discard {
             result["capture"] = json!({"artifact": path});
         }
