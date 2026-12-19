@@ -45,7 +45,7 @@ jobs:
         run: |
           staging="$RUNNER_TEMP/mlt-staging"
           bundle="$RUNNER_TEMP/mlt-runtime"
-          unzip -q "$RUNNER_TEMP/mlt-bundle.zip" -d "$staging"
+          7z x -y -bd -o"$staging" "$RUNNER_TEMP/mlt-bundle.zip" > /dev/null
           mkdir -p "$bundle/bin" "$bundle/share"
           cp "$staging"/Shotcut/*.dll "$staging/Shotcut/qt.conf" "$bundle/bin/"
           cp "$staging/Shotcut/melt.exe" "$staging/Shotcut/ffmpeg.exe" "$staging/Shotcut/ffprobe.exe" "$bundle/bin/"
