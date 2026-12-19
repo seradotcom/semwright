@@ -4,7 +4,7 @@ Conservative closure: unsupported native references are rejected rather than sil
 claiming that Blender's use_selection is the complete export boundary.
 """
 from pathlib import Path
-from .validation import CommandError
+from .validation import CommandError, uses_nodes
 
 SAFE_MODIFIERS = {"BEVEL", "MIRROR", "SUBSURF", "ARRAY", "ARMATURE", "BOOLEAN", "WEIGHTED_NORMAL", "TRIANGULATE"}
 SAFE_CONSTRAINTS = {"COPY_LOCATION", "COPY_ROTATION", "COPY_SCALE", "COPY_TRANSFORMS", "TRACK_TO",
@@ -92,7 +92,7 @@ def inspect_export_closure(bpy, workspace, collection, animations):
     require(len(materials) <= 256, "export distinct material budget")
     for material in materials.values():
         inactive(material)
-        if not material.use_nodes:
+        if not uses_nodes(material):
             continue
         tree = material.node_tree
         inactive(tree)

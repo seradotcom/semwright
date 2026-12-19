@@ -35,8 +35,15 @@ case "$BLENDER_BIN" in
   *) echo "Blender executable escaped its canonical runtime root" >&2; exit 5 ;;
 esac
 test -x "$BLENDER_BIN" || { echo "Blender runtime is missing $BLENDER_BIN" >&2; exit 5; }
-test "$("$BLENDER_BIN" --version | head -1)" = "Blender 4.5.14 LTS"
-for required in lib 4.5/scripts 4.5/extensions 4.5/datafiles 4.5/python; do
+# Certified series: 5.3 and 4.5 LTS. Other versions run in the driver's probed compatibility mode
+# but are not what this smoke test certifies.
+BLENDER_VERSION=$("$BLENDER_BIN" --version | head -1 | awk '{print $2}')
+BLENDER_SERIES=${BLENDER_VERSION%.*}
+case "$BLENDER_SERIES" in
+  5.3|4.5) ;;
+  *) echo "Blender $BLENDER_VERSION is not a certified series (5.3, 4.5)" >&2; exit 5 ;;
+esac
+for required in lib "$BLENDER_SERIES/scripts" "$BLENDER_SERIES/extensions" "$BLENDER_SERIES/datafiles" "$BLENDER_SERIES/python"; do
   required_path=$(realpath -e "$BLENDER_ROOT/$required")
   case "$required_path" in
     "$BLENDER_ROOT"/*) ;;
@@ -88,7 +95,7 @@ cat > "$TMP/driver.json" <<JSON
   "application": {
     "desktop_id": "org.blender.Blender",
     "process_names": ["blender"],
-    "supported_versions": ["4.5.14"]
+    "supported_versions": ["$BLENDER_VERSION"]
   },
   "transport": "stdio_v1",
   "mounts": [
@@ -313,7 +320,8 @@ assert all(
 assert status["data"]["connected"] is True
 assert status["data"]["arbitrary_python"] is False
 assert status["execution"]["provenance"]["provider"] == "driver:blender"
-assert summary["data"]["version"][:2] == [4, 5]
+assert summary["data"]["version"][:2] in ([5, 3], [4, 5]), summary["data"]["version"]
+assert summary["data"]["support"]["certified"] is True, summary["data"]["support"]
 assert summary["data"]["rna_types"] > 100
 assert summary["data"]["operators"] > 100
 assert summary["data"]["generic_operator_invoke"] is False
