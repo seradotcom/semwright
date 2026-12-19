@@ -104,38 +104,6 @@ jobs:
           mkdir -p verification/motion-canvas-windows
           echo "node_sha256=$(sha256sum "$tool" | awk '{print $1}')" > verification/motion-canvas-windows/runtime-tool-attestation.txt
           cat verification/motion-canvas-windows/runtime-tool-attestation.txt
-      - name: Collect crash dumps of the sandboxed browser
-        # Windows Error Reporting writes the dump from outside the AppContainer, so a browser
-        # that crashes before it can log still leaves a stack to inspect.
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'browser-dumps'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          # Hosted runners ship with error reporting off; turn it on for this job only.
-          $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
-          New-ItemProperty -Force -Path $wer -Name Disabled -PropertyType DWord -Value 0 | Out-Null
-          New-ItemProperty -Force -Path $wer -Name DontShowUI -PropertyType DWord -Value 1 | Out-Null
-          Set-Service WerSvc -StartupType Manual
-          Start-Service WerSvc
-          Get-Service WerSvc | Format-List Name, Status
-          foreach ($exe in 'chrome-headless-shell.exe', 'firefox.exe') {
-            $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe"
-            New-Item -Force $key | Out-Null
-            New-ItemProperty -Force -Path $key -Name DumpFolder -PropertyType ExpandString -Value $dir | Out-Null
-            New-ItemProperty -Force -Path $key -Name DumpType -PropertyType DWord -Value 1 | Out-Null
-            New-ItemProperty -Force -Path $key -Name DumpCount -PropertyType DWord -Value 4 | Out-Null
-          }
-      - name: Record file, registry and pipe access of the sandboxed render
-        # The browser aborts inside the AppContainer before it can log; Process Monitor
-        # runs outside the sandbox and records the access that was denied.
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'procmon'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile "$dir/pm.zip"
-          Expand-Archive "$dir/pm.zip" $dir
-          Start-Process "$dir/Procmon64.exe" -ArgumentList '/AcceptEula','/Quiet','/Minimized','/BackingFile',"$dir\trace.pml"
-          Start-Sleep 10
       - name: Real render through the Windows Driver Host sandbox
         env:
           SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
@@ -145,48 +113,6 @@ jobs:
         run: |
           cargo test --locked -p semwright-driver-motion-canvas --test windows_live -- --ignored --nocapture 2>&1 |
             tee verification/motion-canvas-windows/render.log
-      - name: Summarize denied access of the sandboxed browser
-        if: always()
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'procmon'
-          if (-not (Test-Path "$dir/Procmon64.exe")) { exit 0 }
-          & "$dir/Procmon64.exe" /AcceptEula /Terminate
-          Start-Sleep 5
-          Start-Process "$dir/Procmon64.exe" -ArgumentList '/AcceptEula','/Quiet','/OpenLog',"$dir\trace.pml",'/SaveAs',"$dir\trace.csv" -Wait
-          $out = 'verification/motion-canvas-windows/denied-access.txt'
-          New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
-          $rows = Import-Csv "$dir/trace.csv" | Where-Object { $_.'Process Name' -like 'chrome-headless-shell*' }
-          "browser events: $($rows.Count)" | Tee-Object -FilePath $out
-          $rows | Select-Object 'Time of Day', PID, TID, Operation, Result, Path, Detail |
-            Export-Csv -NoTypeInformation verification/motion-canvas-windows/browser-events.csv
-          Import-Csv "$dir/trace.csv" | Where-Object { $_.Result -match 'DENIED|PRIVILEGE' } | Select-Object -Last 60 |
-            ForEach-Object { "any-process $($_.'Process Name') $($_.Operation) $($_.Result) $($_.Path)" } |
-            Tee-Object -Append -FilePath $out
-          $rows | Where-Object { $_.Result -match 'DENIED|PRIVILEGE' } |
-            Select-Object -Last 80 | ForEach-Object { "$($_.'Time of Day') $($_.PID) $($_.Operation) $($_.Result) $($_.Path) $($_.Detail)" } |
-            Tee-Object -Append -FilePath $out
-          '---- last 40 events' | Tee-Object -Append -FilePath $out
-          $rows | Select-Object -Last 40 | ForEach-Object { "$($_.PID) $($_.Operation) $($_.Result) $($_.Path)" } |
-            Tee-Object -Append -FilePath $out
-      - name: Summarize browser crash stacks
-        if: failure()
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'browser-dumps'
-          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers' -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
-          $out = 'verification/motion-canvas-windows/crash-stacks.txt'
-          New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
-          $dumps = Get-ChildItem $dir -Filter *.dmp -ErrorAction SilentlyContinue
-          "dumps: $($dumps.Count); cdb: $($cdb.FullName)" | Tee-Object -FilePath $out
-          foreach ($dump in $dumps) {
-            "==== $($dump.Name)" | Tee-Object -Append -FilePath $out
-            if ($cdb) {
-              & $cdb.FullName -z $dump.FullName -c '.symfix c:\symcache; .sympath+ srv*c:\symcache*https://chromium-browser-symsrv.commondatastorage.googleapis.com; .reload; .ecxr; kn 40; q' 2>&1 |
-                Select-Object -Last 80 | Tee-Object -Append -FilePath $out
-            }
-          }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
