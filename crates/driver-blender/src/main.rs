@@ -25,7 +25,8 @@ const FONT_CONFIG_MOUNT: &str = "font-config";
 const BLENDER_TOOL: &str = "blender";
 const SESSION_RUNNER_TOOL: &str = "blender-session-runner";
 const MAX_DRIVER_SESSIONS: usize = 2;
-/// Blender release series verified end to end in CI on Linux, macOS and Windows.
+/// Blender release series this sandboxed driver verifies end to end in CI. The driver runs on Linux
+/// only; macOS and Windows evidence for these series comes from the add-on bridge, not this driver.
 const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
 /// Oldest Blender the driver starts against. Newer uncertified versions start too, with operation
 /// families gated by the runtime feature probe instead of a fixed version list.
