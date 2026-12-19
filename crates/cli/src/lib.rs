@@ -452,7 +452,12 @@ pub enum Screen {
         /// Require the whole element text to match the query.
         #[arg(long)]
         exact: bool,
-        /// Reuse an image returned earlier by `screen capture`.
+        /// Read this window (a `win:` reference from `window list`) without the picker, where
+        /// the backend supports it (Windows).
+        #[arg(long = "ref", conflicts_with = "capture")]
+        reference: Option<String>,
+        /// Reuse an image returned earlier: a `cap:` id from `screen capture-window` or a path
+        /// from `screen capture`.
         #[arg(long)]
         capture: Option<String>,
         /// Language tag to recognize (repeatable), for example en-US or es-MX.
@@ -1204,6 +1209,7 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
             Screen::ReadElements {
                 query,
                 exact,
+                reference,
                 capture,
                 languages,
                 min_confidence,
@@ -1214,6 +1220,9 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
                 if let Some(query) = query {
                     args["query"] = json!(query);
                     args["match"] = json!(if *exact { "exact" } else { "contains" });
+                }
+                if let Some(reference) = reference {
+                    args["ref"] = json!(reference);
                 }
                 if let Some(capture) = capture {
                     args["capture"] = json!(capture);
@@ -1519,6 +1528,41 @@ mod tests {
             .unwrap()
             .validate_input(&r.command, &r.args)
             .unwrap();
+    }
+    #[test]
+    fn read_elements_takes_a_window_reference() {
+        let c = Cli::try_parse_from([
+            "semwright",
+            "--json",
+            "screen",
+            "read-elements",
+            "--ref",
+            "win:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--query",
+            "Save",
+            "--exact",
+        ])
+        .unwrap();
+        let r = request(&c).unwrap().unwrap();
+        assert_eq!(r.command, "screen.read_elements");
+        assert_eq!(r.args["ref"], "win:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(r.args["match"], "exact");
+        semwright_registry::Registry::builtin()
+            .unwrap()
+            .validate_input(&r.command, &r.args)
+            .unwrap();
+        assert!(
+            Cli::try_parse_from([
+                "semwright",
+                "screen",
+                "read-elements",
+                "--ref",
+                "win:a",
+                "--capture",
+                "cap:b",
+            ])
+            .is_err()
+        );
     }
     #[test]
     fn mcp_upstream_management_is_local_not_a_broker_request() {

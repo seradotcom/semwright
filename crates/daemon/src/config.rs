@@ -1,7 +1,7 @@
 use semwright_adapters::chromium::BrowserConfig;
 use semwright_driver_sdk::Manifest as DriverManifest;
 use semwright_federation::StdioUpstreamConfig;
-use semwright_platform_common::Application;
+use semwright_platform_common::{Application, TextRecognition};
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::PolicyConfig;
 #[cfg(unix)]
@@ -25,6 +25,9 @@ pub struct Config {
     pub applications: BTreeMap<String, Application>,
     #[serde(default)]
     pub browser: BrowserConfig,
+    /// Owner-pinned recognizer for `screen.read_elements` on Linux.
+    #[serde(default)]
+    pub text_recognition: TextRecognition,
     pub blender_socket: Option<PathBuf>,
     /// Trusted executables explicitly selected by the owner. Tool calls remain policy-gated.
     #[serde(default)]
@@ -73,6 +76,7 @@ impl Default for Config {
             policy: PolicyConfig::default(),
             applications: BTreeMap::new(),
             browser: BrowserConfig::default(),
+            text_recognition: TextRecognition::default(),
             blender_socket: None,
             trusted_mcp_stdio_upstreams: vec![],
             governed_blender: None,
@@ -323,6 +327,36 @@ slug = "fixture"
 program = "/usr/bin/true"
 sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 trust_everything = true
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn text_recognition_takes_an_owner_pinned_tesseract() {
+        let parsed: Config = toml::from_str(
+            r#"
+[text_recognition.tesseract]
+executable = "/opt/ocr/tesseract"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#,
+        )
+        .unwrap();
+        let pinned = parsed.text_recognition.tesseract.unwrap();
+        assert_eq!(pinned.executable, PathBuf::from("/opt/ocr/tesseract"));
+        assert!(
+            toml::from_str::<Config>("")
+                .unwrap()
+                .text_recognition
+                .tesseract
+                .is_none()
+        );
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+[text_recognition]
+search_path = true
 "#
             )
             .is_err()

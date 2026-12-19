@@ -1,7 +1,7 @@
 //! Desktop composition ONLY. The broker, policy and protocols are shared.
 use semwright_adapters::chromium::BrowserConfig;
 use semwright_platform_api::DesktopHost;
-use semwright_platform_common::{Application, fake::FakeDesktop};
+use semwright_platform_common::{Application, TextRecognition, fake::FakeDesktop};
 use semwright_policy::FilesystemGrant;
 use semwright_types::Result;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -19,6 +19,7 @@ pub async fn bootstrap(
     state: &Path,
     applications: BTreeMap<String, Application>,
     browser: BrowserConfig,
+    text_recognition: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     blender_socket: Option<PathBuf>,
 ) -> Result<DesktopHost> {
@@ -38,6 +39,7 @@ pub async fn bootstrap(
         state,
         applications,
         browser,
+        text_recognition,
         filesystem_grants,
         blender_socket,
     )
@@ -52,10 +54,24 @@ async fn native(
     state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
+    t: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     s: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    semwright_platform_linux::bootstrap(r, state, a, b, filesystem_grants, s).await
+    semwright_platform_linux::bootstrap(r, state, a, b, t, filesystem_grants, s).await
+}
+
+/// Windows and macOS read text with the system OCR; a pinned Tesseract there would be ignored,
+/// so it is refused instead.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn reject_external_recognizer(t: &TextRecognition) -> Result<()> {
+    if t.tesseract.is_some() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "text_recognition.tesseract is used only on Linux; this system reads text with its own OCR",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -64,9 +80,11 @@ async fn native(
     _state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
+    t: TextRecognition,
     _filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
 ) -> Result<DesktopHost> {
+    reject_external_recognizer(&t)?;
     if !a.is_empty() || !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
         return Err(Error::new(
             ErrorCode::Unsupported,
@@ -88,9 +106,11 @@ async fn native(
     _state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
+    t: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
 ) -> Result<DesktopHost> {
+    reject_external_recognizer(&t)?;
     if !a.is_empty() {
         return Err(Error::new(
             ErrorCode::Unsupported,

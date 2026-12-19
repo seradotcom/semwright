@@ -3,10 +3,20 @@
 //! light-on-dark button. Skipped when Tesseract is not installed.
 use semwright_screen_text::{ReadOptions, build_elements, raster::Raster, tesseract};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Test-only lookup; the broker itself never searches `PATH` and runs only an owner-pinned path.
+fn installed_tesseract() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("tesseract"))
+        .find(|candidate| candidate.is_file())
+}
 
 async fn read(options: ReadOptions) -> Option<Value> {
-    let Some(program) = tesseract::executable() else {
+    let Some(program) = installed_tesseract() else {
         eprintln!("tesseract not installed; skipping");
         return None;
     };

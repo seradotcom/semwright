@@ -11,9 +11,25 @@ inferred from pixels.
 |---|---|---|---|
 | Windows 10/11 | `Windows.Media.Ocr` | estimated (the API reports none) | An OCR-capable language in Settings > Time & language > Language |
 | macOS 14+ | Apple Vision (`VNRecognizeTextRequest`) | reported by Vision | Screen Recording consent through the system picker |
-| Linux | Tesseract 4/5 | reported by Tesseract | The `tesseract-ocr` package (plus language data for non-English text) and the screenshot portal |
+| Linux | Tesseract 4/5 | reported by Tesseract | The `tesseract-ocr` package (plus language data for non-English text), pinned in `daemon.toml` (below), and the screenshot portal |
 
 Recognition runs locally. No image or text is sent anywhere.
+
+### Pinning Tesseract on Linux
+
+The broker never looks for Tesseract on `PATH`. Like every helper executable it runs, the owner
+names it once by canonical absolute path and SHA-256:
+
+```toml
+[text_recognition.tesseract]
+executable = "/usr/bin/tesseract"
+sha256 = "<output of sha256sum /usr/bin/tesseract>"
+```
+
+The digest is checked when the broker starts and again before every recognition, so a replaced
+binary is refused. Tesseract starts with an empty environment plus `OMP_THREAD_LIMIT=2` and, if
+the broker has it, `TESSDATA_PREFIX`. Without this section `screen.read_elements` reports
+`Unavailable` on Linux. Windows and macOS use the system OCR and refuse the section.
 
 ## Request
 
@@ -27,7 +43,7 @@ Recognition runs locally. No image or text is sent anywhere.
 | `capture` | Reuse an earlier image: a `cap:` id from `screen.capture_window` (Windows), or a path returned by this backend's `screen.capture`. Only images in the backend's private artifact directory are accepted. |
 
 With neither field, the backend asks for a new capture through the system picker or portal dialog.
-| `query`, `match` | Return only elements whose text matches (`contains`, the default, or `exact`). Case and surrounding punctuation are ignored. |
+| `query`, `match` | Return only elements whose text matches (`contains`, the default, or `exact`). Case and surrounding punctuation are ignored. A match on part of a longer line (`kind: text_span`, for controls drawn next to each other) must keep the query's letter case when `match` is `exact`, so `File` is not taken from a sentence like "a scratch file". |
 | `min_confidence` | Drop elements below this confidence (0 to 1). |
 | `max_elements` | At most this many elements (default 200, maximum 1000). |
 | `include_words` | Add per-word boxes to each element. |
@@ -97,5 +113,6 @@ element, verify the effect, for example by reading the screen again.
 
 ```sh
 semwright screen read-elements --query "Export" --exact
+semwright screen read-elements --ref win:... --query "File" --exact   # Windows: one window, no picker
 semwright screen read-elements --language es-MX --min-confidence 0.6
 ```

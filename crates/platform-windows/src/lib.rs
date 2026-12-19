@@ -339,7 +339,7 @@ impl Backend for Windows {
                     } else if !capture {
                         "Windows.Graphics.Capture is unavailable on this session"
                     } else {
-                        "Windows.Media.Ocr recognizes text in user-selected captures; results are inferred from pixels"
+                        "Windows.Media.Ocr recognizes text in a window given by ref (no picker, same approval as screen.capture_window) or in a capture the user selects; results are inferred from pixels"
                     },
                     "Add an OCR-capable language in Settings > Time & language > Language; capture requires an interactive Windows session",
                 );

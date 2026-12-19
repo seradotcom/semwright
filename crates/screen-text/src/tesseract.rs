@@ -2,17 +2,14 @@
 //!
 //! The image is passed on stdin and TSV is read from stdout; no file is written. Tesseract is
 //! an optional system package (`tesseract-ocr` on Debian/Ubuntu/Fedora, `tesseract` on Arch).
+//! The broker never looks it up on `PATH`: the caller passes the owner-pinned executable, and
+//! it runs with a cleared environment.
 use crate::{
     Engine, Line, Recognition, Rect, Word,
     raster::{Raster, normalize_polarity, recognition_scale},
 };
 use semwright_types::{Error, ErrorCode, Result};
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_TSV_BYTES: usize = 8 * 1024 * 1024;
@@ -20,26 +17,6 @@ const SCALED_MAX_SIDE: u32 = 8192;
 const SCALED_MAX_PIXELS: u64 = 16_777_216;
 /// Words Tesseract itself scores this low are noise (box borders, icons).
 const NOISE_CONFIDENCE: f64 = 0.3;
-
-/// Absolute path of the `tesseract` executable on `PATH`, if installed.
-pub fn executable() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("tesseract"))
-        .find(|candidate| is_executable(candidate))
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
-}
 
 /// Maps BCP-47 tags to Tesseract traineddata names.
 pub fn tesseract_language(tag: &str) -> Option<&'static str> {
@@ -177,17 +154,23 @@ pub async fn recognize(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .env_clear()
         .env("OMP_THREAD_LIMIT", "2")
         .kill_on_drop(true);
+    // Language data location is the only setting carried over from the broker's environment.
+    if let Some(prefix) = std::env::var_os("TESSDATA_PREFIX") {
+        command.env("TESSDATA_PREFIX", prefix);
+    }
     if !codes.is_empty() {
         command.args(["-l", &codes.join("+")]);
     }
     command.arg("tsv");
     let mut child = command.spawn().map_err(|_| {
-        Error::unavailable("Tesseract could not be started; install the tesseract-ocr package")
+        Error::unavailable("The configured Tesseract executable could not be started")
     })?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    let pipes_missing = || Error::new(ErrorCode::Internal, "Tesseract pipes were not created");
+    let mut stdin = child.stdin.take().ok_or_else(pipes_missing)?;
+    let mut stdout = child.stdout.take().ok_or_else(pipes_missing)?;
     let run = async {
         let write = async move {
             let result = stdin.write_all(&input).await;
