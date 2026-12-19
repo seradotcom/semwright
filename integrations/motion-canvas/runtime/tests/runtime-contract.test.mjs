@@ -45,7 +45,7 @@ test('render harness is bound to Driver Host, runtime-bundle browser, and local 
   assert.ok(render.includes("await import('playwright')"));
   assert.ok(render.includes("containedFile(runtimeRoot, browserPath, `${engine} executable`)"));
   assert.ok(render.includes('chromiumHeadlessShellPath(chromium.executablePath())'));
-  // Only the Windows AppContainer selects the single-process Chromium engine.
+  // Only Windows selects the Chromium engine.
   assert.ok(render.includes("const engine = process.platform === 'win32' ? 'chromium' : 'firefox';"));
   assert.ok(render.includes('chromium.launchPersistentContext'));
   assert.ok(render.includes("'--disable-gpu','--enable-features=NetworkServiceInProcess2'"));
@@ -59,7 +59,7 @@ test('render harness is bound to Driver Host, runtime-bundle browser, and local 
   assert.ok(render.includes('escapes runtime bundle'));
   assert.ok(render.includes("MOZ_DISABLE_CONTENT_SANDBOX:'1'"));
   assert.ok(render.includes("'dom.ipc.forkserver.enable':false"));
-  // Firefox stays multi-process; the single-process path is Chromium on Windows only.
+  // Firefox stays the Linux engine; Chromium is the Windows engine.
   assert.ok(!render.includes('MOZ_FORCE_DISABLE_E10S'));
   assert.ok(!render.includes('MOZ_WEBRENDER'));
   assert.ok(!render.includes('connectOverCDP'));

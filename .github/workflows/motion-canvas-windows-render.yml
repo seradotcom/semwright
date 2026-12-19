@@ -136,20 +136,6 @@ jobs:
           Expand-Archive "$dir/pm.zip" $dir
           Start-Process "$dir/Procmon64.exe" -ArgumentList '/AcceptEula','/Quiet','/Minimized','/BackingFile',"$dir\trace.pml"
           Start-Sleep 10
-      - name: Run the sandboxed browser under a debugger
-        # Release CHECKs abort without a message. Image File Execution Options start the
-        # browser under cdb, which prints the faulting stack to the browser's stderr.
-        shell: pwsh
-        run: |
-          $src = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers' -Recurse -Filter cdb.exe |
-            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
-          # Inside the runtime bundle, the only tree the sandbox can read and execute from.
-          $dbg = Join-Path $env:GITHUB_WORKSPACE 'integrations\motion-canvas\runtime\node_modules\.dbg'
-          Copy-Item -Recurse $src.Directory.FullName $dbg
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\chrome-headless-shell.exe'
-          New-Item -Force $key | Out-Null
-          $cmd = "`"$dbg\cdb.exe`" -g -G -lines -c `".lastevent; r; kn 60; lm; q`""
-          New-ItemProperty -Force -Path $key -Name Debugger -PropertyType String -Value $cmd | Out-Null
       - name: Real render through the Windows Driver Host sandbox
         env:
           SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
