@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const COMPONENT_VERSION: u32 = 1;
 pub const MOTION_CANVAS_VERSION: &str = "3.17.2";
+pub const MOTION_CANVAS_VITE_PLUGIN_VERSION: &str = "3.17.2-semwright.1";
 pub const NODE_VERSION: &str = "22.22.0";
 pub const MAX_PROJECT_BYTES: usize = 524_288;
 pub const MAX_SCENES: usize = 32;
@@ -715,6 +716,7 @@ pub enum AssetKind {
     Svg,
     Video,
     Audio,
+    Font,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -772,6 +774,10 @@ pub struct RenderProfile {
     pub scale: RenderScale,
     #[serde(default)]
     pub transparent: bool,
+    /// Selected native playback frames for bounded read-only glyph paint observation.
+    /// Empty retains the legacy profile and has no serialized field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_pixel_observation_frames: Vec<u64>,
     pub timeout_ms: u64,
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

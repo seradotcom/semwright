@@ -734,6 +734,154 @@ fn provenance_explains_active_dependencies_derivatives_and_stale_reason() {
 }
 
 #[test]
+fn stale_provenance_follows_the_exact_visible_pins_to_the_changed_revision() {
+    let (mut graph, access, records) = chain();
+    let source = &records[0].pin.asset;
+    let middle = &records[1].pin.asset;
+    let end = &records[2].pin.asset;
+    let changed = observe(&mut graph, &access, source, "replacement", 20);
+
+    let causes = graph.stale_dependency_causes(&access, end).unwrap();
+    assert!(!causes.incomplete);
+    assert_eq!(causes.paths.len(), 1);
+    let path = &causes.paths[0];
+    assert_eq!(
+        path.reason,
+        ProvenanceReason::InputChanged {
+            asset: source.clone()
+        }
+    );
+    assert_eq!(path.inputs.len(), 2);
+    assert_eq!(&path.inputs[0].asset, middle);
+    assert_eq!(path.inputs[0].used_revision, records[1].pin.revision);
+    assert_eq!(
+        path.inputs[0].observed_revision.as_ref(),
+        Some(&records[1].pin.revision)
+    );
+    assert_eq!(&path.inputs[1].asset, source);
+    assert_eq!(path.inputs[1].used_revision, records[0].pin.revision);
+    assert_eq!(
+        path.inputs[1].observed_revision.as_ref(),
+        Some(&changed.pin.revision)
+    );
+
+    let visible = ProjectAccess::authorized(
+        owner(),
+        graph.project_id().clone(),
+        Some([middle.clone(), end.clone()].into()),
+        false,
+        composition::Digest::of_bytes(b"partial-provenance"),
+    )
+    .unwrap();
+    let partial = graph.stale_dependency_causes(&visible, end).unwrap();
+    assert!(partial.paths.is_empty());
+    assert!(partial.incomplete);
+
+    observe(&mut graph, &access, source, "x", 21);
+    assert!(
+        graph
+            .stale_dependency_causes(&access, end)
+            .unwrap()
+            .paths
+            .is_empty()
+    );
+}
+
+#[test]
+fn provenance_native_scope_only_admits_owner_selected_resources_and_cannot_write() {
+    let (mut graph, access) = setup();
+    let resource = composition::ResourceKey {
+        provider: "driver:motion-canvas".into(),
+        resource: "project:approved-render".into(),
+    };
+    let native = |resource: composition::ResourceKey, label: &str| Asset {
+        id: LogicalAssetId::new(),
+        label: label.into(),
+        resource_type: "native-render".into(),
+        locator: Some(DurableLocator::Native {
+            resource,
+            stable_id: label.into(),
+            resolver: "test-native".into(),
+            resolver_version: 1,
+        }),
+    };
+    let approved = native(resource.clone(), "approved");
+    let peer = native(
+        composition::ResourceKey {
+            resource: "project:peer-render".into(),
+            ..resource.clone()
+        },
+        "peer",
+    );
+    let foreign = native(
+        composition::ResourceKey {
+            provider: "driver:foreign".into(),
+            ..resource.clone()
+        },
+        "foreign",
+    );
+    for row in [&approved, &peer, &foreign] {
+        graph.register(&access, row.clone()).unwrap();
+    }
+
+    let files = graph.file_scope(&access, "workspace").unwrap();
+    assert!(matches!(
+        graph.provenance(&files, &approved.id, 4),
+        Err(GraphError::Denied)
+    ));
+
+    let allowed = [resource.clone()].into();
+    let scoped = graph
+        .provenance_scope(&access, "workspace", &allowed)
+        .unwrap();
+    let admitted = graph.provenance(&scoped, &approved.id, 4).unwrap();
+    assert_eq!(admitted.asset.asset.id, approved.id);
+    assert!(admitted.unknown_frontier);
+    assert!(admitted.producer.is_none());
+    for row in [&peer, &foreign] {
+        assert!(matches!(
+            graph.provenance(&scoped, &row.id, 4),
+            Err(GraphError::Denied)
+        ));
+    }
+    let before = graph.snapshot_revision();
+    assert!(matches!(
+        graph.rename(&scoped, &approved.id, "changed".into()),
+        Err(GraphError::Denied)
+    ));
+    assert_eq!(graph.snapshot_revision(), before);
+
+    let restricted = ProjectAccess::authorized(
+        owner(),
+        graph.project_id().clone(),
+        Some([peer.id].into()),
+        false,
+        digest("limited-owner"),
+    )
+    .unwrap();
+    let still_restricted = graph
+        .provenance_scope(&restricted, "workspace", &allowed)
+        .unwrap();
+    assert!(matches!(
+        graph.provenance(&still_restricted, &approved.id, 4),
+        Err(GraphError::Denied)
+    ));
+
+    let alias = Asset {
+        id: LogicalAssetId::new(),
+        ..approved.clone()
+    };
+    graph.register(&access, alias).unwrap();
+    let scope = graph
+        .provenance_scope(&access, "workspace", &allowed)
+        .unwrap();
+    assert!(matches!(
+        graph.native_provenance_asset(&scope, &resource, "approved"),
+        Err(GraphError::Conflict)
+    ));
+}
+
+#[test]
 fn provenance_partial_scope_hides_receipt_membership_and_hidden_asset_ids() {
     let (graph, _access, records) = chain();
     let source = records[0].pin.asset.clone();

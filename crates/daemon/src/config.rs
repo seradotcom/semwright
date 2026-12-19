@@ -10,11 +10,13 @@ use semwright_protocol::private_directory;
 use semwright_types::*;
 use serde::Deserialize;
 #[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     collections::BTreeMap,
-    io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,27 +130,9 @@ pub fn owner_text(path: &Path, max: usize) -> Result<String> {
 }
 #[cfg(target_os = "windows")]
 pub fn owner_text(path: &Path, max: usize) -> Result<String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::invalid("Owner configuration requires a parent directory"))?;
-    private_directory(parent)?;
-    let file = std::fs::OpenOptions::new().read(true).open(path)?;
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max as u64 {
-        return Err(Error::new(
-            ErrorCode::PermissionDenied,
-            "Windows owner configuration must be a bounded regular non-link file in a private directory",
-        ));
-    }
-    let mut text = String::new();
-    file.take(max as u64 + 1).read_to_string(&mut text)?;
-    if text.len() > max {
-        return Err(Error::new(
-            ErrorCode::ResourceExhausted,
-            "Configuration grew beyond its budget",
-        ));
-    }
-    Ok(text)
+    let bytes = semwright_platform_services::read_owner_private_data_file(path, max as u64)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error).into())
 }
 pub fn load(path: Option<&Path>) -> Result<Config> {
     match path {
@@ -169,10 +153,32 @@ fn parse(text: &str) -> Result<Config> {
     }
     Ok(config)
 }
-pub fn driver_manifest(path: &Path) -> Result<DriverManifest> {
-    let manifest: DriverManifest = serde_json::from_str(&owner_text(path, 1_048_576)?)?;
+/// Parsed manifest and exact UTF-8 bytes from one bounded owner-controlled read.
+/// This is source custody, not a Host profile observation or execution authority.
+#[derive(Clone)]
+pub struct RetainedDriverManifest {
+    manifest: DriverManifest,
+    original: Arc<[u8]>,
+}
+impl RetainedDriverManifest {
+    pub fn parsed(&self) -> &DriverManifest {
+        &self.manifest
+    }
+    pub fn into_parts(self) -> (DriverManifest, Arc<[u8]>) {
+        (self.manifest, self.original)
+    }
+}
+pub fn retained_driver_manifest(path: &Path) -> Result<RetainedDriverManifest> {
+    let original = owner_text(path, 1_048_576)?;
+    let manifest: DriverManifest = serde_json::from_str(&original)?;
     manifest.validate()?;
-    Ok(manifest)
+    Ok(RetainedDriverManifest {
+        manifest,
+        original: Arc::from(original.into_bytes()),
+    })
+}
+pub fn driver_manifest(path: &Path) -> Result<DriverManifest> {
+    retained_driver_manifest(path).map(|retained| retained.manifest)
 }
 pub fn manifest(path: &Path) -> Result<Manifest> {
     let manifest: Manifest = serde_json::from_str(&owner_text(path, 1_048_576)?)?;
@@ -228,7 +234,16 @@ fn canonical_root(path: &Path) -> Result<PathBuf> {
 
 pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     for grant in &config.policy.filesystem {
+        #[cfg(target_os = "windows")]
+        let _grant_guard = semwright_platform_services::retain_windows_filesystem_grant(
+            &grant.path,
+            grant.read,
+            grant.write,
+        )?;
         let root = canonical_root(&grant.path)?;
+        // On Windows the retained grant above already refuses reparse points along the path,
+        // and canonicalization may lengthen 8.3 short names, so spelling equality is not required.
+        #[cfg(not(target_os = "windows"))]
         if root != grant.path {
             return Err(Error::invalid(
                 "Filesystem grant must be canonical; links in its path are not accepted",
@@ -312,6 +327,261 @@ pub fn confine_sensitive_grants(config: &Config, home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_workspace_canonical_preflight_keeps_link_denial() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(temp.path()).unwrap();
+        let workspace = parent.join("workspace");
+        let private = parent.join("private");
+        let alias = parent.join("alias");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        symlink(&workspace, &alias).unwrap();
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: std::fs::canonicalize(&workspace).unwrap(),
+                read: true,
+                write: true,
+            });
+        confine_grants(&config, std::slice::from_ref(&private)).unwrap();
+        config.policy.filesystem[0].path = alias;
+        let error = confine_grants(&config, &[private])
+            .expect_err("Unix workspace symlink must still be refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_workspace_drive_path_passes_preflight_and_confined_read_write() {
+        use semwright_backend_api::{Backend, Context};
+        use semwright_platform_common::filesystem::Filesystem;
+        use tokio_util::sync::CancellationToken;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let private = temp.path().join("private");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(workspace.join("note.txt"), b"before").unwrap();
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: workspace.clone(),
+                read: true,
+                write: true,
+            });
+        let guard =
+            semwright_platform_services::retain_windows_filesystem_grant(&workspace, true, true)
+                .expect("valid drive path must retain the selected root");
+        confine_grants(&config, &[private]).expect("valid drive path must pass preflight");
+        let moved = temp.path().join("workspace-moved");
+        assert!(
+            std::fs::rename(&workspace, &moved).is_err(),
+            "workspace must remain bound between preflight and backend open"
+        );
+        let backend = Filesystem::new(&config.policy.filesystem)
+            .unwrap_or_else(|error| panic!("valid drive path must open confined root: {error}"));
+        let context = Context {
+            session: "workspace-test".into(),
+            request_id: "workspace-request".into(),
+            cancellation: CancellationToken::new(),
+        };
+        let read = backend
+            .execute(
+                &context,
+                "filesystem.read",
+                &serde_json::json!({"root":"workspace","path":"note.txt"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["text"], "before");
+        backend
+            .execute(
+                &context,
+                "filesystem.write",
+                &serde_json::json!({"root":"workspace","path":"note.txt","text":"after"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(workspace.join("note.txt")).unwrap(), b"after");
+        drop(backend);
+        drop(guard);
+        std::fs::rename(&workspace, &moved).unwrap();
+        assert_eq!(std::fs::read(moved.join("note.txt")).unwrap(), b"after");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_file_grant_passes_preflight_without_becoming_directory_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("owner-file.txt");
+        let private = temp.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(&file, b"owner bytes").unwrap();
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "owner-file".into(),
+                path: file.clone(),
+                read: true,
+                write: false,
+            });
+        let guard =
+            semwright_platform_services::retain_windows_filesystem_grant(&file, true, false)
+                .expect("valid file grant must be retainable");
+        confine_grants(&config, &[private]).expect("valid file grant must pass preflight");
+        assert!(directory_filesystem_grants(&config).unwrap().is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"owner bytes");
+        drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_junction_is_rejected_by_preflight_and_confined_open() {
+        use semwright_platform_common::filesystem::Filesystem;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        let private = temp.path().join("private");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let note = outside.join("keep.txt");
+        std::fs::write(&note, b"unchanged").unwrap();
+        let link = temp.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture junction creation failed");
+        let mut config = Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: link.clone(),
+                read: true,
+                write: true,
+            });
+        let preflight = confine_grants(&config, &[private]);
+        let direct_open = Filesystem::new(&config.policy.filesystem);
+        std::fs::remove_dir(&link).unwrap();
+        assert!(preflight.is_err(), "junction must not pass preflight");
+        assert!(
+            direct_open.is_err(),
+            "junction must not open as a confined root"
+        );
+        assert_eq!(std::fs::read(note).unwrap(), b"unchanged");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_rejects_untrusted_file_write_acl() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        let path = directory.join("daemon.toml");
+        let bytes = b"[policy]\nprofile = \"observe\"\n";
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(owner_text(&path, 4096).unwrap().as_bytes(), bytes);
+        assert!(load(Some(&path)).is_ok());
+        let status = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(W)"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL modification failed");
+        let error = owner_text(&path, 4096)
+            .expect_err("owner configuration must reject untrusted file write access");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            load(Some(&path)).err().unwrap().code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_rejects_hardlinked_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        let original = directory.join("original.toml");
+        std::fs::write(&original, b"[policy]\nprofile = \"observe\"\n").unwrap();
+        let linked = directory.join("daemon.toml");
+        std::fs::hard_link(&original, &linked).unwrap();
+        let error = owner_text(&linked, 4096).expect_err("hardlinked owner config must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_accepts_empty_private_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        let path = directory.join("daemon.toml");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(owner_text(&path, 4096).unwrap(), "");
+        assert_eq!(owner_text(&path, 0).unwrap(), "");
+        assert!(load(Some(&path)).is_ok());
+
+        let manifest_path = directory.join("driver.json");
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "manifest_version": 1, "protocol": 1, "id": "fixture", "version": "1",
+            "publisher": "tests", "executable": directory.join("driver.exe"),
+            "sha256": "a".repeat(64), "application": {"desktop_id": "org.example.Fixture"},
+            "transport": "stdio_v1"
+        }))
+        .unwrap();
+        std::fs::write(&manifest_path, &manifest).unwrap();
+        let retained = retained_driver_manifest(&manifest_path).unwrap();
+        let (_, original) = retained.into_parts();
+        assert_eq!(original.as_ref(), manifest.as_slice());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_configuration_rejects_junction_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let directory = outside.join("owner-config");
+        semwright_platform_services::private_data_directory(&directory).unwrap();
+        std::fs::write(
+            directory.join("daemon.toml"),
+            b"[policy]\nprofile = \"observe\"\n",
+        )
+        .unwrap();
+        let link = temp.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture junction creation failed");
+        let result = owner_text(&link.join("owner-config").join("daemon.toml"), 4096);
+        std::fs::remove_dir(&link).unwrap();
+        let error = result.expect_err("junction ancestors must be rejected");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+    }
     #[test]
     fn unknown_config_key_rejected() {
         assert!(toml::from_str::<Config>("enable_everything = true").is_err());

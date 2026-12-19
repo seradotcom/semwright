@@ -31,6 +31,8 @@ use std::{
 
 #[path = "composition.rs"]
 mod composition;
+#[path = "runtime_probe.rs"]
+mod runtime_probe;
 
 const ID: &str = "motion-canvas";
 const SCOPE: &str = "driver:motion-canvas";
@@ -38,6 +40,12 @@ const SCOPE: &str = "driver:motion-canvas";
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DoctorArgs {
+    #[serde(default)]
+    probe_runtime: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateArgs {
@@ -106,6 +114,8 @@ struct AssetImportArgs {
     id: String,
     kind: AssetKind,
     source: String,
+    #[serde(default)]
+    expected_sha256: Option<String>,
     #[serde(default)]
     provenance: Option<String>,
     #[serde(default)]
@@ -185,6 +195,8 @@ struct DoctorOutput {
     renderer_reason: String,
     active_jobs: usize,
     capability_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_probe: Option<runtime_probe::RuntimeVersionProbe>,
 }
 // Schema-only view for the legacy deep-inspection response. Runtime Project
 // validation remains complete; this avoids recursively embedding Motion authoring IR.
@@ -370,6 +382,10 @@ fn imported_asset(
         AssetKind::Image if extension == "png" => {
             let evidence = security::inspect_png(bytes)?;
             Some([evidence.width, evidence.height])
+        }
+        AssetKind::Font if matches!(extension.as_str(), "ttf" | "otf") => {
+            crate::fonts::inspect(bytes)?;
+            None
         }
         AssetKind::Svg if extension == "svg" => {
             let text = std::str::from_utf8(bytes)
@@ -697,7 +713,7 @@ impl MotionDriver {
 
     fn catalog() -> Result<Vec<Capability>> {
         let mut capabilities = vec![
-            Self::cap::<EmptyArgs, DoctorOutput>(
+            Self::cap::<DoctorArgs, DoctorOutput>(
                 "driver.motion-canvas.doctor",
                 "Inspect bounded Motion Canvas driver and renderer prerequisites",
                 Risk::ReadOnly,
@@ -1030,7 +1046,13 @@ impl MotionDriver {
     async fn dispatch(&mut self, command: &str, args: Value) -> Result<Value> {
         match command {
             "driver.motion-canvas.doctor" => {
-                let _: EmptyArgs = Self::parse(args)?;
+                let input: DoctorArgs = Self::parse(args)?;
+                if input.probe_runtime {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolMismatch,
+                        "Runtime package probe requires Host session context",
+                    ));
+                }
                 Ok(serde_json::to_value(DoctorOutput {
                     driver_version: env!("CARGO_PKG_VERSION").into(),
                     motion_canvas_version: MOTION_CANVAS_VERSION.into(),
@@ -1046,6 +1068,7 @@ impl MotionDriver {
                     renderer_reason: self.renderer_reason.clone(),
                     active_jobs: self.renderer.active_count().await,
                     capability_count: Self::catalog()?.len(),
+                    runtime_probe: None,
                 })?)
             }
             "driver.motion-canvas.semantic.types" => {
@@ -1410,6 +1433,14 @@ impl MotionDriver {
                     Error::new(ErrorCode::Unavailable, "Media grant is not mounted")
                 })?;
                 let bytes = crate::store::read_granted_file(media, &input.source, MAX_ASSET_BYTES)?;
+                if let Some(expected) = &input.expected_sha256
+                    && (!security::digest(expected) || security::sha256(&bytes) != *expected)
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleReference,
+                        "Imported media bytes do not match the expected content digest",
+                    ));
+                }
                 let asset = imported_asset(
                     &input.id,
                     input.kind,
@@ -1435,12 +1466,7 @@ impl MotionDriver {
                         "Managed asset destination already exists on disk",
                     ));
                 }
-                let mut project = current.project.clone();
-                project.assets.push(asset.clone());
-                project.revision = project.revision.checked_add(1).ok_or_else(|| {
-                    Error::new(ErrorCode::ResourceExhausted, "Project revision exhausted")
-                })?;
-                validate::project_valid(&project)?;
+                let project = crate::authoring::register_asset(&current.project, asset.clone())?;
                 let generated = crate::compiler::compile(&project)?;
                 let diff = crate::diff::between(&current.project, &project)?;
                 if input.dry_run {
@@ -1691,7 +1717,8 @@ impl Driver for MotionDriver {
                 | "driver.motion-canvas.render.status"
                 | "driver.motion-canvas.render.cancel"
                 | "driver.motion-canvas.render.result"
-        );
+        ) || (command == "driver.motion-canvas.doctor"
+            && args.get("probe_runtime") == Some(&Value::Bool(true)));
         if !runtime_command {
             return self.execute(command, digest, args).await;
         }
@@ -1718,6 +1745,22 @@ impl Driver for MotionDriver {
             ));
         }
         let value = match command {
+            "driver.motion-canvas.doctor" => {
+                let input: DoctorArgs = Self::parse(args)?;
+                if !input.probe_runtime
+                    || !self.renderer.available()
+                    || !self.roots.contains_key("runtime")
+                {
+                    return Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "Host-managed Motion Canvas runtime mount is unavailable",
+                    ));
+                }
+                let observed = runtime_probe::inspect(&context).await?;
+                let mut value = self.dispatch(command, json!({})).await?;
+                value["runtime_probe"] = serde_json::to_value(observed)?;
+                value
+            }
             "driver.motion-canvas.render.start" => {
                 let input = self.checked_render_input(args)?;
                 let source = input.expected_fingerprint.clone();
@@ -1880,12 +1923,370 @@ mod tests {
 
     #[test]
     fn capability_catalog_and_manifest_are_stable_goldens() {
+        fn embedded_scalar<T: JsonSchema>() -> Value {
+            let mut schema = MotionDriver::schema::<T>().unwrap();
+            let object = schema.as_object_mut().expect("scalar schema object");
+            object.remove("$schema");
+            object.remove("title");
+            schema
+        }
+
+        // Every golden in the chain is checked before failing, so one run reports all
+        // digests that moved instead of only the first. The values reflect schemars 1.2.3,
+        // which emits the serde tag first in internally tagged enums; the schemas are
+        // otherwise unchanged from 1.2.2.
+        let mut golden_mismatches = Vec::new();
+        let mut check_golden = |label: &str, actual: String, expected: &str| {
+            if actual != expected {
+                golden_mismatches.push(format!("{label}: {actual} (expected {expected})"));
+            }
+        };
         let catalog = MotionDriver::catalog().unwrap();
-        let digest = semwright_driver_sdk::capabilities_digest(&catalog).unwrap();
-        assert_eq!(
-            digest,
-            "d7a1bc53c1cc25bfb839edbb99b81c03bf720441f050e86144fd6c9aa672a5a5"
+        let composed_digest = semwright_driver_sdk::capabilities_digest(&catalog).unwrap();
+        check_golden(
+            "composed catalog",
+            composed_digest.clone(),
+            "727a625a9c0417b07185d097b2309fd5993e3f7bdeee2107bcf3f36a84792704",
         );
+        let observed_doctor = catalog
+            .iter()
+            .find(|capability| capability.descriptor.name == "driver.motion-canvas.doctor")
+            .expect("doctor capability");
+        eprintln!(
+            "MC_RUNTIME_CATALOG_G1 {}",
+            json!({
+                "schema_version": 1,
+                "capability_count": catalog.len(),
+                "composed_digest": &composed_digest,
+                "doctor_input_schema": &observed_doctor.descriptor.input_schema,
+                "doctor_output_schema": &observed_doctor.descriptor.output_schema,
+            })
+        );
+
+        // Recover the exact prior catalog by removing only the five optional
+        // Host diagnostics and their two definitions. No other schema or
+        // permission change can inherit the previous catalog's golden.
+        let mut observer_catalog = catalog.clone();
+        // The only admitted capability catalog delta for Film v2 is the
+        // composition.plan descriptor version and its explicit discovery tag.
+        // Recover the exact reviewed predecessor before applying any of the
+        // historical schema reversions below. All earlier goldens stay fixed.
+        let plan_count = observer_catalog
+            .iter()
+            .filter(|cap| cap.descriptor.name == "driver.motion-canvas.composition.plan")
+            .count();
+        assert_eq!(plan_count, 1);
+        let plan = observer_catalog
+            .iter_mut()
+            .find(|cap| cap.descriptor.name == "driver.motion-canvas.composition.plan")
+            .unwrap();
+        assert_eq!(plan.descriptor.version, "1.1");
+        assert_eq!(plan.tags.pop().as_deref(), Some("film-v2-subject-blend-v1"));
+        assert!(
+            !plan
+                .tags
+                .iter()
+                .any(|tag| tag == "film-v2-subject-blend-v1")
+        );
+        plan.descriptor.version = "1".into();
+        check_golden(
+            "catalog changes beyond the reviewed subject blend discovery delta",
+            semwright_driver_sdk::capabilities_digest(&observer_catalog).unwrap(),
+            "304b74b172ca52e25f2061850ba2509d5753f7564e397a238600468ebdac5b79",
+        );
+        let mut expected_failure = embedded_scalar::<crate::renderer::HostFailure>();
+        let expected_definitions = expected_failure
+            .as_object_mut()
+            .unwrap()
+            .remove("$defs")
+            .expect("Host failure kind definition");
+        assert_eq!(expected_definitions.as_object().unwrap().len(), 1);
+        let expected_kind = expected_definitions["HostFailureKind"].clone();
+        assert!(!expected_kind.is_null());
+        let mut expected_field = embedded_scalar::<Option<crate::renderer::HostFailure>>();
+        expected_field.as_object_mut().unwrap().remove("$defs");
+        expected_field["description"] =
+            json!("Separate from renderer-controlled errorClass strings and never reconstructed.");
+        let mut terminal_owners = Vec::new();
+        for capability in &mut observer_catalog {
+            for (direction, schema) in [
+                ("input", &mut capability.descriptor.input_schema),
+                ("output", &mut capability.descriptor.output_schema),
+            ] {
+                if schema.pointer("/properties/host_failure").is_none() {
+                    continue;
+                }
+                assert_eq!(direction, "output");
+                assert_eq!(schema["title"], "JobView");
+                assert!(
+                    !schema
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(|required| required
+                            .iter()
+                            .any(|field| { field.as_str() == Some("host_failure") }))
+                );
+                assert_eq!(
+                    schema["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("host_failure"),
+                    Some(expected_field.clone())
+                );
+                let definitions = schema["$defs"].as_object_mut().unwrap();
+                assert_eq!(
+                    definitions.remove("HostFailure"),
+                    Some(expected_failure.clone())
+                );
+                assert_eq!(
+                    definitions.remove("HostFailureKind"),
+                    Some(expected_kind.clone())
+                );
+                terminal_owners.push(capability.descriptor.name.clone());
+            }
+        }
+        terminal_owners.sort_unstable();
+        assert_eq!(
+            terminal_owners,
+            [
+                "driver.motion-canvas.render.cancel",
+                "driver.motion-canvas.render.execute",
+                "driver.motion-canvas.render.result",
+                "driver.motion-canvas.render.start",
+                "driver.motion-canvas.render.status",
+            ]
+        );
+        check_golden(
+            "catalog changes beyond the optional original Host failure metadata",
+            semwright_driver_sdk::capabilities_digest(&observer_catalog).unwrap(),
+            "0124c50dd468eca4532271c023bbd1093f8f0b77f665c782162b5f719f96770c",
+        );
+
+        // Recover the prior catalog by removing only the four optional frame
+        // lists added for bounded native text-pixel observation. An unrelated
+        // schema change must still fail the earlier digest and every old golden.
+        let mut font_catalog = observer_catalog;
+        let frame_schema = embedded_scalar::<Vec<u64>>();
+        let mut profile_frame_schema = frame_schema.clone();
+        profile_frame_schema["description"] = json!(concat!(
+            "Selected native playback frames for bounded read-only glyph paint observation.\n",
+            "Empty retains the legacy profile and has no serialized field."
+        ));
+        for (name, direction, model_pointer) in [
+            (
+                "driver.motion-canvas.render.plan",
+                "input",
+                "/$defs/RenderProfile",
+            ),
+            (
+                "driver.motion-canvas.render.start",
+                "input",
+                "/$defs/RenderProfile",
+            ),
+            (
+                "driver.motion-canvas.render.execute",
+                "input",
+                "/$defs/RenderProfile",
+            ),
+            ("driver.motion-canvas.render.plan", "output", ""),
+        ] {
+            assert_eq!(
+                font_catalog
+                    .iter()
+                    .filter(|capability| capability.descriptor.name == name)
+                    .count(),
+                1
+            );
+            let capability = font_catalog
+                .iter_mut()
+                .find(|capability| capability.descriptor.name == name)
+                .unwrap();
+            let schema = if direction == "input" {
+                &mut capability.descriptor.input_schema
+            } else {
+                &mut capability.descriptor.output_schema
+            };
+            let model = if model_pointer.is_empty() {
+                schema
+            } else {
+                schema
+                    .pointer_mut(model_pointer)
+                    .expect("render profile schema")
+            };
+            assert!(
+                !model
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|required| required
+                        .iter()
+                        .any(|field| { field.as_str() == Some("text_pixel_observation_frames") }))
+            );
+            let properties = model
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+                .expect("render model properties");
+            assert_eq!(
+                properties.remove("text_pixel_observation_frames"),
+                Some(if direction == "input" {
+                    profile_frame_schema.clone()
+                } else {
+                    frame_schema.clone()
+                })
+            );
+        }
+        check_golden(
+            "catalog changes beyond the optional native text-pixel frame lists",
+            semwright_driver_sdk::capabilities_digest(&font_catalog).unwrap(),
+            "8396eb1dfef21535e8afbc087f3414ea8fa8ee996bd4ba3375c0b379435ea034",
+        );
+
+        // Remove only the reviewed doctor extension, retaining the font catalog.
+        assert_eq!(
+            font_catalog
+                .iter()
+                .filter(|capability| {
+                    capability.descriptor.name == "driver.motion-canvas.doctor"
+                })
+                .count(),
+            1
+        );
+        let doctor = font_catalog
+            .iter_mut()
+            .find(|capability| capability.descriptor.name == "driver.motion-canvas.doctor")
+            .unwrap();
+        let legacy_input = MotionDriver::schema::<EmptyArgs>().unwrap();
+        let mut expected_input = legacy_input.clone();
+        assert_eq!(expected_input["title"], "EmptyArgs");
+        expected_input["title"] = json!("DoctorArgs");
+        expected_input["properties"] = json!({
+            "probe_runtime": {"default": false, "type": "boolean"}
+        });
+        assert_eq!(doctor.descriptor.input_schema, expected_input);
+        doctor.descriptor.input_schema = legacy_input;
+
+        let output = doctor
+            .descriptor
+            .output_schema
+            .as_object_mut()
+            .expect("doctor output schema object");
+        let properties = output
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .expect("doctor output properties");
+        assert_eq!(properties.len(), 15);
+        assert_eq!(
+            properties.remove("runtime_probe"),
+            Some(json!({"anyOf": [
+                {"$ref": "#/$defs/RuntimeVersionProbe"},
+                {"type": "null"}
+            ]}))
+        );
+        let definitions = output.remove("$defs").expect("doctor probe definitions");
+        let mut definitions = definitions.as_object().unwrap().clone();
+        let mut definition_names = definitions.keys().cloned().collect::<Vec<_>>();
+        definition_names.sort_unstable();
+        assert_eq!(definition_names, ["ProbeState", "RuntimeVersionProbe"]);
+        assert_eq!(
+            definitions.remove("ProbeState"),
+            Some(json!({
+                "type": "string",
+                "enum": ["observed", "package_not_found", "invalid_package", "scope_violation"]
+            }))
+        );
+        let mut probe = definitions.remove("RuntimeVersionProbe").unwrap();
+        probe
+            .get_mut("required")
+            .and_then(Value::as_array_mut)
+            .expect("probe required fields")
+            .sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+        assert_eq!(
+            probe,
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "schema_version": embedded_scalar::<u32>(),
+                    "operation": embedded_scalar::<String>(),
+                    "requested": embedded_scalar::<bool>(),
+                    "source": embedded_scalar::<String>(),
+                    "state": {"$ref": "#/$defs/ProbeState"},
+                    "expected_motion_canvas_version": embedded_scalar::<String>(),
+                    "expected_node_version": embedded_scalar::<String>(),
+                    "observed_node_version": embedded_scalar::<String>(),
+                    "observed_core_version": embedded_scalar::<Option<String>>(),
+                    "observed_two_d_version": embedded_scalar::<Option<String>>(),
+                    "observed_vite_plugin_version": embedded_scalar::<Option<String>>(),
+                    "compatible": embedded_scalar::<Option<bool>>(),
+                    "reason_code": embedded_scalar::<String>(),
+                    "render_performed": embedded_scalar::<bool>(),
+                    "scene_mutation_performed": embedded_scalar::<bool>(),
+                    "browser_probe_performed": embedded_scalar::<bool>()
+                },
+                "required": [
+                    "browser_probe_performed", "expected_motion_canvas_version",
+                    "expected_node_version", "observed_node_version", "operation",
+                    "reason_code", "render_performed", "requested",
+                    "scene_mutation_performed", "schema_version", "source", "state"
+                ]
+            })
+        );
+        assert!(definitions.is_empty());
+        let digest = semwright_driver_sdk::capabilities_digest(&font_catalog).unwrap();
+
+        // The reviewed font import extension changes only AssetKind::Font and
+        // the optional expected_sha256 input. Recover the prior catalog through
+        // exactly those schema deltas before accepting its new fixed golden.
+        let mut legacy_catalog = font_catalog;
+        let mut font_schema_owners = Vec::new();
+        let mut digest_input_count = 0;
+        for capability in &mut legacy_catalog {
+            let name = capability.descriptor.name.clone();
+            for (direction, schema) in [
+                ("input", &mut capability.descriptor.input_schema),
+                ("output", &mut capability.descriptor.output_schema),
+            ] {
+                if let Some(kinds) = schema.pointer_mut("/$defs/AssetKind/enum") {
+                    assert_eq!(*kinds, json!(["image", "svg", "video", "audio", "font"]));
+                    *kinds = json!(["image", "svg", "video", "audio"]);
+                    font_schema_owners.push(format!("{name}:{direction}"));
+                }
+                if name == "driver.motion-canvas.asset.import" && direction == "input" {
+                    let properties = schema
+                        .get_mut("properties")
+                        .and_then(Value::as_object_mut)
+                        .expect("asset.import input properties");
+                    assert_eq!(properties.len(), 8);
+                    assert_eq!(
+                        properties.remove("expected_sha256"),
+                        Some(json!({"default":null,"type":["string","null"]}))
+                    );
+                    digest_input_count += 1;
+                }
+            }
+        }
+        font_schema_owners.sort_unstable();
+        assert_eq!(
+            font_schema_owners,
+            [
+                "driver.motion-canvas.asset.import:input",
+                "driver.motion-canvas.asset.list:output",
+                "driver.motion-canvas.project.create:input",
+                "driver.motion-canvas.project.inspect:output",
+                "driver.motion-canvas.project.island.create:input",
+            ]
+        );
+        assert_eq!(digest_input_count, 1);
+        check_golden(
+            "catalog changes beyond the reviewed font import extension",
+            semwright_driver_sdk::capabilities_digest(&legacy_catalog).unwrap(),
+            "d6f68d2465cd2ccc878b235f4fe8ba9f74109e6ec9e3cd346102c02017064272",
+        );
+        check_golden(
+            "font catalog",
+            digest,
+            "d9c572cdb417ef222b11dfd04bfc41cfc749b2463cccac3e51ab8543a445dbf2",
+        );
+        assert!(golden_mismatches.is_empty(), "{golden_mismatches:#?}");
 
         let manifest_bytes = include_bytes!("../driver.manifest.example.json");
         assert_eq!(
@@ -2098,6 +2499,7 @@ mod driver_tests {
             manifest.tools[0].mounts,
             ["project", "output", "runtime", "fontconfig"]
         );
+        #[cfg(not(windows))]
         manifest.validate().unwrap();
         // This is the Linux deployment example, not a Windows-native runtime.
         #[cfg(windows)]
@@ -2132,12 +2534,55 @@ mod driver_tests {
             .unwrap();
         assert_eq!(out["motion_canvas_version"], MOTION_CANVAS_VERSION);
         assert_eq!(out["node_version"], NODE_VERSION);
+        assert!(out.get("runtime_probe").is_none());
         assert_eq!(out["network"], false);
         assert_eq!(out["render_available"], false);
         assert_eq!(
             out["capability_count"],
             MotionDriver::catalog().unwrap().len()
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_probe_requires_host_context_and_does_not_mint_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut driver =
+            MotionDriver::for_project_root(&std::fs::canonicalize(temp.path()).unwrap()).unwrap();
+        let error = call(
+            &mut driver,
+            "driver.motion-canvas.doctor",
+            json!({"probe_runtime":true}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolMismatch);
+        assert!(!temp.path().join("evidence").exists());
+    }
+
+    #[tokio::test]
+    async fn doctor_probe_opt_in_is_strict_and_false_preserves_metadata_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut driver =
+            MotionDriver::for_project_root(&std::fs::canonicalize(temp.path()).unwrap()).unwrap();
+        for args in [
+            json!({"probe_runtime":"true"}),
+            json!({"probe_runtime":false,"path":"foreign"}),
+        ] {
+            assert!(
+                call(&mut driver, "driver.motion-canvas.doctor", args)
+                    .await
+                    .is_err()
+            );
+        }
+        let output = call(
+            &mut driver,
+            "driver.motion-canvas.doctor",
+            json!({"probe_runtime":false}),
+        )
+        .await
+        .unwrap();
+        assert!(output.get("runtime_probe").is_none());
+        assert_eq!(output["motion_canvas_version"], MOTION_CANVAS_VERSION);
     }
 
     #[tokio::test]
@@ -2746,5 +3191,120 @@ mod driver_tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+    #[tokio::test]
+    async fn managed_font_import_checks_expected_digest_before_any_install() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let media_dir = tempfile::tempdir().unwrap();
+        let project_root = std::fs::canonicalize(project_dir.path()).unwrap();
+        let media_root = std::fs::canonicalize(media_dir.path()).unwrap();
+        let bytes = include_bytes!("../tests/fixtures/managed-font-source.ttf");
+        std::fs::write(media_root.join("brand.ttf"), bytes).unwrap();
+        let mut driver =
+            MotionDriver::for_project_and_media_roots(&project_root, &media_root).unwrap();
+        call(
+            &mut driver,
+            "driver.motion-canvas.project.create",
+            json!({"project":fixture(),"dry_run":false}),
+        )
+        .await
+        .unwrap();
+        let before = call(
+            &mut driver,
+            "driver.motion-canvas.project.inspect",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        let fingerprint = before["fingerprint"].as_str().unwrap().to_owned();
+        let wrong = call(
+            &mut driver,
+            "driver.motion-canvas.asset.import",
+            json!({
+                "expected_fingerprint":fingerprint,"id":"brand","kind":"font","source":"brand.ttf",
+                "expected_sha256":"b".repeat(64),"dry_run":false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong.code, ErrorCode::StaleReference);
+        assert!(!project_root.join("assets/brand.ttf").exists());
+        let after = call(
+            &mut driver,
+            "driver.motion-canvas.project.inspect",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after["fingerprint"], before["fingerprint"]);
+        let dry = call(
+            &mut driver,
+            "driver.motion-canvas.asset.import",
+            json!({
+                "expected_fingerprint":fingerprint,"id":"brand","kind":"font","source":"brand.ttf",
+                "expected_sha256":security::sha256(bytes),"license":"Apache-2.0","dry_run":true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry["applied"], false);
+        assert!(!project_root.join("assets/brand.ttf").exists());
+        let applied = call(
+            &mut driver,
+            "driver.motion-canvas.asset.import",
+            json!({
+                "expected_fingerprint":fingerprint,"id":"brand","kind":"font","source":"brand.ttf",
+                "expected_sha256":security::sha256(bytes),"license":"Apache-2.0","dry_run":false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["applied"], true);
+        assert_eq!(
+            std::fs::read(project_root.join("assets/brand.ttf")).unwrap(),
+            bytes
+        );
+        let observed = call(&mut driver, "driver.motion-canvas.asset.list", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(observed["items"][0]["kind"], "font");
+        assert_eq!(observed["items"][0]["sha256"], security::sha256(bytes));
+    }
+
+    #[test]
+    fn managed_font_import_never_accepts_mislabeled_or_wrapped_bytes() {
+        assert!(
+            imported_asset(
+                "bad",
+                AssetKind::Font,
+                "font.ttf",
+                b"not-a-font",
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            imported_asset(
+                "bad",
+                AssetKind::Font,
+                "font.woff2",
+                include_bytes!("../tests/fixtures/managed-font-source.ttf"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            imported_asset(
+                "bad",
+                AssetKind::Image,
+                "font.ttf",
+                include_bytes!("../tests/fixtures/managed-font-source.ttf"),
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 }
