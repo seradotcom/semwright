@@ -177,4 +177,33 @@ except semantic.SemanticError as error:
 else:
     raise AssertionError("missing datablock detail accepted")
 
+# Sequence effect spans behave the same on Blender 4.x (``frame_end``) and 5.x (``length``): an end of 0
+# derives the span from the inputs, an explicit end sets it, and an end at or before the start is refused.
+span_scene = bpy.data.scenes.new("EffectSpan")
+span_store = semantic.SemanticStore(bpy, workspace)
+
+
+def current(reference):
+    return reference.rsplit("@", 1)[0] + f"@{span_store.generation}"
+
+
+def span_scene_ref():
+    return span_store._ref("scenes", span_scene.name)
+
+
+first = span_store.sequence_effect_add(span_scene_ref(), "SpanA", "COLOR", 1, 10, 40)
+second = span_store.sequence_effect_add(span_scene_ref(), "SpanB", "COLOR", 2, 20, 60)
+span_store.sequence_effect_add(span_scene_ref(), "SpanCross", "CROSS", 3, 20, 0, current(first["ref"]), current(second["ref"]))
+strips = span_scene.sequence_editor.strips
+assert (strips["SpanA"].frame_final_start, strips["SpanA"].frame_final_end) == (10, 40)
+assert (strips["SpanCross"].frame_final_start, strips["SpanCross"].frame_final_end) == (20, 40)
+for end in (20, 5):
+    try:
+        span_store.sequence_effect_add(span_scene_ref(), f"SpanBad{end}", "CROSS", 4, 20, end, current(first["ref"]), current(second["ref"]))
+    except semantic.SemanticError as error:
+        assert error.code == "InvalidArgument", error.code
+    else:
+        raise AssertionError(f"effect end {end} at or before its start accepted")
+assert "SpanBad20" not in strips and "SpanBad5" not in strips
+
 print("semantic state oracle passed")
