@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import json
 import math
-import os
 import re
 import stat
 from pathlib import Path
@@ -422,28 +421,11 @@ class SemanticError(Exception):
         self.code = code
 
 
-def canonical_existing(path):
-    """Canonical form of an existing path.
-
-    Inside the Windows AppContainer sandbox the final-path query behind ``resolve`` needs the
-    mount manager, which is denied. The Host already hands over canonical grant paths, so there
-    the path itself is accepted when it exists and is not a reparse point.
-    """
-    try:
-        return path.resolve(strict=True)
-    except OSError:
-        if os.name != "nt":
-            raise
-    if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        raise OSError("path is a reparse point")
-    return path
-
-
 class SemanticStore:
     def __init__(self, bpy, workspace):
         self.bpy = bpy
         self.workspace = Path(workspace)
-        if not self.workspace.is_absolute() or self.workspace == Path("/") or canonical_existing(self.workspace) != self.workspace:
+        if not self.workspace.is_absolute() or self.workspace == Path("/") or self.workspace.resolve(strict=True) != self.workspace:
             raise ValueError("Blender semantic workspace must be canonical and absolute")
         self.generation = 1
 
