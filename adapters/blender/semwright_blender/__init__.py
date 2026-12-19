@@ -34,11 +34,14 @@ def register():
     from pathlib import Path
     import bpy
     from .commands import Commands
-    from .host import ENDPOINT_FILE_NAME, Server, endpoint_directory, private_directory
+    from .host import ENDPOINT_FILE_NAME, Server, endpoint_directory, endpoint_directory_warning, private_directory
     global _server
     if _server is not None:
         return
     directory = endpoint_directory()
+    warning = endpoint_directory_warning(directory)
+    if warning:
+        print(f"Warning: {warning}", file=sys.stderr)
     workspace = os.environ.get("SEMWRIGHT_BLENDER_WORKSPACE") or _recorded_workspace(directory)
     if not workspace:
         raise RuntimeError("Run `semwright blender setup --workspace <dir>` or set SEMWRIGHT_BLENDER_WORKSPACE before enabling the add-on")
