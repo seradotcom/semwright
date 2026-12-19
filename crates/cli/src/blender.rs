@@ -2158,7 +2158,7 @@ pub(crate) async fn run_first_task<B: BrokerCall>(
                 0
             } else {
                 report["remediation"] = json!(
-                    "The reopened file did not match what was written. Inspect the scene in Blender; first-task did not change anything after reopening."
+                    "The saved file did not match what was written. Inspect the scene and the saved copy in Blender; first-task changed nothing after saving."
                 );
                 1
             }
@@ -2192,13 +2192,9 @@ pub fn print_first_task(value: &Value, machine: bool) -> Result<()> {
     }
     if let Some(plan) = value["plan"].as_array() {
         println!(
-            "first-task plan for {} ({}):",
+            "first-task plan for {} (saves a new copy as {}):",
             text_at(value, "/workspace"),
-            if value["file_exists"] == true {
-                "opens the existing file"
-            } else {
-                "creates the file from the current scene"
-            }
+            text_at(value, "/file")
         );
         for (index, step) in plan.iter().enumerate() {
             println!(
@@ -2214,24 +2210,27 @@ pub fn print_first_task(value: &Value, machine: bool) -> Result<()> {
     println!();
     if value["ok"] == true {
         println!(
-            "✓ {FIRST_TASK_OBJECT} with {FIRST_TASK_MATERIAL} was saved to {} and verified after reopening.",
-            text_at(value, "/verification/file/path")
+            "✓ {FIRST_TASK_OBJECT} with {FIRST_TASK_MATERIAL} was saved to {} and verified by inspecting the saved file.",
+            text_at(value, "/verification/saved_file/path")
         );
-        if value.pointer("/verification/material_slot/checked") == Some(&json!(false)) {
-            println!(
-                "  (material slots are not reported by this add-on version; assignment was acknowledged)"
-            );
-        }
         return Ok(());
     }
     if let Some(checks) = value["verification"].as_object() {
-        println!("✗ Verification failed after reopening:");
+        println!("✗ Verification failed:");
         for (name, check) in checks {
-            if check["ok"] != true {
+            if check["ok"] == true {
+                continue;
+            }
+            if check.get("expected").is_some() {
                 println!(
                     "    {name}: expected {}, found {}",
                     escape_terminal_text(&check["expected"].to_string()),
                     escape_terminal_text(&check["actual"].to_string())
+                );
+            } else {
+                println!(
+                    "    {name}: failed {}",
+                    escape_terminal_text(&check.to_string())
                 );
             }
         }
