@@ -2,6 +2,8 @@ mod recovery;
 
 use clap::Parser;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
+use semwright_daemon::approval_dialog::DesktopDialog;
+use semwright_daemon::client_questions::{ClientQuestions, RoutedApprover};
 use semwright_daemon::console::Console;
 use semwright_daemon::{config, server};
 use semwright_driver_host::DriverProvider;
@@ -34,8 +36,12 @@ struct Args {
     #[arg(long)]
     fake: bool,
     /// Ask the human on this process's controlling terminal. No agent approval endpoint exists.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "approval_dialog")]
     approval_console: bool,
+    /// Ask the human in a broker-owned desktop window. No agent approval endpoint exists.
+    /// When this host cannot show the window, approvals stay unavailable (fail closed).
+    #[arg(long)]
+    approval_dialog: bool,
     #[arg(long,default_value="pretty",value_parser=["pretty","json"])]
     log_format: String,
 }
@@ -89,6 +95,7 @@ async fn run(args: Args) -> Result<()> {
         None => default_endpoint(if args.fake { "fake" } else { "broker" })?,
     };
     let config = config::load(args.config.as_deref())?;
+    let max_sessions = config.max_sessions;
     let upstream_registry_path = if args.fake && args.mcp_upstreams.is_none() {
         None
     } else {
@@ -153,6 +160,13 @@ async fn run(args: Args) -> Result<()> {
         protected.push(parent.to_path_buf());
     }
     config::confine_grants(&config, &protected)?;
+    #[cfg(unix)]
+    let home = std::env::var_os("HOME");
+    #[cfg(not(unix))]
+    let home = std::env::var_os("USERPROFILE");
+    if let Some(home) = home.filter(|value| !value.is_empty()) {
+        config::confine_sensitive_grants(&config, std::path::Path::new(&home))?;
+    }
     // Driver secret/tool authorities may be individual files. Generic filesystem,
     // browser-upload, artifact and plugin roots are directory-scoped and must not
     // attempt to open those file-backed grants as directories.
@@ -167,8 +181,10 @@ async fn run(args: Args) -> Result<()> {
         &state,
         config.applications.clone(),
         config.browser.clone(),
+        config.text_recognition.clone(),
         directory_filesystem_grants.clone(),
         config.blender_socket.clone(),
+        config.blender_endpoint.clone(),
     )
     .await?;
     let mut backends = platform.backends;
@@ -196,8 +212,21 @@ async fn run(args: Args) -> Result<()> {
             config.plugin_network,
         )?))
     };
+    let mut questions = None;
     let approver: Arc<dyn Approver> = if args.approval_console {
         Arc::new(Console)
+    } else if args.approval_dialog {
+        let window: Arc<dyn Approver> = match DesktopDialog::validate() {
+            Ok(()) => Arc::new(DesktopDialog),
+            Err(error) => {
+                tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
+                Arc::new(NoApprover)
+            }
+        };
+        // Clients that support it answer ordinary questions; everything else uses the window.
+        let routed = Arc::new(ClientQuestions::default());
+        questions = Some(routed.clone());
+        Arc::new(RoutedApprover::new(routed, window))
     } else {
         Arc::new(NoApprover)
     };
@@ -214,6 +243,9 @@ async fn run(args: Args) -> Result<()> {
         &state.join("projects"),
         semwright_platform_services::current_user_principal()?,
     )?;
+    if let Some(governed) = &config.governed_blender {
+        broker.configure_governed_blender(governed.clone())?;
+    }
     for path in &config.plugins {
         broker.install_manifest(config::manifest(path)?)?;
     }
@@ -303,7 +335,8 @@ async fn run(args: Args) -> Result<()> {
         fake = args.fake,
         "broker ready; authorization defaults deny side effects"
     );
-    let result = server::serve(&socket, broker, stop.clone()).await;
+    let result =
+        server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions).await;
     stop.cancel();
     for task in recovery_tasks {
         task.abort();

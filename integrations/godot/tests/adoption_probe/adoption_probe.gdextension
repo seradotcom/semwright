@@ -1,0 +1,6 @@
+[configuration]
+entry_symbol = "adoption_probe_init"
+compatibility_minimum = "4.7"
+
+[libraries]
+linux.x86_64 = "res://adoption_probe/libadoption_probe.so"

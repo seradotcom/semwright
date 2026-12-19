@@ -319,7 +319,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      SEMWRIGHT_TEST_BLENDER_ROOT: /usr/local/blender-4.5.14-linux-x64
+      SEMWRIGHT_TEST_BLENDER_ROOT: /usr/local/blender-5.3.1-linux-x64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
@@ -328,21 +328,20 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           key: blender-driver
-      - name: Install verified Blender 4.5.14 LTS and sandbox dependencies
+      - name: Install verified Blender 5.3.1 and sandbox dependencies
         env:
-          BLENDER_URL: https://download.blender.org/release/Blender4.5/blender-4.5.14-linux-x64.tar.xz
-          BLENDER_SHA256: 9ba871ff2ecd36526b77432745980b7e6664ecd0c7ca11c48849073dcfe06da3
+          BLENDER_URL: https://download.blender.org/release/Blender5.3/blender-5.3.1-linux-x64.tar.xz
+          BLENDER_SHA256: 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap fontconfig xz-utils xvfb xauth libpipewire-0.3-dev
-          curl --fail --location --retry 3 --output /tmp/blender.tar.xz "$BLENDER_URL"
-          echo "$BLENDER_SHA256  /tmp/blender.tar.xz" | sha256sum --check -
+          bash scripts/ci/fetch-blender.sh "${BLENDER_URL#https://download.blender.org/release/}" "$BLENDER_SHA256" /tmp/blender.tar.xz
           sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
           rm -f /tmp/blender.tar.xz
           mkdir -p verification/native-ci
           printf '%s  %s\n' "$BLENDER_SHA256" "$BLENDER_URL" | tee verification/native-ci/blender-download.log
           "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --version | head -5 | tee verification/native-ci/blender-version.log
-          test "$("$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --version | head -1)" = "Blender 4.5.14 LTS"
+          test "$("$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --version | head -1)" = "Blender 5.3.1"
           sha256sum "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" | tee verification/native-ci/blender-executable-sha256.log
           bwrap --version | tee verification/native-ci/blender-bwrap-version.log
       - name: Generate pinned Blender RNA coverage inventory
@@ -380,11 +379,11 @@ jobs:
             --setenv HOME /home
             --setenv PYTHONNOUSERSITE 1
             --setenv LD_LIBRARY_PATH /workspace/blender-runtime/lib
-            --setenv BLENDER_SYSTEM_RESOURCES /workspace/blender-runtime/4.5
-            --setenv BLENDER_SYSTEM_SCRIPTS /workspace/blender-runtime/4.5/scripts
-            --setenv BLENDER_SYSTEM_EXTENSIONS /workspace/blender-runtime/4.5/extensions
-            --setenv BLENDER_SYSTEM_DATAFILES /workspace/blender-runtime/4.5/datafiles
-            --setenv BLENDER_SYSTEM_PYTHON /workspace/blender-runtime/4.5/python
+            --setenv BLENDER_SYSTEM_RESOURCES /workspace/blender-runtime/5.3
+            --setenv BLENDER_SYSTEM_SCRIPTS /workspace/blender-runtime/5.3/scripts
+            --setenv BLENDER_SYSTEM_EXTENSIONS /workspace/blender-runtime/5.3/extensions
+            --setenv BLENDER_SYSTEM_DATAFILES /workspace/blender-runtime/5.3/datafiles
+            --setenv BLENDER_SYSTEM_PYTHON /workspace/blender-runtime/5.3/python
             --setenv BLENDER_USER_RESOURCES /tmp/blender-user
           )
           bwrap "${bwrap_args[@]}" -- /plugin/tools/blender --version
@@ -445,7 +444,7 @@ jobs:
             cat verification/native-ci/blender-driver-handshake.log
             exit 1
           fi
-      - name: Real sandboxed DriverProvider against Blender 4.5.14 LTS
+      - name: Real sandboxed DriverProvider against Blender 5.3.1
         run: |
           set -o pipefail
           SEMWRIGHT_TEST_BLENDER=1 SEMWRIGHT_TEST_SANDBOX_HELPER="$GITHUB_WORKSPACE/target/debug/semwright-sandbox" \

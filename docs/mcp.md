@@ -6,8 +6,8 @@ negotiation, framing, cancellation reception and the MCP Tasks wire contract; Se
 requests back to its session-scoped broker jobs.
 
 The always-visible surface remains deliberately small: doctor/capability discovery, command
-search/describe, snapshot/find/audit, `capabilities_search`, `capabilities_describe`, and two
-execution gateways. `semwright_execute` is synchronous. `semwright_execute_task` is explicit
+search/describe, snapshot/find/audit, `capabilities_search`, `capabilities_describe`,
+`semwright_route_plan`, and two execution gateways. `semwright_execute` is synchronous. `semwright_execute_task` is explicit
 asynchronous execution and is usable only by clients that negotiated
 `io.modelcontextprotocol/tasks`. Both validate again inside broker policy. Risk annotations are
 informational and do not substitute for authorization.
@@ -34,3 +34,36 @@ adds an outstanding input request. Search/describe/execute remains the deliberat
 The read-only inspector and CLI use the same registry, errors and policy.
 
 The compatible catalog additions are `capabilities_search` and `capabilities_describe`. See [capability discovery](capabilities.md).
+
+`semwright_route_plan` (CLI: `semwright route plan CMD...` or `--candidates-json`) takes the
+candidate commands an agent considers equivalent for one intent and reports, without executing,
+the route each would take: level 1 native operation, 2 application API or MCP, 3 accessibility
+element, 4 pixel input; its fidelity (`exact`, `structured`, `semantic`, `visual`); and why every
+other candidate was rejected. It uses the same route selection as execution, picks the lowest
+available non-denied level, and never falls back: escalating is a new explicit request, legitimate
+only after an unavailable or unsupported result known to have had no effect.
+
+Instead of listing candidates, an agent can name an intent and let Semwright propose the routes:
+
+```json
+{"intent": "text.set", "target": {"app": "figma", "name": "Title"}, "value": "Launch day"}
+```
+
+Semwright answers with every route it knows for that intent, most semantic first: here the Figma
+driver's `driver.figma.text.patch` (native), `browser.element.fill` (DOM), `ui.set_text`
+(accessibility) and `input.type` (typed input). Each route is planned exactly like a caller
+candidate and carries the `args` to execute it. A route that cannot be planned yet says why:
+`not_installed` when no provider offers the command, or `needs_target` with the `missing` field
+and, when the target names the element, a read-only `resolve_with` lookup (`ui.find`,
+`browser.semantic.query`, `driver.figma.node.search`, `blender.object.list`) whose result is
+passed back as `target.ref`, `target.node_id` or `target.object` in the next plan. Intents today:
+`text.set`, `text.read`, `element.activate`, `value.set`, `toggle.set`, `option.select`,
+`object.transform` and `app.open`. `element.activate` also lists `pointer.click_at` last: it
+needs a `win:` reference and a point in `value` (`{"x", "y", "capture"}`). Without a point it
+proposes `screen.read_elements` when the target has a `name`, which finds that text in the window
+with OCR and returns its `center` and capture id, and `screen.capture_window` otherwise. Equivalence for these routes is declared by Semwright
+(`equivalence: declared_by_semwright`), never by a provider's own metadata; caller candidates may
+be added to the same plan (`mixed`). `escalation.ladder` lists the eligible routes in the order an
+explicit escalation would follow. Nothing in it runs on its own: after a failure the agent plans or
+executes the next route itself, under the same rules as above. CLI: `semwright route plan --intent
+text.set --target-json '{"app":"figma","name":"Title"}' --value-json '"Launch day"'`.

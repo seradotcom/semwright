@@ -106,7 +106,8 @@ fn setup_mcp_document(mcp: &Path) -> Result<String> {
     serde_json::to_string_pretty(&json!({
         "mcpServers": {
             "semwright": {
-                "command": mcp
+                "command": mcp,
+                "args": connect::MCP_ARGS
             }
         }
     }))
@@ -116,12 +117,8 @@ fn setup_mcp_document(mcp: &Path) -> Result<String> {
 
 fn setup_result(cli: &Cli) -> Result<Value> {
     let config_dir = setup_config_directory()?;
-    if let Some(parent) = config_dir.parent()
-        && !cli.dry_run
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     if !cli.dry_run {
+        blender::create_config_parent(&config_dir)?;
         semwright_platform_services::private_directory(&config_dir)?;
     }
 
@@ -175,7 +172,8 @@ fn setup_result(cli: &Cli) -> Result<Value> {
             "broker": [daemon, "--config", config],
             "doctor": [cli_path, "--json", "doctor"],
             "tui": [inspector],
-            "mcp": "Copy the generated mcp-client.json entry into the MCP client you choose."
+            "connect": [cli_path, "connect", "--detected"],
+            "mcp": "Run `semwright connect --detected`, or copy mcp-client.json into the MCP client you choose."
         },
         "notes": [
             "Setup never grants desktop/application authority.",
@@ -183,6 +181,121 @@ fn setup_result(cli: &Cli) -> Result<Value> {
             "OS consent/TCC/portal prompts and sensitive approvals remain explicit human actions."
         ]
     }))
+}
+
+fn connect_result(
+    cli: &Cli,
+    clients: &[connect::ClientKind],
+    detected: bool,
+    remove: bool,
+    print: bool,
+) -> Result<Value> {
+    let current = std::env::current_exe()?;
+    let bin_dir = current
+        .parent()
+        .ok_or_else(|| Error::unavailable("Cannot locate the Semwright binary directory"))?;
+    let mcp = installed_command(bin_dir, "semwright-mcp");
+    if print {
+        return Ok(json!({"schema_version": 1, "snippet": connect::manual_snippet(&mcp)}));
+    }
+    if !remove && !mcp.is_file() {
+        return Err(Error::unavailable(format!(
+            "semwright-mcp is not installed beside this CLI: {}",
+            mcp.display()
+        )));
+    }
+    let roots = connect::Roots::from_env()?;
+    let mut selected = clients.to_vec();
+    if detected {
+        selected = connect::ClientKind::ALL
+            .into_iter()
+            .filter(|client| roots.detected(*client))
+            .collect();
+    }
+    selected.sort();
+    selected.dedup();
+    if selected.is_empty() && !detected {
+        let clients = connect::ClientKind::ALL
+            .into_iter()
+            .map(|client| {
+                json!({
+                    "client": client.slug(),
+                    "config": roots.config_path(client),
+                    "detected": roots.detected(client),
+                })
+            })
+            .collect::<Vec<_>>();
+        return Ok(json!({"schema_version": 1, "mode": "list", "clients": clients}));
+    }
+    let results = selected
+        .into_iter()
+        .map(|client| connect::run_one(&roots, client, &mcp, remove, cli.dry_run))
+        .collect::<Vec<_>>();
+    let failed = results.iter().any(|result| result["status"] == "error");
+    Ok(json!({
+        "schema_version": 1,
+        "mode": if remove { "remove" } else { "connect" },
+        "dry_run": cli.dry_run,
+        "server": {"command": mcp, "args": connect::MCP_ARGS},
+        "authority_changed": false,
+        "results": results,
+        "ok": !failed,
+    }))
+}
+
+fn print_connect(value: &Value, machine: bool) -> Result<()> {
+    if machine {
+        print_result(value, true)?;
+    } else if let Some(snippet) = value.get("snippet") {
+        println!("Add this entry to your MCP client's configuration:");
+        println!("{}", serde_json::to_string_pretty(snippet)?);
+    } else if value["mode"] == "list" {
+        println!("MCP clients (connect with `semwright connect <client>` or `--detected`):");
+        for client in value["clients"].as_array().into_iter().flatten() {
+            println!(
+                "  {:<15} {:<12} {}",
+                client["client"].as_str().unwrap_or_default(),
+                if client["detected"] == true {
+                    "detected"
+                } else {
+                    "not found"
+                },
+                client["config"].as_str().unwrap_or_default()
+            );
+        }
+    } else {
+        let results = value["results"].as_array().cloned().unwrap_or_default();
+        if results.is_empty() {
+            println!(
+                "No supported MCP client was detected. Use `semwright connect --print` to add Semwright by hand."
+            );
+        }
+        for result in results {
+            let client = result["client"].as_str().unwrap_or_default();
+            match result["status"].as_str().unwrap_or_default() {
+                "error" => eprintln!(
+                    "  {client}: not changed: {}",
+                    result["error"].as_str().unwrap_or_default()
+                ),
+                status => {
+                    println!(
+                        "  {client}: {status} ({})",
+                        result["config"].as_str().unwrap_or_default()
+                    );
+                    if let Some(next) = result["next"].as_str() {
+                        println!("    {next}");
+                    }
+                }
+            }
+        }
+    }
+    if value["ok"] == false {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Some MCP clients were not changed; see the messages above",
+        ));
+    }
+    Ok(())
 }
 
 fn print_setup(value: &Value, machine: bool) -> Result<()> {
@@ -225,16 +338,20 @@ fn print_setup(value: &Value, machine: bool) -> Result<()> {
     };
     println!("Next:");
     println!(
-        "  1. Broker: \"{}\" --config \"{}\"",
+        "  1. Connect your AI app: \"{}\" connect --detected",
+        command_path("/next/doctor/0")
+    );
+    println!("     The MCP entry starts the broker on demand with this config.");
+    println!(
+        "  2. Or start the broker yourself: \"{}\" --config \"{}\"",
         command_path("/next/broker/0"),
         command_path("/next/broker/2")
     );
     println!(
-        "  2. Doctor: \"{}\" --json doctor",
-        command_path("/next/doctor/0")
+        "  3. Check it: \"{}\" --json doctor   (inspector: \"{}\")",
+        command_path("/next/doctor/0"),
+        command_path("/next/tui/0")
     );
-    println!("  3. TUI: \"{}\"", command_path("/next/tui/0"));
-    println!("  4. Copy the generated MCP snippet into your chosen MCP client if needed.");
     println!();
     println!("Desktop/TCC/portal consent and sensitive approvals remain explicit human actions.");
     Ok(())
@@ -1158,6 +1275,19 @@ async fn local(cli: &Cli) -> Result<bool> {
             let result = setup_result(cli)?;
             print_setup(&result, cli.json)?;
         }
+        Command::Connect {
+            clients,
+            detected,
+            remove,
+            print,
+        } => {
+            let result = connect_result(cli, clients, *detected, *remove, *print)?;
+            print_connect(&result, cli.json)?;
+        }
+        Command::Blender { command } => {
+            return blender::run_local(command, setup_config_directory, cli.json, cli.dry_run)
+                .await;
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 *shell,
@@ -1311,7 +1441,23 @@ async fn run(cli: &Cli) -> Result<i32> {
         .clone()
         .map(Ok)
         .unwrap_or_else(|| ipc::default_session_ticket(&socket))?;
-    let mut client = ipc::connect_persistent(&socket, &ticket).await?;
+    let connected = ipc::connect_persistent(&socket, &ticket).await;
+    if let Command::Blender {
+        command: blender::BlenderCommand::FirstTask { workspace },
+    } = &cli.command
+    {
+        let broker_config = setup_config_directory()
+            .ok()
+            .map(|directory| directory.join("daemon.toml"));
+        return blender::first_task(
+            connected,
+            workspace.as_deref(),
+            broker_config.as_deref(),
+            cli.json,
+        )
+        .await;
+    }
+    let mut client = connected?;
     if let Command::Skill { command } = &cli.command {
         return manage_skill_remote(cli, command, &mut client).await;
     }

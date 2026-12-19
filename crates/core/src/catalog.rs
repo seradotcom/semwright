@@ -36,7 +36,11 @@ impl Broker {
             }
         }).collect()
     }
-    fn catalog_policy_preview(&self, descriptor: &CommandDescriptor, metadata: &Metadata) -> Value {
+    pub(super) fn catalog_policy_preview(
+        &self,
+        descriptor: &CommandDescriptor,
+        metadata: &Metadata,
+    ) -> Value {
         let config = self.policy.config();
         let mut filesystem_depends_on_arguments = false;
         for scope in &descriptor.requires {

@@ -48,7 +48,7 @@ async fn call(
 }
 
 #[tokio::test]
-#[ignore = "requires Blender 4.5 LTS and bubblewrap on a Linux host"]
+#[ignore = "requires a certified Blender (4.5 LTS or 5.3) and bubblewrap on a Linux host"]
 async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() {
     if std::env::var_os("SEMWRIGHT_TEST_BLENDER").is_none() {
         return;
@@ -71,20 +71,32 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     );
     let blender_runtime = std::fs::canonicalize(PathBuf::from(
         std::env::var_os("SEMWRIGHT_TEST_BLENDER_ROOT")
-            .expect("SEMWRIGHT_TEST_BLENDER_ROOT must point to Blender 4.5.14 LTS"),
+            .expect("SEMWRIGHT_TEST_BLENDER_ROOT must point to a certified Blender release"),
     ))
     .unwrap();
     let blender_tool = blender_runtime.join("blender");
     assert!(blender_tool.is_file());
-    for relative in [
-        "lib",
-        "4.5/scripts",
-        "4.5/extensions",
-        "4.5/datafiles",
-        "4.5/python",
-    ] {
-        assert!(blender_runtime.join(relative).is_dir());
+    let series = std::fs::read_dir(&blender_runtime)
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .find(|name| {
+            name.split_once('.').is_some_and(|(major, minor)| {
+                major.parse::<u64>().is_ok() && minor.parse::<u64>().is_ok()
+            })
+        })
+        .expect("Blender runtime has a MAJOR.MINOR resource directory");
+    let (major, minor) = series.split_once('.').unwrap();
+    let (major, minor): (u64, u64) = (major.parse().unwrap(), minor.parse().unwrap());
+    assert!(blender_runtime.join("lib").is_dir());
+    for relative in ["scripts", "extensions", "datafiles", "python"] {
+        assert!(blender_runtime.join(&series).join(relative).is_dir());
     }
+    // Blender 5 renamed the layered Grease Pencil root from grease_pencils_v3 to grease_pencils.
+    let (grease_root, grease_type) = if major >= 5 {
+        ("grease_pencils", "GreasePencil")
+    } else {
+        ("grease_pencils_v3", "GreasePencilv3")
+    };
     assert!(Path::new("/etc/fonts").is_dir());
 
     let workspace = tempfile::tempdir().unwrap();
@@ -104,7 +116,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         application: ApplicationMatch {
             desktop_id: Some("org.blender.Blender".into()),
             process_names: vec!["blender".into()],
-            supported_versions: vec!["4.5.14".into()],
+            supported_versions: vec![series.clone()],
         },
         transport: Transport::StdioV1,
         mounts: vec![
@@ -247,8 +259,10 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     )
     .await
     .unwrap();
-    assert_eq!(summary["version"][0], 4);
-    assert_eq!(summary["version"][1], 5);
+    assert_eq!(summary["version"][0], major);
+    assert_eq!(summary["version"][1], minor);
+    assert_eq!(summary["support"]["certified"], true);
+    assert_eq!(summary["support"]["disabled_features"], json!([]));
     assert!(summary["rna_types"].as_u64().unwrap() > 100);
     assert!(summary["operators"].as_u64().unwrap() > 100);
     assert_eq!(summary["arbitrary_python"], false);
@@ -263,9 +277,35 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     .await
     .unwrap();
     assert_eq!(semantic_summary["schema"], "blender-rna-semantic/v1");
-    assert_eq!(semantic_summary["blender_version"][0], 4);
-    assert_eq!(semantic_summary["blender_version"][1], 5);
+    assert_eq!(semantic_summary["blender_version"][0], major);
+    assert_eq!(semantic_summary["blender_version"][1], minor);
     assert_eq!(semantic_summary["arbitrary_python"], false);
+
+    // The effect snapshot crosses the real sandboxed bridge and the driver's output-schema check.
+    let state = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.state",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state["schema"], "blender-semantic-state/v1");
+    let entries = state["ids"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|entry| entry.get("ref").is_none()));
+    let repeated = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.state",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state["ids"], repeated["ids"],
+        "an unchanged file must produce an identical snapshot"
+    );
 
     for (root, name, kind) in [
         ("brushes", "SemwrightBrush", None),
@@ -646,7 +686,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     .unwrap();
     assert_eq!(unkeyed["changed"], true);
 
-    // Exercise Blender 4.5's layered/slotted Action API without relying on
+    // Exercise the layered/slotted Action API (Blender 4.4+) without relying on
     // legacy Action.fcurves.
     let layered_action = call(
         provider.as_ref(),
@@ -1061,11 +1101,11 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         provider.as_ref(),
         &capabilities,
         "driver.blender.semantic.datablock.create",
-        json!({"root":"grease_pencils_v3","name":"SemwrightGrease"}),
+        json!({"root":grease_root,"name":"SemwrightGrease"}),
     )
     .await
     .unwrap();
-    assert_eq!(grease["rna_type"], "GreasePencilv3");
+    assert_eq!(grease["rna_type"], grease_type);
     let grease_ref = grease["ref"].as_str().unwrap().to_owned();
     let grease_layer = call(
         provider.as_ref(),
@@ -1127,7 +1167,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         provider.as_ref(),
         &capabilities,
         "driver.blender.semantic.objects",
-        json!({"root":"grease_pencils_v3","query":"SemwrightGrease","limit":8}),
+        json!({"root":grease_root,"query":"SemwrightGrease","limit":8}),
     )
     .await
     .unwrap();
@@ -3176,7 +3216,210 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     let png = std::fs::read(workspace_path.join("preview.png")).unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     let blend = std::fs::read(workspace_path.join("scene.blend")).unwrap();
-    assert!(blend.starts_with(b"BLENDER"));
+    // Blender 5 compresses saved files with Zstandard by default; 4.x writes them raw.
+    assert!(blend.starts_with(b"BLENDER") || blend.starts_with(b"\x28\xb5\x2f\xfd"));
+
+    // Effect replay: a target produced outside the plan is reproduced on a third file through
+    // typed changes only, verified before saving and confirmed after reopening.
+    for path in ["effect-base.blend", "effect-real.blend"] {
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.save",
+            json!({ "path": path }),
+        )
+        .await
+        .unwrap();
+    }
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.object.transform",
+        json!({"name":"SemwrightCube","location":[5.0,0.0,0.0]}),
+    )
+    .await
+    .unwrap();
+    let paint = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.datablock.create",
+        json!({"root":"materials","name":"EffectPaint"}),
+    )
+    .await
+    .unwrap();
+    // Blender drops zero-user datablocks on save; the fake user keeps the new material in the
+    // target file and makes the replay reproduce a create followed by a property change.
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.property.set",
+        json!({"ref":paint["ref"],"property":"use_fake_user","value":true}),
+    )
+    .await
+    .unwrap();
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.file.save",
+        json!({"path":"effect-target.blend"}),
+    )
+    .await
+    .unwrap();
+    let plan = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.plan",
+        json!({"base":"effect-base.blend","target":"effect-target.blend"}),
+    )
+    .await
+    .unwrap();
+    eprintln!("effect plan: {plan}");
+    assert_eq!(plan["fully_typed"], true, "{plan}");
+    assert_eq!(plan["replay_state"], plan["target_state"]);
+    let typed = plan["typed"].as_array().unwrap();
+    assert!(typed.iter().any(|change| change["op"] == "set_property"
+        && change["id"]["name"] == "SemwrightCube"
+        && change["property"] == "location"));
+    assert!(
+        typed
+            .iter()
+            .any(|change| change["op"] == "create_datablock"
+                && change["id"]["name"] == "EffectPaint")
+    );
+    // The base and the real file were saved from one state, so they must read alike, including on
+    // the first snapshot after opening; report any entry that does not before applying.
+    let mut readings = Vec::new();
+    for path in [
+        "effect-base.blend",
+        "effect-base.blend",
+        "effect-real.blend",
+    ] {
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.open",
+            json!({ "path": path }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            readings.push(
+                call(
+                    provider.as_ref(),
+                    &capabilities,
+                    "driver.blender.semantic.state",
+                    json!({}),
+                )
+                .await
+                .unwrap()["ids"]
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+            );
+        }
+    }
+    let unstable: Vec<Value> = readings[1..]
+        .iter()
+        .flatten()
+        .filter(|entry| !readings[0].contains(entry))
+        .map(|entry| {
+            (
+                entry["root"].as_str().unwrap().to_owned(),
+                entry["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(8)
+        .map(|(root, name)| json!({"root": root, "name": name}))
+        .collect();
+    if !unstable.is_empty() {
+        // Name the sections that move between the first and the second reading after opening.
+        call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.file.open",
+            json!({"path": "effect-base.blend"}),
+        )
+        .await
+        .unwrap();
+        let mut details = Vec::new();
+        for _ in 0..2 {
+            details.push(
+                call(
+                    provider.as_ref(),
+                    &capabilities,
+                    "driver.blender.semantic.state",
+                    json!({ "detail": unstable }),
+                )
+                .await
+                .unwrap()["details"]
+                    .clone(),
+            );
+        }
+        let mut moved = Vec::new();
+        for (first, second) in details[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(details[1].as_array().unwrap())
+        {
+            for section in ["properties", "pointers", "collections", "content"] {
+                for (key, value) in first[section].as_object().unwrap() {
+                    if second[section].get(key) != Some(value) {
+                        moved.push(format!(
+                            "{}/{} {section}.{key}: {value} -> {}",
+                            first["root"], first["name"], second[section][key]
+                        ));
+                    }
+                }
+            }
+        }
+        panic!(
+            "snapshots of one saved state differ for {unstable:?}:
+{}",
+            moved.join(
+                "
+"
+            )
+        );
+    }
+    let base_digest = digest(&workspace_path.join("effect-base.blend"));
+    let real_before = digest(&workspace_path.join("effect-real.blend"));
+    let applied = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.apply",
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_base":plan["base_state"],"expected_state":plan["replay_state"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["verified"], true, "{applied}");
+    assert_eq!(applied["persisted"], true, "{applied}");
+    assert_ne!(
+        digest(&workspace_path.join("effect-real.blend")),
+        real_before
+    );
+    assert_eq!(
+        digest(&workspace_path.join("effect-base.blend")),
+        base_digest,
+        "planning never writes its inputs"
+    );
+    let real_after = digest(&workspace_path.join("effect-real.blend"));
+    let repeated = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.effect.apply",
+        json!({"path":"effect-real.blend","typed":plan["typed"],"expected_base":plan["base_state"],"expected_state":plan["replay_state"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(repeated.code, semwright_types::ErrorCode::Conflict);
+    assert_eq!(
+        digest(&workspace_path.join("effect-real.blend")),
+        real_after,
+        "a plan that no longer applies saves nothing"
+    );
 
     Provider::shutdown(provider.as_ref()).await.unwrap();
 }
