@@ -1,0 +1,87 @@
+name: MLT Windows render
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/driver-mlt-video/**'
+      - 'crates/driver-host/**'
+      - 'crates/platform-windows-sys/**'
+      - 'crates/platform-host/**'
+      - '.github/workflows/mlt-windows-render.yml'
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: mlt-windows-render-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+env:
+  # Pinned media runtime: the MLT, FFmpeg and FFprobe builds shipped by Shotcut.
+  MLT_BUNDLE_URL: https://sourceforge.net/projects/shotcut/files/v26.11.15/shotcut-win64-26.11.15.zip/download
+  MLT_BUNDLE_SHA256: d704c12a8ce6d1fbe1a13155578ee5cf36b749a26503500cce38d8e68f900b0d
+
+jobs:
+  windows-render:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: mlt-windows-render
+      - name: Fetch and verify the pinned media runtime
+        run: |
+          archive="$RUNNER_TEMP/mlt-bundle.zip"
+          curl --proto '=https' --tlsv1.2 --retry 5 --location --fail --silent --show-error \
+            -o "$archive" "$MLT_BUNDLE_URL"
+          echo "$MLT_BUNDLE_SHA256  $archive" | sha256sum --check
+      - name: Lay out the runtime bundle (bin, lib, share)
+        run: |
+          staging="$RUNNER_TEMP/mlt-staging"
+          bundle="$RUNNER_TEMP/mlt-runtime"
+          7z x -y -bd -o"$staging" "$RUNNER_TEMP/mlt-bundle.zip" > /dev/null
+          # Relocatable Windows MLT reads lib\mlt and share\mlt beside melt.exe.
+          # Only the modules the curated renderer needs are kept.
+          mkdir -p "$bundle/bin/lib/mlt" "$bundle/bin/share"
+          cp "$staging"/Shotcut/*.dll "$staging/Shotcut/qt.conf" "$bundle/bin/"
+          cp "$staging/Shotcut/melt.exe" "$staging/Shotcut/ffmpeg.exe" "$staging/Shotcut/ffprobe.exe" "$bundle/bin/"
+          for module in core avformat xml resample plus; do
+            cp "$staging/Shotcut/lib/mlt/libmlt$module.dll" "$bundle/bin/lib/mlt/"
+          done
+          cp -R "$staging/Shotcut/share/mlt" "$bundle/bin/share/mlt"
+          mkdir -p verification/mlt-windows
+          sha256sum "$bundle"/bin/melt.exe "$bundle"/bin/ffmpeg.exe "$bundle"/bin/ffprobe.exe \
+            | tee verification/mlt-windows/runtime-tools.sha256
+      - name: Probe the runtime outside the sandbox
+        env:
+          MLT_REPOSITORY: ${{ runner.temp }}\mlt-runtime\bin\lib\mlt
+          MLT_DATA: ${{ runner.temp }}\mlt-runtime\bin\share\mlt
+          MLT_PROFILES_PATH: ${{ runner.temp }}\mlt-runtime\bin\share\mlt\profiles
+        run: |
+          "$RUNNER_TEMP/mlt-runtime/bin/melt.exe" -version 2>&1 | head -5 | tee verification/mlt-windows/melt-version.log
+          "$RUNNER_TEMP/mlt-runtime/bin/ffprobe.exe" -version 2>&1 | head -3 | tee verification/mlt-windows/ffprobe-version.log
+          find "$RUNNER_TEMP/mlt-runtime/bin/lib/mlt" -maxdepth 1 -type f -printf "%f\n" | sort | tee verification/mlt-windows/mlt-modules.log
+          "$RUNNER_TEMP/mlt-runtime/bin/melt.exe" -query producers 2>&1 | tee verification/mlt-windows/melt-producers.log
+      - name: MLT driver checks on Windows
+        run: |
+          cargo clippy --locked -p semwright-mlt-video-driver --lib --bins --test windows_live -- -D warnings
+      - name: Real MLT renders through the Windows Driver Host sandbox
+        env:
+          SEMWRIGHT_TEST_MLT_VIDEO: '1'
+          SEMWRIGHT_TEST_MLT_RUNTIME: ${{ runner.temp }}\mlt-runtime
+          SEMWRIGHT_TEST_MLT_EVIDENCE: ${{ github.workspace }}\verification\mlt-windows\artifacts
+        run: |
+          cargo test --locked -p semwright-mlt-video-driver --test windows_live -- --ignored --nocapture 2>&1 |
+            tee verification/mlt-windows/render.log
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: mlt-windows-render-evidence
+          path: verification/mlt-windows
+          if-no-files-found: warn
