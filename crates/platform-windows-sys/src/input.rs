@@ -1,10 +1,12 @@
 use semwright_types::{Error, ErrorCode, Result};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 fn send(inputs: &[INPUT]) -> Result<()> {
     // SAFETY: all INPUT values are initialized, have the correct discriminant and live for call.
@@ -38,6 +40,101 @@ fn unicode(unit: u16, key_up: bool) -> INPUT {
             },
         },
     }
+}
+
+/// A virtual key plus whether it lives in the extended (navigation) block, where the
+/// scan code alone is ambiguous with the numeric keypad.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtualKey {
+    pub code: u16,
+    pub extended: bool,
+}
+
+/// Modifiers a character needs on the active keyboard layout (VkKeyScanW shift state).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LayoutShift {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// Look up the key that produces `unit` on the foreground window's keyboard layout (the
+/// window that will receive the input, which may use another layout than the broker).
+pub fn layout_key(unit: u16) -> Option<(VirtualKey, LayoutShift)> {
+    // SAFETY: plain value calls; a null foreground window yields thread 0, whose layout
+    // query returns the active layout of the calling thread.
+    let scanned = unsafe {
+        let foreground = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(foreground, None);
+        VkKeyScanExW(unit, GetKeyboardLayout(thread))
+    };
+    if scanned == -1 {
+        return None;
+    }
+    let [code, state] = (scanned as u16).to_le_bytes();
+    if state & !0x07 != 0 {
+        // Hankaku and other layout-specific shift states have no portable modifier.
+        return None;
+    }
+    Some((
+        VirtualKey {
+            code: u16::from(code),
+            extended: false,
+        },
+        LayoutShift {
+            shift: state & 0x01 != 0,
+            ctrl: state & 0x02 != 0,
+            alt: state & 0x04 != 0,
+        },
+    ))
+}
+
+fn virtual_key(key: VirtualKey, key_up: bool) -> INPUT {
+    // SAFETY: plain value call with no pointers.
+    let scan = unsafe { MapVirtualKeyW(u32::from(key.code), MAPVK_VK_TO_VSC) } as u16;
+    let mut flags = Default::default();
+    if key.extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(key.code),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Press `modifiers` in order, tap `key`, release everything in reverse order, as one
+/// SendInput batch so no other input interleaves. If Windows accepts only part of the
+/// batch, every key is released again so no modifier is left held.
+pub fn key_chord(modifiers: &[VirtualKey], key: VirtualKey) -> Result<()> {
+    if modifiers.len() > 4 {
+        return Err(Error::invalid("Too many modifiers"));
+    }
+    let mut batch = Vec::with_capacity(modifiers.len() * 2 + 2);
+    batch.extend(modifiers.iter().map(|m| virtual_key(*m, false)));
+    batch.push(virtual_key(key, false));
+    batch.push(virtual_key(key, true));
+    batch.extend(modifiers.iter().rev().map(|m| virtual_key(*m, true)));
+    let result = send(&batch);
+    if result.is_err() {
+        let release: Vec<INPUT> = std::iter::once(key)
+            .chain(modifiers.iter().rev().copied())
+            .map(|k| virtual_key(k, true))
+            .collect();
+        // SAFETY: as in send(); best effort, the original error is reported.
+        let _ = unsafe { SendInput(&release, std::mem::size_of::<INPUT>() as i32) };
+    }
+    result
 }
 
 pub fn type_unicode(text: &str) -> Result<()> {

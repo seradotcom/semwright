@@ -478,6 +478,7 @@ impl State {
                 )?;
             }
             "input.key" => {
+                semwright_platform_common::keys::require_no_modifiers(args, "X11")?;
                 let keysym = args["keysym"]
                     .as_u64()
                     .ok_or_else(|| Error::invalid("keysym required"))?

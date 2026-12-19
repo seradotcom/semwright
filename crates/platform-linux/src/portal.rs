@@ -1435,6 +1435,7 @@ impl Portal {
     ) -> Result<Value> {
         match command {
             "input.key" => {
+                semwright_platform_common::keys::require_no_modifiers(args, "portal")?;
                 let raw = args["keysym"]
                     .as_u64()
                     .ok_or_else(|| Error::invalid("keysym required"))?;
@@ -1534,6 +1535,7 @@ impl Portal {
         let empty = Options::new();
         match command {
             "input.key" => {
+                semwright_platform_common::keys::require_no_modifiers(args, "portal")?;
                 let key = args["keysym"]
                     .as_u64()
                     .ok_or_else(|| Error::invalid("keysym required"))?
