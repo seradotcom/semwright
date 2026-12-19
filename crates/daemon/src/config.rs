@@ -241,6 +241,9 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
             grant.write,
         )?;
         let root = canonical_root(&grant.path)?;
+        // On Windows the retained grant above already refuses reparse points along the path,
+        // and canonicalization may lengthen 8.3 short names, so spelling equality is not required.
+        #[cfg(not(target_os = "windows"))]
         if root != grant.path {
             return Err(Error::invalid(
                 "Filesystem grant must be canonical; links in its path are not accepted",
