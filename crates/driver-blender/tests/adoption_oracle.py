@@ -172,6 +172,7 @@ for attempt in (
     lambda: store.modifier_add(linked_ref, "Smooth", "SMOOTH"),
     lambda: store.rename(reference=linked_ref, new_name="Stolen"),
     lambda: store.datablock_remove(linked_ref),
+    lambda: store.datablock_copy(linked_ref, "StolenCopy"),
 ):
     try:
         attempt()

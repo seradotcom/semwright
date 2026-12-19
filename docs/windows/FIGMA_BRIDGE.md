@@ -35,15 +35,29 @@ Stop the previous broker normally, then start the updated broker in a dedicated 
 
 Keep that window open. Services, detached processes and windowless consoles are refused when `--approval-console` is selected. Approval reads `CONIN$` and writes `CONOUT$`; redirected stdin, MCP and Named Pipe requests cannot provide the affirmative response. Each request gets a fresh challenge, an exact ASCII answer and a 120-second deadline. Application text is escaped and buffered responses are discarded on exit.
 
-In another PowerShell window, request the pairing code:
+Build `crates/driver-figma/plugin` with `npm ci --ignore-scripts` and `npm run build`. In Figma Desktop, import its `manifest.json` through Plugins > Development > Import plugin from manifest, open a disposable file, then run **Semwright Figma Bridge**.
+
+The plugin asks Semwright to connect as soon as it opens; nothing has to be typed. Semwright shows its approval question, **Connect Figma plugin?**, with the file name and a six-digit code. The plugin shows the same code. Press **Connect** only if the two codes match: a different code, or a question while the plugin is closed, means another program on this computer is asking. The question is answered only in Semwright's own window or console, never by an agent or an MCP client form, and the pairing secret never leaves the driver.
+
+Semwright remembers an approved plugin. After Figma or Semwright restarts, the plugin reconnects on its own without asking again. Pressing **Disconnect** in the plugin makes Semwright forget it, so the next connection asks again. Semwright also forgets a plugin that has not connected for 180 days. The broker stores only a SHA-256 digest of each plugin's device token, in `pairing/remembered-devices.json` under its state directory; deleting that file forgets every plugin.
+
+### What a connection request can do
+
+Asking to connect needs no secret, so any program on this computer that can reach the bridge's loopback port (38471 by default) can raise the question. While it is on screen, agent work through Semwright waits for the answer. Approving a request whose code the plugin does not show gives that program the plugin's place in Semwright and a device token that stays valid until you press **Disconnect** or it goes unused for 180 days. To limit this:
+
+- After a request is declined, expires or is abandoned, the bridge asks nobody for 30 seconds. Requests in that time are refused as busy without showing anything.
+- At most four requests wait at once, and the broker shows at most two pairing questions at a time.
+- Requests from a web page (a WebSocket `Origin` starting with `http://` or `https://`) are refused before anything is shown. Figma runs the plugin with an opaque origin, so this keeps ordinary browser tabs out. It is a filter, not authentication: a local program can send any origin it likes.
+
+### Pairing code fallback
+
+A broker or driver without approval-based pairing (driver protocol before v9) makes the plugin open **Use a pairing code instead**. Request the code in another PowerShell window:
 
 ```powershell
 & 'C:\path\to\semwright.exe' --json execute driver.figma.pairing.begin
 ```
 
-If policy permits this operation and requires human confirmation, type the exact `approve <challenge>` response in the broker window. For ordinary edits the prompt also offers `session-command` and `session-provider` responses, which avoid one prompt per edit; see [permissions](../permissions.md#session-permissions-for-ordinary-mutations). Keep the returned pairing code private.
-
-Build `crates/driver-figma/plugin` with `npm ci --ignore-scripts` and `npm run build`. In Figma Desktop, import its `manifest.json` through Plugins > Development > Import plugin from manifest, open a disposable file, then run **Semwright Figma Bridge**. Enter the pairing code and keep the **Loopback port** field at `38471`; the plugin constructs its localhost WebSocket address. Verify the connection with `driver.figma.session.list` before authorizing mutations.
+If policy requires human confirmation, answer in the broker window. Keep the returned pairing code private, enter it in the plugin and keep **Port** at `38471`. Verify the connection with `driver.figma.session.list` before authorizing mutations.
 
 The helper does not broaden the default observe policy. Existing mutation and SecretAccess approval gates still apply. A policy denial requires an explicit owner policy decision, not a transport bypass.
 

@@ -2,10 +2,12 @@
 pub mod event;
 pub mod job;
 pub mod native_diagnostic;
+pub mod pairing;
 pub mod provider;
 pub use event::{EventEnvelope, provider_event, semantic_ui_event};
 pub use job::{JobArtifact, JobProgress, JobSnapshot, JobState};
 pub use native_diagnostic::{NativeDiagnostic, NativeFailurePhase, NativeFailureReason};
+pub use pairing::{DeviceToken, PairingAnswer, PairingPrompt};
 pub use provider::{InvocationProvenance, ProviderIdentity, SourceKind};
 use regex::RegexBuilder;
 use schemars::JsonSchema;
@@ -321,16 +323,181 @@ pub struct NativeTarget {
 pub fn target_marker(target: NativeTarget) -> Value {
     serde_json::json!({"$ref": target})
 }
+/// Canonical NativeSDK classification. This is a requested authority class,
+/// not an allow capability, actor claim, or provider-issued grant.
+pub const NATIVE_RESOURCE_READ_REQUIREMENT: &str = "native.resource.read";
+
+/// Core-retained origin of a protected native observation. Never deserialized
+/// from a provider marker or caller JSON; the mount retains its real revocation
+/// flag and exact admission identity in the existing bounded RefStore.
+#[derive(Debug, Clone)]
+pub struct NativeReadReference {
+    pub resource: String,
+    pub project: String,
+    pub root: String,
+    pub grants: String,
+    pub binding_reference: String,
+    pub binding: ProviderMountReference,
+}
+impl NativeReadReference {
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.resource == other.resource
+            && self.project == other.project
+            && self.root == other.root
+            && self.grants == other.grants
+            && self.binding_reference == other.binding_reference
+            && self.binding.same_admission(&other.binding)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Reference {
     pub session: String,
     pub backend: String,
     pub target: NativeTarget,
     pub expires: Instant,
+    pub native_read: Option<NativeReadReference>,
 }
-/// Opaque references never alias a newly-created object. Bounded, monotonic expiry.
+/// Typed requirement captured by DriverHost and stored in the existing mount admission.
+/// A digest identifies an immutable capture; it never grants execution on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderMountProfileRequirement {
+    capsule_sha256: [u8; 32],
+}
+impl ProviderMountProfileRequirement {
+    pub fn voice_alignment_v1_from_host(capsule_sha256: [u8; 32]) -> Self {
+        Self { capsule_sha256 }
+    }
+    pub fn contract_id(&self) -> &'static str {
+        "voice-alignment"
+    }
+    pub fn version(&self) -> u32 {
+        1
+    }
+    pub fn capsule_sha256(&self) -> &[u8; 32] {
+        &self.capsule_sha256
+    }
+}
+/// Fixed role/instance requirement captured by Core from two native capsules
+/// on one live ProviderLease. Identity strings are evidence, never authority.
+/// This type is deliberately not deserializable from request or provider JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderMountPairRequirement {
+    media_instance_identity: String,
+    output_instance_identity: String,
+}
+impl ProviderMountPairRequirement {
+    pub fn media_ro_output_rw_v1_from_core(media: String, output: String) -> Result<Self> {
+        let valid = |value: &str| {
+            !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+        };
+        if !valid(&media) || !valid(&output) || media == output {
+            return Err(Error::invalid(
+                "Workspace pair requires two distinct native directory identities",
+            ));
+        }
+        Ok(Self {
+            media_instance_identity: media,
+            output_instance_identity: output,
+        })
+    }
+    pub fn contract_id(&self) -> &'static str {
+        "media-ro-output-rw"
+    }
+    pub fn version(&self) -> u32 {
+        1
+    }
+    pub fn media_instance_identity(&self) -> &str {
+        &self.media_instance_identity
+    }
+    pub fn output_instance_identity(&self) -> &str {
+        &self.output_instance_identity
+    }
+}
+/// Optional immutable requirements on the existing bounded mount reference.
+/// They are independent: selecting a pair never replaces a profile requirement.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderMountRequirements {
+    pub profile: Option<ProviderMountProfileRequirement>,
+    pub pair: Option<ProviderMountPairRequirement>,
+}
+/// Broker-held admission record; never deserialized from a provider or caller.
+#[derive(Debug, Clone)]
+pub struct ProviderMountReference {
+    pub session: String,
+    pub backend: String,
+    pub connection: String,
+    pub generation: u64,
+    pub mount: String,
+    pub profile_requirement: Option<ProviderMountProfileRequirement>,
+    pub pair_requirement: Option<ProviderMountPairRequirement>,
+    pub expires: Instant,
+    // Expiry is not revocation; later removal remains visible to an in-flight holder.
+    revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl ProviderMountReference {
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn same_admission(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.revoked, &other.revoked)
+            && self.session == other.session
+            && self.backend == other.backend
+            && self.connection == other.connection
+            && self.generation == other.generation
+            && self.mount == other.mount
+            && self.profile_requirement == other.profile_requirement
+            && self.pair_requirement == other.pair_requirement
+            && self.expires == other.expires
+    }
+    fn has_holder(&self) -> bool {
+        std::sync::Arc::strong_count(&self.revoked) > 1
+    }
+    fn revoke(&self) {
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+#[derive(Debug, Clone)]
+enum StoredReference {
+    Native(Box<Reference>),
+    ProviderMount(Box<ProviderMountReference>),
+}
+impl StoredReference {
+    fn session(&self) -> &str {
+        match self {
+            Self::Native(v) => &v.session,
+            Self::ProviderMount(v) => &v.session,
+        }
+    }
+    fn backend(&self) -> &str {
+        match self {
+            Self::Native(v) => &v.backend,
+            Self::ProviderMount(v) => &v.backend,
+        }
+    }
+    fn expires(&self) -> Instant {
+        match self {
+            Self::Native(v) => v.expires,
+            Self::ProviderMount(v) => v.expires,
+        }
+    }
+    fn has_holder(&self) -> bool {
+        match self {
+            Self::Native(_) => false,
+            Self::ProviderMount(v) => v.has_holder(),
+        }
+    }
+    fn revoke(&self) {
+        if let Self::ProviderMount(v) = self {
+            v.revoke();
+        }
+    }
+}
+/// One bounded store for native refs and mount bindings. Expired in-flight
+/// records retain their budget slot so later revocation stays observable.
 pub struct RefStore {
-    entries: BTreeMap<String, Reference>,
+    entries: BTreeMap<String, StoredReference>,
     ttl: Duration,
     capacity: usize,
 }
@@ -342,15 +509,47 @@ impl RefStore {
             capacity,
         }
     }
-    pub fn insert(&mut self, session: &str, backend: &str, target: NativeTarget) -> Result<String> {
+    fn prepare_insert(&mut self) -> Result<Instant> {
         let now = Instant::now();
-        self.entries.retain(|_, r| r.expires > now);
+        self.entries
+            .retain(|_, v| v.expires() > now || v.has_holder());
         if self.entries.len() >= self.capacity {
             return Err(Error::new(
                 ErrorCode::ResourceExhausted,
                 "Reference budget exhausted; wait for expiry",
             ));
         }
+        Ok(now)
+    }
+    pub fn insert(&mut self, session: &str, backend: &str, target: NativeTarget) -> Result<String> {
+        self.insert_with_native_read(session, backend, target, None)
+    }
+    pub fn insert_with_native_read(
+        &mut self,
+        session: &str,
+        backend: &str,
+        target: NativeTarget,
+        native_read: Option<NativeReadReference>,
+    ) -> Result<String> {
+        let now = self.prepare_insert()?;
+        if let Some(origin) = &native_read {
+            let binding = self.get_provider_mount(&origin.binding_reference, session)?;
+            if target.kind != "native"
+                || origin.resource.is_empty()
+                || origin.resource.len() > 512
+                || origin.binding.backend != backend
+                || origin.binding.session != session
+                || origin.binding.mount != origin.root
+                || !binding.same_admission(&origin.binding)
+                || origin.binding.is_revoked()
+            {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "Native resource access denied",
+                ));
+            }
+        }
+
         if !matches!(
             target.kind.as_str(),
             "ui" | "win" | "app" | "screen" | "dom" | "tab" | "frame" | "process" | "native"
@@ -363,32 +562,148 @@ impl RefStore {
         let id = format!("{}:{}", target.kind, Uuid::new_v4().simple());
         self.entries.insert(
             id.clone(),
-            Reference {
+            StoredReference::Native(Box::new(Reference {
                 session: session.into(),
                 backend: backend.into(),
                 target,
                 expires: now + self.ttl,
+                native_read,
+            })),
+        );
+        Ok(id)
+    }
+    pub fn insert_provider_mount(
+        &mut self,
+        session: &str,
+        backend: &str,
+        connection: &str,
+        generation: u64,
+        mount: &str,
+    ) -> Result<String> {
+        self.insert_provider_mount_with_profile(
+            session, backend, connection, generation, mount, None,
+        )
+    }
+    pub fn insert_provider_mount_with_profile(
+        &mut self,
+        session: &str,
+        backend: &str,
+        connection: &str,
+        generation: u64,
+        mount: &str,
+        profile_requirement: Option<ProviderMountProfileRequirement>,
+    ) -> Result<String> {
+        self.insert_provider_mount_with_requirements(
+            session,
+            backend,
+            connection,
+            generation,
+            mount,
+            ProviderMountRequirements {
+                profile: profile_requirement,
+                pair: None,
             },
+        )
+    }
+    pub fn insert_provider_mount_with_requirements(
+        &mut self,
+        session: &str,
+        backend: &str,
+        connection: &str,
+        generation: u64,
+        mount: &str,
+        requirements: ProviderMountRequirements,
+    ) -> Result<String> {
+        if requirements.pair.is_some() && mount != "media" {
+            return Err(Error::invalid("Workspace pair primary root must be media"));
+        }
+        let now = self.prepare_insert()?;
+        let id = format!("provider-mount:{}", Uuid::new_v4().simple());
+        self.entries.insert(
+            id.clone(),
+            StoredReference::ProviderMount(Box::new(ProviderMountReference {
+                session: session.into(),
+                backend: backend.into(),
+                connection: connection.into(),
+                generation,
+                mount: mount.into(),
+                profile_requirement: requirements.profile,
+                pair_requirement: requirements.pair,
+                expires: now + self.ttl,
+                revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })),
         );
         Ok(id)
     }
     pub fn get(&self, id: &str, session: &str) -> Result<Reference> {
-        self.entries
-            .get(id)
-            .filter(|r| r.session == session && r.expires > Instant::now())
-            .cloned()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::StaleReference,
-                    "Reference expired, belongs to another session, or does not exist",
-                )
-            })
+        match self.entries.get(id) {
+            Some(StoredReference::Native(v))
+                if v.session == session
+                    && v.expires > Instant::now()
+                    && v.native_read.as_ref().is_none_or(|origin| {
+                        !origin.binding.is_revoked() && origin.binding.expires > Instant::now()
+                    }) =>
+            {
+                Ok(v.as_ref().clone())
+            }
+            _ => Err(Error::new(
+                ErrorCode::StaleReference,
+                "Reference expired, belongs to another session, or does not exist",
+            )),
+        }
+    }
+    pub fn get_provider_mount(&self, id: &str, session: &str) -> Result<ProviderMountReference> {
+        let record = self.get_provider_mount_for_completion(id, session)?;
+        if record.expires <= Instant::now() {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Provider mount admission expired",
+            ));
+        }
+        Ok(record)
+    }
+    /// Completion only; this does not grant admission to start an operation.
+    pub fn get_provider_mount_for_completion(
+        &self,
+        id: &str,
+        session: &str,
+    ) -> Result<ProviderMountReference> {
+        match self.entries.get(id) {
+            Some(StoredReference::ProviderMount(v)) if v.session == session && !v.is_revoked() => {
+                Ok(v.as_ref().clone())
+            }
+            _ => Err(Error::new(
+                ErrorCode::StaleReference,
+                "Provider mount reference was revoked, has another type/session, or does not exist",
+            )),
+        }
     }
     pub fn revoke_session(&mut self, session: &str) {
-        self.entries.retain(|_, r| r.session != session);
+        self.entries.retain(|_, v| {
+            if v.session() == session {
+                v.revoke();
+                false
+            } else {
+                true
+            }
+        });
     }
     pub fn invalidate_backend(&mut self, backend: &str) {
-        self.entries.retain(|_, r| r.backend != backend);
+        self.entries.retain(|_, v| {
+            if v.backend() == backend {
+                v.revoke();
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+impl Drop for RefStore {
+    fn drop(&mut self) {
+        for entry in self.entries.values() {
+            entry.revoke();
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1067,5 +1382,99 @@ mod tests {
             let e = Error::invalid(msg); let bytes = serde_json::to_vec(&e).unwrap();
             let back: Error = serde_json::from_slice(&bytes).unwrap(); prop_assert_eq!(e.message, back.message);
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_profile_reference_tests {
+    use super::*;
+    #[test]
+    fn plain_lookup_cannot_downgrade_profile_reference() {
+        let mut store = RefStore::new(Duration::from_secs(30), 8);
+        let required = ProviderMountProfileRequirement::voice_alignment_v1_from_host([7; 32]);
+        let id = store
+            .insert_provider_mount_with_profile(
+                "s",
+                "p",
+                "c",
+                4,
+                "workspace",
+                Some(required.clone()),
+            )
+            .unwrap();
+        let admitted = store.get_provider_mount(&id, "s").unwrap();
+        assert_eq!(admitted.profile_requirement.as_ref(), Some(&required));
+        let mut stripped = admitted.clone();
+        stripped.profile_requirement = None;
+        assert!(!admitted.same_admission(&stripped));
+        let actual = store.get_provider_mount(&id, "s").unwrap();
+        assert!(actual.same_admission(&admitted));
+        assert!(!actual.same_admission(&stripped));
+        assert_eq!(actual.profile_requirement.as_ref(), Some(&required));
+    }
+    #[test]
+    fn substituting_capsule_digest_changes_admission() {
+        let mut store = RefStore::new(Duration::from_secs(30), 8);
+        let id = store
+            .insert_provider_mount_with_profile(
+                "s",
+                "p",
+                "c",
+                4,
+                "workspace",
+                Some(ProviderMountProfileRequirement::voice_alignment_v1_from_host([7; 32])),
+            )
+            .unwrap();
+        let admitted = store.get_provider_mount(&id, "s").unwrap();
+        let mut changed = admitted.clone();
+        changed.profile_requirement =
+            Some(ProviderMountProfileRequirement::voice_alignment_v1_from_host([8; 32]));
+        assert!(!admitted.same_admission(&changed));
+    }
+    #[test]
+    fn ordinary_reference_does_not_acquire_a_profile_requirement() {
+        let mut store = RefStore::new(Duration::from_secs(30), 8);
+        let id = store
+            .insert_provider_mount("s", "p", "c", 4, "workspace")
+            .unwrap();
+        let admitted = store.get_provider_mount(&id, "s").unwrap();
+        assert!(admitted.profile_requirement.is_none());
+        assert!(admitted.same_admission(&admitted.clone()));
+    }
+    #[test]
+    fn profile_reference_preserves_expiry_capacity_and_revocation() {
+        let mut store = RefStore::new(Duration::ZERO, 1);
+        let requirement = ProviderMountProfileRequirement::voice_alignment_v1_from_host([9; 32]);
+        let id = store
+            .insert_provider_mount_with_profile(
+                "s",
+                "p",
+                "c",
+                4,
+                "workspace",
+                Some(requirement.clone()),
+            )
+            .unwrap();
+        let held = store.get_provider_mount_for_completion(&id, "s").unwrap();
+        assert_eq!(
+            store.get_provider_mount(&id, "s").unwrap_err().code,
+            ErrorCode::StaleReference
+        );
+        assert_eq!(held.profile_requirement.as_ref(), Some(&requirement));
+        assert_eq!(
+            store
+                .insert_provider_mount("s", "p", "c", 4, "workspace")
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceExhausted
+        );
+        assert!(
+            store
+                .get_provider_mount_for_completion(&id, "other")
+                .is_err()
+        );
+        store.revoke_session("s");
+        assert!(held.is_revoked());
+        assert!(store.get_provider_mount_for_completion(&id, "s").is_err());
     }
 }

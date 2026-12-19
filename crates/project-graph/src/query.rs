@@ -545,3 +545,115 @@ impl ProjectGraph {
         })
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProvenanceHop {
+    pub asset: LogicalAssetId,
+    pub label: String,
+    pub used_revision: AssetRevision,
+    pub observed_revision: Option<AssetRevision>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyCausePath {
+    pub inputs: Vec<ProvenanceHop>,
+    pub reason: ProvenanceReason,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyCauses {
+    pub paths: Vec<DependencyCausePath>,
+    pub incomplete: bool,
+}
+
+const MAX_CAUSE_PATHS: usize = 24;
+const MAX_CAUSE_VISITS: usize = 24;
+const MAX_CAUSE_HOPS: usize = 8;
+
+impl ProjectGraph {
+    /// Explain transitive staleness using only the pins and reasons visible in this snapshot.
+    pub fn stale_dependency_causes(
+        &self,
+        access: &ProjectAccess,
+        root: &LogicalAssetId,
+    ) -> Result<DependencyCauses> {
+        use ProvenanceReason::*;
+
+        let mut result = DependencyCauses::default();
+        let mut pending = VecDeque::from([(root.clone(), Vec::<ProvenanceHop>::new())]);
+        let mut visits = 0;
+        while let Some((asset, path)) = pending.pop_front() {
+            visits += 1;
+            let view = self.provenance(access, &asset, 1)?;
+            let pins = view
+                .producer
+                .as_ref()
+                .map_or(&[][..], |p| p.inputs.as_slice());
+            let retained = result.paths.len();
+            let queued = pending.len();
+
+            for reason in view.reasons {
+                let source = match &reason {
+                    InputStale { asset } => Some(asset),
+                    InputChanged { asset } | InputMissing { asset } if !path.is_empty() => {
+                        Some(asset)
+                    }
+                    DeterminantChanged { .. } | OutputDiverged | VerificationFailed
+                        if !path.is_empty() =>
+                    {
+                        None
+                    }
+                    _ => continue,
+                };
+                if result.paths.len() >= MAX_CAUSE_PATHS {
+                    result.incomplete = true;
+                    return Ok(result);
+                }
+                let mut cause = path.clone();
+                if let Some(source) = source {
+                    let Some(pin) = pins.iter().find(|pin| &pin.asset == source) else {
+                        result.incomplete = true;
+                        continue;
+                    };
+                    if cause.len() >= MAX_CAUSE_HOPS
+                        || source == root
+                        || cause.iter().any(|hop| &hop.asset == source)
+                    {
+                        result.incomplete = true;
+                        continue;
+                    }
+                    let observed = self.inspect(access, source)?;
+                    let exact_revision = observed.latest_revision.as_ref() == Some(&pin.revision);
+                    cause.push(ProvenanceHop {
+                        asset: source.clone(),
+                        label: observed.asset.label,
+                        used_revision: pin.revision.clone(),
+                        observed_revision: observed.latest_revision,
+                    });
+                    if matches!(reason, InputStale { .. }) {
+                        // A producer for a different revision cannot explain this pin.
+                        if !exact_revision || visits + pending.len() >= MAX_CAUSE_VISITS {
+                            result.incomplete = true;
+                        } else {
+                            pending.push_back((source.clone(), cause));
+                        }
+                        continue;
+                    }
+                }
+                result.paths.push(DependencyCausePath {
+                    inputs: cause,
+                    reason,
+                });
+            }
+            if (!path.is_empty() && result.paths.len() == retained && pending.len() == queued)
+                || (path.is_empty() && view.unknown_frontier)
+            {
+                result.incomplete = true;
+            }
+        }
+        Ok(result)
+    }
+}

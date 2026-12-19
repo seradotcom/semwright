@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub const COMPILER_EXTENSION_VERSION: u32 = 1;
+pub const COMPILER_EXTENSION_VERSION: u32 = 3;
 fn contract(e: impl std::fmt::Display) -> Error {
     Error::invalid(e.to_string())
 }
@@ -35,6 +35,7 @@ pub fn projection_digest(project: &Project) -> Result<Digest> {
 }
 pub fn check_binding(project: &Project) -> Result<()> {
     if let Some(binding) = &project.authoring {
+        ensure_blend_supported(&binding.intent)?;
         binding.validate().map_err(contract)?;
         ensure(
             projection_digest(project)? == binding.projection_digest,
@@ -50,32 +51,76 @@ pub fn check_binding(project: &Project) -> Result<()> {
     }
     Ok(())
 }
+/// Source-only extension of the managed registry for the existing asset.import
+/// transaction. It preserves Film intent/realization and refuses prior drift.
+pub(crate) fn register_asset(project: &Project, asset: crate::model::Asset) -> Result<Project> {
+    check_binding(project)?;
+    ensure(
+        !project
+            .assets
+            .iter()
+            .any(|existing| existing.id == asset.id || existing.path == asset.path),
+        "managed asset identity already exists",
+    )?;
+    let mut next = project.clone();
+    next.assets.push(asset);
+    next.revision = next
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("project revision overflow"))?;
+    if let Some(mut binding) = next.authoring.take() {
+        binding.projection_digest = projection_digest(&next)?;
+        next.authoring = Some(binding);
+    }
+    validate::project_valid(&next)?;
+    Ok(next)
+}
+
+/// Reject profiles not realizable by the closed Motion Canvas authoring path,
+/// before creating a plan, source tree or render job.
+pub fn ensure_blend_supported(film: &Film) -> Result<()> {
+    if !matches!(
+        film.version,
+        a::AUTHORING_VERSION | a::AUTHORING_BLEND_VERSION
+    ) {
+        return Err(Error::new(
+            semwright_types::ErrorCode::Unsupported,
+            "Unsupported Film version",
+        ));
+    }
+    for subject in film.shots().flat_map(|shot| &shot.subjects) {
+        if subject.blend_mode.is_normal() {
+            continue;
+        }
+        if film.version != a::AUTHORING_BLEND_VERSION
+            || matches!(&subject.content, a::SubjectContent::Camera { .. })
+        {
+            return Err(Error::new(
+                semwright_types::ErrorCode::Unsupported,
+                "Non-normal subject compositing requires Film v2 and a non-camera subject",
+            ));
+        }
+    }
+    Ok(())
+}
+fn composite_operation(mode: a::SubjectBlendMode) -> &'static str {
+    match mode {
+        a::SubjectBlendMode::Normal => "source-over",
+        a::SubjectBlendMode::Multiply => "multiply",
+        a::SubjectBlendMode::Screen => "screen",
+        a::SubjectBlendMode::Add => "lighter",
+    }
+}
+
 /// Planning creates no native nodes, does not render and does not write a file.
 /// Assets must have entered the managed project through its existing authorized
 /// import/handoff path. An artifact reference is never used as a filesystem path.
 pub fn project(film: &Film, base: Option<&Project>) -> Result<(Project, Realization)> {
-    for font in [&film.editorial.font, &film.editorial.mono_font] {
-        ensure(
-            matches!(
-                font.family.as_str(),
-                "Instrument Sans Variable" | "IBM Plex Mono"
-            ),
-            "Motion Canvas backend only supports its two digest-pinned bundled font families",
-        )?;
-        ensure(
-            font.asset_digest.is_none(),
-            "Motion Canvas custom font assets are not supported until a native font import path is verified",
-        )?;
-        for fallback in &font.permitted_fallbacks {
-            ensure(
-                matches!(
-                    fallback.as_str(),
-                    "Instrument Sans Variable" | "IBM Plex Mono"
-                ),
-                "Motion Canvas fallback family is not part of the pinned runtime",
-            )?;
-        }
-    }
+    ensure_blend_supported(film)?;
+    crate::fonts::requests(
+        film,
+        base.map(|project| project.assets.as_slice()).unwrap_or(&[]),
+    )?;
     let realization = a::realize(film).map_err(contract)?;
     if let Some(p) = base {
         check_binding(p)?;
@@ -211,6 +256,9 @@ fn native_projection(s: &a::Subject) -> Result<(&'static str, Value)> {
         C::Camera { .. } => ("camera", json!({})),
     };
     props["opacity"] = json!(if s.initially_visible { 1.0 } else { 0.0 });
+    if !s.blend_mode.is_normal() {
+        props["semantic"]["composite_operation"] = json!(composite_operation(s.blend_mode));
+    }
     Ok((kind, props))
 }
 #[derive(Serialize)]
@@ -265,7 +313,7 @@ pub fn scene_source(scene: &Scene, project: &Project) -> Result<Option<String>> 
         });
     }
     let data = NativeSceneData {
-        version: 1,
+        version: film.version,
         id: &scene.id,
         start: plan.interval.start,
         end: plan.interval.end,
@@ -380,12 +428,59 @@ mod tests {
             "stage render instrumentation must precede subtree attachment"
         );
         let instrument = source.find("instrument(n,id,reg);").unwrap();
-        let parent_add = source.find("else parent.add(n);").unwrap();
+        let parent_add = source.find("else parent.add(").unwrap();
         assert!(
             instrument < parent_add,
             "subject instrumentation must precede parent attachment"
         );
+        let first_attachment = [
+            source.find("children:[n]"),
+            source.find("scene.add("),
+            Some(parent_add),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap();
+        assert!(
+            instrument < first_attachment,
+            "subject instrumentation must precede first attachment"
+        );
         assert!(source.contains("tasks.push(delay(sec(shot.start)-start"));
+    }
+
+    #[test]
+    fn subject_blend_projection_and_unsupported_profile_are_exact() {
+        let mut source = film();
+        source.sequences[0].beats[0].shots[0].subjects[0].blend_mode =
+            a::SubjectBlendMode::Multiply;
+        let error = project(&source, None).unwrap_err();
+        assert_eq!(error.code, semwright_types::ErrorCode::Unsupported);
+        source.version = a::AUTHORING_BLEND_VERSION;
+        for (mode, expected) in [
+            (a::SubjectBlendMode::Multiply, "multiply"),
+            (a::SubjectBlendMode::Screen, "screen"),
+            (a::SubjectBlendMode::Add, "lighter"),
+        ] {
+            source.sequences[0].beats[0].shots[0].subjects[0].blend_mode = mode;
+            let id = source.sequences[0].beats[0].shots[0].subjects[0].id.clone();
+            let (p, _) = project(&source, None).unwrap();
+            let node = p.scenes[0].nodes.iter().find(|node| node.id == id).unwrap();
+            assert_eq!(
+                serde_json::to_value(&node.properties).unwrap()["semantic"]["composite_operation"],
+                expected
+            );
+            let recovered = validate::parse(&serde_json::to_vec(&p).unwrap()).unwrap();
+            assert_eq!(recovered, p);
+            let generated = scene_source(&p.scenes[0], &p).unwrap().unwrap();
+            assert!(generated.contains("blend_mode"));
+        }
+        source.sequences[0].beats[0].shots[0].subjects[0].content =
+            a::SubjectContent::Camera { zoom: 1.0 };
+        assert_eq!(
+            project(&source, None).unwrap_err().code,
+            semwright_types::ErrorCode::Unsupported
+        );
     }
 
     #[test]
@@ -454,5 +549,268 @@ mod tests {
         let mut denied_fallback = film();
         denied_fallback.editorial.font.permitted_fallbacks = vec!["IBM Plex Mono".into()];
         assert!(project(&denied_fallback, None).is_err());
+    }
+    #[test]
+    fn managed_font_registry_import_preserves_sealed_editable_intent() {
+        let intent = film();
+        let (initial, _) = project(&intent, None).unwrap();
+        let bytes = include_bytes!("../tests/fixtures/managed-font-source.ttf");
+        let asset = crate::model::Asset {
+            id: "brand-font".into(),
+            kind: crate::model::AssetKind::Font,
+            path: "assets/brand-font.ttf".into(),
+            sha256: security::sha256(bytes),
+            bytes: bytes.len() as u64,
+            dimensions: None,
+            duration_ms: None,
+            provenance: Some("ttf-parser-0.25.1 original test font".into()),
+            license: Some("Apache-2.0".into()),
+        };
+        let next = register_asset(&initial, asset.clone()).unwrap();
+        assert_eq!(next.authoring.as_ref().unwrap().intent, intent);
+        assert_eq!(
+            next.authoring.as_ref().unwrap().realization,
+            initial.authoring.as_ref().unwrap().realization
+        );
+        assert_eq!(next.generation, initial.generation);
+        assert_eq!(next.revision, initial.revision + 1);
+        assert_eq!(next.assets, vec![asset.clone()]);
+        assert_ne!(
+            projection_digest(&initial).unwrap(),
+            projection_digest(&next).unwrap()
+        );
+        assert!(register_asset(&next, asset.clone()).is_err());
+        let mut drifted = initial.clone();
+        drifted.settings.width += 2;
+        assert!(register_asset(&drifted, asset).is_err());
+    }
+
+    #[test]
+    fn managed_font_source_planning_requires_imported_digest_and_no_fallback() {
+        let bytes = include_bytes!("../tests/fixtures/managed-font-source.ttf");
+        let mut intent = film();
+        let digest = Digest::of_bytes(bytes);
+        intent.editorial.font = a::FontSpec {
+            family: "COLRv1 Static Test Glyphs".into(),
+            asset_digest: Some(digest.clone()),
+            fallback: a::FontFallback::Deny,
+            permitted_fallbacks: vec![],
+        };
+        intent.assets.push(a::AssetRef {
+            id: "brand-font".into(),
+            sha256: digest,
+            media_type: "font/ttf".into(),
+            provenance: None,
+            license: Some("Apache-2.0".into()),
+        });
+        assert!(project(&intent, None).is_err());
+        let mut base = Project::empty(intent.id.clone());
+        base.assets.push(crate::model::Asset {
+            id: "brand-font".into(),
+            kind: crate::model::AssetKind::Font,
+            path: "assets/brand-font.ttf".into(),
+            sha256: security::sha256(bytes),
+            bytes: bytes.len() as u64,
+            dimensions: None,
+            duration_ms: None,
+            provenance: None,
+            license: Some("Apache-2.0".into()),
+        });
+        let (planned, _) = project(&intent, Some(&base)).unwrap();
+        let css = String::from_utf8(crate::fonts::stylesheet(&planned).unwrap().unwrap()).unwrap();
+        assert!(css.contains("COLRv1 Static Test Glyphs"));
+        assert!(css.contains("../assets/brand-font.ttf"));
+        assert!(!css.contains("local("));
+        assert!(!css.contains("https:"));
+        let mut wrong = base.clone();
+        wrong.assets[0].sha256 = "b".repeat(64);
+        assert!(project(&intent, Some(&wrong)).is_err());
+        intent.editorial.font.fallback = a::FontFallback::AllowAndReport;
+        assert!(project(&intent, Some(&base)).is_err());
+    }
+
+    fn assert_bundled_weight_refused_before_plan(weight: u16) {
+        let original = film();
+        let (base, _) = project(&original, None).unwrap();
+        let before_base = base.clone();
+        let mut authored = original;
+        authored.editorial.font.family = "Instrument Sans Variable".into();
+        let mut changed = 0;
+        for sequence in &mut authored.sequences {
+            for beat in &mut sequence.beats {
+                for shot in &mut beat.shots {
+                    for subject in &mut shot.subjects {
+                        if let a::SubjectContent::Text { runs, .. } = &mut subject.content {
+                            for run in runs {
+                                run.weight = weight;
+                                changed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(changed > 0, "fixture must exercise authored text weights");
+        let before_intent = authored.clone();
+        let error = match project(&authored, Some(&base)) {
+            Err(error) => error,
+            Ok(_) => panic!("weight must be refused before planning"),
+        };
+        assert_eq!(error.code, semwright_types::ErrorCode::Unsupported);
+        assert_eq!(
+            base, before_base,
+            "saved editable project must remain unchanged"
+        );
+        assert_eq!(
+            authored, before_intent,
+            "authored weight must never be clamped or replaced"
+        );
+    }
+    #[test]
+    fn bundled_instrument_weight_100_is_unsupported_before_plan_without_source_change() {
+        assert_bundled_weight_refused_before_plan(100);
+    }
+    #[test]
+    fn bundled_instrument_weight_300_is_unsupported_before_plan_without_source_change() {
+        assert_bundled_weight_refused_before_plan(300);
+    }
+    #[test]
+    fn bundled_instrument_weight_800_is_unsupported_before_plan_without_source_change() {
+        assert_bundled_weight_refused_before_plan(800);
+    }
+    #[test]
+    fn bundled_instrument_weight_900_is_unsupported_before_plan_without_source_change() {
+        assert_bundled_weight_refused_before_plan(900);
+    }
+    #[test]
+    fn bundled_instrument_observed_weight_set_remains_source_plannable() {
+        for weight in [400, 500, 600, 700] {
+            let mut authored = film();
+            authored.editorial.font.family = "Instrument Sans Variable".into();
+            let mut changed = 0;
+            for sequence in &mut authored.sequences {
+                for beat in &mut sequence.beats {
+                    for shot in &mut beat.shots {
+                        for subject in &mut shot.subjects {
+                            if let a::SubjectContent::Text { runs, .. } = &mut subject.content {
+                                for run in runs {
+                                    run.weight = weight;
+                                    changed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(changed > 0);
+            let before = authored.clone();
+            assert!(project(&authored, None).is_ok(), "weight={weight}");
+            assert_eq!(authored, before);
+        }
+    }
+
+    #[test]
+    fn authored_line_height_reaches_native_scene_and_reopen_without_losing_binding() {
+        let mut authored = film();
+        let mut changed = 0;
+        for subject in &mut authored.sequences[0].beats[0].shots[0].subjects {
+            if let a::SubjectContent::Text { line_height, .. } = &mut subject.content {
+                *line_height = Some(1.1);
+                changed += 1;
+            }
+        }
+        assert!(changed > 0);
+        let (projected, _) = project(&authored, None).unwrap();
+        let generated = crate::compiler::compile(&projected).unwrap();
+        let source = String::from_utf8(generated.files["src/scenes/sequence.tsx"].clone()).unwrap();
+        let encoded = source
+            .split_once("const data=JSON.parse(")
+            .unwrap()
+            .1
+            .split_once(") as NativeSceneData;")
+            .unwrap()
+            .0;
+        let data: Value =
+            serde_json::from_str(&serde_json::from_str::<String>(encoded).unwrap()).unwrap();
+        assert_eq!(
+            data["shots"][0]["subjects"],
+            serde_json::to_value(&authored.sequences[0].beats[0].shots[0].subjects).unwrap()
+        );
+        let reopened = validate::parse(&serde_json::to_vec(&projected).unwrap()).unwrap();
+        assert_eq!(reopened, projected);
+        check_binding(&reopened).unwrap();
+        let mut tampered = reopened;
+        for subject in
+            &mut tampered.authoring.as_mut().unwrap().intent.sequences[0].beats[0].shots[0].subjects
+        {
+            if let a::SubjectContent::Text { line_height, .. } = &mut subject.content {
+                *line_height = Some(1.2);
+                break;
+            }
+        }
+        assert!(check_binding(&tampered).is_err());
+        assert!(crate::compiler::compile(&tampered).is_err());
+    }
+
+    #[test]
+    fn optional_line_height_preserves_native_paragraph_runs_and_fixed_txt_layout() {
+        for wrapping in [false, true] {
+            let mut authored = film();
+            for subject in &mut authored.sequences[0].beats[0].shots[0].subjects {
+                if let a::SubjectContent::Text {
+                    runs,
+                    wrap,
+                    line_height,
+                    ..
+                } = &mut subject.content
+                {
+                    assert!(line_height.is_none());
+                    *wrap = wrapping;
+                    let mut second = runs[0].clone();
+                    second.text = "A second authored\nparagraph".into();
+                    second.weight = 500;
+                    runs.push(second);
+                }
+            }
+            let (projected, _) = project(&authored, None).unwrap();
+            let generated = crate::compiler::compile(&projected).unwrap();
+            let source =
+                String::from_utf8(generated.files["src/scenes/sequence.tsx"].clone()).unwrap();
+            let encoded = source
+                .split_once("const data=JSON.parse(")
+                .unwrap()
+                .1
+                .split_once(") as NativeSceneData;")
+                .unwrap()
+                .0;
+            let data: Value =
+                serde_json::from_str(&serde_json::from_str::<String>(encoded).unwrap()).unwrap();
+            assert_eq!(
+                data["shots"][0]["subjects"],
+                serde_json::to_value(&authored.sequences[0].beats[0].shots[0].subjects).unwrap()
+            );
+            for subject in data["shots"][0]["subjects"].as_array().unwrap() {
+                if subject["content"]["kind"] == "text" {
+                    assert!(subject["content"].get("line_height").is_none());
+                    assert_eq!(subject["content"]["wrap"], wrapping);
+                    assert!(subject["content"]["runs"].as_array().unwrap().len() >= 2);
+                }
+            }
+            let runtime =
+                std::str::from_utf8(&generated.files["src/semwright-authoring-native.ts"]).unwrap();
+            let text_branch = runtime
+                .split_once("case 'text':{")
+                .unwrap()
+                .1
+                .split_once("case 'rectangle':")
+                .unwrap()
+                .0;
+            assert!(text_branch.contains("children:c.runs.map(r=>new Txt("));
+            assert!(text_branch.contains("if(ratio!=null)text.lineHeight("));
+            assert!(text_branch.contains("ratio*text.fontSize()"));
+            assert!(!text_branch.contains("layout(false)"));
+            assert!(!text_branch.contains("SVG"));
+            assert!(runtime.contains("if(!(n instanceof Txt))n.layout(false)"));
+        }
     }
 }

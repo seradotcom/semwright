@@ -109,6 +109,12 @@ pub async fn capture_window(
     let root = artifacts.to_path_buf();
     let (saved, frame_bounds, dpi_scale) = tokio::task::spawn_blocking(move || {
         let _physical = window::PhysicalPixelScope::enter();
+        if window::is_minimized(hwnd_of(raw)) {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "The window is minimized and has no frame to capture; restore it first",
+            ));
+        }
         let frame_bounds = window::frame_bounds(hwnd_of(raw))?;
         let dpi_scale = window::dpi_scale(hwnd_of(raw));
         let frame = capture::capture_window_bgra(hwnd_of(raw), CAPTURE_TIMEOUT, move || {

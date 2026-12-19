@@ -50,6 +50,9 @@ struct FixtureProvider {
     validated: AtomicUsize,
     entered: Notify,
     release: Notify,
+    shutdown_held: AtomicBool,
+    shutdown_entered: Notify,
+    shutdown_release: Notify,
 }
 struct BuiltinEventBackend {
     signal: broadcast::Sender<ProviderSignal>,
@@ -121,6 +124,9 @@ impl FixtureProvider {
             validated: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
+            shutdown_held: AtomicBool::new(false),
+            shutdown_entered: Notify::new(),
+            shutdown_release: Notify::new(),
         })
     }
 
@@ -145,6 +151,9 @@ impl FixtureProvider {
             validated: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
+            shutdown_held: AtomicBool::new(false),
+            shutdown_entered: Notify::new(),
+            shutdown_release: Notify::new(),
         })
     }
 }
@@ -302,6 +311,10 @@ impl Provider for FixtureProvider {
     async fn shutdown(&self) -> Result<()> {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
         self.closed.cancel();
+        if self.shutdown_held.load(Ordering::SeqCst) {
+            self.shutdown_entered.notify_one();
+            self.shutdown_release.notified().await;
+        }
         Ok(())
     }
 }
@@ -886,6 +899,46 @@ async fn recovery_rejects_other_identity_and_owner_removal() {
             .code,
         ErrorCode::Conflict
     );
+    assert!(fixture.broker.describe("driver.fixture.count").is_err());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn driver_being_removed_is_not_recovered_while_it_shuts_down() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let previous: Arc<dyn Provider> = fixture.provider.clone();
+    fixture.provider.shutdown_held.store(true, Ordering::SeqCst);
+    let broker = fixture.broker.clone();
+    let removal = tokio::spawn(async move { broker.remove_provider("driver:fixture").await });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.provider.shutdown_entered.notified(),
+    )
+    .await
+    .unwrap();
+    // The process has exited and the entry is still registered while removal waits.
+    wait_inactive(&fixture.broker).await;
+    assert!(!fixture.broker.provider_recovery_eligible(&previous));
+    assert_eq!(
+        fixture
+            .broker
+            .replace_disconnected_provider(&previous, FixtureProvider::new())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    fixture
+        .provider
+        .shutdown_held
+        .store(false, Ordering::SeqCst);
+    fixture.provider.shutdown_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), removal)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(fixture.broker.describe("driver.fixture.count").is_err());
     fixture.broker.shutdown().await;
 }
@@ -1634,6 +1687,7 @@ impl semwright_core::Approver for ScriptedApprover {
         _: CancellationToken,
     ) -> Result<semwright_core::ApprovalAnswer> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
+        approval.shown.mark("window");
         self.offers.lock().unwrap().push(approval.grant_offer);
         self.escalations.lock().unwrap().push(approval.escalation);
         Ok(self.answer)
@@ -1755,6 +1809,64 @@ async fn provider_session_grant_stops_repeated_prompts_and_is_audited() {
     assert_eq!(fixture.approver.prompts(), 1);
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 6);
     fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_records_only_the_approval_questions_actually_shown() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    let asked = fixture.audit.tail(1).unwrap()[0].approval.clone().unwrap();
+    assert_eq!(asked.shown, vec!["window".to_owned()]);
+    assert_eq!(asked.answer, "approved_for_session");
+    // Covered by the grant: no question, so no approval trace.
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.audit.tail(1).unwrap()[0].approval.is_none());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_question_no_surface_could_show_is_recorded_as_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+    let provider = FixtureProvider::new();
+    for descriptor in provider.commands.lock().unwrap().iter_mut() {
+        if descriptor.name.ends_with("count") {
+            descriptor.risk = Risk::PrivilegeSensitive;
+            descriptor.input_schema = json!({"type":"object"});
+        }
+    }
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [provider.identity.id.clone()].into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![],
+        audit.clone(),
+        Arc::new(semwright_core::NoApprover),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(provider.clone()).await.unwrap();
+    let refused = call(
+        broker.clone(),
+        "driver.fixture.count".into(),
+        json!({}),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!refused.ok);
+    let trace = audit.tail(1).unwrap()[0].approval.clone().unwrap();
+    assert!(trace.shown.is_empty());
+    assert_eq!(trace.answer, "not_shown");
+    broker.shutdown().await;
 }
 
 #[tokio::test]
@@ -2149,4 +2261,420 @@ async fn provider_context_change_ends_its_session_grants() {
     assert_eq!(after.execution.policy_decision, "allow_after_confirmation");
     assert_eq!(fixture.approver.prompts(), 2);
     fixture.broker.shutdown().await;
+}
+
+fn replay_fence_request() -> ExecuteRequest {
+    ExecuteRequest {
+        command: "driver.fixture.count".into(),
+        args: json!({}),
+        dry_run: false,
+        backend: None,
+    }
+}
+
+#[tokio::test]
+async fn replay_fence_refuses_completed_same_session_request_without_reexecuting() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let first = fixture
+        .broker
+        .clone()
+        .execute(
+            session.clone(),
+            request_id.clone(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(first.ok, "{first:?}");
+    let mut changed = replay_fence_request();
+    changed.args = json!({"ref":"different"});
+    let replay = fixture
+        .broker
+        .clone()
+        .execute(session, request_id, changed, CancellationToken::new())
+        .await;
+    assert!(
+        !replay.ok,
+        "a submitted request ID must not be dispatched twice"
+    );
+    let error = replay.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replay_fence_reserves_request_id_before_first_future_poll() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    let duplicate = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!duplicate.ok, "an unpolled submission must reserve its ID");
+    let error = duplicate.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    let first = pending.await;
+    assert!(first.ok, "{first:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replay_fence_dropped_unpolled_future_is_never_replayed_blindly() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    drop(pending);
+    let error = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .expect("a dropped submission must not be replayed blindly");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn replay_fence_keeps_distinct_sessions_independent() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let request_id = unique_id();
+    for _ in 0..2 {
+        let result = fixture
+            .broker
+            .clone()
+            .execute(
+                unique_id(),
+                request_id.clone(),
+                replay_fence_request(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(result.ok, "{result:?}");
+    }
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn replay_fence_blocks_replay_while_original_provider_is_running() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let request_id = unique_id();
+    let running = tokio::spawn(fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    let duplicate = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    let error = duplicate.error.expect("concurrent replay must be refused");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+    fixture.provider.release.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.ok, "{first:?}");
+}
+
+#[tokio::test]
+async fn replay_fence_keeps_uncertainty_after_broker_shutdown() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let first = fixture
+        .broker
+        .clone()
+        .execute(
+            session.clone(),
+            request_id.clone(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(first.ok, "{first:?}");
+    fixture.broker.shutdown().await;
+    let duplicate = fixture
+        .broker
+        .clone()
+        .execute(
+            session.clone(),
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(duplicate.code, ErrorCode::Conflict);
+    assert!(!duplicate.outcome_known);
+    let fresh = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            unique_id(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(fresh.code, ErrorCode::Unavailable);
+    assert!(fresh.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn revoking_session_cancels_unpolled_direct_call_before_dispatch() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let parent = CancellationToken::new();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        unique_id(),
+        replay_fence_request(),
+        parent.clone(),
+    );
+    fixture.broker.revoke_session(&session);
+    let error = pending.await.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(error.outcome_known);
+    assert!(!parent.is_cancelled());
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_session_cancels_dispatched_direct_call_with_uncertain_outcome() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let parent = CancellationToken::new();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        unique_id(),
+        replay_fence_request(),
+        parent.clone(),
+    );
+    let running = tokio::spawn(pending);
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.broker.revoke_session(&session);
+    let result = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = result.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(!error.outcome_known);
+    assert!(!parent.is_cancelled());
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.provider.cancelled.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn revoking_unrelated_session_preserves_running_direct_call() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let parent = CancellationToken::new();
+    let running = tokio::spawn(fixture.broker.clone().execute(
+        session,
+        unique_id(),
+        replay_fence_request(),
+        parent.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.broker.revoke_session(&unique_id());
+    assert!(!parent.is_cancelled());
+    assert!(!running.is_finished());
+    fixture.provider.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_unpolled_direct_call_without_dispatch() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let pending = fixture.broker.clone().execute(
+        unique_id(),
+        unique_id(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    fixture.broker.shutdown().await;
+    let error = pending.await.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_retained_session_executor_refuses_followup_execution_and_describe() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    fixture.broker.revoke_session(&session);
+    let describe = executor
+        .describe("driver.fixture.count")
+        .expect_err("a revoked executor must not describe capabilities");
+    assert_eq!(describe.code, ErrorCode::StaleReference);
+    let error = executor
+        .execute(replay_fence_request(), CancellationToken::new())
+        .await
+        .expect_err("a revoked executor must not dispatch");
+    assert_eq!(error.code, ErrorCode::StaleReference);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_session_cancels_dispatched_session_executor_call() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    let running = tokio::spawn(async move {
+        executor
+            .execute(replay_fence_request(), CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.broker.revoke_session(&session);
+    let error = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.provider.cancelled.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn shutdown_revokes_executor_leases_and_refuses_new_direct_requests() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    fixture.broker.shutdown().await;
+    let lease_error = executor
+        .describe("driver.fixture.count")
+        .expect_err("shutdown must revoke retained executors");
+    assert_eq!(lease_error.code, ErrorCode::StaleReference);
+    let error = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            unique_id(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_unrelated_session_preserves_another_executor_lease() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let executor = fixture.broker.session_executor(unique_id());
+    fixture.broker.revoke_session(&unique_id());
+    assert!(executor.describe("driver.fixture.count").is_ok());
+    let result = executor
+        .execute(replay_fence_request(), CancellationToken::new())
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn executor_lease_capacity_fails_closed_and_releases_on_drop() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let mut leases = (0..256)
+        .map(|_| fixture.broker.session_executor(session.clone()))
+        .collect::<Vec<_>>();
+    assert!(leases[0].describe("driver.fixture.count").is_ok());
+    let overflow = fixture.broker.session_executor(session.clone());
+    let error = overflow
+        .describe("driver.fixture.count")
+        .expect_err("lease exhaustion must fail closed");
+    assert_eq!(error.code, ErrorCode::ResourceExhausted);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    drop(leases.pop());
+    let replacement = fixture.broker.session_executor(session);
+    assert!(replacement.describe("driver.fixture.count").is_ok());
 }
