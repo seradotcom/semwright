@@ -6,18 +6,37 @@ label{display:block;margin:10px 0 4px}
 input{width:100%;box-sizing:border-box;padding:7px}
 button{margin:12px 8px 0 0;padding:8px 12px}
 #state{margin-top:12px;white-space:pre-wrap}
+#code{margin-top:12px;font:600 28px/1.2 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.08em}
+details{margin-top:18px}
+summary{cursor:pointer}
 </style>
-<h3>Semwright Figma Bridge</h3>
-<label>Loopback port</label><input id="port" value="38471">
-<label>Pairing code</label><input id="secret" type="password" autocomplete="off">
-<button id="connect">Connect</button><button id="disconnect">Disconnect</button>
+<h3>Semwright</h3>
 <div id="state">Disconnected</div>
+<div id="code" hidden></div>
+<button id="approve">Connect to Semwright</button><button id="disconnect">Disconnect</button>
+<details id="manual">
+<summary>Use a pairing code instead</summary>
+<label>Pairing code</label><input id="secret" type="password" autocomplete="off">
+<label>Port</label><input id="port" value="38471">
+<button id="connect">Connect with code</button>
+</details>
 <script>
 const $=id=>document.getElementById(id);
 let ws=null,session=null,generation=0,activeGeneration=0,context=null;
 let pairingSecret=null,resumeCredential=null,manualDisconnect=true,reconnectTimer=null,reconnectAttempt=0,connecting=false,authenticatedOnce=false,preReadyFailures=0;
-let awaitingPairContext=false;
+let awaitingPairContext=false,pairingMode=null,autoPairTried=false,pairingOutcome=false,deviceToken=null;
+function validDeviceToken(value){return typeof value==="string"&&/^[0-9a-f]{64}$/.test(value)}
+function forgetDevice(){
+ deviceToken=null;
+ parent.postMessage({pluginMessage:{type:"bridge-device-clear"}},"*");
+}
 function state(s){$("state").textContent=s}
+function showCode(code){
+ const el=$("code");if(!el)return;
+ el.textContent=code?code.slice(0,3)+" "+code.slice(3):"";el.hidden=!code;
+}
+function openManual(){const el=$("manual");if(el)el.open=true}
+function documentName(){return String(context?.documentName??"").slice(0,200)}
 function validResumeCredential(value){
  return !!value&&typeof value==="object"&&/^[0-9a-f]{32}$/i.test(String(value.resumeId??""))&&/^[0-9a-f]{64}$/i.test(String(value.resumeToken??""));
 }
@@ -142,7 +161,7 @@ function stopPreAuthRetry(reason){
  preReadyFailures=0;
  clearReconnect();
  awaitingPairContext=false;
- state(reason+"\nEnter a fresh pairing code and press Connect.");
+ state(reason+"\nPress Connect to Semwright to connect again.");
 }
 function scheduleReconnect(reason){
  const canPair=!!pairingSecret&&!!session,canResume=validResumeCredential(resumeCredential);
@@ -162,8 +181,9 @@ function scheduleReconnect(reason){
 }
 function openSocket(){
  if(manualDisconnect||connecting||!context)return;
- const usingResume=!pairingSecret&&validResumeCredential(resumeCredential);
- if(!usingResume&&(!pairingSecret||!session))return;
+ const usingApproval=pairingMode==="approval"&&!pairingSecret&&!!session;
+ const usingResume=!usingApproval&&!pairingSecret&&validResumeCredential(resumeCredential);
+ if(!usingResume&&!usingApproval&&(!pairingSecret||!session))return;
  if(ws&&(ws.readyState===WebSocket.CONNECTING||ws.readyState===WebSocket.OPEN))return;
  const port=Number($("port").value);
  if(!Number.isInteger(port)||port<1024||port>65535){state("Invalid loopback port");return}
@@ -181,6 +201,16 @@ function openSocket(){
     resume_id:resumeCredential.resumeId
    }));
    state("Resuming trusted pairing…");
+  }else if(usingApproval){
+   sid=session;gen=++generation;
+   socket.send(JSON.stringify({
+    type:"pair_request",protocol:2,plugin_build:"0.4.0",figma_api:"1.139.0",
+    editor_type:context?.editorType??"unknown",session_id:sid,
+    document_id:context?.documentId??"unknown",document_name:documentName(),generation:gen,revision:context?.revision??0,
+    capabilities:["design","prototype","motion_beta","figjam","slides","buzz","teamlibrary","shaders","semantic_complete"],
+    ...(validDeviceToken(deviceToken)?{device_token:deviceToken}:{})
+   }));
+   state(validDeviceToken(deviceToken)?"Reconnecting to Semwright…":"Asking Semwright to connect…");
   }else{
    sid=session;gen=++generation;
    socket.send(JSON.stringify({
@@ -196,7 +226,12 @@ function openSocket(){
   if(ws!==socket)return;
   try{
    const m=JSON.parse(await websocketText(e.data));
-   if(m.type==="challenge"){
+   if(m.type==="pair_pending"){
+    if(!usingApproval||!/^[0-9]{6}$/.test(String(m.comparison_code??""))){state("Invalid pairing response");socket.close();return}
+    showCode(String(m.comparison_code));
+    state("Approve in the Semwright window.\nConnect only if it shows this code:");
+   }
+   else if(m.type==="challenge"){
     if(usingResume||m.session_id!==sid||m.generation!==gen||typeof m.nonce!=="string"||!/^[0-9a-f]{32}$/i.test(m.nonce)){state("Invalid server challenge");socket.close();return}
     const authProof=await proof(pairingSecret,m.nonce,sid,gen);
     socket.send(JSON.stringify({type:"authenticate",session_id:sid,generation:gen,proof:authProof}));
@@ -204,7 +239,7 @@ function openSocket(){
    }
    else if(m.type==="resume_challenge"){
     if(!usingResume||m.resume_id!==resumeCredential.resumeId||typeof m.session_id!=="string"||m.session_id.length>128||!Number.isInteger(m.generation)||m.generation<1||typeof m.nonce!=="string"||!/^[0-9a-f]{32}$/i.test(m.nonce)){
-     clearStoredResume();manualDisconnect=true;state("Stored pairing could not be resumed.\nEnter a fresh pairing code and press Connect.");socket.close();return;
+     clearStoredResume();manualDisconnect=true;state("Stored pairing could not be resumed.\nPress Connect to Semwright to connect again.");socket.close();return;
     }
     sid=m.session_id;gen=m.generation;session=sid;generation=gen;
     const authProof=await resumeProof(resumeCredential.resumeToken,m.nonce,sid,gen);
@@ -213,11 +248,15 @@ function openSocket(){
    }
    else if(m.type==="ready"){
     if(m.session_id!==sid||m.generation!==gen||!/^[0-9a-f]{32}$/i.test(String(m.resume_id??""))||!/^[0-9a-f]{64}$/i.test(String(m.resume_token??""))){
-     clearStoredResume();manualDisconnect=true;state("Server did not issue a valid resume credential.\nEnter a fresh pairing code and press Connect.");socket.close();return;
+     clearStoredResume();manualDisconnect=true;state("Server did not issue a valid resume credential.\nPress Connect to Semwright to connect again.");socket.close();return;
     }
     resumeCredential={resumeId:String(m.resume_id),resumeToken:String(m.resume_token)};
     parent.postMessage({pluginMessage:{type:"bridge-resume-store",documentId:context?.documentId,credential:resumeCredential}},"*");
-    pairingSecret=null;session=sid;generation=gen;activeGeneration=gen;connecting=false;authenticatedOnce=true;preReadyFailures=0;reconnectAttempt=0;clearReconnect();$("secret").value="";
+    if(validDeviceToken(m.device_token)&&m.device_token!==deviceToken){
+     deviceToken=String(m.device_token);
+     parent.postMessage({pluginMessage:{type:"bridge-device-store",token:deviceToken}},"*");
+    }
+    pairingSecret=null;pairingMode=null;showCode("");session=sid;generation=gen;activeGeneration=gen;connecting=false;authenticatedOnce=true;preReadyFailures=0;reconnectAttempt=0;clearReconnect();$("secret").value="";
     state("Connected\nSession "+sid+"\nGeneration "+gen);
    }
    else if(m.type==="request"){
@@ -227,10 +266,24 @@ function openSocket(){
    else if(m.type==="ping")socket.send(JSON.stringify({type:"pong",nonce:m.nonce}));
    else if(m.type==="close"){
     const reason=String(m.reason??"session closed");
+    if(usingApproval&&reason.startsWith("pairing_")){
+     // A remembered token that Semwright no longer accepts is useless; drop it.
+     if(reason==="pairing_declined"&&validDeviceToken(deviceToken))forgetDevice();
+     endApprovalPairing({
+      pairing_declined:"Not connected: the request was declined or timed out.\nPress Connect to Semwright to ask again.",
+      pairing_busy:"Semwright is already asking about another connection.\nTry again in a moment.",
+      pairing_unavailable:"This Semwright cannot ask for approval.\nUse a pairing code instead.",
+     }[reason]??"Not connected: "+reason);
+     if(reason==="pairing_unavailable")openManual();
+     socket.close();return;
+    }
     if(usingResume&&(reason==="resume_unavailable"||reason==="resume_replayed"||reason.includes("authentication"))){
      manualDisconnect=true;clearReconnect();clearStoredResume();pairingSecret=null;session=null;generation=0;activeGeneration=0;connecting=false;authenticatedOnce=false;
-     state("Trusted pairing expired or was revoked.\nEnter a fresh pairing code and press Connect.");
-     socket.close();return;
+     socket.close();
+     // Semwright restarted: a remembered plugin reconnects without asking again.
+     if(validDeviceToken(deviceToken)){startApprovalPairing();return}
+     state("Trusted pairing expired or was revoked.\nPress Connect to Semwright to connect again.");
+     return;
     }
     if(!authenticatedOnce&&(reason.includes("authentication")||reason.includes("protocol"))){
      stopPreAuthRetry("Pairing rejected: "+reason);socket.close();return;
@@ -243,19 +296,55 @@ function openSocket(){
  };
  socket.onclose=()=>{
   if(ws!==socket)return;
-  ws=null;connecting=false;activeGeneration=0;scheduleReconnect("Disconnected");
+  ws=null;connecting=false;activeGeneration=0;
+  if(usingApproval&&pairingMode==="approval"){
+   if(validDeviceToken(deviceToken)){
+    // Remembered: wait quietly for Semwright to come back.
+    state("Waiting for Semwright…");
+    clearReconnect();reconnectTimer=setTimeout(()=>{reconnectTimer=null;if(pairingMode==="approval"&&!manualDisconnect){session=randomSessionId();openSocket()}},5000);
+    return;
+   }
+   endApprovalPairing("Semwright is not reachable.\nStart Semwright with the Figma driver, then press Connect to Semwright.");
+   return;
+  }
+  scheduleReconnect("Disconnected");
  };
  socket.onerror=()=>{if(ws===socket)state("Connection interrupted…");};
+}
+function endApprovalPairing(message){
+ if(pairingOutcome)return;
+ pairingOutcome=true;
+ manualDisconnect=true;pairingMode=null;session=null;generation=0;activeGeneration=0;connecting=false;clearReconnect();showCode("");
+ state(message);
+}
+function requestDocumentContext(){
+ const documentIdentityCandidate=hex(crypto.getRandomValues(new Uint8Array(16)));
+ awaitingPairContext=true;
+ parent.postMessage({pluginMessage:{type:"bridge-status",ensureDocumentIdentity:true,documentIdentityCandidate}},"*");
+}
+function startApprovalPairing(){
+ manualDisconnect=true;clearReconnect();
+ if(ws?.readyState===WebSocket.OPEN&&validResumeCredential(resumeCredential))ws.send(JSON.stringify({type:"revoke_resume",resume_id:resumeCredential.resumeId}));
+ if(validResumeCredential(resumeCredential))clearStoredResume();
+ const old=ws;ws=null;old?.close();
+ pairingSecret=null;pairingMode="approval";pairingOutcome=false;showCode("");
+ session=randomSessionId();generation=0;activeGeneration=0;reconnectAttempt=0;connecting=false;authenticatedOnce=false;preReadyFailures=0;
+ manualDisconnect=false;state("Preparing to connect…");requestDocumentContext();
 }
 parent.postMessage({pluginMessage:{type:"bridge-status"}},"*");
 onmessage=e=>{
  const m=e.data.pluginMessage;if(!m)return;
  if(m.type==="document-context"){
   context=m;
+  if(validDeviceToken(m.deviceToken))deviceToken=m.deviceToken;
   if(awaitingPairContext){awaitingPairContext=false;openSocket();return}
   if(activeGeneration===0&&!connecting&&!reconnectTimer&&validResumeCredential(m.resumeCredential)){
    pairingSecret=null;resumeCredential=m.resumeCredential;session=null;generation=0;manualDisconnect=false;authenticatedOnce=true;preReadyFailures=0;reconnectAttempt=0;
    state("Trusted pairing found.\nResuming…");openSocket();return;
+  }
+  // First open with no stored pairing: ask Semwright right away, so no code is needed.
+  if(!autoPairTried&&activeGeneration===0&&!connecting&&!reconnectTimer&&!ws){
+   autoPairTried=true;startApprovalPairing();return;
   }
   if(activeGeneration===0&&!connecting&&!reconnectTimer)state("Disconnected\n"+m.editorType);
  }
@@ -275,13 +364,15 @@ $("connect").onclick=()=>{
   if(ws?.readyState===WebSocket.OPEN&&validResumeCredential(resumeCredential))ws.send(JSON.stringify({type:"revoke_resume",resume_id:resumeCredential.resumeId}));
   clearStoredResume();
   const old=ws;ws=null;old?.close();
-  pairingSecret=secret;session=randomSessionId();generation=0;activeGeneration=0;reconnectAttempt=0;connecting=false;authenticatedOnce=false;preReadyFailures=0;
-  const documentIdentityCandidate=hex(crypto.getRandomValues(new Uint8Array(16)));
-  manualDisconnect=false;awaitingPairContext=true;state("Refreshing document context…");parent.postMessage({pluginMessage:{type:"bridge-status",ensureDocumentIdentity:true,documentIdentityCandidate}},"*");
+  pairingSecret=secret;pairingMode=null;showCode("");session=randomSessionId();generation=0;activeGeneration=0;reconnectAttempt=0;connecting=false;authenticatedOnce=false;preReadyFailures=0;
+  manualDisconnect=false;state("Refreshing document context…");requestDocumentContext();
  }catch(err){state("Pairing failed: "+(err instanceof Error?err.message:"unknown error"))}
 };
+if($("approve"))$("approve").onclick=()=>{autoPairTried=true;startApprovalPairing()};
 $("disconnect").onclick=()=>{
- manualDisconnect=true;
+ manualDisconnect=true;pairingMode=null;showCode("");
+ if(ws?.readyState===WebSocket.OPEN&&activeGeneration>0&&validDeviceToken(deviceToken))ws.send(JSON.stringify({type:"forget_device",device_token:deviceToken}));
+ if(validDeviceToken(deviceToken))forgetDevice();
  if(ws?.readyState===WebSocket.OPEN&&validResumeCredential(resumeCredential))ws.send(JSON.stringify({type:"revoke_resume",resume_id:resumeCredential.resumeId}));
  if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:"close",reason:"manual_disconnect"}));
  clearStoredResume();pairingSecret=null;session=null;generation=0;activeGeneration=0;connecting=false;reconnectAttempt=0;authenticatedOnce=false;preReadyFailures=0;clearReconnect();awaitingPairContext=false;
