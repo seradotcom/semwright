@@ -1054,6 +1054,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut origin: Option<String> = None;
+    // tungstenite fixes this callback's signature, including its large error type.
+    #[allow(clippy::result_large_err)]
     let record_origin = |request: &HandshakeRequest,
                          response: HandshakeResponse|
      -> Result<HandshakeResponse, ErrorResponse> {
