@@ -181,6 +181,7 @@ async fn run(args: Args) -> Result<()> {
         &state,
         config.applications.clone(),
         config.browser.clone(),
+        config.text_recognition.clone(),
         directory_filesystem_grants.clone(),
         config.blender_socket.clone(),
         config.blender_endpoint.clone(),

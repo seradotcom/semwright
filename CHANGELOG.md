@@ -64,6 +64,16 @@
   budget for Windows captures, including the picker-based `screen.capture`, rises from 4,194,304
   (2048x2048) to 8,847,360 (4096x2160, a maximized window on a 4K monitor); each side is still at
   most 4096.
+- New `screen.read_elements` reads text on screen as named elements for apps with no
+  accessibility tree. It uses the system's own OCR (Windows.Media.Ocr, Apple Vision, Tesseract on
+  Linux) and returns each piece of text with its box, a click point, a confidence value and its
+  source. Text inside a rectangle is marked `button_like`, and controls drawn on one line are
+  split. Results are labeled as inferred from pixels. See `docs/screen-text.md`. Command line:
+  `semwright screen read-elements`. On Windows it can read a window by `ref` without the picker
+  and returns a capture id, so an element's center goes straight to `pointer.click_at`;
+  `route.plan` proposes this lookup before clicking a named element. On Linux the owner pins
+  Tesseract in `daemon.toml` (`[text_recognition.tesseract]`, path and SHA-256); it is never
+  looked up on `PATH` and runs with an empty environment.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop

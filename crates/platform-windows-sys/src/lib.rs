@@ -28,6 +28,8 @@ pub mod job;
 #[cfg(target_os = "windows")]
 pub mod launch;
 #[cfg(target_os = "windows")]
+pub mod ocr;
+#[cfg(target_os = "windows")]
 pub mod paths;
 #[cfg(target_os = "windows")]
 pub mod pipe;
