@@ -427,6 +427,10 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         ffprobe: bin.join("ffprobe.exe"),
         ffmpeg: bin.join("ffmpeg.exe"),
     };
+    // The Host seals typed tools only from executables whose DACL trusts no one else.
+    for runtime_tool in [&tools.melt, &tools.ffprobe, &tools.ffmpeg] {
+        harden(runtime_tool);
+    }
 
     let grants = vec![
         grant("project", project.path(), false),
