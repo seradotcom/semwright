@@ -405,7 +405,7 @@ async fn godot_driver_runs_through_real_driver_host() {
     assert!(provider_interfaces.health);
 
     let capabilities = Provider::capabilities(provider.as_ref()).await.unwrap();
-    assert_eq!(capabilities.len(), 188);
+    assert_eq!(capabilities.len(), 189);
     assert!(
         capabilities
             .iter()

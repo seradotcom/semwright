@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-159 built-in descriptors. A descriptor is not proof of live backend support.
+170 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -21,6 +21,10 @@ for many backends at this stage; strengthening them is a release gate.
 | `recipe.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.validate` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.run` | `desktop.observe` | mutating | 300000 ms | core |
+| `governed.blender.propose` | `governed.blender` | mutating | 300000 ms | core |
+| `governed.blender.apply` | `governed.blender` | mutating | 300000 ms | core |
+| `governed.blender.adopt` | `governed.blender` | destructive | 300000 ms | core |
+| `governed.blender.discard` | `governed.blender` | mutating | 10000 ms | core |
 | `app.list` | `app.observe` | read_only | 10000 ms | atspi, macos, windows |
 | `app.launch` | `app.launch` | code_execution | 10000 ms | system |
 | `app.close` | `app.close`, `window.manage` | destructive | 10000 ms | sway, hyprland, gnome, kwin, x11 |
@@ -45,12 +49,16 @@ for many backends at this stage; strengthening them is a release gate.
 | `portal.stop` | `desktop.observe` | mutating_reversible | 10000 ms | portal |
 | `portal.status` | `desktop.observe` | read_only | 10000 ms | portal |
 | `portal.restore.clear` | `desktop.observe` | mutating | 10000 ms | portal |
-| `input.key` | `input.keyboard` | mutating | 10000 ms | portal, x11, macos |
+| `input.key` | `input.keyboard` | mutating | 10000 ms | portal, x11, macos, windows |
 | `input.type` | `input.keyboard` | mutating | 10000 ms | portal, macos, windows |
 | `pointer.move` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
 | `pointer.click` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
+| `pointer.click_at` | `input.pointer` | mutating | 10000 ms | windows |
+| `pointer.drag` | `input.pointer` | mutating | 15000 ms | windows |
 | `pointer.scroll` | `input.pointer` | mutating | 10000 ms | portal, macos, windows |
 | `screen.capture` | `screen.capture` | secret_access | 120000 ms | portal, macos, windows |
+| `screen.capture_window` | `screen.capture` | secret_access | 20000 ms | windows |
+| `screen.read_elements` | `screen.capture` | secret_access | 120000 ms | portal, macos, windows |
 | `screen.stream_info` | `desktop.observe` | read_only | 10000 ms | portal |
 | `screen.stream.start` | `screen.capture` | secret_access | 120000 ms | portal |
 | `screen.stream.capture` | `screen.capture` | secret_access | 45000 ms | portal |
@@ -83,6 +91,8 @@ for many backends at this stage; strengthening them is a release gate.
 | `blender.export.glb` | `blender.modify` | mutating | 120000 ms | blender |
 | `blender.file.save` | `blender.modify` | destructive | 30000 ms | blender |
 | `blender.file.open` | `blender.modify` | destructive | 30000 ms | blender |
+| `blender.file.save_new` | `blender.modify` | mutating | 30000 ms | blender |
+| `blender.file.inspect` | `blender.observe` | read_only | 30000 ms | blender |
 | `browser.status` | `browser.observe` | read_only | 60000 ms | chromium |
 | `browser.launch` | `browser.modify` | code_execution | 60000 ms | chromium |
 | `browser.tab.list` | `browser.observe` | read_only | 60000 ms | chromium |
@@ -102,6 +112,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `plugin.doctor` | `desktop.observe` | read_only | 30000 ms | core |
 | `capabilities.search` | `desktop.observe` | read_only | 10000 ms | core |
 | `capabilities.describe` | `desktop.observe` | read_only | 10000 ms | core |
+| `route.plan` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.start` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.get` | `desktop.observe` | read_only | 10000 ms | core |
@@ -369,6 +380,115 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 }
 ```
 
+## `governed.blender.propose`
+
+Run the configured Blender MCP code tool on a shadow copy of a workspace .blend, then express its effect as typed changes plus declared opaque residue. The real file is not modified.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "blend": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 262144
+    }
+  },
+  "required": [
+    "blend",
+    "code"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.apply`
+
+Replay a proposed plan's typed changes on the real .blend through the Blender driver; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "typed_only": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "plan_id",
+    "plan_digest"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.adopt`
+
+Replace the real .blend with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "plan_id",
+    "plan_digest"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `governed.blender.discard`
+
+Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the shadow directory.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    }
+  },
+  "required": [
+    "plan_id"
+  ],
+  "additionalProperties": false
+}
+```
+
 ## `app.list`
 
 Enumerate accessible applications; incomplete accessibility is reported.
@@ -386,7 +506,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `app.launch`
 
-Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. The current native application-launch backend is Linux-only; unsupported hosts fail closed rather than interpreting the key as an ambient executable.
+Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1163,7 +1283,7 @@ Idempotency: `idempotent`. Dry run: `true`.
 
 ## `input.key`
 
-Send a keysym through an explicitly enabled input backend with focus precondition.
+Send one key, optionally with held modifiers (a shortcut such as Ctrl+S), through an explicitly enabled input backend with a focus precondition. Keys are X11 keysyms. Modifiers are supported on Windows; other backends refuse them rather than drop them. Shortcuts that act on the desktop shell instead of the focused window (Alt+Tab, Alt+F4, Ctrl+Esc, Windows-key chords) are refused.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1175,6 +1295,20 @@ Idempotency: `non_idempotent`. Dry run: `true`.
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295
+    },
+    "modifiers": {
+      "type": "array",
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "ctrl",
+          "shift",
+          "alt",
+          "meta"
+        ]
+      }
     },
     "ref": {
       "type": "string",
@@ -1285,6 +1419,142 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 }
 ```
 
+## `pointer.click_at`
+
+Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^win:[0-9a-f]{32}$"
+    },
+    "x": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 16384
+    },
+    "y": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 16384
+    },
+    "button": {
+      "type": "string",
+      "enum": [
+        "left",
+        "middle",
+        "right"
+      ]
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+    },
+    "capture": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^cap:[0-9a-f]{32}$"
+    }
+  },
+  "required": [
+    "ref",
+    "x",
+    "y"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `pointer.drag`
+
+Last-resort pixel route: press at one point inside a referenced window, move to another point inside the same window and release. Points follow pointer.click_at rules.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^win:[0-9a-f]{32}$"
+    },
+    "from": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "to": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "button": {
+      "type": "string",
+      "enum": [
+        "left",
+        "middle",
+        "right"
+      ]
+    },
+    "steps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    },
+    "capture": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^cap:[0-9a-f]{32}$"
+    }
+  },
+  "required": [
+    "ref",
+    "from",
+    "to"
+  ],
+  "additionalProperties": false
+}
+```
+
 ## `pointer.scroll`
 
 Scroll through the approved pointer backend; no raw coordinate fallback.
@@ -1330,6 +1600,104 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 {
   "type": "object",
   "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `screen.capture_window`
+
+Capture one frame of a window already resolved by window.list, without a picker, as a private expiring PNG that MCP clients also receive as an image. Use for verification and evidence, or as a last resort when no semantic route exists. Returns a capture id that pointer.click_at and pointer.drag accept.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^win:[0-9a-f]{32}$"
+    },
+    "max_edge": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 4096
+    },
+    "include_image": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "ref"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `screen.read_elements`
+
+Recognize text in a screen capture with the operating system's OCR (Tesseract pinned by the owner on Linux) and return it as named elements with boxes, centers and confidence. On Windows a window ref is captured without the picker, with the same approval as screen.capture_window; otherwise the user selects the capture. Inferred from pixels: prefer ui.* elements when they exist.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^(ui|win|app|dom|tab|screen|process):[0-9a-f]{32}$",
+      "description": "Window to capture without the system picker, where the backend supports it"
+    },
+    "capture": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "A capture id or artifact path returned earlier by this backend's screen capture"
+    },
+    "query": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Return only elements whose text matches"
+    },
+    "match": {
+      "type": "string",
+      "enum": [
+        "contains",
+        "exact"
+      ]
+    },
+    "min_confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "max_elements": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "include_words": {
+      "type": "boolean"
+    },
+    "detect_boxes": {
+      "type": "boolean"
+    },
+    "languages": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 35,
+        "pattern": "^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$"
+      },
+      "maxItems": 4
+    },
+    "keep_image": {
+      "type": "boolean"
+    }
+  },
   "required": [],
   "additionalProperties": false
 }
@@ -2068,6 +2436,7 @@ Idempotency: `idempotent`. Dry run: `true`.
       "type": "string",
       "enum": [
         "CYCLES",
+        "BLENDER_EEVEE",
         "BLENDER_EEVEE_NEXT"
       ]
     },
@@ -2175,6 +2544,50 @@ Idempotency: `destructive`. Dry run: `true`.
 Open an existing .blend with automatic Python execution disabled.
 
 Idempotency: `destructive`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `blender.file.save_new`
+
+Save a copy of the current scene as a new .blend in the workspace; never replaces an existing file.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `blender.file.inspect`
+
+List the objects and materials stored in a workspace .blend without opening it.
+
+Idempotency: `read_only`. Dry run: `true`.
 
 ```json
 {
@@ -2682,6 +3095,109 @@ Idempotency: `read_only`. Dry run: `true`.
       "type": "string",
       "minLength": 1,
       "maxLength": 128
+    }
+  }
+}
+```
+
+## `route.plan`
+
+Plan, without executing, which route an action would take: native operation (1), application API or MCP (2), accessibility element (3) or pixel input (4). Name an intent and Semwright proposes the equivalent routes it knows at every level, or pass candidate commands whose equivalence the caller asserts, or both. Selects the lowest available, non-denied level, explains every rejection and says what an unplannable route still needs. Never falls back automatically; execution re-checks policy.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "required": [
+        "candidates"
+      ]
+    },
+    {
+      "required": [
+        "intent"
+      ]
+    }
+  ],
+  "properties": {
+    "intent": {
+      "enum": [
+        "text.set",
+        "text.read",
+        "element.activate",
+        "value.set",
+        "toggle.set",
+        "option.select",
+        "object.transform",
+        "app.open"
+      ]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+        },
+        "tab": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "object": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "value": {},
+    "candidates": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "args": {
+            "type": "object"
+          }
+        }
+      }
     }
   }
 }
@@ -4216,7 +4732,7 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 
 ## `project.asset.register`
 
-Register one logical file asset and immediately reconcile its bounded current observation.
+Register one logical file asset and immediately reconcile its bounded current observation. A path that already has a live identity is rejected with Conflict instead of creating a duplicate.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -4252,7 +4768,8 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
     }
   },
   "required": [
@@ -4326,6 +4843,14 @@ Idempotency: `non_idempotent`. Dry run: `false`.
       "type": "string",
       "minLength": 1,
       "maxLength": 256
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4364,7 +4889,16 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4416,7 +4950,16 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "max_bytes": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 4194304
+      "maximum": 4194304,
+      "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [
@@ -4453,6 +4996,14 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "asset": {
       "type": "string",
       "pattern": "^asset_[0-9a-f]{32}$"
+    },
+    "expected_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^rev_[0-9a-f]{32}$",
+      "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
     }
   },
   "required": [

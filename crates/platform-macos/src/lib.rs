@@ -32,6 +32,7 @@ pub const COMMANDS: &[&str] = &[
     "pointer.click",
     "pointer.scroll",
     "screen.capture",
+    "screen.read_elements",
     "clipboard.read",
     "clipboard.write",
 ];
@@ -82,7 +83,7 @@ impl Backend for Macos {
                 let available = status.as_ref().is_ok_and(|p| {
                     if c.starts_with("clipboard.") || *c == "app.list" {
                         true
-                    } else if *c == "screen.capture" {
+                    } else if *c == "screen.capture" || *c == "screen.read_elements" {
                         p["capture_picker"].as_bool() == Some(true)
                     } else if c.starts_with("input.") || c.starts_with("pointer.") {
                         p["accessibility"].as_bool() == Some(true)
@@ -98,7 +99,7 @@ impl Backend for Macos {
                     "Public macOS API capability probe; not an acceptance certificate",
                     "Grant only the required permission manually; inspect MACOS_PERMISSIONS.md",
                 );
-                if *c == "screen.capture" && available {
+                if (*c == "screen.capture" || *c == "screen.read_elements") && available {
                     result.status = semwright_types::CapabilityStatus::SupportedWithConsent;
                 }
                 result
@@ -112,6 +113,13 @@ impl Backend for Macos {
                 ErrorCode::Unsupported,
                 "macOS operation is not implemented",
             ));
+        }
+        if c == "screen.read_elements" {
+            return self.read_elements(ctx, args).await;
+        }
+        if c == "input.key" {
+            // The native host maps keysyms without modifiers; never drop one silently.
+            semwright_platform_common::keys::require_no_modifiers(args, "macOS")?;
         }
         self.transport.call(c, args, ctx.cancellation.clone()).await
     }
@@ -146,6 +154,92 @@ impl Backend for Macos {
         result
     }
 }
+impl Macos {
+    /// Captures (or reuses an earlier capture), lets Apple Vision recognize the text, and
+    /// returns it as named elements in capture image pixels.
+    async fn read_elements(&self, ctx: &Context, args: &Value) -> Result<Value> {
+        use semwright_screen_text::{
+            Engine, Line, ReadOptions, Recognition, build_elements, raster::Raster,
+        };
+        let options = ReadOptions::from_args(args)?;
+        if args.get("ref").is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Capturing a window by reference is not available in this build; omit ref and choose the window in the system picker",
+            ));
+        }
+        let keep_image = args
+            .get("keep_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let caller_owned = args.get("capture").is_some();
+        let mut native_args = json!({"languages": options.languages});
+        if let Some(capture) = args.get("capture") {
+            native_args["capture"] = capture.clone();
+        }
+        let native = self
+            .transport
+            .call(
+                "screen.recognize_text",
+                &native_args,
+                ctx.cancellation.clone(),
+            )
+            .await?;
+        let malformed = || {
+            Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Malformed native text recognition result",
+            )
+        };
+        let width = native["width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(malformed)?;
+        let height = native["height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(malformed)?;
+        let lines: Vec<Line> =
+            serde_json::from_value(native["lines"].clone()).map_err(|_| malformed())?;
+        let recognition = Recognition {
+            engine: Engine::AppleVision,
+            width,
+            height,
+            lines,
+        };
+        let mut capture = native["capture"].clone();
+        let path = capture["path"].as_str().map(std::path::PathBuf::from);
+        // Box detection reads the same pixels Vision saw; it is best effort.
+        let raster = match path.clone() {
+            Some(path) if options.detect_boxes => {
+                tokio::task::spawn_blocking(move || Raster::from_png_file(&path).ok())
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|r| r.width == width && r.height == height)
+            }
+            _ => None,
+        };
+        let mut result = build_elements(&recognition, raster.as_ref(), &options);
+        if !caller_owned && !keep_image {
+            if let Some(path) = path {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        } else {
+            if let Some(object) = capture.as_object_mut() {
+                object.remove("bytes");
+            }
+            result["capture"] = capture;
+        }
+        result["scope"] = json!(if caller_owned {
+            "caller_supplied_capture"
+        } else {
+            "system_content_picker"
+        });
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +255,20 @@ mod tests {
                     Ok(json!({"accessibility":false,"post_events":false,"capture_picker":false}))
                 }
                 "app.list" => Ok(json!({"apps":[]})),
+                "screen.recognize_text" => Ok(json!({
+                    "capture": {"path": "/nonexistent/capture-x.png", "width": 400, "height": 200, "bytes": 10},
+                    "width": 400,
+                    "height": 200,
+                    "lines": [{
+                        "text": "Save Cancel",
+                        "bounds": {"x": 100.0, "y": 150.0, "width": 160.0, "height": 16.0},
+                        "confidence": 0.9,
+                        "words": [
+                            {"text": "Save", "bounds": {"x": 100.0, "y": 150.0, "width": 40.0, "height": 16.0}, "confidence": 0.9},
+                            {"text": "Cancel", "bounds": {"x": 200.0, "y": 150.0, "width": 60.0, "height": 16.0}, "confidence": 0.9}
+                        ]
+                    }]
+                })),
                 _ => Err(Error::new(
                     ErrorCode::StaleReference,
                     "fixture ref is stale",
@@ -186,6 +294,34 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn vision_lines_become_named_elements() {
+        let b = Macos::with_transport(Arc::new(Fake));
+        let c = Context {
+            session: "test".into(),
+            request_id: semwright_types::unique_id(),
+            cancellation: CancellationToken::new(),
+        };
+        let out = b
+            .execute(
+                &c,
+                "screen.read_elements",
+                &json!({"query": "Cancel", "keep_image": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["engine"], "apple_vision");
+        assert_eq!(out["elements"][0]["name"], "Cancel");
+        assert_eq!(out["elements"][0]["center"], json!({"x": 230, "y": 158}));
+        assert_eq!(out["capture"]["path"], "/nonexistent/capture-x.png");
+        assert!(out["capture"].get("bytes").is_none());
+        assert!(
+            b.execute(&c, "screen.read_elements", &json!({"max_elements": 0}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_never_falls_back() {
         let b = Macos::with_transport(Arc::new(Fake));
         let c = Context {
@@ -198,6 +334,26 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
+            ErrorCode::Unsupported
+        );
+    }
+    #[tokio::test]
+    async fn key_modifiers_are_refused_instead_of_dropped() {
+        let b = Macos::with_transport(Arc::new(Fake));
+        let c = Context {
+            session: "test".into(),
+            request_id: semwright_types::unique_id(),
+            cancellation: CancellationToken::new(),
+        };
+        assert_eq!(
+            b.execute(
+                &c,
+                "input.key",
+                &json!({"keysym": 0x73, "modifiers": ["meta"]})
+            )
+            .await
+            .unwrap_err()
+            .code,
             ErrorCode::Unsupported
         );
     }

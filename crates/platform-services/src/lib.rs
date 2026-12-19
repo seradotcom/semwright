@@ -15,6 +15,8 @@ pub use semwright_platform_macos_sys::filesystem::Root;
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::console::ConsoleTerminal;
 #[cfg(target_os = "windows")]
+pub use semwright_platform_windows_sys::dialog::ask as ask_on_desktop;
+#[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::filesystem::Root;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -37,6 +39,16 @@ pub fn private_data_directory(path: &Path) -> Result<()> {
 #[cfg(target_os = "windows")]
 pub fn protect_owner_only_file(path: &Path) -> Result<()> {
     semwright_platform_windows_sys::paths::ensure_owner_only_file(path)
+}
+
+/// Kill-on-close containment for a child created with `CREATE_SUSPENDED`; see
+/// `semwright_platform_windows_sys::job::contain_suspended_child`.
+#[cfg(target_os = "windows")]
+pub use semwright_platform_windows_sys::job::{ProcessJob, contain_suspended_child};
+/// True when this process runs as LocalSystem, which must never own an interactive browser.
+#[cfg(target_os = "windows")]
+pub fn running_as_local_system() -> Result<bool> {
+    Ok(semwright_platform_windows_sys::identity::current_user_sid()? == "S-1-5-18")
 }
 
 #[cfg(target_os = "windows")]
@@ -189,6 +201,12 @@ pub fn verify_application_executable(path: &Path, digest: &str) -> Result<()> {
 #[cfg(target_os = "windows")]
 pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
     semwright_platform_windows_sys::launch::verify_private_data_file(path, max_bytes)
+}
+
+/// Verifies a private data file and returns the bytes read through the verified handle.
+#[cfg(target_os = "windows")]
+pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    semwright_platform_windows_sys::launch::read_private_data_file(path, max_bytes)
 }
 
 pub fn sandbox_command(
