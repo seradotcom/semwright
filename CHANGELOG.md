@@ -2,6 +2,82 @@
 
 ## Unreleased
 
+- The Blender add-on closes a connection that has not authenticated within two seconds, and
+  unauthenticated connections no longer take the slots that run commands. On Windows the broker
+  reads `bridge.json` through the handle it verified, and the add-on warns when
+  `SEMWRIGHT_BLENDER_ENDPOINT_DIR` points outside the user profile.
+- Chromium and Electron apps (Chrome, Edge, VS Code, Slack) are visible to
+  `ui.snapshot` and `ui.find`. On Windows Semwright asks these apps for their web accessibility tree
+  the way a screen reader does; on macOS it sets `AXManualAccessibility`. A launch key can also set
+  `chromium_accessibility = true` to start the app with `--force-renderer-accessibility`. See
+  [Chromium and Electron apps](docs/chromium-accessibility.md).
+- `app.launch` works on Windows and macOS, with the same owner-configured, digest-pinned launch
+  keys as Linux.
+- `input.key` works on Windows and accepts `modifiers` for shortcuts such as Ctrl+S. Shortcuts that
+  act on the desktop shell (Alt+Tab, Alt+F4, Windows-key chords) are refused. Backends that cannot
+  hold modifiers yet refuse them instead of dropping them.
+- On Windows a desktop `ui.snapshot` no longer fails as a whole when one window belongs to a
+  process that exited or cannot be queried; that branch is skipped and the snapshot is marked
+  partial. The desktop root itself, owned by the protected `csrss.exe` process, is now readable
+  without elevation, and `window.list` skips windows it cannot give a stable reference.
+- On Windows `ui.find` scoped to an app (`app: "pid:N"`) walks only that app's windows, with its own
+  budget, instead of the whole desktop. An app-scoped `ui.find` now defaults to depth 32 (8 for the
+  whole desktop), so it reaches web content in Chromium and Electron apps; `semwright ui find`
+  gained `--max-depth`.
+- The Chromium DOM backend (`browser.*`) now runs on Windows with Google Chrome or Microsoft Edge,
+  so web apps are driven by DOM operations instead of pixels. It keeps the Linux contract: disabled
+  until the owner pins the executable and its SHA-256, a disposable owner-only profile, a loopback
+  DevTools endpoint, the origin allowlist, and the usual policy, approval and audit. Every browser
+  process runs in a Windows Job Object, so nothing is left running after shutdown.
+- Blender sequence effects now refuse an end frame at or before the start frame on every Blender
+  version. Before, Blender 5 silently took the span from the inputs instead.
+- Blender 5 is now the target for the Blender driver. Blender 5.3 and Blender 4.5 LTS are certified
+  and tested in CI. Other versions from 4.2 on also start: the driver checks which Blender APIs are
+  present and turns off only the operations that need a missing one, with a message that names the
+  missing API and the certified versions. `driver.blender.introspect.summary` and the driver health
+  report show the running version, whether it is certified and what is turned off. Versions older
+  than 4.2 are refused. On Blender 5, Grease Pencil operations use the renamed `grease_pencils` root,
+  the new `annotations` root is managed, and `blender.render.settings` accepts both `BLENDER_EEVEE`
+  and `BLENDER_EEVEE_NEXT`.
+- The Blender bridge works on Windows and macOS. The add-on serves authenticated loopback
+  (`127.0.0.1`, token proven with HMAC-SHA256 in both directions, private `bridge.json`) on every
+  system and keeps the Linux Unix socket. New `blender.file.save_new` saves a copy that never
+  replaces a file, and `blender.file.inspect` lists the objects and materials of a saved `.blend`
+  without opening it. Object results now list their material slots.
+- Adopted projects are better protected: Godot path checks resolve `.`, empty segments,
+  backslashes, letter case and Windows trailing dots before deciding, `..` paths are refused, an
+  open add-on scene cannot be changed or saved, and Blender typed and curated commands never
+  change data linked from another file.
+- Bring an existing project. `driver.godot.adoption.scan` reads a Godot project from disk and
+  `driver.blender.adoption.scan` reads the open `.blend` file, without changing anything, and
+  return a coverage map: what is edited with typed operations, which exported variables, signals,
+  shader uniforms, node-group and modifier inputs are typed controls, what is code that changes
+  only through governed edits, and what is opaque and protected. Semwright now refuses to write
+  add-on files, native libraries and editor sidecars in Godot projects, to patch or delete nodes
+  whose class comes from a GDExtension, and to delete Blender datablocks that are linked from
+  another file or hold third-party add-on data. See `docs/adoption.md`.
+- Windows: `screen.capture_window` captures a window already listed by `window.list` without
+  the system picker, and MCP clients receive the image itself, not only a file path. It returns a
+  capture id. `pointer.click_at` and `pointer.drag` click, double-click or drag at a point inside
+  that window, in the capture's image pixels or in window pixels, exact on scaled and secondary
+  monitors. They refuse points outside the window, covered by another window, or in a window
+  that moved or was resized. The first capture of a window can be approved for the session, and
+  later captures of that window then run without asking; no other secret action can be. Semantic
+  routes remain preferred; `route.plan` lists `pointer.click_at` last for `element.activate`.
+  See `docs/permissions.md`. Interactive acceptance on a real Windows desktop is still pending. The pixel
+  budget for Windows captures, including the picker-based `screen.capture`, rises from 4,194,304
+  (2048x2048) to 8,847,360 (4096x2160, a maximized window on a 4K monitor); each side is still at
+  most 4096.
+- New `screen.read_elements` reads text on screen as named elements for apps with no
+  accessibility tree. It uses the system's own OCR (Windows.Media.Ocr, Apple Vision, Tesseract on
+  Linux) and returns each piece of text with its box, a click point, a confidence value and its
+  source. Text inside a rectangle is marked `button_like`, and controls drawn on one line are
+  split. Results are labeled as inferred from pixels. See `docs/screen-text.md`. Command line:
+  `semwright screen read-elements`. On Windows it can read a window by `ref` without the picker
+  and returns a capture id, so an element's center goes straight to `pointer.click_at`;
+  `route.plan` proposes this lookup before clicking a named element. On Linux the owner pins
+  Tesseract in `daemon.toml` (`[text_recognition.tesseract]`, path and SHA-256); it is never
+  looked up on `PATH` and runs with an empty environment.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
@@ -76,6 +152,11 @@
   take (native, application API, accessibility or pixel input), its fidelity, and why other
   candidates were rejected. It reuses execution route selection and never falls back automatically.
 - Expose `route.plan` as the `semwright_route_plan` MCP tool and `semwright route plan` CLI command.
+- `route.plan` accepts an `intent` (`text.set`, `text.read`, `element.activate`, `value.set`,
+  `toggle.set`, `option.select`, `object.transform`, `app.open`) with a `target` and `value`, and
+  proposes the equivalent routes itself, from native driver to typed input. Routes that cannot be
+  planned yet report `not_installed` or `needs_target` with a read-only lookup that resolves the
+  target. Route equivalence is declared by Semwright, not by providers; nothing falls back on its own.
 - Report `route_level` and `fidelity` in every execution envelope that selected a route. Shadow-governed
   routes are level 2 with fidelity `typed_after_shadow`, `bulk_after_shadow` or `opaque_adopt`.
 

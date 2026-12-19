@@ -422,6 +422,44 @@ fn detailed_task(job: &JobSnapshot) -> DetailedTask {
     DetailedTask::new(task, payload)
 }
 
+/// Largest capture image handed to the model, matching the broker's PNG budget.
+const MAX_AGENT_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The PNG of a successful `screen.capture_window`, as MCP image content, so the model sees the
+/// window instead of a file path. The broker wrote the file privately and reported its size and
+/// SHA-256; the bytes are re-checked here and nothing is attached if they differ, are too large
+/// or have already expired. Image bytes never enter the audit log, only the hash does.
+async fn capture_image(envelope: &Envelope) -> Option<rmcp::model::ContentBlock> {
+    use base64::Engine;
+    use sha2::Digest;
+    if !envelope.ok || envelope.command != "screen.capture_window" {
+        return None;
+    }
+    let data = envelope.data.as_ref()?;
+    if data.get("include_image").and_then(Value::as_bool) == Some(false)
+        || data.get("mime_type").and_then(Value::as_str) != Some("image/png")
+    {
+        return None;
+    }
+    let path = data.get("path").and_then(Value::as_str)?;
+    let expected_bytes = data.get("bytes").and_then(Value::as_u64)?;
+    let expected_hash = data.get("sha256").and_then(Value::as_str)?;
+    if expected_bytes == 0 || expected_bytes > MAX_AGENT_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    if bytes.len() as u64 != expected_bytes
+        || hex::encode(sha2::Sha256::digest(&bytes)) != expected_hash
+        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        return None;
+    }
+    Some(rmcp::model::ContentBlock::image(
+        base64::engine::general_purpose::STANDARD.encode(&bytes),
+        "image/png",
+    ))
+}
+
 fn tools() -> Result<Vec<Tool>> {
     let registry = semwright_registry::Registry::builtin()?;
     let envelope = json!({"type":"object","required":["ok","request_id","command","execution"],"properties":{"ok":{"type":"boolean"},"request_id":{"type":"string"},"command":{"type":"string"},"data":{},"error":{"type":"object"},"execution":{"type":"object"},"warnings":{"type":"array"}}});
@@ -592,12 +630,15 @@ impl ServerHandler for Server {
             ),
         };
         let value=serde_json::to_value(&envelope).unwrap_or_else(|_|json!({"ok":false,"error":{"code":"Internal","message":"Envelope serialization failed"}}));
-        Ok(if envelope.ok {
+        let mut result = if envelope.ok {
             CallToolResult::structured(value)
         } else {
             CallToolResult::structured_error(value)
+        };
+        if let Some(image) = capture_image(&envelope).await {
+            result.content.push(image);
         }
-        .into())
+        Ok(result.into())
     }
 
     async fn get_task(
@@ -745,6 +786,56 @@ mod tests {
             assert!(tool.output_schema.is_some());
         }
     }
+    fn capture_envelope(path: &std::path::Path, bytes: &[u8], include: bool) -> Envelope {
+        use sha2::Digest;
+        let mut envelope = Envelope::finish(
+            "r".into(),
+            "screen.capture_window".into(),
+            "windows".into(),
+            Duration::ZERO,
+            false,
+            Ok(json!({
+                "path": path,
+                "mime_type": "image/png",
+                "bytes": bytes.len(),
+                "sha256": hex::encode(sha2::Sha256::digest(bytes)),
+                "include_image": include,
+            })),
+        );
+        envelope.ok = true;
+        envelope
+    }
+
+    #[tokio::test]
+    async fn window_capture_reaches_the_model_only_when_the_file_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.png");
+        let png = b"\x89PNG\r\n\x1a\nrest-of-image";
+        std::fs::write(&path, png).unwrap();
+        let image = capture_image(&capture_envelope(&path, png, true)).await;
+        assert!(matches!(image, Some(rmcp::model::ContentBlock::Image(_))));
+        assert!(
+            capture_image(&capture_envelope(&path, png, false))
+                .await
+                .is_none()
+        );
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\ntampered-image").unwrap();
+        assert!(
+            capture_image(&capture_envelope(&path, png, true))
+                .await
+                .is_none()
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            capture_image(&capture_envelope(&path, png, true))
+                .await
+                .is_none()
+        );
+        let mut other = capture_envelope(&path, png, true);
+        other.command = "screen.capture".into();
+        assert!(capture_image(&other).await.is_none());
+    }
+
     #[test]
     fn no_self_approval_tool() {
         assert!(!tools().unwrap().iter().any(|t| t.name.contains("approve")));

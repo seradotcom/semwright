@@ -164,6 +164,12 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         "func semantic_method(delta: float = 1.0) -> float:\n"
         "    return float(semantic_value) * delta\n"
     )
+    # A third-party add-on scene: Semwright may open it but never changes it.
+    (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
+    (project / "addons" / "vendor" / "panel.tscn").write_text(
+        '[gd_scene format=3]\n\n[node name="Panel" type="Control"]\n\n'
+        '[node name="Title" type="Label" parent="."]\ntext = "Vendor"\n'
+    )
     output = td / "artifacts"
     output.mkdir()
     home = td / "home"
@@ -211,7 +217,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         assert interfaces["interfaces"]["native_refs"] is True
         catalog, _ = request(driver, {"type": "capabilities", "id": "caps"}, "capabilities")
         caps = {x["descriptor"]["name"]: x for x in catalog["capabilities"]}
-        assert len(caps) == 188, len(caps)
+        assert len(caps) == 189, len(caps)
 
         env = os.environ.copy()
         env.update({
@@ -348,6 +354,57 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
 
         status = call("driver.godot.project.inspect", {"session": sid})
         st = stamp(status)
+
+        # Adoption: an offline read of the existing project maps what Semwright understands
+        # and changes nothing; protected files are refused before they reach the editor.
+        before_scan = {
+            str(path.relative_to(project)): file_sha(path)
+            for path in project.rglob("*")
+            if path.is_file() and ".godot" not in path.parts
+        }
+        adoption = call("driver.godot.adoption.scan", {"project": project_id})
+        assert adoption["schema"] == "semwright-adoption-map/v1", adoption
+        adopted = {entry["path"]: entry for entry in adoption["entries"]}
+        semantic_script = adopted["res://scripts/semantic_node.gd"]
+        assert semantic_script["coverage"] == "partial", semantic_script
+        assert {"semantic_value", "semantic_changed"} <= {
+            control["name"] for control in semantic_script["controls"]
+        }, semantic_script
+        assert adopted["res://addons/semwright/"]["protected"] is True, adopted.keys()
+        assert adopted["res://project.godot"]["coverage"] == "semantic"
+        after_scan = {
+            str(path.relative_to(project)): file_sha(path)
+            for path in project.rglob("*")
+            if path.is_file() and ".godot" not in path.parts
+        }
+        assert after_scan == before_scan, "adoption scan changed project files"
+        refused, _ = execute_failure(driver, caps, "driver.godot.shader.write", {
+            "session": sid,
+            "path": "res://addons/semwright/adopted.gdshader",
+            "code": "shader_type spatial;\n",
+            "expect": st,
+            "dry_run": False,
+        }, "adoption-guard")
+        assert refused["code"] == "PermissionDenied", refused
+        assert not (project / "addons" / "semwright" / "adopted.gdshader").exists()
+        vendor_scene = project / "addons" / "vendor" / "panel.tscn"
+        vendor_before = file_sha(vendor_scene)
+        opened = call("driver.godot.scene.open", {
+            "session": sid, "path": "res://addons/vendor/panel.tscn", "expect": st, "dry_run": False,
+        })
+        st = stamp(opened)
+        for name, extra in (
+            ("driver.godot.node.patch", {"target": "Title", "properties": [{"name": "visible", "value": False}]}),
+            ("driver.godot.node.remove", {"target": "Title"}),
+            ("driver.godot.scene.save", {}),
+        ):
+            refused, _ = execute_failure(driver, caps, name, dict(
+                extra, session=sid, expect=st, dry_run=False,
+            ), f"adoption-scene-{name}")
+            assert refused["code"] == "PermissionDenied", (name, refused)
+        assert file_sha(vendor_scene) == vendor_before, "protected add-on scene changed"
+        assert adopted["res://addons/semwright/"]["coverage"] in {"code", "opaque"}
+
 
         def mutate(name, args):
             global st

@@ -25,10 +25,57 @@ const FONT_CONFIG_MOUNT: &str = "font-config";
 const BLENDER_TOOL: &str = "blender";
 const SESSION_RUNNER_TOOL: &str = "blender-session-runner";
 const MAX_DRIVER_SESSIONS: usize = 2;
-const SUPPORTED_BLENDER_VERSION: [u64; 3] = [4, 5, 14];
+/// Blender release series this sandboxed driver verifies end to end in CI. The driver runs on Linux
+/// only; macOS and Windows evidence for these series comes from the add-on bridge, not this driver.
+const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
+/// Oldest Blender the driver starts against. Newer uncertified versions start too, with operation
+/// families gated by the runtime feature probe instead of a fixed version list.
+const MINIMUM_BLENDER_VERSION: [u64; 3] = [4, 2, 0];
+/// Operation families and the probed Blender API each one needs (see `features()` in bridge.py).
+const RUNTIME_FEATURES: [(&str, &str, &str); 7] = [
+    (
+        "driver.blender.action.",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.grease.",
+        "modern_grease_pencil",
+        "layered Grease Pencil data",
+    ),
+    (
+        "driver.blender.sequence.",
+        "sequencer_strips",
+        "the strip-based Sequencer API",
+    ),
+    (
+        "driver.blender.hair_curves.",
+        "hair_curves",
+        "hair Curves data",
+    ),
+    (
+        "driver.blender.bone_collection.",
+        "bone_collections",
+        "bone collections",
+    ),
+    (
+        "driver.blender.node.interface.",
+        "node_interface",
+        "node tree interfaces",
+    ),
+    (
+        "driver.blender.export.glb",
+        "gltf_export",
+        "the bundled glTF exporter",
+    ),
+];
 const LEGACY_DESCRIPTORS: &str = include_str!("../../../schemas/commands.json");
 #[cfg(test)]
 const SEMANTIC_PY: &str = include_str!("semantic.py");
+#[cfg(test)]
+const OPERATIONS_PY: &str = include_str!("operations.py");
+#[cfg(test)]
+const BRIDGE_PY: &str = include_str!("bridge.py");
 
 fn curated_capabilities() -> Result<Vec<Capability>> {
     let rows: Vec<CommandDescriptor> = serde_json::from_str(LEGACY_DESCRIPTORS)?;
@@ -120,7 +167,7 @@ fn introspection_capabilities() -> Vec<Capability> {
     vec![
         descriptor(
             "driver.blender.introspect.summary",
-            "Inspect Blender version and bounded RNA/operator/add-on counts",
+            "Inspect Blender version, certification, probed features and bounded RNA/operator/add-on counts",
             json!({"type":"object","additionalProperties":false}),
             json!({
                 "type":"object",
@@ -132,10 +179,34 @@ fn introspection_capabilities() -> Vec<Capability> {
                     "operators":{"type":"integer","minimum":0,"maximum":100000},
                     "available_addons":{"type":"integer","minimum":0,"maximum":10000},
                     "enabled_addons":{"type":"integer","minimum":0,"maximum":10000},
+                    "features":{
+                        "type":"object",
+                        "properties":{
+                            "layered_actions":{"type":"boolean"},
+                            "modern_grease_pencil":{"type":"boolean"},
+                            "sequencer_strips":{"type":"boolean"},
+                            "hair_curves":{"type":"boolean"},
+                            "bone_collections":{"type":"boolean"},
+                            "node_interface":{"type":"boolean"},
+                            "gltf_export":{"type":"boolean"}
+                        },
+                        "required":["layered_actions","modern_grease_pencil","sequencer_strips","hair_curves","bone_collections","node_interface","gltf_export"],
+                        "additionalProperties":false
+                    },
+                    "support":{
+                        "type":"object",
+                        "properties":{
+                            "certified":{"type":"boolean"},
+                            "certified_versions":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":16}},
+                            "disabled_features":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":64}}
+                        },
+                        "required":["certified","certified_versions","disabled_features"],
+                        "additionalProperties":false
+                    },
                     "arbitrary_python":{"const":false},
                     "generic_operator_invoke":{"const":false}
                 },
-                "required":["version","version_string","rna_types","operator_categories","operators","available_addons","enabled_addons","arbitrary_python","generic_operator_invoke"],
+                "required":["version","version_string","rna_types","operator_categories","operators","available_addons","enabled_addons","features","support","arbitrary_python","generic_operator_invoke"],
                 "additionalProperties":false
             }),
             &["rna", "operator", "addon"],
@@ -248,7 +319,7 @@ fn semantic_ref_schema() -> Value {
 }
 
 fn semantic_root_schema() -> Value {
-    json!({"type":"string","enum":["actions","armatures","brushes","cache_files","cameras","collections","curves","fonts","grease_pencils","grease_pencils_v3","hair_curves","images","lattices","lights","lightprobes","linestyles","masks","materials","meshes","metaballs","movieclips","node_groups","objects","paint_curves","palettes","particles","pointclouds","scenes","shape_keys","sounds","speakers","textures","volumes","worlds"]})
+    json!({"type":"string","enum":["actions","annotations","armatures","brushes","cache_files","cameras","collections","curves","fonts","grease_pencils","grease_pencils_v3","hair_curves","images","lattices","lights","lightprobes","linestyles","masks","materials","meshes","metaballs","movieclips","node_groups","objects","paint_curves","palettes","particles","pointclouds","scenes","shape_keys","sounds","speakers","textures","volumes","worlds"]})
 }
 
 fn semantic_value_schema() -> Value {
@@ -1428,12 +1499,401 @@ fn effect_capabilities() -> Vec<Capability> {
     vec![plan, apply]
 }
 
+/// Read-only coverage map of the open file for teams adopting Semwright on an existing project.
+fn adoption_capability() -> Capability {
+    let text = json!({"type":"string","maxLength":1024});
+    let scalar = json!({"anyOf":[
+        {"type":["boolean","number","string","null"]},
+        {"type":"array","maxItems":16,"items":{"type":["boolean","number","string"]}}
+    ]});
+    let control = json!({"type":"object","properties":{
+        "name":{"type":"string","maxLength":256},
+        "source":{"enum":["custom_property","group_input","modifier_input"]},
+        "type":{"type":"string","maxLength":256},
+        "default":scalar.clone(),"min":scalar.clone(),"max":scalar,
+        "group":{"type":"string","maxLength":256}
+    },"required":["name","source","type"],"additionalProperties":false});
+    let count = json!({"type":"integer","minimum":0});
+    let mut capability = semantic_descriptor(
+        "driver.blender.adoption.scan",
+        "Map the open .blend file for adoption without changing it: typed datablocks, datablocks that also hold add-on data, drivers or script nodes, Python texts, and protected linked data",
+        json!({"type":"object","properties":{
+            "max_entries":{"type":"integer","minimum":1,"maximum":4096}
+        },"additionalProperties":false}),
+        json!({"type":"object","properties":{
+            "schema":{"const":"semwright-adoption-map/v1"},
+            "app":{"const":"blender"},
+            "blender_version":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":99}},
+            "file":{"type":"string","maxLength":256},
+            "complete":{"type":"boolean"},
+            "enabled_addons":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}},
+            "summary":{"type":"object","properties":{
+                "entries":count.clone(),"semantic":count.clone(),"partial":count.clone(),
+                "code":count.clone(),"opaque":count.clone(),"protected":count.clone()
+            },"required":["entries","semantic","partial","code","opaque","protected"],"additionalProperties":false},
+            "omitted":count,
+            "entries":{"type":"array","maxItems":4096,"items":{"type":"object","properties":{
+                "path":{"type":"string","maxLength":600},
+                "kind":{"type":"string","maxLength":64},
+                "coverage":{"enum":["semantic","partial","code","opaque"]},
+                "protected":{"type":"boolean"},
+                "reason":text.clone(),
+                "ops":{"type":"array","maxItems":32,"items":{"type":"string","pattern":"^(driver|governed)\\.blender\\."}},
+                "controls":{"type":"array","maxItems":128,"items":control},
+                "details":{"type":"object"}
+            },"required":["path","kind","coverage","protected","reason","ops","controls","details"],"additionalProperties":false}},
+            "rules":{"type":"array","maxItems":16,"items":text}
+        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","entries","rules"],"additionalProperties":false}),
+        Risk::ReadOnly,
+        Idempotency::ReadOnly,
+    );
+    capability.descriptor.timeout_ms = 120_000;
+    capability.tags.push("adoption".into());
+    capability
+}
+
+/// One fixed professional operation. The operator, its context and every argument outside the
+/// typed schema are fixed inside the Blender runtime (`operations.py`); nothing here selects an
+/// operator by name.
+fn operation_descriptor(
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    output_schema: Value,
+    risk: Risk,
+    timeout_ms: u64,
+) -> Capability {
+    let idempotency = if risk == Risk::Destructive {
+        Idempotency::Destructive
+    } else {
+        Idempotency::NonIdempotent
+    };
+    let mut capability = semantic_descriptor(
+        name,
+        description,
+        input_schema,
+        output_schema,
+        risk,
+        idempotency,
+    );
+    capability.descriptor.timeout_ms = timeout_ms;
+    capability.tags.push("operation".into());
+    capability
+}
+
+fn operation_object_input(properties: Value, required: &[&str]) -> Value {
+    let mut all = json!({"object_ref":semantic_ref_schema()});
+    if let (Some(all), Some(extra)) = (all.as_object_mut(), properties.as_object()) {
+        all.extend(extra.clone());
+    }
+    let mut needed = vec!["object_ref"];
+    needed.extend_from_slice(required);
+    json!({"type":"object","properties":all,"required":needed,"additionalProperties":false})
+}
+
+fn operation_output(properties: Value, required: &[&str]) -> Value {
+    let mut all = json!({"ref":semantic_ref_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}});
+    if let (Some(all), Some(extra)) = (all.as_object_mut(), properties.as_object()) {
+        all.extend(extra.clone());
+    }
+    let mut needed = vec!["ref", "changed", "generation"];
+    needed.extend_from_slice(required);
+    json!({"type":"object","properties":all,"required":needed,"additionalProperties":false})
+}
+
+fn operation_capabilities() -> Vec<Capability> {
+    const GEOMETRY_TIMEOUT_MS: u64 = 120_000;
+    const BAKE_TIMEOUT_MS: u64 = 300_000;
+    let counts = json!({"type":"object","properties":{
+        "vertices":{"type":"integer","minimum":0},"edges":{"type":"integer","minimum":0},"faces":{"type":"integer","minimum":0}
+    },"required":["vertices","edges","faces"],"additionalProperties":false});
+    let name = json!({"type":"string","maxLength":128});
+    let layer = json!({"type":"string","minLength":1,"maxLength":128});
+    let vector = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
+    let geometry = |extra: Value, required: &[&str]| {
+        let mut properties = json!({"before":counts.clone(),"after":counts.clone()});
+        if let (Some(all), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
+            all.extend(extra.clone());
+        }
+        let mut needed = vec!["before", "after"];
+        needed.extend_from_slice(required);
+        operation_output(properties, &needed)
+    };
+    let refs = json!({"type":"array","minItems":1,"maxItems":64,"items":semantic_ref_schema()});
+    vec![
+        operation_descriptor(
+            "driver.blender.modifier.apply",
+            "Apply one Object modifier to its single-user Mesh data, making the result permanent",
+            json!({"type":"object","properties":{"ref":semantic_ref_schema()},"required":["ref"],"additionalProperties":false}),
+            geometry(
+                json!({"modifier":name.clone(),"type":{"type":"string","maxLength":64},"was_first":{"type":"boolean"}}),
+                &["modifier", "type", "was_first"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.boolean",
+            "Cut, merge or intersect a Mesh Object with another Mesh Object and keep the result as geometry",
+            operation_object_input(
+                json!({
+                    "operand_ref":semantic_ref_schema(),
+                    "operation":{"type":"string","enum":["UNION","DIFFERENCE","INTERSECT"]},
+                    "solver":{"type":"string","enum":["EXACT","FAST","MANIFOLD"],"default":"EXACT"},
+                    "operand_action":{"type":"string","enum":["KEEP","HIDE"],"default":"KEEP"}
+                }),
+                &["operand_ref", "operation"],
+            ),
+            geometry(
+                json!({"operand_ref":semantic_ref_schema(),"operation":{"type":"string","maxLength":16},"solver":{"type":"string","maxLength":16},"operand_hidden":{"type":"boolean"}}),
+                &["operand_ref", "operation", "solver", "operand_hidden"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.remesh",
+            "Rebuild a Mesh Object's topology with voxel or octree remeshing within a bounded grid",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["VOXEL","SHARP","SMOOTH","BLOCKS"],"default":"VOXEL"},
+                    "voxel_size":{"type":"number","minimum":0.0001,"maximum":1000,"default":0.1},
+                    "adaptivity":{"type":"number","minimum":0,"maximum":1,"default":0},
+                    "octree_depth":{"type":"integer","minimum":1,"maximum":10,"default":4},
+                    "scale":{"type":"number","minimum":0,"maximum":0.99,"default":0.9},
+                    "sharpness":{"type":"number","minimum":0,"maximum":10,"default":1},
+                    "remove_disconnected":{"type":"boolean","default":false},
+                    "smooth_shading":{"type":"boolean","default":false}
+                }),
+                &[],
+            ),
+            geometry(json!({"mode":{"type":"string","maxLength":16}}), &["mode"]),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.decimate",
+            "Reduce a Mesh Object's polygon count by collapse ratio, un-subdivision or planar dissolve",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["COLLAPSE","UNSUBDIV","DISSOLVE"],"default":"COLLAPSE"},
+                    "ratio":{"type":"number","minimum":0,"maximum":1,"default":0.5},
+                    "iterations":{"type":"integer","minimum":1,"maximum":32,"default":1},
+                    "angle_limit":{"type":"number","minimum":0,"maximum":std::f64::consts::PI,"default":0.0872665},
+                    "use_symmetry":{"type":"boolean","default":false},
+                    "symmetry_axis":{"type":"string","enum":["X","Y","Z"],"default":"X"},
+                    "triangulate":{"type":"boolean","default":false}
+                }),
+                &[],
+            ),
+            geometry(json!({"mode":{"type":"string","maxLength":16}}), &["mode"]),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.normals.recalculate",
+            "Make a Mesh Object's face normals consistent, pointing outside or inside",
+            operation_object_input(json!({"inside":{"type":"boolean","default":false}}), &[]),
+            operation_output(
+                json!({"inside":{"type":"boolean"},"faces":{"type":"integer","minimum":0}}),
+                &["inside", "faces"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.shade.set",
+            "Shade a Mesh Object smooth, flat or smooth by angle",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["SMOOTH","FLAT","SMOOTH_BY_ANGLE"]},
+                    "angle":{"type":"number","minimum":0,"maximum":std::f64::consts::PI,"default":std::f64::consts::FRAC_PI_6},
+                    "keep_sharp_edges":{"type":"boolean","default":true}
+                }),
+                &["mode"],
+            ),
+            operation_output(json!({"mode":{"type":"string","maxLength":16}}), &["mode"]),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.merge_by_distance",
+            "Merge a Mesh Object's vertices that lie within a distance of each other",
+            operation_object_input(
+                json!({"distance":{"type":"number","minimum":0,"maximum":10,"default":0.0001}}),
+                &[],
+            ),
+            geometry(
+                json!({"removed_vertices":{"type":"integer","minimum":0}}),
+                &["removed_vertices"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.triangulate",
+            "Convert every quad and n-gon of a Mesh Object into triangles",
+            operation_object_input(
+                json!({
+                    "quad_method":{"type":"string","enum":["BEAUTY","FIXED","ALTERNATE","SHORT_EDGE","LONG_EDGE"],"default":"BEAUTY"},
+                    "ngon_method":{"type":"string","enum":["BEAUTY","EAR_CLIP"],"default":"BEAUTY"}
+                }),
+                &[],
+            ),
+            geometry(json!({}), &[]),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.mesh.separate",
+            "Split a Mesh Object into new Objects by loose parts or by material",
+            operation_object_input(
+                json!({"mode":{"type":"string","enum":["LOOSE","MATERIAL"],"default":"LOOSE"}}),
+                &[],
+            ),
+            operation_output(
+                json!({"created":{"type":"array","maxItems":1024,"items":{"type":"object","properties":{"ref":semantic_ref_schema(),"name":name.clone()},"required":["ref","name"],"additionalProperties":false}}}),
+                &["created"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.join",
+            "Join Mesh Objects into a target Mesh Object; the source Objects are removed",
+            operation_object_input(json!({"source_refs":refs}), &["source_refs"]),
+            geometry(
+                json!({"joined":{"type":"array","maxItems":64,"items":name.clone()}}),
+                &["joined"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.origin.set",
+            "Move an Object's origin to its geometry median, bounds center or a world point without moving the geometry",
+            operation_object_input(
+                json!({
+                    "mode":{"type":"string","enum":["GEOMETRY_MEDIAN","GEOMETRY_BOUNDS","POINT"]},
+                    "point":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":-1000000,"maximum":1000000}}
+                }),
+                &["mode"],
+            ),
+            operation_output(
+                json!({"mode":{"type":"string","maxLength":32},"location":vector.clone()}),
+                &["mode", "location"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.transform.apply",
+            "Bake an Object's location, rotation and/or scale into its data and reset them",
+            operation_object_input(
+                json!({
+                    "location":{"type":"boolean","default":false},
+                    "rotation":{"type":"boolean","default":true},
+                    "scale":{"type":"boolean","default":true}
+                }),
+                &[],
+            ),
+            operation_output(
+                json!({"location":vector.clone(),"rotation_euler":vector.clone(),"scale":vector}),
+                &["location", "rotation_euler", "scale"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.object.convert.mesh",
+            "Convert a Curve, Text, Surface or modified Mesh Object into plain Mesh geometry",
+            operation_object_input(json!({}), &[]),
+            operation_output(
+                json!({"source_type":{"type":"string","maxLength":32},"after":counts.clone()}),
+                &["source_type", "after"],
+            ),
+            Risk::Destructive,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.uv.unwrap",
+            "Unwrap every face of a Mesh Object into an existing UV layer (angle based, conformal, minimum stretch or smart project)",
+            operation_object_input(
+                json!({
+                    "method":{"type":"string","enum":["ANGLE_BASED","CONFORMAL","MINIMUM_STRETCH","SMART_PROJECT"],"default":"ANGLE_BASED"},
+                    "uv_layer":layer.clone(),
+                    "margin":{"type":"number","minimum":0,"maximum":1,"default":0.001},
+                    "angle_limit":{"type":"number","minimum":0,"maximum":std::f64::consts::FRAC_PI_2,"default":1.15192},
+                    "correct_aspect":{"type":"boolean","default":true},
+                    "fill_holes":{"type":"boolean","default":true}
+                }),
+                &[],
+            ),
+            operation_output(
+                json!({"uv_layer_ref":semantic_ref_schema(),"uv_layer":name.clone(),"method":{"type":"string","maxLength":32}}),
+                &["uv_layer_ref", "uv_layer", "method"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.uv.pack",
+            "Pack the UV islands of a Mesh Object's UV layer into the unit square",
+            operation_object_input(
+                json!({
+                    "uv_layer":layer.clone(),
+                    "margin":{"type":"number","minimum":0,"maximum":1,"default":0.001},
+                    "rotate":{"type":"boolean","default":true}
+                }),
+                &[],
+            ),
+            operation_output(
+                json!({"uv_layer_ref":semantic_ref_schema(),"uv_layer":name}),
+                &["uv_layer_ref", "uv_layer"],
+            ),
+            Risk::Mutating,
+            GEOMETRY_TIMEOUT_MS,
+        ),
+        operation_descriptor(
+            "driver.blender.bake.texture",
+            "Bake one Cycles pass of a Mesh Object (optionally from high-poly sources) into an Image datablock and pack it into the file",
+            operation_object_input(
+                json!({
+                    "image_ref":semantic_ref_schema(),
+                    "type":{"type":"string","enum":["COMBINED","AO","SHADOW","POSITION","NORMAL","UV","ROUGHNESS","EMIT","ENVIRONMENT","DIFFUSE","GLOSSY","TRANSMISSION"]},
+                    "samples":{"type":"integer","minimum":1,"maximum":4096,"default":16},
+                    "margin":{"type":"integer","minimum":0,"maximum":64,"default":16},
+                    "uv_layer":layer,
+                    "source_refs":{"type":"array","maxItems":16,"items":semantic_ref_schema()},
+                    "cage_extrusion":{"type":"number","minimum":0,"maximum":10,"default":0},
+                    "max_ray_distance":{"type":"number","minimum":0,"maximum":1000,"default":0},
+                    "normal_space":{"type":"string","enum":["TANGENT","OBJECT"],"default":"TANGENT"},
+                    "pass_filter":{"type":"array","maxItems":7,"uniqueItems":true,"items":{"type":"string","enum":["EMIT","DIRECT","INDIRECT","COLOR","DIFFUSE","GLOSSY","TRANSMISSION"]}}
+                }),
+                &["image_ref", "type"],
+            ),
+            operation_output(
+                json!({
+                    "image_ref":semantic_ref_schema(),"type":{"type":"string","maxLength":32},
+                    "width":{"type":"integer","minimum":1,"maximum":65536},"height":{"type":"integer","minimum":1,"maximum":65536},
+                    "packed":{"type":"boolean"}
+                }),
+                &["image_ref", "type", "width", "height", "packed"],
+            ),
+            Risk::Destructive,
+            BAKE_TIMEOUT_MS,
+        ),
+    ]
+}
+
 fn capabilities() -> Result<Vec<Capability>> {
     let mut values = curated_capabilities()?;
     values.extend(introspection_capabilities());
     values.extend(semantic_capabilities());
+    values.extend(operation_capabilities());
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
+    values.push(adoption_capability());
     Ok(values)
 }
 
@@ -1659,9 +2119,151 @@ async fn execute_effect(channel: &NativeSession<'_>, command: &str, args: Value)
     }
 }
 
+fn certified_series_labels() -> Vec<String> {
+    CERTIFIED_BLENDER_SERIES
+        .iter()
+        .map(|[major, minor]| format!("{major}.{minor}"))
+        .collect()
+}
+
+/// What one Blender session can do, decided once from its probed summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeProfile {
+    version: [u64; 3],
+    version_string: String,
+    certified: bool,
+    /// Probed features this Blender lacks; their operation families are disabled.
+    missing: Vec<String>,
+}
+
+impl RuntimeProfile {
+    fn from_summary(summary: &Value) -> Result<Self> {
+        let version = summary
+            .get("version")
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == 3)
+            .and_then(|values| {
+                Some([
+                    values[0].as_u64()?,
+                    values[1].as_u64()?,
+                    values[2].as_u64()?,
+                ])
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolMismatch,
+                    "Blender summary omitted its bounded semantic version",
+                )
+            })?;
+        let [major, minor, patch] = version;
+        if version < MINIMUM_BLENDER_VERSION {
+            let [min_major, min_minor, _] = MINIMUM_BLENDER_VERSION;
+            return Err(Error::unavailable(format!(
+                "Blender {major}.{minor}.{patch} is older than {min_major}.{min_minor}, the oldest version Semwright supports; install Blender {}",
+                certified_series_labels().join(" or ")
+            )));
+        }
+        let features = summary
+            .get("features")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolMismatch,
+                    "Blender summary omitted its runtime feature probe",
+                )
+            })?;
+        let mut missing = Vec::new();
+        for (_, feature, _) in RUNTIME_FEATURES {
+            if features.get(feature).and_then(Value::as_bool) != Some(true)
+                && !missing.iter().any(|known| known == feature)
+            {
+                missing.push(feature.to_owned());
+            }
+        }
+        let version_string = summary
+            .get("version_string")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() <= 128 && !value.chars().any(char::is_control))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{major}.{minor}.{patch}"));
+        Ok(Self {
+            version,
+            version_string,
+            certified: CERTIFIED_BLENDER_SERIES.contains(&[major, minor]),
+            missing,
+        })
+    }
+
+    fn label(&self) -> String {
+        let [major, minor, patch] = self.version;
+        format!("Blender {major}.{minor}.{patch}")
+    }
+
+    fn warning(&self) -> String {
+        let mut text = format!(
+            "{} is not a certified version (certified: {}); operations run after a feature probe",
+            self.label(),
+            certified_series_labels().join(", ")
+        );
+        if !self.missing.is_empty() {
+            text.push_str(&format!(
+                "; disabled because this Blender lacks them: {}",
+                self.missing.join(", ")
+            ));
+        }
+        text
+    }
+
+    /// Refuses a command whose operation family needs an API this Blender lacks.
+    fn check_command(&self, command: &str) -> Result<()> {
+        for (prefix, feature, description) in RUNTIME_FEATURES {
+            if command.starts_with(prefix) && self.missing.iter().any(|known| known == feature) {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "{command} needs {description}, which {} does not provide; Blender {} supports it",
+                        self.label(),
+                        certified_series_labels().join(" and ")
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Names the uncertified version in a failure so it is never mistaken for a certified result.
+    fn annotate(&self, mut error: Error) -> Error {
+        if !self.certified
+            && !matches!(
+                error.code,
+                ErrorCode::InvalidArgument
+                    | ErrorCode::PolicyDenied
+                    | ErrorCode::PermissionDenied
+                    | ErrorCode::ConsentRequired
+                    | ErrorCode::Cancelled
+            )
+        {
+            error.message = format!(
+                "{} (ran on {}, which is not certified; the failure may be version-related)",
+                error.message,
+                self.label()
+            );
+        }
+        error
+    }
+
+    fn support(&self) -> Value {
+        json!({
+            "certified":self.certified,
+            "certified_versions":certified_series_labels(),
+            "disabled_features":self.missing,
+        })
+    }
+}
+
 struct BlenderDriver {
     sessions: BTreeMap<String, RuntimeToolSession>,
-    versions: BTreeMap<String, String>,
+    runtimes: BTreeMap<String, RuntimeProfile>,
     authoring: BTreeMap<String, authoring_runtime::State>,
 }
 
@@ -1669,7 +2271,7 @@ impl BlenderDriver {
     async fn start() -> Result<Self> {
         Ok(Self {
             sessions: BTreeMap::new(),
-            versions: BTreeMap::new(),
+            runtimes: BTreeMap::new(),
             authoring: BTreeMap::new(),
         })
     }
@@ -1738,39 +2340,19 @@ impl BlenderDriver {
                 return Err(error);
             }
         };
-        let version = summary
-            .get("version")
-            .and_then(Value::as_array)
-            .filter(|values| values.len() == 3)
-            .and_then(|values| {
-                Some([
-                    values[0].as_u64()?,
-                    values[1].as_u64()?,
-                    values[2].as_u64()?,
-                ])
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProtocolMismatch,
-                    "Blender summary omitted its bounded semantic version",
-                )
-            })?;
-        if version != SUPPORTED_BLENDER_VERSION {
-            let _ = context.close_runtime_tool_session(&session).await;
-            return Err(Error::unavailable(
-                "Owner-pinned Blender version is not the supported 4.5.14 LTS runtime",
-            ));
+        let profile = match RuntimeProfile::from_summary(&summary) {
+            Ok(profile) => profile,
+            Err(error) => {
+                let _ = context.close_runtime_tool_session(&session).await;
+                return Err(error);
+            }
+        };
+        if !profile.certified {
+            eprintln!("{}", profile.warning());
         }
-        let version_string = summary
-            .get("version_string")
-            .and_then(Value::as_str)
-            .filter(|value| value.len() <= 128 && !value.chars().any(char::is_control))
-            .unwrap_or("4.5.14 LTS")
-            .to_owned();
         self.sessions
             .insert(context.session().to_owned(), session.clone());
-        self.versions
-            .insert(context.session().to_owned(), version_string);
+        self.runtimes.insert(context.session().to_owned(), profile);
         Ok(session)
     }
 
@@ -1863,6 +2445,17 @@ impl Driver for BlenderDriver {
             ));
         }
         let session = self.ensure_session(&context).await?;
+        let profile = self
+            .runtimes
+            .get(context.session())
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Blender session has no probed runtime profile",
+                )
+            })?;
+        profile.check_command(command)?;
         if authoring_runtime::handles(command) {
             let channel = NativeSession {
                 context: &context,
@@ -1876,9 +2469,9 @@ impl Driver for BlenderDriver {
                 authoring_runtime::execute(state, &channel, command, digest, args, &context).await;
             if state.poisoned() {
                 self.sessions.remove(context.session());
-                self.versions.remove(context.session());
+                self.runtimes.remove(context.session());
             }
-            let value = result?;
+            let value = result.map_err(|error| profile.annotate(error))?;
             Self::validate_output(&capability, &value)?;
             return Ok(value);
         }
@@ -1911,11 +2504,20 @@ impl Driver for BlenderDriver {
                 ) =>
             {
                 self.sessions.remove(context.session());
-                self.versions.remove(context.session());
+                self.runtimes.remove(context.session());
                 let _ = context.close_runtime_tool_session(&session).await;
-                return Err(error);
+                return Err(profile.annotate(error));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(profile.annotate(error)),
+        };
+        let value = if command == "driver.blender.introspect.summary" {
+            let mut value = value;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("support".into(), profile.support());
+            }
+            value
+        } else {
+            value
         };
         Self::validate_output(&capability, &value)?;
         Ok(value)
@@ -1927,7 +2529,10 @@ impl Driver for BlenderDriver {
             "healthy":host_tools,
             "runtime":"host-managed-v8",
             "sessions":self.sessions.len(),
-            "version":self.versions.values().next().cloned(),
+            "version":self.runtimes.values().next().map(|profile| profile.version_string.clone()),
+            "certified":self.runtimes.values().next().map(|profile| profile.certified),
+            "certified_versions":certified_series_labels(),
+            "disabled_features":self.runtimes.values().next().map(|profile| profile.missing.clone()).unwrap_or_default(),
             "arbitrary_python":false,
             "generic_operator_invoke":false
         }))
@@ -1949,6 +2554,171 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary_for(version: [u64; 3], missing: &[&str]) -> Value {
+        let features: serde_json::Map<String, Value> = RUNTIME_FEATURES
+            .iter()
+            .map(|(_, feature, _)| ((*feature).to_owned(), json!(!missing.contains(feature))))
+            .collect();
+        json!({
+            "version":version,
+            "version_string":format!("{}.{}.{}", version[0], version[1], version[2]),
+            "rna_types":2000,"operator_categories":40,"operators":2000,
+            "available_addons":20,"enabled_addons":10,
+            "features":features,
+            "arbitrary_python":false,"generic_operator_invoke":false
+        })
+    }
+
+    #[test]
+    fn certified_series_run_without_restrictions() {
+        for version in [[4, 5, 14], [4, 5, 17], [5, 3, 1]] {
+            let profile = RuntimeProfile::from_summary(&summary_for(version, &[])).unwrap();
+            assert!(profile.certified, "{version:?}");
+            assert!(profile.missing.is_empty());
+            profile
+                .check_command("driver.blender.grease.layer.add")
+                .unwrap();
+            let error = profile.annotate(Error::new(ErrorCode::BackendFailed, "boom"));
+            assert_eq!(error.message, "boom");
+        }
+    }
+
+    #[test]
+    fn uncertified_versions_start_and_gate_only_missing_families() {
+        let profile = RuntimeProfile::from_summary(&summary_for(
+            [4, 2, 23],
+            &[
+                "layered_actions",
+                "modern_grease_pencil",
+                "sequencer_strips",
+            ],
+        ))
+        .unwrap();
+        assert!(!profile.certified);
+        assert_eq!(
+            profile.missing,
+            [
+                "layered_actions",
+                "modern_grease_pencil",
+                "sequencer_strips"
+            ]
+        );
+        let error = profile
+            .check_command("driver.blender.action.slot.add")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(
+            error.message.contains("Blender 4.2.23"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("5.3 and 4.5"), "{}", error.message);
+        profile
+            .check_command("driver.blender.object.create")
+            .unwrap();
+        profile
+            .check_command("driver.blender.semantic.state")
+            .unwrap();
+        assert!(profile.warning().contains("layered_actions"));
+
+        let newer = RuntimeProfile::from_summary(&summary_for([6, 0, 0], &[])).unwrap();
+        assert!(!newer.certified);
+        newer
+            .check_command("driver.blender.grease.layer.add")
+            .unwrap();
+        let failure = newer.annotate(Error::new(ErrorCode::BackendFailed, "Blender rejected it"));
+        assert!(
+            failure
+                .message
+                .contains("Blender 6.0.0, which is not certified")
+        );
+        let refusal = newer.annotate(Error::invalid("bad name"));
+        assert_eq!(refusal.message, "bad name");
+        assert_eq!(newer.support()["certified"], false);
+    }
+
+    #[test]
+    fn too_old_or_unprobed_runtimes_are_refused() {
+        let error = RuntimeProfile::from_summary(&summary_for([4, 1, 1], &[])).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(
+            error.message.contains("older than 4.2"),
+            "{}",
+            error.message
+        );
+        let mut summary = summary_for([5, 3, 1], &[]);
+        summary.as_object_mut().unwrap().remove("features");
+        assert_eq!(
+            RuntimeProfile::from_summary(&summary).unwrap_err().code,
+            ErrorCode::ProtocolMismatch
+        );
+    }
+
+    #[test]
+    fn every_gated_family_names_registered_capabilities() {
+        let names: Vec<String> = capabilities()
+            .unwrap()
+            .into_iter()
+            .map(|capability| capability.descriptor.name)
+            .collect();
+        for (prefix, _, _) in RUNTIME_FEATURES {
+            assert!(
+                names.iter().any(|name| name.starts_with(prefix)),
+                "{prefix} gates no registered capability"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_schema_accepts_driver_support_block() {
+        let capability = capability("driver.blender.introspect.summary").unwrap();
+        let mut value = summary_for([5, 3, 1], &[]);
+        let profile = RuntimeProfile::from_summary(&value).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("support".into(), profile.support());
+        BlenderDriver::validate_output(&capability, &value).unwrap();
+    }
+
+    #[test]
+    fn adoption_scan_only_suggests_registered_operations() {
+        let names = capabilities()
+            .unwrap()
+            .into_iter()
+            .map(|capability| capability.descriptor.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        let governed: Vec<CommandDescriptor> = serde_json::from_str(LEGACY_DESCRIPTORS).unwrap();
+        let governed = governed
+            .into_iter()
+            .map(|descriptor| descriptor.name)
+            .filter(|name| name.starts_with("governed.blender."))
+            .collect::<std::collections::BTreeSet<_>>();
+        let start = SEMANTIC_PY.find("# ADOPTION-OPS-BEGIN").unwrap();
+        let end = SEMANTIC_PY.find("# ADOPTION-OPS-END").unwrap();
+        let section = &SEMANTIC_PY[start..end];
+        let mut checked = 0;
+        for literal in section.split('"').skip(1).step_by(2) {
+            if literal.starts_with("driver.blender.") {
+                assert!(
+                    names.contains(literal),
+                    "{literal} is not a Blender capability"
+                );
+                checked += 1;
+            } else if literal.starts_with("governed.blender.") {
+                assert!(
+                    governed.contains(literal),
+                    "{literal} is not a governed command"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "adoption op table was not found");
+        let scan = capability("driver.blender.adoption.scan").unwrap();
+        assert_eq!(scan.descriptor.risk, Risk::ReadOnly);
+        assert!(scan.descriptor.dry_run);
+    }
 
     #[test]
     fn curated_commands_are_migrated_without_generic_python_escape() {
@@ -2192,6 +2962,99 @@ mod tests {
                 &json!({"path":"scene.blend","typed":oversized,"expected_base":expected,"expected_state":expected})
             )
         );
+    }
+
+    #[test]
+    fn professional_operations_are_fixed_bounded_and_governed() {
+        let operations = operation_capabilities();
+        assert_eq!(operations.len(), 16);
+        for capability in &operations {
+            let name = &capability.descriptor.name;
+            assert!(
+                BRIDGE_PY.contains(&format!("\"{name}\": (operations.")),
+                "{name} must be wired to one fixed bridge method"
+            );
+            assert!(
+                capability.descriptor.risk.mutates(),
+                "{name} must be governed as a mutation"
+            );
+            assert!(!capability.descriptor.dry_run);
+            assert!(capability.descriptor.timeout_ms <= 300_000);
+            let input = serde_json::to_string(&capability.descriptor.input_schema).unwrap();
+            assert!(input.contains("\"additionalProperties\":false"), "{name}");
+            for forbidden in ["\"operator\"", "\"filepath\"", "\"path\"", "\"script\""] {
+                assert!(!input.contains(forbidden), "{name} exposes {forbidden}");
+            }
+        }
+        for destructive in [
+            "driver.blender.modifier.apply",
+            "driver.blender.mesh.boolean",
+            "driver.blender.object.join",
+            "driver.blender.mesh.separate",
+            "driver.blender.bake.texture",
+        ] {
+            let capability = operations
+                .iter()
+                .find(|capability| capability.descriptor.name == destructive)
+                .unwrap();
+            assert_eq!(capability.descriptor.risk, Risk::Destructive);
+            assert!(capability.descriptor.risk.sensitive());
+        }
+        let wired = BRIDGE_PY.matches("\": (operations.").count();
+        assert_eq!(
+            wired,
+            operations.len(),
+            "bridge wires an operation without a descriptor"
+        );
+    }
+
+    #[test]
+    fn professional_operations_call_only_reviewed_blender_operators() {
+        let allowed = [
+            "object.mode_set",
+            "mesh.reveal",
+            "mesh.select_all",
+            "object.modifier_apply",
+            "object.shade_smooth_by_angle",
+            "object.join",
+            "mesh.separate",
+            "object.origin_set",
+            "object.transform_apply",
+            "object.convert",
+            "uv.smart_project",
+            "uv.unwrap",
+            "uv.pack_islands",
+            "object.bake",
+        ];
+        let mut seen = 0;
+        for (index, _) in OPERATIONS_PY.match_indices("bpy.ops") {
+            let rest = &OPERATIONS_PY[index + "bpy.ops".len()..];
+            let identifier: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            let identifier = identifier.trim_start_matches('.');
+            assert!(
+                allowed.contains(&identifier),
+                "operations.py reaches unreviewed operator `bpy.ops{rest:.40}`"
+            );
+            seen += 1;
+        }
+        assert!(seen >= allowed.len());
+        for token in [
+            "eval(",
+            "exec(",
+            "__import__(",
+            "subprocess",
+            "os.system(",
+            "getattr(self.bpy.ops",
+            "filepath=",
+        ] {
+            assert!(
+                !OPERATIONS_PY.contains(token),
+                "operations.py contains {token}"
+            );
+        }
     }
 
     #[test]

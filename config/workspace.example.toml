@@ -1,6 +1,10 @@
 # Copy to a user-owned, mode-0600 config. Replace the project root before use.
 # Top-level settings MUST precede [policy] in TOML.
 # blender_socket = "/run/user/1000/semwright-blender/bridge.sock"
+# Blender add-on loopback endpoint (Windows, macOS, Linux without the socket). Defaults:
+# %LOCALAPPDATA%\Semwright\blender\bridge.json, ~/Library/Application Support/Semwright/blender/bridge.json,
+# ${XDG_STATE_HOME:-~/.local/state}/semwright/blender/bridge.json
+# blender_endpoint = "/home/YOUR_USER/.local/state/semwright/blender/bridge.json"
 # plugins = ["/home/YOUR_USER/.config/semwright/stats.json"]
 
 # Linux application launch targets are explicit owner pins, never PATH discovery.
@@ -30,8 +34,11 @@ write = true
 # write = true
 
 [browser]
-# Browser launch is disabled by default. To enable the Linux built-in Chromium backend,
-# uncomment both fields and pin the exact canonical executable selected by the owner.
+# Browser launch is disabled by default. To enable the built-in Chromium backend (Linux and
+# Windows), uncomment both fields and pin the exact canonical executable selected by the owner.
+# On Windows, Google Chrome or Microsoft Edge from Program Files works, for example
+# "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"; get the pin with
+# (Get-FileHash -Algorithm SHA256 '<path>').Hash.ToLower(). Re-pin after a browser update.
 # executable = "/absolute/canonical/path/to/chromium-family-executable"
 # sha256 = "<64 lowercase hexadecimal characters>"
 allowed_origins = ["http://127.0.0.1:8000"]

@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HWND, LPARAM, RECT, WPARAM},
         System::Threading::{
             GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -75,11 +75,20 @@ pub fn process_creation_time(pid: u32) -> Result<u64> {
     // SAFETY: query-only process handle, explicitly closed below.
     let handle =
         // SAFETY: the HWND/process handle and output storage come from the synchronous Win32 enumeration/query path and remain valid for this call.
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|_| {
-            Error::new(
-                ErrorCode::StaleReference,
-                "Windows process no longer exists",
-            )
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|error| {
+            // Protected system processes (csrss.exe owns the UIA desktop root) refuse even a
+            // limited query handle to a normal user. That is not a vanished process.
+            if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                Error::new(
+                    ErrorCode::PermissionDenied,
+                    "Windows process is protected and cannot be queried",
+                )
+            } else {
+                Error::new(
+                    ErrorCode::StaleReference,
+                    "Windows process no longer exists",
+                )
+            }
         })?;
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
@@ -204,4 +213,96 @@ pub fn to_json(w: &NativeWindow) -> Value {
         "bounds": { "x": w.rect.left, "y": w.rect.top,
                     "width": w.rect.right - w.rect.left, "height": w.rect.bottom - w.rect.top }
     })
+}
+
+/// Runs the current thread per-monitor DPI aware (v2) until dropped, so window bounds, cursor
+/// positions and hit tests use physical pixels on every monitor. The previous context is
+/// restored on drop; the broker process itself keeps its own awareness.
+pub struct PhysicalPixelScope(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+
+impl PhysicalPixelScope {
+    pub fn enter() -> Self {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        // SAFETY: changes only this thread's awareness; the previous value is restored on drop.
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for PhysicalPixelScope {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: restores the context returned by SetThreadDpiAwarenessContext on this thread.
+            unsafe {
+                windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
+/// Visible window frame in physical virtual-desktop pixels (DWM extended frame bounds, which
+/// excludes the invisible resize border and matches what Windows.Graphics.Capture returns).
+/// Call inside a [`PhysicalPixelScope`].
+pub fn frame_bounds(hwnd: HWND) -> Result<crate::geometry::Rect> {
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    let mut rect = RECT::default();
+    // SAFETY: rect is a properly sized RECT owned by this frame; hwnd was revalidated by caller.
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if dwm.is_err() {
+        // SAFETY: as above; GetWindowRect is the documented fallback without DWM composition.
+        unsafe { GetWindowRect(hwnd, &mut rect) }
+            .map_err(|_| Error::new(ErrorCode::StaleReference, "Window bounds unavailable"))?;
+    }
+    crate::geometry::Rect::from_edges(rect.left, rect.top, rect.right, rect.bottom)
+}
+
+/// Whole virtual desktop (every monitor) in physical pixels. Call inside a
+/// [`PhysicalPixelScope`].
+pub fn virtual_desktop() -> Result<crate::geometry::Rect> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: GetSystemMetrics has no preconditions.
+    let (x, y, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    crate::geometry::Rect::from_edges(x, y, x.saturating_add(w), y.saturating_add(h))
+}
+
+/// DPI scale of the monitor the window is on (1.0 = 96 DPI).
+pub fn dpi_scale(hwnd: HWND) -> f64 {
+    // SAFETY: GetDpiForWindow returns 0 for an invalid window and has no other effects.
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+}
+
+/// True when the top-level window under a physical point is `hwnd` itself, so a click there
+/// cannot land on another application that overlaps it. Call inside a [`PhysicalPixelScope`].
+pub fn owns_point(hwnd: HWND, x: i32, y: i32) -> bool {
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
+    };
+    // SAFETY: WindowFromPoint and GetAncestor only read window manager state.
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hit.0.is_null() {
+        return false;
+    }
+    // SAFETY: as above.
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    root == hwnd || hit == hwnd
 }
