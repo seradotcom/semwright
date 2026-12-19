@@ -1,6 +1,6 @@
 //! Bounded font metadata through maintained Fontations table readers.
 //!
-//! This adapter preserves the product's Unicode selection and glyph arithmetic.
+//! Unicode selection and glyph arithmetic stay in this module; the readers only parse tables.
 //! It does not shape text, interpret outlines, install fonts, or grant permissions.
 use read_fonts::{
     FontRead, FontRef, MinByteRange, TableProvider,
@@ -90,7 +90,7 @@ impl<'a> Face<'a> {
                 return None;
             }
             for axis in records {
-                // Preserve the prior normalization around the default coordinate.
+                // Normalize around the default coordinate.
                 let default = axis.default_value().to_f32();
                 axes.push(Axis {
                     tag: axis.axis_tag(),
@@ -178,7 +178,7 @@ fn family_names(font: &FontRef<'_>) -> Option<Vec<String>> {
     let strings = name.string_data();
     let mut names = Vec::new();
     for record in records {
-        // An invalid record terminated the previous reader's iterator.
+        // An invalid record ends the iteration.
         if record.platform_id() > 4 {
             break;
         }
@@ -201,7 +201,7 @@ fn family_names(font: &FontRef<'_>) -> Option<Vec<String>> {
             continue;
         }
         // Unlike NameString's Display, this never replaces an invalid surrogate.
-        // Discarding an odd trailing byte preserves the prior reader's behavior.
+        // An odd trailing byte is discarded.
         let units = raw
             .as_chunks::<2>()
             .0
@@ -312,7 +312,7 @@ fn map_character(cmap: &Cmap<'_>, cp: u32) -> Option<u16> {
         let subdata = data.split_off(offset)?;
         let format = subdata.read_at::<u16>(0).ok()?;
         match format {
-            8 => continue, // recognized previously, but no nominal glyph mapping
+            8 => continue, // a valid format with no nominal glyph mapping
             0 | 2 | 4 | 6 | 10 | 12 | 13 | 14 => {}
             _ => return None, // invalid record ends selection, even for another platform
         }

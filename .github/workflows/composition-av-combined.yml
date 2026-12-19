@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/combined-av-evidence-venv"
-          "$RUNNER_TEMP/combined-av-evidence-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: -r tooling/requirements/mlt-g2-custody.txt
+          "$RUNNER_TEMP/combined-av-evidence-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: -r tooling/requirements/mlt-evidence-custody.txt
           mkdir -p verification/composition-av
           "$RUNNER_TEMP/combined-av-evidence-venv/bin/python" -m unittest discover -s tooling/tests -p test_ci_av_original_egress.py -v
           "$RUNNER_TEMP/combined-av-evidence-venv/bin/python" tooling/ci_av_originals_egress.py preflight
