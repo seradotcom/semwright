@@ -8,7 +8,7 @@ import secrets
 import stat
 from pathlib import Path
 
-from .validation import CommandError, validate
+from .validation import CommandError, ensure_nodes, validate
 from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
@@ -112,6 +112,23 @@ def _cycles_device_info(device):
         if not isinstance(result[key], str) or len(result[key]) > 256 or "\x00" in result[key]:
             raise CommandError("ResourceExhausted", "Cycles device identity exceeds its bounded contract")
     return result
+
+
+EEVEE_IDENTIFIERS = ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
+
+
+def render_engine_identifier(scene, engine):
+    """Map either EEVEE spelling to the one this Blender build registers.
+
+    Blender 4.2-4.5 calls EEVEE `BLENDER_EEVEE_NEXT`; Blender 5 renamed it back to `BLENDER_EEVEE`.
+    """
+    if engine not in EEVEE_IDENTIFIERS:
+        return engine
+    available = {item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items}
+    for candidate in (engine,) + EEVEE_IDENTIFIERS:
+        if candidate in available:
+            return candidate
+    return engine
 
 
 def configure_cycles(bpy, scene, device, backend):
@@ -257,7 +274,7 @@ class Commands:
             material.diffuse_color = args.get("color", [0.8, 0.8, 0.8, 1.0])
             material.roughness = args.get("roughness", 0.5)
             material.metallic = args.get("metallic", 0.0)
-            material.use_nodes = True
+            ensure_nodes(material)
             shader = material.node_tree.nodes.get("Principled BSDF")
             if shader is not None:
                 shader.inputs["Base Color"].default_value = material.diffuse_color
@@ -275,7 +292,7 @@ class Commands:
                 obj.data.materials.append(material)
             return {"changed": True}
         if command == "blender.render.settings":
-            target_engine = args.get("engine", scene.render.engine)
+            target_engine = render_engine_identifier(scene, args.get("engine", scene.render.engine))
             if ("device" in args or "backend" in args) and target_engine != "CYCLES":
                 raise CommandError("Unsupported", "Device selection is supported for Cycles only")
             if args.get("device") == "CPU" and args.get("backend", "AUTO") != "AUTO":
@@ -287,7 +304,7 @@ class Commands:
             scene.render.resolution_percentage = 100
             if "engine" in args:
                 try:
-                    scene.render.engine = args["engine"]
+                    scene.render.engine = render_engine_identifier(scene, args["engine"])
                 except TypeError as error:
                     raise CommandError("Unsupported", "Requested render engine is absent") from error
             if "samples" in args:

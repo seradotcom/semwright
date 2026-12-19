@@ -327,6 +327,31 @@ fn sid_matches(sid: PSID, expected: &[u8]) -> bool {
     unsafe { EqualSid(sid, PSID(expected.as_ptr().cast_mut().cast())).is_ok() }
 }
 
+/// Access bits that only trusted principals may hold on a pinned executable (and, for private
+/// data, any read access as well). The write side deliberately avoids `FILE_GENERIC_WRITE`: it
+/// includes `READ_CONTROL` and `SYNCHRONIZE`, which every ordinary read-and-execute grant
+/// (`0x1200a9`, e.g. BUILTIN\Users on Program Files) also carries, and would make every
+/// installed application look writable by Users.
+fn restricted_file_rights(private_data: bool) -> u32 {
+    let mutation = FILE_WRITE_DATA.0
+        | FILE_APPEND_DATA.0
+        | FILE_WRITE_EA.0
+        | FILE_WRITE_ATTRIBUTES.0
+        | DELETE.0
+        | WRITE_DAC.0
+        | WRITE_OWNER.0
+        | GENERIC_WRITE.0
+        | GENERIC_ALL.0;
+    // Private data stays as strict as before: any read grant, including the composite
+    // FILE_GENERIC_READ (attributes, extended attributes, security descriptor), is refused.
+    let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
+    if private_data {
+        mutation | confidential
+    } else {
+        mutation
+    }
+}
+
 fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Result<()> {
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -395,22 +420,7 @@ fn verify_trusted_file_acl(file: &File, kind: &str, private_data: bool) -> Resul
         ));
     }
 
-    let mutation = FILE_WRITE_DATA.0
-        | FILE_APPEND_DATA.0
-        | FILE_WRITE_EA.0
-        | FILE_WRITE_ATTRIBUTES.0
-        | DELETE.0
-        | WRITE_DAC.0
-        | WRITE_OWNER.0
-        | FILE_GENERIC_WRITE.0
-        | GENERIC_WRITE.0
-        | GENERIC_ALL.0;
-    let confidential = FILE_READ_DATA.0 | FILE_GENERIC_READ.0 | GENERIC_READ.0 | GENERIC_ALL.0;
-    let restricted = if private_data {
-        mutation | confidential
-    } else {
-        mutation
-    };
+    let restricted = restricted_file_rights(private_data);
 
     for index in 0..acl_info.AceCount {
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -2687,6 +2697,29 @@ impl SandboxLauncher for WindowsSandbox {
 #[cfg(test)]
 mod verifier_tests {
     use super::*;
+
+    #[test]
+    fn read_and_execute_grants_are_not_restricted_rights() {
+        // The mask Windows writes for "RX" on Program Files (BUILTIN\Users, app packages).
+        let read_execute = 0x0012_00a9;
+        assert_eq!(read_execute & restricted_file_rights(false), 0);
+        // Read access to private data is still confidential.
+        assert_ne!(read_execute & restricted_file_rights(true), 0);
+        for write in [
+            FILE_WRITE_DATA.0,
+            FILE_APPEND_DATA.0,
+            FILE_WRITE_EA.0,
+            FILE_WRITE_ATTRIBUTES.0,
+            DELETE.0,
+            WRITE_DAC.0,
+            WRITE_OWNER.0,
+            GENERIC_WRITE.0,
+            GENERIC_ALL.0,
+            FILE_GENERIC_WRITE.0,
+        ] {
+            assert_ne!(write & restricted_file_rights(false), 0);
+        }
+    }
 
     #[test]
     fn hardened_staged_executable_passes_acl_digest_and_pe_verification() {

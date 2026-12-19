@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- The Chromium DOM backend (`browser.*`) now runs on Windows with Google Chrome or Microsoft Edge,
+  so web apps are driven by DOM operations instead of pixels. It keeps the Linux contract: disabled
+  until the owner pins the executable and its SHA-256, a disposable owner-only profile, a loopback
+  DevTools endpoint, the origin allowlist, and the usual policy, approval and audit. Every browser
+  process runs in a Windows Job Object, so nothing is left running after shutdown.
+- Blender 5 is now the target for the Blender driver. Blender 5.3 and Blender 4.5 LTS are certified
+  and tested in CI. Other versions from 4.2 on also start: the driver checks which Blender APIs are
+  present and turns off only the operations that need a missing one, with a message that names the
+  missing API and the certified versions. `driver.blender.introspect.summary` and the driver health
+  report show the running version, whether it is certified and what is turned off. Versions older
+  than 4.2 are refused. On Blender 5, Grease Pencil operations use the renamed `grease_pencils` root,
+  the new `annotations` root is managed, and `blender.render.settings` accepts both `BLENDER_EEVEE`
+  and `BLENDER_EEVEE_NEXT`.
 - The Blender bridge works on Windows and macOS. The add-on serves authenticated loopback
   (`127.0.0.1`, token proven with HMAC-SHA256 in both directions, private `bridge.json`) on every
   system and keeps the Linux Unix socket. New `blender.file.save_new` saves a copy that never

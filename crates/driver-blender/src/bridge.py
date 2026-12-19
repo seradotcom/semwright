@@ -379,6 +379,25 @@ def search_addons(args):
     return {"items": items, "truncated": matched > len(items)}
 
 
+def features():
+    """Probe the Blender APIs that whole operation families depend on.
+
+    The driver disables only the families whose API this Blender build lacks, so versions outside the
+    certified set keep every operation they can actually perform.
+    """
+    types = bpy.types
+    sequence_editor = getattr(types, "SequenceEditor", None)
+    return {
+        "layered_actions": hasattr(types, "ActionSlot") and hasattr(types, "ActionChannelbag"),
+        "modern_grease_pencil": hasattr(types, "GreasePencilDrawing"),
+        "sequencer_strips": sequence_editor is not None and "strips" in sequence_editor.bl_rna.properties,
+        "hair_curves": hasattr(bpy.data, "hair_curves") and hasattr(types, "Curves"),
+        "bone_collections": hasattr(types, "BoneCollection"),
+        "node_interface": hasattr(types, "NodeTreeInterface"),
+        "gltf_export": "io_scene_gltf2" in bpy.context.preferences.addons,
+    }
+
+
 def summary():
     type_count = sum(1 for _ in iter_types())
     categories = set()
@@ -396,6 +415,7 @@ def summary():
         "operators": operator_count,
         "available_addons": len(modules),
         "enabled_addons": len(enabled),
+        "features": features(),
         "arbitrary_python": False,
         "generic_operator_invoke": False,
     }

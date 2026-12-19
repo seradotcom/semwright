@@ -25,7 +25,49 @@ const FONT_CONFIG_MOUNT: &str = "font-config";
 const BLENDER_TOOL: &str = "blender";
 const SESSION_RUNNER_TOOL: &str = "blender-session-runner";
 const MAX_DRIVER_SESSIONS: usize = 2;
-const SUPPORTED_BLENDER_VERSION: [u64; 3] = [4, 5, 14];
+/// Blender release series verified end to end in CI on Linux, macOS and Windows.
+const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
+/// Oldest Blender the driver starts against. Newer uncertified versions start too, with operation
+/// families gated by the runtime feature probe instead of a fixed version list.
+const MINIMUM_BLENDER_VERSION: [u64; 3] = [4, 2, 0];
+/// Operation families and the probed Blender API each one needs (see `features()` in bridge.py).
+const RUNTIME_FEATURES: [(&str, &str, &str); 7] = [
+    (
+        "driver.blender.action.",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.grease.",
+        "modern_grease_pencil",
+        "layered Grease Pencil data",
+    ),
+    (
+        "driver.blender.sequence.",
+        "sequencer_strips",
+        "the strip-based Sequencer API",
+    ),
+    (
+        "driver.blender.hair_curves.",
+        "hair_curves",
+        "hair Curves data",
+    ),
+    (
+        "driver.blender.bone_collection.",
+        "bone_collections",
+        "bone collections",
+    ),
+    (
+        "driver.blender.node.interface.",
+        "node_interface",
+        "node tree interfaces",
+    ),
+    (
+        "driver.blender.export.glb",
+        "gltf_export",
+        "the bundled glTF exporter",
+    ),
+];
 const LEGACY_DESCRIPTORS: &str = include_str!("../../../schemas/commands.json");
 #[cfg(test)]
 const SEMANTIC_PY: &str = include_str!("semantic.py");
@@ -124,7 +166,7 @@ fn introspection_capabilities() -> Vec<Capability> {
     vec![
         descriptor(
             "driver.blender.introspect.summary",
-            "Inspect Blender version and bounded RNA/operator/add-on counts",
+            "Inspect Blender version, certification, probed features and bounded RNA/operator/add-on counts",
             json!({"type":"object","additionalProperties":false}),
             json!({
                 "type":"object",
@@ -136,10 +178,34 @@ fn introspection_capabilities() -> Vec<Capability> {
                     "operators":{"type":"integer","minimum":0,"maximum":100000},
                     "available_addons":{"type":"integer","minimum":0,"maximum":10000},
                     "enabled_addons":{"type":"integer","minimum":0,"maximum":10000},
+                    "features":{
+                        "type":"object",
+                        "properties":{
+                            "layered_actions":{"type":"boolean"},
+                            "modern_grease_pencil":{"type":"boolean"},
+                            "sequencer_strips":{"type":"boolean"},
+                            "hair_curves":{"type":"boolean"},
+                            "bone_collections":{"type":"boolean"},
+                            "node_interface":{"type":"boolean"},
+                            "gltf_export":{"type":"boolean"}
+                        },
+                        "required":["layered_actions","modern_grease_pencil","sequencer_strips","hair_curves","bone_collections","node_interface","gltf_export"],
+                        "additionalProperties":false
+                    },
+                    "support":{
+                        "type":"object",
+                        "properties":{
+                            "certified":{"type":"boolean"},
+                            "certified_versions":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":16}},
+                            "disabled_features":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":64}}
+                        },
+                        "required":["certified","certified_versions","disabled_features"],
+                        "additionalProperties":false
+                    },
                     "arbitrary_python":{"const":false},
                     "generic_operator_invoke":{"const":false}
                 },
-                "required":["version","version_string","rna_types","operator_categories","operators","available_addons","enabled_addons","arbitrary_python","generic_operator_invoke"],
+                "required":["version","version_string","rna_types","operator_categories","operators","available_addons","enabled_addons","features","support","arbitrary_python","generic_operator_invoke"],
                 "additionalProperties":false
             }),
             &["rna", "operator", "addon"],
@@ -252,7 +318,7 @@ fn semantic_ref_schema() -> Value {
 }
 
 fn semantic_root_schema() -> Value {
-    json!({"type":"string","enum":["actions","armatures","brushes","cache_files","cameras","collections","curves","fonts","grease_pencils","grease_pencils_v3","hair_curves","images","lattices","lights","lightprobes","linestyles","masks","materials","meshes","metaballs","movieclips","node_groups","objects","paint_curves","palettes","particles","pointclouds","scenes","shape_keys","sounds","speakers","textures","volumes","worlds"]})
+    json!({"type":"string","enum":["actions","annotations","armatures","brushes","cache_files","cameras","collections","curves","fonts","grease_pencils","grease_pencils_v3","hair_curves","images","lattices","lights","lightprobes","linestyles","masks","materials","meshes","metaballs","movieclips","node_groups","objects","paint_curves","palettes","particles","pointclouds","scenes","shape_keys","sounds","speakers","textures","volumes","worlds"]})
 }
 
 fn semantic_value_schema() -> Value {
@@ -2052,9 +2118,151 @@ async fn execute_effect(channel: &NativeSession<'_>, command: &str, args: Value)
     }
 }
 
+fn certified_series_labels() -> Vec<String> {
+    CERTIFIED_BLENDER_SERIES
+        .iter()
+        .map(|[major, minor]| format!("{major}.{minor}"))
+        .collect()
+}
+
+/// What one Blender session can do, decided once from its probed summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeProfile {
+    version: [u64; 3],
+    version_string: String,
+    certified: bool,
+    /// Probed features this Blender lacks; their operation families are disabled.
+    missing: Vec<String>,
+}
+
+impl RuntimeProfile {
+    fn from_summary(summary: &Value) -> Result<Self> {
+        let version = summary
+            .get("version")
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == 3)
+            .and_then(|values| {
+                Some([
+                    values[0].as_u64()?,
+                    values[1].as_u64()?,
+                    values[2].as_u64()?,
+                ])
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolMismatch,
+                    "Blender summary omitted its bounded semantic version",
+                )
+            })?;
+        let [major, minor, patch] = version;
+        if version < MINIMUM_BLENDER_VERSION {
+            let [min_major, min_minor, _] = MINIMUM_BLENDER_VERSION;
+            return Err(Error::unavailable(format!(
+                "Blender {major}.{minor}.{patch} is older than {min_major}.{min_minor}, the oldest version Semwright supports; install Blender {}",
+                certified_series_labels().join(" or ")
+            )));
+        }
+        let features = summary
+            .get("features")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolMismatch,
+                    "Blender summary omitted its runtime feature probe",
+                )
+            })?;
+        let mut missing = Vec::new();
+        for (_, feature, _) in RUNTIME_FEATURES {
+            if features.get(feature).and_then(Value::as_bool) != Some(true)
+                && !missing.iter().any(|known| known == feature)
+            {
+                missing.push(feature.to_owned());
+            }
+        }
+        let version_string = summary
+            .get("version_string")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() <= 128 && !value.chars().any(char::is_control))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{major}.{minor}.{patch}"));
+        Ok(Self {
+            version,
+            version_string,
+            certified: CERTIFIED_BLENDER_SERIES.contains(&[major, minor]),
+            missing,
+        })
+    }
+
+    fn label(&self) -> String {
+        let [major, minor, patch] = self.version;
+        format!("Blender {major}.{minor}.{patch}")
+    }
+
+    fn warning(&self) -> String {
+        let mut text = format!(
+            "{} is not a certified version (certified: {}); operations run after a feature probe",
+            self.label(),
+            certified_series_labels().join(", ")
+        );
+        if !self.missing.is_empty() {
+            text.push_str(&format!(
+                "; disabled because this Blender lacks them: {}",
+                self.missing.join(", ")
+            ));
+        }
+        text
+    }
+
+    /// Refuses a command whose operation family needs an API this Blender lacks.
+    fn check_command(&self, command: &str) -> Result<()> {
+        for (prefix, feature, description) in RUNTIME_FEATURES {
+            if command.starts_with(prefix) && self.missing.iter().any(|known| known == feature) {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "{command} needs {description}, which {} does not provide; Blender {} supports it",
+                        self.label(),
+                        certified_series_labels().join(" and ")
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Names the uncertified version in a failure so it is never mistaken for a certified result.
+    fn annotate(&self, mut error: Error) -> Error {
+        if !self.certified
+            && !matches!(
+                error.code,
+                ErrorCode::InvalidArgument
+                    | ErrorCode::PolicyDenied
+                    | ErrorCode::PermissionDenied
+                    | ErrorCode::ConsentRequired
+                    | ErrorCode::Cancelled
+            )
+        {
+            error.message = format!(
+                "{} (ran on {}, which is not certified; the failure may be version-related)",
+                error.message,
+                self.label()
+            );
+        }
+        error
+    }
+
+    fn support(&self) -> Value {
+        json!({
+            "certified":self.certified,
+            "certified_versions":certified_series_labels(),
+            "disabled_features":self.missing,
+        })
+    }
+}
+
 struct BlenderDriver {
     sessions: BTreeMap<String, RuntimeToolSession>,
-    versions: BTreeMap<String, String>,
+    runtimes: BTreeMap<String, RuntimeProfile>,
     authoring: BTreeMap<String, authoring_runtime::State>,
 }
 
@@ -2062,7 +2270,7 @@ impl BlenderDriver {
     async fn start() -> Result<Self> {
         Ok(Self {
             sessions: BTreeMap::new(),
-            versions: BTreeMap::new(),
+            runtimes: BTreeMap::new(),
             authoring: BTreeMap::new(),
         })
     }
@@ -2131,39 +2339,19 @@ impl BlenderDriver {
                 return Err(error);
             }
         };
-        let version = summary
-            .get("version")
-            .and_then(Value::as_array)
-            .filter(|values| values.len() == 3)
-            .and_then(|values| {
-                Some([
-                    values[0].as_u64()?,
-                    values[1].as_u64()?,
-                    values[2].as_u64()?,
-                ])
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProtocolMismatch,
-                    "Blender summary omitted its bounded semantic version",
-                )
-            })?;
-        if version != SUPPORTED_BLENDER_VERSION {
-            let _ = context.close_runtime_tool_session(&session).await;
-            return Err(Error::unavailable(
-                "Owner-pinned Blender version is not the supported 4.5.14 LTS runtime",
-            ));
+        let profile = match RuntimeProfile::from_summary(&summary) {
+            Ok(profile) => profile,
+            Err(error) => {
+                let _ = context.close_runtime_tool_session(&session).await;
+                return Err(error);
+            }
+        };
+        if !profile.certified {
+            eprintln!("{}", profile.warning());
         }
-        let version_string = summary
-            .get("version_string")
-            .and_then(Value::as_str)
-            .filter(|value| value.len() <= 128 && !value.chars().any(char::is_control))
-            .unwrap_or("4.5.14 LTS")
-            .to_owned();
         self.sessions
             .insert(context.session().to_owned(), session.clone());
-        self.versions
-            .insert(context.session().to_owned(), version_string);
+        self.runtimes.insert(context.session().to_owned(), profile);
         Ok(session)
     }
 
@@ -2256,6 +2444,17 @@ impl Driver for BlenderDriver {
             ));
         }
         let session = self.ensure_session(&context).await?;
+        let profile = self
+            .runtimes
+            .get(context.session())
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Blender session has no probed runtime profile",
+                )
+            })?;
+        profile.check_command(command)?;
         if authoring_runtime::handles(command) {
             let channel = NativeSession {
                 context: &context,
@@ -2269,9 +2468,9 @@ impl Driver for BlenderDriver {
                 authoring_runtime::execute(state, &channel, command, digest, args, &context).await;
             if state.poisoned() {
                 self.sessions.remove(context.session());
-                self.versions.remove(context.session());
+                self.runtimes.remove(context.session());
             }
-            let value = result?;
+            let value = result.map_err(|error| profile.annotate(error))?;
             Self::validate_output(&capability, &value)?;
             return Ok(value);
         }
@@ -2304,11 +2503,20 @@ impl Driver for BlenderDriver {
                 ) =>
             {
                 self.sessions.remove(context.session());
-                self.versions.remove(context.session());
+                self.runtimes.remove(context.session());
                 let _ = context.close_runtime_tool_session(&session).await;
-                return Err(error);
+                return Err(profile.annotate(error));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(profile.annotate(error)),
+        };
+        let value = if command == "driver.blender.introspect.summary" {
+            let mut value = value;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("support".into(), profile.support());
+            }
+            value
+        } else {
+            value
         };
         Self::validate_output(&capability, &value)?;
         Ok(value)
@@ -2320,7 +2528,10 @@ impl Driver for BlenderDriver {
             "healthy":host_tools,
             "runtime":"host-managed-v8",
             "sessions":self.sessions.len(),
-            "version":self.versions.values().next().cloned(),
+            "version":self.runtimes.values().next().map(|profile| profile.version_string.clone()),
+            "certified":self.runtimes.values().next().map(|profile| profile.certified),
+            "certified_versions":certified_series_labels(),
+            "disabled_features":self.runtimes.values().next().map(|profile| profile.missing.clone()).unwrap_or_default(),
             "arbitrary_python":false,
             "generic_operator_invoke":false
         }))
@@ -2342,6 +2553,133 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary_for(version: [u64; 3], missing: &[&str]) -> Value {
+        let features: serde_json::Map<String, Value> = RUNTIME_FEATURES
+            .iter()
+            .map(|(_, feature, _)| ((*feature).to_owned(), json!(!missing.contains(feature))))
+            .collect();
+        json!({
+            "version":version,
+            "version_string":format!("{}.{}.{}", version[0], version[1], version[2]),
+            "rna_types":2000,"operator_categories":40,"operators":2000,
+            "available_addons":20,"enabled_addons":10,
+            "features":features,
+            "arbitrary_python":false,"generic_operator_invoke":false
+        })
+    }
+
+    #[test]
+    fn certified_series_run_without_restrictions() {
+        for version in [[4, 5, 14], [4, 5, 17], [5, 3, 1]] {
+            let profile = RuntimeProfile::from_summary(&summary_for(version, &[])).unwrap();
+            assert!(profile.certified, "{version:?}");
+            assert!(profile.missing.is_empty());
+            profile
+                .check_command("driver.blender.grease.layer.add")
+                .unwrap();
+            let error = profile.annotate(Error::new(ErrorCode::BackendFailed, "boom"));
+            assert_eq!(error.message, "boom");
+        }
+    }
+
+    #[test]
+    fn uncertified_versions_start_and_gate_only_missing_families() {
+        let profile = RuntimeProfile::from_summary(&summary_for(
+            [4, 2, 23],
+            &[
+                "layered_actions",
+                "modern_grease_pencil",
+                "sequencer_strips",
+            ],
+        ))
+        .unwrap();
+        assert!(!profile.certified);
+        assert_eq!(
+            profile.missing,
+            [
+                "layered_actions",
+                "modern_grease_pencil",
+                "sequencer_strips"
+            ]
+        );
+        let error = profile
+            .check_command("driver.blender.action.slot.add")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(
+            error.message.contains("Blender 4.2.23"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("5.3 and 4.5"), "{}", error.message);
+        profile
+            .check_command("driver.blender.object.create")
+            .unwrap();
+        profile
+            .check_command("driver.blender.semantic.state")
+            .unwrap();
+        assert!(profile.warning().contains("layered_actions"));
+
+        let newer = RuntimeProfile::from_summary(&summary_for([6, 0, 0], &[])).unwrap();
+        assert!(!newer.certified);
+        newer
+            .check_command("driver.blender.grease.layer.add")
+            .unwrap();
+        let failure = newer.annotate(Error::new(ErrorCode::BackendFailed, "Blender rejected it"));
+        assert!(
+            failure
+                .message
+                .contains("Blender 6.0.0, which is not certified")
+        );
+        let refusal = newer.annotate(Error::invalid("bad name"));
+        assert_eq!(refusal.message, "bad name");
+        assert_eq!(newer.support()["certified"], false);
+    }
+
+    #[test]
+    fn too_old_or_unprobed_runtimes_are_refused() {
+        let error = RuntimeProfile::from_summary(&summary_for([4, 1, 1], &[])).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(
+            error.message.contains("older than 4.2"),
+            "{}",
+            error.message
+        );
+        let mut summary = summary_for([5, 3, 1], &[]);
+        summary.as_object_mut().unwrap().remove("features");
+        assert_eq!(
+            RuntimeProfile::from_summary(&summary).unwrap_err().code,
+            ErrorCode::ProtocolMismatch
+        );
+    }
+
+    #[test]
+    fn every_gated_family_names_registered_capabilities() {
+        let names: Vec<String> = capabilities()
+            .unwrap()
+            .into_iter()
+            .map(|capability| capability.descriptor.name)
+            .collect();
+        for (prefix, _, _) in RUNTIME_FEATURES {
+            assert!(
+                names.iter().any(|name| name.starts_with(prefix)),
+                "{prefix} gates no registered capability"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_schema_accepts_driver_support_block() {
+        let capability = capability("driver.blender.introspect.summary").unwrap();
+        let mut value = summary_for([5, 3, 1], &[]);
+        let profile = RuntimeProfile::from_summary(&value).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("support".into(), profile.support());
+        BlenderDriver::validate_output(&capability, &value).unwrap();
+    }
 
     #[test]
     fn adoption_scan_only_suggests_registered_operations() {
