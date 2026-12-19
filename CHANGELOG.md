@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Semwright Evals report two authority measures per task, read from the broker audit journal:
+  human interventions (approval questions a person actually saw, by answer and surface) and
+  unneeded authority (session grants issued during the task that it never used).
+  `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
+  or say why they were not measured. See
+  [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed

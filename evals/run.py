@@ -5,11 +5,16 @@
         [--provider anthropic|openai --model MODEL] [--reference all|NAME,...]
         [--arms plain,semwright] [--prompts natural,explicit] [--repeat N]
     python3 evals/run.py summarize DIR [--markdown FILE]
+    python3 evals/run.py measure AUDIT_DIR [--session ID | --session-tag TAG] [--since-ms MS] [--until-ms MS]
 
 With --reference, fixed reference plans run instead of a model (no API key needed); CI uses this to
 prove the task and its checker. With --provider, a model runs every arm x prompt --repeat times.
 Each run gets its own directory with record.json, transcript.json, verdict.json, result.blend and
 the Blender log.
+
+`measure` reads a broker audit directory and prints, for one task, the human interventions
+(approval questions a person saw) and the unneeded authority (session grants the task never used).
+Runs whose arm does not go through the broker record both as not measured, with the reason.
 """
 from __future__ import annotations
 
@@ -24,12 +29,18 @@ from pathlib import Path
 EVALS = Path(__file__).resolve().parent
 sys.path.insert(0, str(EVALS))
 
-from harness import agent, evidence  # noqa: E402
+from harness import agent, authority, evidence  # noqa: E402
 from blender import toolsets  # noqa: E402
 from blender.runtime import REPO, ArmProcess, BlenderCommand  # noqa: E402
 from blender.preservation import references  # noqa: E402
 
 PRESERVATION = EVALS / "blender/preservation"
+# Neither arm runs behind the broker yet: plain is raw Python, and semwright talks to the driver
+# bridge directly. Say so in every record instead of reporting zero interventions.
+NO_BROKER = {
+    "plain": "plain arm runs without the broker; nothing asks for approval",
+    "semwright": "semwright arm calls the Blender driver bridge directly, without the broker",
+}
 # Every run is billed by the provider; a typo in --repeat should not be.
 MAX_REPEAT = 20
 
@@ -64,6 +75,8 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
         "start_sha256": evidence.sha256_file(start), "result_sha256": None,
         "status": "ERROR", "checks": {}, "collateral_objects": [], "changed_datablocks": [], "error": None,
         "metrics": {name: None for name in evidence.METRICS},
+        "started_unix_ms": int(time.time() * 1000), "finished_unix_ms": None,
+        "authority": authority.not_measured(NO_BROKER.get(arm, "arm does not go through the broker")),
     }
     tools = toolsets.tools_for(arm)
     started = time.monotonic()
@@ -101,6 +114,7 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
                 "changed_datablocks": verdict["changed_datablocks"], "blender_version": verdict["blender_version"],
                 "result_sha256": evidence.sha256_file(run_dir / "result.blend"),
             })
+    record["finished_unix_ms"] = int(time.time() * 1000)
     evidence.validate_record(record)
     (run_dir / "record.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
@@ -132,7 +146,7 @@ def preservation(args) -> int:
                     records.append(run_one(command, task, start, out / run_id, arm, prompt, provider, max_turns=args.max_turns))
     for record in records:
         expectation = "" if record.get("expected") is None else f" (expected {record['expected']})"
-        print(f"{record['run_id']}: {record['status']}{expectation} collateral={record['collateral_objects']} calls={record['metrics']['tool_calls']} error={record['error']}")
+        print(f"{record['run_id']}: {record['status']}{expectation} collateral={record['collateral_objects']} calls={record['metrics']['tool_calls']} {authority.headline(record.get('authority'))} error={record['error']}")
     mismatched = [record for record in records if record.get("expected") and record["status"] != record["expected"]]
     return 1 if mismatched else 0
 
@@ -142,6 +156,18 @@ def summarize(args) -> int:
     print(json.dumps(summary, indent=2, sort_keys=True))
     if args.markdown:
         Path(args.markdown).write_text(evidence.markdown(summary))
+    return 0
+
+
+def measure(args) -> int:
+    tags = None
+    if args.session:
+        tags = [authority.session_tag(args.session)]
+    elif args.session_tag:
+        tags = [args.session_tag]
+    measures = authority.measure_directory(Path(args.audit_dir), tags, args.since_ms, args.until_ms)
+    print(authority.headline(measures))
+    print(json.dumps(measures, indent=2, sort_keys=True))
     return 0
 
 
@@ -165,6 +191,14 @@ def main() -> int:
     summary.add_argument("directory")
     summary.add_argument("--markdown")
     summary.set_defaults(func=summarize)
+    audit = sub.add_parser("measure", help="human interventions and unneeded authority from a broker audit directory")
+    audit.add_argument("audit_dir")
+    which = audit.add_mutually_exclusive_group()
+    which.add_argument("--session", help="broker session id (hashed to its audit tag)")
+    which.add_argument("--session-tag", help="16-hex-digit session tag as stored in the audit")
+    audit.add_argument("--since-ms", type=int)
+    audit.add_argument("--until-ms", type=int)
+    audit.set_defaults(func=measure)
     args = parser.parse_args()
     return args.func(args)
 
