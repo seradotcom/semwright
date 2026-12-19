@@ -16,11 +16,17 @@ fn installed_tesseract() -> Option<PathBuf> {
 }
 
 async fn read(options: ReadOptions) -> Option<Value> {
+    read_fixture("dialog.png", options).await
+}
+
+async fn read_fixture(name: &str, options: ReadOptions) -> Option<Value> {
     let Some(program) = installed_tesseract() else {
         eprintln!("tesseract not installed; skipping");
         return None;
     };
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dialog.png");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
     let raster = Raster::from_png_file(&fixture).unwrap();
     let recognition = tesseract::recognize(&program, &raster, &[], Duration::from_secs(60))
         .await
@@ -79,4 +85,36 @@ async fn bordered_buttons_are_marked_button_like() {
     assert_eq!(by_name("Export project settings")["kind"], "text");
     assert_eq!(out["engine"], "tesseract");
     assert_eq!(out["provenance"], json!("ocr"));
+}
+
+/// `fixtures/dark-panel.html` (Chromium, device scale 1): a Blender-like dark properties panel
+/// with three buttons whose fill and border are only 13-23 luma steps from the panel.
+const DARK_BUTTONS: [(&str, f64, f64, f64, f64); 3] = [
+    ("Apply", 360.0, 30.0, 63.9, 24.0),
+    ("Cancel", 431.9, 30.0, 70.7, 24.0),
+    ("Render", 510.5, 30.0, 72.7, 24.0),
+];
+
+#[tokio::test]
+async fn dark_theme_buttons_are_marked_button_like() {
+    let Some(out) = read_fixture("dark-panel.png", ReadOptions::default()).await else {
+        return;
+    };
+    let elements = out["elements"].as_array().unwrap();
+    for (name, x, y, w, h) in DARK_BUTTONS {
+        let element = elements
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing: {out:#}"));
+        assert_eq!(element["kind"], "button_like", "{name}: {element:#}");
+        let cx = element["center"]["x"].as_f64().unwrap();
+        let cy = element["center"]["y"].as_f64().unwrap();
+        assert!(
+            cx > x && cx < x + w && cy > y && cy < y + h,
+            "{name}: {element:#}"
+        );
+    }
+    // Panel labels are text, not controls.
+    let label = elements.iter().find(|e| e["name"] == "Location X").unwrap();
+    assert_eq!(label["kind"], "text");
 }

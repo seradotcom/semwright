@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
+  dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
+  recognition pass over a flattened, high-contrast copy of the image adds words the first pass
+  missed, such as light-gray values in dark fields. The estimated Windows confidence now marks
+  repeated-letter and shuffled letter/digit noise as weak and ignores interface glyphs such as a
+  panel's `>`, so `min_confidence` drops noise instead of labels. `ambiguous` counts every match,
+  also those beyond `max_elements`. Windows results add `window_center` and `image_scale` so a
+  full-size read and a reduced `screen.capture_window` agree on coordinates, and capturing a
+  minimized window fails at once instead of timing out.
 - The Blender add-on closes a connection that has not authenticated within two seconds, and
   unauthenticated connections no longer take the slots that run commands. On Windows the broker
   reads `bridge.json` through the handle it verified, and the add-on warns when
