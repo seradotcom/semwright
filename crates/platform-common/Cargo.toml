@@ -26,6 +26,9 @@ tokio-util.workspace = true
 uuid.workspace = true
 libc.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+semwright-platform-windows-sys.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true

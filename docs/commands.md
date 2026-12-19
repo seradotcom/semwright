@@ -512,7 +512,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `app.launch`
 
-Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable.
+Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable. On Windows the application starts behind the person's current window unless foreground is true; activation reports what was asked (macOS cannot ask, Linux omits it).
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -523,6 +523,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
     "application": {
       "type": "string",
       "maxLength": 128
+    },
+    "foreground": {
+      "type": "boolean"
     }
   },
   "required": [
@@ -1427,7 +1430,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `pointer.click_at`
 
-Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window.
+Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window. With restore_cursor the person's cursor goes back where it was afterwards, unless they moved it meanwhile; cursor_restored says whether it did.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1467,6 +1470,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
       "type": "string",
       "maxLength": 40,
       "pattern": "^cap:[0-9a-f]{32}$"
+    },
+    "restore_cursor": {
+      "type": "boolean"
     }
   },
   "required": [
@@ -1550,6 +1556,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
       "type": "string",
       "maxLength": 40,
       "pattern": "^cap:[0-9a-f]{32}$"
+    },
+    "restore_cursor": {
+      "type": "boolean"
     }
   },
   "required": [

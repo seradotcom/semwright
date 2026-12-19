@@ -1,9 +1,11 @@
 //! Stable, transport-independent domain model. No operating-system side effects.
+pub mod desktop;
 pub mod event;
 pub mod job;
 pub mod native_diagnostic;
 pub mod pairing;
 pub mod provider;
+pub use desktop::{DesktopEffects, FocusEffect, desktop_effects};
 pub use event::{EventEnvelope, provider_event, semantic_ui_event};
 pub use job::{JobArtifact, JobProgress, JobSnapshot, JobState};
 pub use native_diagnostic::{NativeDiagnostic, NativeFailurePhase, NativeFailureReason};
