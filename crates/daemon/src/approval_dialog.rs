@@ -102,7 +102,7 @@ pub fn question(approval: &Approval) -> (String, String) {
 fn session_note(offer: &GrantOffer) -> String {
     if offer.window_capture {
         return format!(
-            "\"{APPROVE_SESSION}\" lets Semwright capture this same window again without asking, for up to {} captures or {} minutes in this session. Other windows and every other action still ask.",
+            "\"{APPROVE_SESSION}\" lets Semwright capture this same window and read its text again without asking, for up to {} uses or {} minutes in this session. Other windows and every other action still ask.",
             offer.max_operations,
             offer.ttl_seconds.div_ceil(60),
         );
@@ -151,6 +151,7 @@ impl Approver for DesktopDialog {
         }
         let offered = approval.grant_offer.is_some();
         let (heading, body) = question(&approval);
+        approval.shown.mark("window");
         let choice = platform::ask(&heading, &body, &buttons(offered), &cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(cancelled());
@@ -389,6 +390,7 @@ mod tests {
             risk: Risk::Destructive,
             grant_offer: offer,
             escalation: None,
+            shown: Default::default(),
         }
     }
 
