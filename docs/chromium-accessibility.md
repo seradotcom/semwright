@@ -61,4 +61,6 @@ such as Ctrl+S, sent to the focused window only. Windows supports modifiers; the
 macOS backends refuse them for now instead of dropping them. Shortcuts that act on the desktop
 shell rather than the focused window (Alt+Tab, Alt+F4, Ctrl+Esc, Ctrl+Shift+Esc, Ctrl+Alt+Del and
 any Windows-key chord) are refused; use `window.focus` or `window.close`, which carry their own
-approval.
+approval. This list guards against accidents, not against a determined caller: other keys, such as
+Alt+Space for the window menu or Ctrl+V for paste, reach the focused window like any keystroke, and
+`input.key` carries the same approval as other synthetic input.
