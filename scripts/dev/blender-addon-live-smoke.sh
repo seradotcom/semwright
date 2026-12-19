@@ -145,7 +145,7 @@ assert all(row["provenance"]["provider"] == "blender-native" for row in rows)
 assert status["data"]["connected"] is True
 assert status["data"]["arbitrary_python"] is False
 assert status["execution"]["provenance"]["provider"] == "blender-native"
-assert status["data"]["version"][:2] == [4, 5]
+assert status["data"]["version"][:2] >= [4, 2]
 assert scene["ok"] is True
 assert create["data"]["object"]["name"] == "InteractiveCube"
 assert get["data"]["object"]["name"] == "InteractiveCube"

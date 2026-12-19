@@ -10,7 +10,7 @@ Frozen implementation baseline for this semantic-completeness mission:
 
 The **Blender semantic driver** workflow must:
 
-1. download Blender 4.5.14 LTS from blender.org and verify the pinned SHA-256;
+1. for each certified runtime (Blender 5.3.1 and 4.5.17 LTS), download it from blender.org and verify the pinned SHA-256;
 2. configure the scoped Driver Host Bubblewrap/AppArmor path without disabling the host userns restriction;
 3. generate `RNA_COVERAGE.json` from that exact Blender runtime;
 4. enforce zero unmapped persistent IDs, zero missing relation targets and the authoring/UI boundary gates;
@@ -23,7 +23,7 @@ The **Blender semantic driver** workflow must:
 11. render a real PNG, reload it through scoped asset semantics and save a real `.blend`;
 12. upload coverage, GLB-contract and live broker/DriverProvider logs as retained evidence.
 
-The live acceptance intentionally covers Blender 4.5-specific Action/F-Curve APIs rather than relying on newer Blender APIs.
+The live acceptance covers the layered Action/F-Curve APIs both certified runtimes share, and selects the layered Grease Pencil root by version (`grease_pencils_v3` on 4.5, `grease_pencils` on 5.x).
 
 ## Final PR acceptance
 

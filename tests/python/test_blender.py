@@ -329,15 +329,25 @@ def object_factory(name):
     return types.SimpleNamespace(name=name, type="EMPTY", location=[0, 0, 0], rotation_euler=[0, 0, 0], scale=[1, 1, 1], users_collection=[], data=types.SimpleNamespace(materials=[]), select_set=lambda value: None)
 
 
-def mock_bpy():
+def rna(**properties):
+    return types.SimpleNamespace(properties=properties)
+
+
+def rna_property(deprecated=False, enum=()):
+    return types.SimpleNamespace(is_deprecated=deprecated, enum_items=[types.SimpleNamespace(identifier=item) for item in enum])
+
+
+def mock_bpy(version=(4, 5, 0)):
+    blender5 = version >= (5, 0, 0)
     objects = Items(object_factory)
     collections = Items(lambda name: types.SimpleNamespace(name=name, objects=Items(object_factory)))
     def material(name):
-        return types.SimpleNamespace(name=name, diffuse_color=[1, 1, 1, 1], roughness=0.5, metallic=0, use_nodes=False, node_tree=types.SimpleNamespace(nodes={}))
+        return types.SimpleNamespace(name=name, diffuse_color=[1, 1, 1, 1], roughness=0.5, metallic=0, use_nodes=blender5, node_tree=types.SimpleNamespace(nodes={}), bl_rna=rna(use_nodes=rna_property(deprecated=blender5)))
     materials = Items(material)
-    render = types.SimpleNamespace(engine="CYCLES", resolution_x=64, resolution_y=64, resolution_percentage=100, filepath="", image_settings=types.SimpleNamespace(file_format="PNG"))
+    eevee = "BLENDER_EEVEE" if blender5 else "BLENDER_EEVEE_NEXT"
+    render = types.SimpleNamespace(engine="CYCLES", resolution_x=64, resolution_y=64, resolution_percentage=100, filepath="", image_settings=types.SimpleNamespace(file_format="PNG"), bl_rna=rna(engine=rna_property(enum=("CYCLES", eevee, "BLENDER_WORKBENCH"))))
     scene = types.SimpleNamespace(name="Fixture", frame_current=1, objects=objects, camera=None, render=render, cycles=types.SimpleNamespace(samples=8), collection=types.SimpleNamespace(objects=objects, children=collections))
-    bpy = types.SimpleNamespace(data=types.SimpleNamespace(objects=objects, collections=collections, materials=materials), context=types.SimpleNamespace(scene=scene, selected_objects=[], active_object=None, view_layer=types.SimpleNamespace(objects=types.SimpleNamespace(active=None))), app=types.SimpleNamespace(version=(4, 5, 0)), ops=types.SimpleNamespace())
+    bpy = types.SimpleNamespace(data=types.SimpleNamespace(objects=objects, collections=collections, materials=materials), context=types.SimpleNamespace(scene=scene, selected_objects=[], active_object=None, view_layer=types.SimpleNamespace(objects=types.SimpleNamespace(active=None))), app=types.SimpleNamespace(version=version), ops=types.SimpleNamespace())
     return bpy
 
 
@@ -503,6 +513,38 @@ class DispatcherTests(unittest.TestCase):
         self.commands("blender.material.create", {"name": "m", "color": [1, 0, 0, 1], "roughness": 0.4})
         self.commands("blender.material.assign", {"object": "a", "material": "m"})
         self.assertEqual(self.bpy.data.objects.get("a").data.materials[0].name, "m")
+
+    def test_material_creation_enables_nodes_on_blender4(self):
+        self.commands("blender.material.create", {"name": "m"})
+        self.assertTrue(self.bpy.data.materials.get("m").use_nodes)
+
+    def test_eevee_spelling_follows_the_running_blender(self):
+        for version, registered in (((4, 5, 17), "BLENDER_EEVEE_NEXT"), ((5, 3, 1), "BLENDER_EEVEE")):
+            for requested in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+                with self.subTest(version=version, requested=requested):
+                    bpy = mock_bpy(version)
+                    result = Commands(bpy, self.temp.name)("blender.render.settings", {"engine": requested})
+                    self.assertEqual(result["engine"], registered)
+                    self.assertEqual(bpy.context.scene.render.engine, registered)
+
+    def test_blender5_material_never_writes_deprecated_use_nodes(self):
+        bpy = mock_bpy((5, 3, 1))
+        created = []
+
+        class Material(types.SimpleNamespace):
+            def __setattr__(self, name, value):
+                if name == "use_nodes" and "use_nodes" in self.__dict__:
+                    raise AssertionError("deprecated Material.use_nodes was written")
+                super().__setattr__(name, value)
+
+        def material(name):
+            item = Material(name=name, diffuse_color=[1, 1, 1, 1], roughness=0.5, metallic=0, use_nodes=True, node_tree=types.SimpleNamespace(nodes={}), bl_rna=rna(use_nodes=rna_property(deprecated=True)))
+            created.append(item)
+            return item
+
+        bpy.data.materials = Items(material)
+        Commands(bpy, self.temp.name)("blender.material.create", {"name": "m"})
+        self.assertEqual(len(created), 1)
 
     def test_unrestricted_python_command_absent(self):
         with self.assertRaises(CommandError) as caught:
