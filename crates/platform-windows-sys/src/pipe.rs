@@ -652,12 +652,20 @@ fn retain_process_handle(source: HANDLE) -> Result<OwnedHandle> {
 
 /// Authority handed over by a trusted launcher, if one was supplied. A present but
 /// unusable value fails closed instead of falling back to the weaker check.
+/// A handle value, or `None` for text that is not one (including text that is not Unicode).
+/// Zero and the pseudo-handles for the current process and thread are never a broker.
+fn broker_handle_value(text: &std::ffi::OsStr) -> Option<usize> {
+    text.to_str()
+        .and_then(|text| usize::from_str_radix(text, 16).ok())
+        .filter(|value| *value != 0 && *value != usize::MAX && *value != usize::MAX - 1)
+}
+
 fn launcher_authority() -> Option<Result<&'static OwnedHandle>> {
     let state = LAUNCHER_AUTHORITY.get_or_init(|| {
-        let text = std::env::var(BROKER_HANDLE_ENV).ok()?;
-        let parsed = usize::from_str_radix(&text, 16)
-            .ok()
-            .filter(|value| *value != 0 && *value != usize::MAX && *value != usize::MAX - 1);
+        // Present but unreadable is invalid, not absent: only a missing variable may fall back
+        // to the same-user check.
+        let text = std::env::var_os(BROKER_HANDLE_ENV)?;
+        let parsed = broker_handle_value(&text);
         Some(match parsed {
             Some(value) => retain_process_handle(HANDLE(value as *mut std::ffi::c_void)),
             None => Err(Error::new(
@@ -683,6 +691,14 @@ pub fn retain_spawned_broker(process: RawHandle) -> Result<()> {
             "Broker process authority state is unavailable",
         )
     })?;
+    // A second autostart can spawn a broker that exits at once because the first still
+    // serves the pipe. Keep the binding to the live broker instead of that process.
+    if spawned
+        .as_ref()
+        .is_some_and(|retained| live_broker_pid(retained).is_ok())
+    {
+        return Ok(());
+    }
     *spawned = Some(handle);
     Ok(())
 }
@@ -744,4 +760,53 @@ pub fn validate_tokio_broker_peer(pipe: &NamedPipeClient) -> Result<()> {
         *spawned = None;
     }
     validate_tokio_client_peer(pipe).map(|_| ())
+}
+
+#[cfg(test)]
+mod broker_authority_tests {
+    use super::*;
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+
+    #[test]
+    fn broker_handle_text_that_is_not_unicode_is_not_a_handle() {
+        let lone_surrogate = std::ffi::OsString::from_wide(&[0xD800]);
+        assert_eq!(broker_handle_value(&lone_surrogate), None);
+        assert_eq!(broker_handle_value(std::ffi::OsStr::new("0")), None);
+        assert_eq!(
+            broker_handle_value(std::ffi::OsStr::new("1a4")),
+            Some(0x1a4)
+        );
+    }
+
+    fn idle_process() -> std::process::Child {
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "ping -n 60 127.0.0.1 >NUL"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn retained_pid() -> Option<u32> {
+        SPAWNED_BROKER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|handle| live_broker_pid(handle).ok())
+    }
+
+    #[test]
+    fn a_live_retained_broker_is_not_replaced_by_a_later_spawn() {
+        let mut first = idle_process();
+        let mut second = idle_process();
+        retain_spawned_broker(first.as_raw_handle()).unwrap();
+        retain_spawned_broker(second.as_raw_handle()).unwrap();
+        assert_eq!(retained_pid(), Some(first.id()));
+        first.kill().unwrap();
+        first.wait().unwrap();
+        retain_spawned_broker(second.as_raw_handle()).unwrap();
+        assert_eq!(retained_pid(), Some(second.id()));
+        second.kill().unwrap();
+        second.wait().unwrap();
+    }
 }

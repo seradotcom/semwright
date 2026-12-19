@@ -2,10 +2,12 @@
 pub mod event;
 pub mod job;
 pub mod native_diagnostic;
+pub mod pairing;
 pub mod provider;
 pub use event::{EventEnvelope, provider_event, semantic_ui_event};
 pub use job::{JobArtifact, JobProgress, JobSnapshot, JobState};
 pub use native_diagnostic::{NativeDiagnostic, NativeFailurePhase, NativeFailureReason};
+pub use pairing::{DeviceToken, PairingAnswer, PairingPrompt};
 pub use provider::{InvocationProvenance, ProviderIdentity, SourceKind};
 use regex::RegexBuilder;
 use schemars::JsonSchema;

@@ -208,7 +208,7 @@ impl Broker {
         // Retain the original admission for the caller's final authority check.
         // The bound transport enforces its own route, consent and completion checks.
         let envelope = Arc::clone(self)
-            .execute(
+            .execute_internal(
                 context.session.clone(),
                 unique_id(),
                 ExecuteRequest {
@@ -573,6 +573,75 @@ fn record_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each command runs through the Broker and must reach its action with the execution gate
+    /// free: the action re-enters `Broker::execute` for its observation, which takes the gate
+    /// again. The fixture maps no native source, so the action then stops at its scope check.
+    #[tokio::test]
+    async fn native_project_commands_reach_their_action_without_the_execution_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let config = semwright_policy::PolicyConfig {
+            allow: ["project.manage".to_owned()].into(),
+            filesystem: vec![semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: root,
+                read: true,
+                write: false,
+            }],
+            ..Default::default()
+        };
+        let audit = crate::audit::Audit::open(&temp.path().join("audit"), 65_536, 2).unwrap();
+        let broker = Broker::new(
+            semwright_policy::Policy::new(config).unwrap(),
+            vec![],
+            audit,
+            Arc::new(crate::NoApprover),
+            None,
+            json!({}),
+            false,
+        )
+        .unwrap();
+        let identity = json!({
+            "root":"workspace",
+            "binding_ref":"unmapped-binding",
+            "resource":format!("project:{}", uuid::Uuid::new_v4()),
+            "generation":uuid::Uuid::new_v4(),
+            "revision":1,
+        });
+        for command in [RECONCILE, NATIVE_ORIGIN, RECORD_MASTER] {
+            let mut args = identity.clone();
+            if command != RECONCILE {
+                args["receipt_id"] = json!(uuid::Uuid::new_v4());
+            }
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                Arc::clone(&broker).execute(
+                    "session".into(),
+                    unique_id(),
+                    ExecuteRequest {
+                        command: command.into(),
+                        args,
+                        dry_run: false,
+                        backend: None,
+                    },
+                    tokio_util::sync::CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{command} did not return"));
+            let error = result
+                .error
+                .unwrap_or_else(|| panic!("{command} succeeded"));
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (ErrorCode::PolicyDenied, forbidden().message.as_str()),
+                "{command}"
+            );
+        }
+    }
 
     fn request(revision: u64) -> (Reconciliation, uuid::Uuid) {
         let stable_id = uuid::Uuid::new_v4();

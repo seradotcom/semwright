@@ -2237,3 +2237,40 @@ async fn executions_report_the_selected_route_and_fidelity_only_on_success() {
     let wire = serde_json::to_value(&unsuccessful).unwrap();
     assert!(wire["execution"].get("fidelity").is_none());
 }
+
+async fn call_with_id(f: &Fixture, session: &str, id: &str) -> Envelope {
+    f.broker
+        .clone()
+        .execute(
+            session.into(),
+            id.into(),
+            ExecuteRequest {
+                command: "doctor".into(),
+                args: json!({}),
+                dry_run: false,
+                backend: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn request_id_fence_is_per_session_and_never_fills_up() {
+    let f = Fixture::new(Profile::Observe);
+    let first = call_with_id(&f, &f.session, "first").await;
+    assert!(first.ok, "{first:?}");
+    let replay = call_with_id(&f, &f.session, "first").await;
+    assert_eq!(replay.error.unwrap().code, ErrorCode::Conflict);
+    // Another session may use the same client ID.
+    let other = call_with_id(&f, "other-session", "first").await;
+    assert!(other.ok, "{other:?}");
+    // More calls than the per-session window never exhaust the fence.
+    for index in 0..5_000 {
+        let result = call_with_id(&f, &f.session, &format!("call-{index}")).await;
+        assert!(result.ok, "call {index}: {:?}", result.error);
+    }
+    // Recent IDs stay fenced.
+    let recent = call_with_id(&f, &f.session, "call-4999").await;
+    assert_eq!(recent.error.unwrap().code, ErrorCode::Conflict);
+}

@@ -60,11 +60,11 @@ on:
   workflow_dispatch:
     inputs:
       verification_scope:
-        description: Existing Native acceptance or the closed Linux runtime stderr G1
+        description: Existing Native acceptance or the bounded Linux runtime stderr check
         type: choice
         required: false
         default: native-host
-        options: [native-host, runtime-stderr-g1]
+        options: [native-host, runtime-stderr]
       expected_sha:
         description: Exact immutable source HEAD
         type: string
@@ -97,7 +97,7 @@ jobs:
         run: |
           case "$SEMWRIGHT_NATIVE_SDK_VERIFICATION_SCOPE" in
             native-host) ;;
-            runtime-stderr-g1)
+            runtime-stderr)
               test "$GITHUB_EVENT_NAME" = workflow_dispatch
               [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
               test "$EXPECTED_SHA" = "$GITHUB_SHA"
@@ -120,8 +120,8 @@ jobs:
           cache-on-failure: true
       - name: Configure existing scoped disposable-runner sandbox profile
         run: bash scripts/dev/ci-driver-bwrap-profile.sh verification/native-sdk/host-sandbox-profile.txt
-      - name: Bounded Linux runtime stderr G1
-        if: ${{ inputs.verification_scope == 'runtime-stderr-g1' }}
+      - name: Bounded Linux runtime stderr check
+        if: ${{ inputs.verification_scope == 'runtime-stderr' }}
         env:
           CARGO_BUILD_JOBS: '1'
           RUST_TEST_THREADS: '1'
@@ -130,7 +130,7 @@ jobs:
           import contextlib, hashlib, json, os, pathlib, re, selectors, signal, stat, subprocess, time
 
           os.umask(0o077)
-          root = pathlib.Path("verification/native-sdk/runtime-stderr-g1")
+          root = pathlib.Path("verification/native-sdk/runtime-stderr")
           root.mkdir(mode=0o700, exist_ok=False)
           stream_limit = 8 * 1024 * 1024
           deadline = time.monotonic() + 25 * 60
@@ -144,7 +144,7 @@ jobs:
           def retain_json(path, value):
               raw = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
               if len(raw) > 65536:
-                  raise RuntimeError("g1_receipt_limit")
+                  raise RuntimeError("receipt_limit")
               with path.open("xb") as output:
                   output.write(raw)
                   output.flush()
@@ -156,7 +156,7 @@ jobs:
                   path = pathlib.Path(name)
                   value = path.lstat()
                   if not stat.S_ISREG(value.st_mode) or value.st_size > stream_limit:
-                      raise RuntimeError("g1_source_file")
+                      raise RuntimeError("source_file")
                   with path.open("rb") as stream:
                       digest = hashlib.file_digest(stream, "sha256").hexdigest()
                   result[name] = {"bytes": value.st_size, "sha256": digest}
@@ -183,7 +183,7 @@ jobs:
               folder.mkdir(mode=0o700)
               retain_json(folder / "command.original.json", {
                   "argv": argv, "cwd": str(pathlib.Path.cwd()), "expected_test_names": expected,
-                  "source_sha": os.environ["GITHUB_SHA"], "scope": "runtime-stderr-g1",
+                  "source_sha": os.environ["GITHUB_SHA"], "scope": "runtime-stderr",
                   "cargo_build_jobs": 1, "test_threads": 1, "stream_limit_bytes": stream_limit,
                   "shared_deadline_seconds": 1500, "command_retried": False,
               })
@@ -227,7 +227,7 @@ jobs:
                               observed[name] += len(data)
                               kept = data[:max(0, stream_limit - retained[name])]
                               if files[name].write(kept) != len(kept):
-                                  raise OSError("g1_short_write")
+                                  raise OSError("short_write")
                               digests[name].update(kept)
                               retained[name] += len(kept)
                               if len(kept) != len(data):
@@ -315,8 +315,8 @@ jobs:
               "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"], "ref": os.environ["GITHUB_REF"],
               "run_id": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
               "configured_toolchain": "1.98.1", "source_files": binding,
-              "scope": "runtime-stderr-g1", "native_application_execution": False,
-              "formal_acceptance": False, "G2": "NOT_GRANTED", "release": False,
+              "scope": "runtime-stderr", "native_application_execution": False,
+              "formal_acceptance": False, "release": False,
           })
           commands = [
               ("unit", ["cargo", "test", "--locked", "-p", "semwright-driver-host",
@@ -333,30 +333,30 @@ jobs:
           for label, argv, expected in commands:
               if not capture(label, argv, expected):
                   retain_json(root / "summary.json", {
-                      "scope": "runtime-stderr-g1", "g1_complete": False, "failed_stage": label,
+                      "scope": "runtime-stderr", "complete": False, "failed_stage": label,
                       "completed_stages": completed, "native_application_execution": False,
-                      "formal_acceptance": False, "G2": "NOT_GRANTED", "release": False,
+                      "formal_acceptance": False, "release": False,
                   })
-                  raise SystemExit("runtime_stderr_g1_failed")
+                  raise SystemExit("runtime_stderr_failed")
               completed.append(label)
           unchanged = source_binding() == binding
           retain_json(root / "summary.json", {
-              "scope": "runtime-stderr-g1", "g1_complete": unchanged,
+              "scope": "runtime-stderr", "complete": unchanged,
               "completed_stages": completed, "source_unchanged": unchanged,
               "unit_tests_passed": 11, "real_host_tests_passed": 3,
               "native_application_execution": False, "formal_acceptance": False,
-              "G2": "NOT_GRANTED", "release": False,
+              "release": False,
           })
           if not unchanged:
-              raise SystemExit("runtime_stderr_g1_source_changed")
+              raise SystemExit("runtime_stderr_source_changed")
           PY
       - name: Install canonical daemon build dependencies on disposable runner
-        if: ${{ inputs.verification_scope != 'runtime-stderr-g1' }}
+        if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libpipewire-0.3-dev pkg-config clang
       - name: Private startup stderr and shared custody regression tests
-        if: ${{ inputs.verification_scope != 'runtime-stderr-g1' }}
+        if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         run: |
           set -euo pipefail
           mkdir -p verification/native-sdk
@@ -368,20 +368,20 @@ jobs:
           cargo test --locked -p semwright-daemon --bin semwrightd --features private-driver-startup-stderr,private-host-stdin-custody host_stdin_custody::tests 2>&1 | tee verification/native-sdk/shared-private-custody.log
           cargo clippy --locked -p semwright-platform-api -p semwright-platform-linux-sys -p semwright-platform-services -p semwright-driver-host -p semwright-daemon --all-targets --features semwright-daemon/private-driver-startup-stderr,semwright-daemon/private-host-stdin-custody -- -D warnings 2>&1 | tee verification/native-sdk/startup-stderr-clippy.log
       - name: Native read resource selector unit tests and strict Core Clippy
-        if: ${{ inputs.verification_scope != 'runtime-stderr-g1' }}
+        if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         run: |
           set -euo pipefail
           mkdir -p verification/native-sdk
           cargo test --locked -p semwright-core --lib native_reads::resource_selector_tests 2>&1 | tee verification/native-sdk/core-resource-selector-tests.log
           cargo clippy --locked -p semwright-core --all-targets -- -D warnings 2>&1 | tee verification/native-sdk/core-clippy.log
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        if: ${{ inputs.verification_scope != 'runtime-stderr-g1' }}
+        if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         with:
           node-version: '24.21.0'
           cache: npm
           cache-dependency-path: sdk/native-typescript/package-lock.json
       - name: Build and test the pinned TypeScript application binding
-        if: ${{ inputs.verification_scope != 'runtime-stderr-g1' }}
+        if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         run: |
           cd sdk/native-typescript
           npm ci --ignore-scripts --no-audit --no-fund
@@ -391,7 +391,7 @@ jobs:
           test "$(printf %s "$bundle_sha" | wc -c)" = 64
           echo "SEMWRIGHT_NATIVE_INVENTORY_BUNDLE_SHA256=$bundle_sha" >> "$GITHUB_ENV"
       - name: Build exact-SHA daemon, CLI, MCP, sandbox and native applications
-        if: ${{ inputs.verification_scope != 'runtime-stderr-g1' }}
+        if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         run: |
           cargo build --locked -p semwright-daemon -p semwright-cli -p semwright-mcp --bins
           cargo build --locked -p semwright-plugin-host --bin semwright-sandbox
@@ -403,12 +403,12 @@ jobs:
         run: |
           cargo test --locked -p semwright-driver-host --features test-tools --test runtime_tools_linux linux_runtime_tool_stderr -- --ignored --test-threads=1
       - name: Real CLI and protocol MCP acceptance without mock Provider
-        if: ${{ inputs.verification_scope != 'runtime-stderr-g1' }}
+        if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         run: python3 scripts/native-sdk/run-suite.py native-host
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: ${{ inputs.verification_scope == 'runtime-stderr-g1' && 'runtime-stderr-g1' || 'native-sdk-real-host' }}-${{ github.sha }}
+          name: ${{ inputs.verification_scope == 'runtime-stderr' && 'runtime-stderr' || 'native-sdk-real-host' }}-${{ github.sha }}
           path: verification/native-sdk
           if-no-files-found: error
           retention-days: 14
