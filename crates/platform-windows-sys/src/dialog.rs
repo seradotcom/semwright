@@ -11,8 +11,9 @@ use windows_sys::Win32::{
             TDF_CALLBACK_TIMER, TDM_CLICK_BUTTON, TDN_CREATED, TDN_TIMER,
         },
         WindowsAndMessaging::{
-            HWND_TOPMOST, IDCANCEL, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
-            SetForegroundWindow, SetWindowPos, ShowWindow,
+            FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, HWND_TOPMOST, IDCANCEL,
+            SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow, SetWindowPos,
+            ShowWindow,
         },
     },
 };
@@ -22,6 +23,17 @@ use windows_sys::core::{BOOL, HRESULT};
 /// binary without that activation context reports Unavailable instead of failing to load.
 type TaskDialogIndirect =
     unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+
+/// How a question on the desktop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopAnswer {
+    /// The index of the button the person pressed.
+    Pressed(usize),
+    /// The person closed the window or pressed Escape.
+    Closed,
+    /// Nobody answered before the timeout.
+    Expired,
+}
 
 /// How a question ended when no button reported a choice.
 const ENDED_BY_USER: u8 = 0;
@@ -56,6 +68,17 @@ unsafe extern "system" fn callback(
             ShowWindow(hwnd, SW_SHOWNORMAL);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             SetForegroundWindow(hwnd);
+            // Windows often refuses foreground activation to a background process, so the
+            // question can sit behind the window the person is using. The taskbar button
+            // flashes until the window comes to the front, pointing them to it anyway.
+            let flash = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                uCount: 0,
+                dwTimeout: 0,
+            };
+            FlashWindowEx(&flash);
         }
     } else if notification == TDN_TIMER as u32 {
         let ended = if watch.cancelled.load(Ordering::Acquire) {
@@ -74,9 +97,9 @@ unsafe extern "system" fn callback(
     0
 }
 
-/// Ask one question with custom buttons. Returns the index of the chosen button, or `None`
-/// when the window was closed or Escape was pressed. Blocks the calling thread; run it on a
-/// blocking worker. Timeout and cancellation close the window and return an error.
+/// Ask one question with custom buttons. Blocks the calling thread; run it on a blocking
+/// worker. A timeout closes the window and reports `Expired`; cancellation closes it and
+/// returns an error.
 pub fn ask(
     title: &str,
     heading: &str,
@@ -85,7 +108,7 @@ pub fn ask(
     default_button: usize,
     timeout: Duration,
     cancelled: &AtomicBool,
-) -> Result<Option<usize>> {
+) -> Result<DesktopAnswer> {
     // SAFETY: the name is a NUL-terminated literal; only System32 is searched, so a planted
     // comctl32.dll beside the executable is never loaded. Side-by-side redirection still applies.
     let module = unsafe {
@@ -158,12 +181,7 @@ pub fn ask(
         ));
     }
     match watch.ended.load(Ordering::Acquire) {
-        ENDED_BY_TIMEOUT => {
-            return Err(Error::new(
-                ErrorCode::ConsentRequired,
-                "Approval expired before dispatch",
-            ));
-        }
+        ENDED_BY_TIMEOUT => return Ok(DesktopAnswer::Expired),
         ENDED_BY_CANCELLATION => {
             return Err(Error::new(
                 ErrorCode::Cancelled,
@@ -175,7 +193,8 @@ pub fn ask(
     let index = pressed - FIRST_ID;
     Ok(usize::try_from(index)
         .ok()
-        .filter(|index| *index < buttons.len()))
+        .filter(|index| *index < buttons.len())
+        .map_or(DesktopAnswer::Closed, DesktopAnswer::Pressed))
 }
 
 fn unavailable() -> Error {

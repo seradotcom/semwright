@@ -16,7 +16,10 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::approval_dialog::{APPROVAL_TIMEOUT, describe};
+use crate::approval_dialog::describe;
+
+/// How long a client form may stay unanswered. The broker window has its own, owner-set wait.
+const CLIENT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Only ordinary changes may be approved from the client, and only one at a time.
 pub fn client_may_answer(approval: &Approval) -> bool {
@@ -164,7 +167,7 @@ impl ClientQuestions {
                 ErrorCode::Cancelled,
                 "Approval request cancelled before dispatch",
             )),
-            answer = tokio::time::timeout(APPROVAL_TIMEOUT, answer) => match answer {
+            answer = tokio::time::timeout(CLIENT_ANSWER_TIMEOUT, answer) => match answer {
                 Ok(Ok(decision)) => Ok(decision),
                 // The connection closed before answering.
                 Ok(Err(_)) => Ok(ClientDecision::Decline),

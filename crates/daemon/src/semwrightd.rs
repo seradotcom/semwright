@@ -215,7 +215,7 @@ async fn run(args: Args) -> Result<()> {
         Arc::new(Console)
     } else if args.approval_dialog {
         let window: Arc<dyn Approver> = match DesktopDialog::validate() {
-            Ok(()) => Arc::new(DesktopDialog),
+            Ok(()) => Arc::new(DesktopDialog::new(config.approval_timeout())),
             Err(error) => {
                 tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
                 Arc::new(NoApprover)
