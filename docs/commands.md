@@ -49,7 +49,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `portal.stop` | `desktop.observe` | mutating_reversible | 10000 ms | portal |
 | `portal.status` | `desktop.observe` | read_only | 10000 ms | portal |
 | `portal.restore.clear` | `desktop.observe` | mutating | 10000 ms | portal |
-| `input.key` | `input.keyboard` | mutating | 10000 ms | portal, x11, macos |
+| `input.key` | `input.keyboard` | mutating | 10000 ms | portal, x11, macos, windows |
 | `input.type` | `input.keyboard` | mutating | 10000 ms | portal, macos, windows |
 | `pointer.move` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
 | `pointer.click` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
@@ -504,7 +504,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `app.launch`
 
-Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. The current native application-launch backend is Linux-only; unsupported hosts fail closed rather than interpreting the key as an ambient executable.
+Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1281,7 +1281,7 @@ Idempotency: `idempotent`. Dry run: `true`.
 
 ## `input.key`
 
-Send a keysym through an explicitly enabled input backend with focus precondition.
+Send one key, optionally with held modifiers (a shortcut such as Ctrl+S), through an explicitly enabled input backend with a focus precondition. Keys are X11 keysyms. Modifiers are supported on Windows; other backends refuse them rather than drop them. Shortcuts that act on the desktop shell instead of the focused window (Alt+Tab, Alt+F4, Ctrl+Esc, Windows-key chords) are refused.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1293,6 +1293,20 @@ Idempotency: `non_idempotent`. Dry run: `true`.
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295
+    },
+    "modifiers": {
+      "type": "array",
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "ctrl",
+          "shift",
+          "alt",
+          "meta"
+        ]
+      }
     },
     "ref": {
       "type": "string",

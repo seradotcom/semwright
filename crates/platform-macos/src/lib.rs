@@ -117,6 +117,10 @@ impl Backend for Macos {
         if c == "screen.read_elements" {
             return self.read_elements(ctx, args).await;
         }
+        if c == "input.key" {
+            // The native host maps keysyms without modifiers; never drop one silently.
+            semwright_platform_common::keys::require_no_modifiers(args, "macOS")?;
+        }
         self.transport.call(c, args, ctx.cancellation.clone()).await
     }
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
@@ -330,6 +334,26 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
+            ErrorCode::Unsupported
+        );
+    }
+    #[tokio::test]
+    async fn key_modifiers_are_refused_instead_of_dropped() {
+        let b = Macos::with_transport(Arc::new(Fake));
+        let c = Context {
+            session: "test".into(),
+            request_id: semwright_types::unique_id(),
+            cancellation: CancellationToken::new(),
+        };
+        assert_eq!(
+            b.execute(
+                &c,
+                "input.key",
+                &json!({"keysym": 0x73, "modifiers": ["meta"]})
+            )
+            .await
+            .unwrap_err()
+            .code,
             ErrorCode::Unsupported
         );
     }

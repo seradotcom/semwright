@@ -344,7 +344,7 @@ impl Portal {
         let Some(app) = tesseract else {
             return Ok(self);
         };
-        if !app.args.is_empty() || app.cwd.is_some() {
+        if !app.args.is_empty() || app.cwd.is_some() || app.chromium_accessibility {
             return Err(Error::invalid(
                 "text_recognition.tesseract takes only executable and sha256; Semwright sets the arguments",
             ));
@@ -1480,6 +1480,7 @@ impl Portal {
     ) -> Result<Value> {
         match command {
             "input.key" => {
+                semwright_platform_common::keys::require_no_modifiers(args, "portal")?;
                 let raw = args["keysym"]
                     .as_u64()
                     .ok_or_else(|| Error::invalid("keysym required"))?;
@@ -1579,6 +1580,7 @@ impl Portal {
         let empty = Options::new();
         match command {
             "input.key" => {
+                semwright_platform_common::keys::require_no_modifiers(args, "portal")?;
                 let key = args["keysym"]
                     .as_u64()
                     .ok_or_else(|| Error::invalid("keysym required"))?
@@ -2096,6 +2098,7 @@ mod tests {
             sha256,
             args: vec![],
             cwd: None,
+            chromium_accessibility: false,
         }
     }
     #[test]
@@ -2129,6 +2132,9 @@ mod tests {
         let mut with_args = pinned(path.clone(), digest.clone());
         with_args.args = vec!["--psm".into()];
         assert!(new().with_tesseract(Some(with_args)).is_err());
+        let mut with_switch = pinned(path.clone(), digest.clone());
+        with_switch.chromium_accessibility = true;
+        assert!(new().with_tesseract(Some(with_switch)).is_err());
         let indirect = root.path().join("a").join("..").join("tesseract");
         assert!(
             new()
