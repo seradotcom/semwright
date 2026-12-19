@@ -6,19 +6,20 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HLOCAL, LocalFree},
+        Foundation::{ERROR_ALREADY_EXISTS, HLOCAL, LocalFree},
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
             DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SECURITY_ATTRIBUTES,
         },
-        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
         UI::Shell::{
             FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
         },
     },
-    core::{HSTRING, PWSTR},
+    core::{HRESULT, HSTRING, PCWSTR, PWSTR},
 };
 
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
@@ -43,6 +44,29 @@ fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
         return Err(Error::invalid("Known Folder path is not absolute"));
     }
     Ok(path)
+}
+
+/// Validate a selected setup path without creating or changing any object.
+pub fn validate_private_data_directory(path: &Path) -> Result<()> {
+    crate::filesystem::safe_root_syntax(path)?;
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata)
+                if !metadata.is_dir()
+                    || metadata.file_type().is_symlink()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 =>
+            {
+                return Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "Setup directory cannot contain files or reparse points",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_private_directory(path: &Path) -> Result<()> {
@@ -219,9 +243,82 @@ pub fn try_lock_session_file(file: &std::fs::File) -> Result<bool> {
     }
 }
 
-pub fn paths() -> Result<PlatformPaths> {
-    let local = known_folder(&FOLDERID_LocalAppData)?.join("Semwright");
-    let roaming = known_folder(&FOLDERID_RoamingAppData)?.join("Semwright");
+fn create_private_child(path: &Path) -> Result<()> {
+    let sid = crate::identity::current_user_sid()?;
+    let sddl = HSTRING::from(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})"));
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: SDDL input and the writable descriptor pointer remain valid for this call.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::PermissionDenied,
+            "Windows private-child security descriptor creation failed",
+        )
+    })?;
+    let descriptor = OwnedSecurityDescriptor(descriptor);
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: Default::default(),
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: path, security attributes and descriptor live through this synchronous call.
+    match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attrs)) } {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) => Ok(()),
+        Err(_) => Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "Windows private data child directory could not be created",
+        )),
+    }
+}
+
+/// Validate an owner-selected root and create only missing private data children.
+pub fn selected_data_paths(root: &Path) -> Result<PlatformPaths> {
+    // Retain the root and its ancestry until every existing/new child is validated.
+    let _root_guard = crate::launch::retain_private_setup_directory(root)?;
+    let paths = PlatformPaths {
+        runtime: root.join("runtime"),
+        state: root.join("state"),
+        config: root.join("config"),
+        cache: root.join("cache"),
+    };
+    let mut retained = Vec::new();
+    let mut missing = Vec::new();
+    // Reject insecure existing children before creating any missing sibling.
+    for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
+        validate_private_data_directory(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => retained.push(crate::launch::retain_private_setup_directory(path)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing.push(path),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for path in missing {
+        create_private_child(path)?;
+        // A competing creator is never overwritten or hardened: it must pass the same check.
+        retained.push(crate::launch::retain_private_setup_directory(path)?);
+    }
+    Ok(paths)
+}
+
+fn paths_with_selected_root(
+    selected: Option<&Path>,
+    defaults: impl FnOnce() -> Result<(PathBuf, PathBuf)>,
+) -> Result<PlatformPaths> {
+    if let Some(root) = selected {
+        return selected_data_paths(root);
+    }
+    let (local, roaming) = defaults()?;
+    let local = local.join("Semwright");
+    let roaming = roaming.join("Semwright");
     let paths = PlatformPaths {
         runtime: local.join("runtime"),
         state: local.join("state"),
@@ -232,4 +329,271 @@ pub fn paths() -> Result<PlatformPaths> {
         ensure_private_directory(path)?;
     }
     Ok(paths)
+}
+
+pub fn paths() -> Result<PlatformPaths> {
+    let selected = std::env::var_os("SEMWRIGHT_DATA_DIR");
+    paths_with_selected_root(selected.as_deref().map(Path::new), || {
+        Ok((
+            known_folder(&FOLDERID_LocalAppData)?,
+            known_folder(&FOLDERID_RoamingAppData)?,
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_folders(temp: &Path) -> (PathBuf, PathBuf) {
+        (temp.join("local"), temp.join("roaming"))
+    }
+
+    fn selected_paths(selected: &Path, temp: &Path) -> Result<PlatformPaths> {
+        paths_with_selected_root(Some(selected), || Ok(default_folders(temp)))
+    }
+
+    fn acl(path: &Path) -> Vec<u8> {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fixture ACL observation failed");
+        output.stdout
+    }
+
+    fn set_non_inheritable_fixture_acl(path: &Path) {
+        let sid = crate::identity::current_user_sid().unwrap();
+        let sddl = HSTRING::from(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: test fixture input and descriptor output live for the conversion call.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .unwrap();
+        let descriptor = OwnedSecurityDescriptor(descriptor);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: path and descriptor stay live while updating this test-owned directory.
+        unsafe {
+            windows::Win32::Security::SetFileSecurityW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor.0,
+            )
+        }
+        .ok()
+        .unwrap();
+    }
+
+    #[test]
+    fn data_root_creates_private_children_without_rewriting_existing_acl() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let state = root.join("state");
+        ensure_owner_only_directory(&state).unwrap();
+        std::fs::write(state.join("keep"), b"owner bytes").unwrap();
+        let before = acl(&state);
+        let paths = selected_paths(&root, temp.path()).unwrap();
+        assert_eq!(paths.runtime, root.join("runtime"));
+        assert_eq!(paths.state, state);
+        assert_eq!(paths.config, root.join("config"));
+        assert_eq!(paths.cache, root.join("cache"));
+        for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
+            crate::launch::retain_private_setup_directory(path).unwrap();
+        }
+        assert_eq!(std::fs::read(state.join("keep")).unwrap(), b"owner bytes");
+        assert_eq!(acl(&state), before);
+        let (local, roaming) = default_folders(temp.path());
+        assert!(!local.join("Semwright").exists());
+        assert!(!roaming.join("Semwright").exists());
+    }
+
+    #[test]
+    fn data_root_creates_private_children_when_root_has_no_inheritable_aces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        set_non_inheritable_fixture_acl(&root);
+        let before = acl(&root);
+        let displayed = String::from_utf8_lossy(&before);
+        assert!(
+            !displayed.contains("(OI)") && !displayed.contains("(CI)"),
+            "fixture still has inheritable ACEs: {displayed}"
+        );
+        let paths = selected_paths(&root, temp.path()).unwrap();
+        assert_eq!(paths.runtime, root.join("runtime"));
+        for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
+            crate::launch::retain_private_setup_directory(path).unwrap();
+        }
+        assert_eq!(acl(&root), before, "root ACL must remain unchanged");
+    }
+
+    #[test]
+    fn data_root_missing_is_rejected_without_creating_or_falling_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let result = selected_paths(&root, temp.path());
+        assert!(!root.exists());
+        let error = result.expect_err("missing explicit root must fail closed");
+        assert!(matches!(
+            error.code,
+            ErrorCode::Unavailable | ErrorCode::PermissionDenied
+        ));
+        let (local, roaming) = default_folders(temp.path());
+        assert!(!local.join("Semwright").exists());
+        assert!(!roaming.join("Semwright").exists());
+    }
+
+    #[test]
+    fn data_root_refuses_insecure_existing_child_without_changing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let state = root.join("state");
+        ensure_owner_only_directory(&state).unwrap();
+        let keep = state.join("keep");
+        std::fs::write(&keep, b"owner bytes").unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&state)
+            .args(["/grant", "*S-1-1-0:(RX)"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL modification failed");
+        let before = acl(&state);
+        let result = selected_paths(&root, temp.path());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"owner bytes");
+        assert_eq!(acl(&state), before, "existing ACL must remain unchanged");
+        let error = result.expect_err("insecure child must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!root.join("runtime").exists());
+        assert!(!root.join("config").exists());
+        assert!(!root.join("cache").exists());
+    }
+
+    #[test]
+    fn data_root_refuses_insecure_root_without_changing_acl_or_creating_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&root)
+            .args(["/grant", "*S-1-1-0:(RX)"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture ACL modification failed");
+        let before = acl(&root);
+        let result = selected_paths(&root, temp.path());
+        assert_eq!(
+            acl(&root),
+            before,
+            "existing root ACL must remain unchanged"
+        );
+        let error = result.expect_err("insecure root must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        for name in ["runtime", "state", "config", "cache"] {
+            assert!(!root.join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn data_root_rejects_relative_and_ambiguous_spelling() {
+        for value in [
+            "relative",
+            r"C:\",
+            r"\\server\share\data",
+            r"\\?\C:\data",
+            r"C:\data:stream",
+            r"C:\COM¹",
+            r"C:\folder\..\data",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let result = selected_paths(Path::new(value), temp.path());
+            assert!(result.is_err(), "unsafe root was accepted: {value}");
+            let (local, roaming) = default_folders(temp.path());
+            assert!(!local.join("Semwright").exists());
+            assert!(!roaming.join("Semwright").exists());
+        }
+    }
+
+    #[test]
+    fn data_root_rejects_junction_ancestor_without_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let selected = outside.join("owner-data");
+        ensure_owner_only_directory(&selected).unwrap();
+        let link = temp.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture junction creation failed");
+        let result = selected_paths(&link.join("owner-data"), temp.path());
+        std::fs::remove_dir(&link).unwrap();
+        let error = result.expect_err("junction ancestry must be refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!selected.join("runtime").exists());
+        let (local, roaming) = default_folders(temp.path());
+        assert!(!local.join("Semwright").exists());
+        assert!(!roaming.join("Semwright").exists());
+    }
+
+    #[test]
+    fn data_root_absent_keeps_platform_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let (local, roaming) = default_folders(temp.path());
+        let paths =
+            paths_with_selected_root(None, || Ok((local.clone(), roaming.clone()))).unwrap();
+        assert_eq!(paths.runtime, local.join("Semwright/runtime"));
+        assert_eq!(paths.state, local.join("Semwright/state"));
+        assert_eq!(paths.cache, local.join("Semwright/cache"));
+        assert_eq!(paths.config, roaming.join("Semwright/config"));
+    }
+
+    #[test]
+    #[ignore = "Hosted isolation required: a broken override may touch runner Known Folders"]
+    fn selected_data_environment_real_process() {
+        assert_eq!(
+            std::env::var("GITHUB_ACTIONS").ok().as_deref(),
+            Some("true")
+        );
+        if std::env::var_os("SEMWRIGHT_TEST_DATA_ROOT_PROBE").is_some() {
+            let root = PathBuf::from(std::env::var_os("SEMWRIGHT_DATA_DIR").unwrap());
+            let paths = paths().unwrap();
+            assert_eq!(paths.runtime, root.join("runtime"));
+            assert_eq!(paths.state, root.join("state"));
+            assert_eq!(paths.config, root.join("config"));
+            assert_eq!(paths.cache, root.join("cache"));
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner-data");
+        ensure_owner_only_directory(&root).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "paths::tests::selected_data_environment_real_process",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("SEMWRIGHT_DATA_DIR", &root)
+            .env("SEMWRIGHT_TEST_DATA_ROOT_PROBE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated data-root process failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

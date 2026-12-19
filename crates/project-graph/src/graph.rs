@@ -284,6 +284,103 @@ impl ProjectGraph {
         Ok(view)
     }
     pub fn file_scope(&self, access: &ProjectAccess, root: &str) -> Result<ProjectAccess> {
+        self.root_scope(access, root, &BTreeSet::new(), access.writable)
+    }
+
+    /// Restrict provenance to the granted root and native resources explicitly
+    /// associated with this canonical project by the trusted owner.
+    pub fn provenance_scope(
+        &self,
+        access: &ProjectAccess,
+        root: &str,
+        native_resources: &BTreeSet<composition::ResourceKey>,
+    ) -> Result<ProjectAccess> {
+        self.root_scope(access, root, native_resources, false)
+    }
+
+    /// Resolve a retained native locator under an already scoped read grant.
+    /// Ambiguous locator bindings require explicit reconciliation.
+    pub fn native_provenance_asset(
+        &self,
+        access: &ProjectAccess,
+        resource: &composition::ResourceKey,
+        stable_id: &str,
+    ) -> Result<LogicalAssetId> {
+        self.access(access, false)?;
+        let mut matches = self.assets.iter().filter(|(id, state)| {
+            access.sees(id)
+                && matches!(&state.asset.locator,
+                    Some(DurableLocator::Native { resource: bound, stable_id: native_id, .. })
+                        if bound == resource && native_id == stable_id)
+        });
+        let (id, _) = matches.next().ok_or(GraphError::Denied)?;
+        if matches.next().is_some() {
+            return Err(GraphError::Conflict);
+        }
+        Ok(id.clone())
+    }
+
+    /// Report only the application generation observed for this exact native
+    /// locator. A locator or a provider session alone cannot identify a
+    /// restored native document that has reused the same stable ID.
+    pub fn native_observed_generation(
+        &self,
+        access: &ProjectAccess,
+        id: &LogicalAssetId,
+    ) -> Result<Option<&str>> {
+        Ok(self
+            .native_observed_state(access, id)?
+            .map(|(generation, _, _)| generation))
+    }
+
+    /// Return the last retained application version and content identity for a
+    /// native locator without disclosing its provider session.
+    pub fn native_observed_state(
+        &self,
+        access: &ProjectAccess,
+        id: &LogicalAssetId,
+    ) -> Result<Option<(&str, &composition::Revision, &Fingerprint)>> {
+        let state = self.visible(access, id)?;
+        let Some(DurableLocator::Native { resource, .. }) = &state.asset.locator else {
+            return Ok(None);
+        };
+        let observed = state
+            .latest
+            .as_ref()
+            .and_then(|revision| self.revisions.get(revision))
+            .filter(|record| {
+                record.binding_generation == state.binding_generation
+                    && record.observation.source == composition::EvidenceSource::NativeApi
+                    && record
+                        .observation
+                        .scope
+                        .iter()
+                        .any(|address| &address.resource == resource)
+            });
+        Ok(observed.and_then(|record| {
+            record
+                .observation
+                .base
+                .0
+                .iter()
+                .find(|base| &base.key == resource)
+                .map(|base| {
+                    (
+                        base.generation.as_str(),
+                        &base.revision,
+                        &record.pin.fingerprint,
+                    )
+                })
+        }))
+    }
+
+    fn root_scope(
+        &self,
+        access: &ProjectAccess,
+        root: &str,
+        native_resources: &BTreeSet<composition::ResourceKey>,
+        writable: bool,
+    ) -> Result<ProjectAccess> {
         self.access(access, false)?;
         let visible = self
             .assets
@@ -293,7 +390,9 @@ impl ProjectGraph {
                     && match &s.asset.locator {
                         None => true,
                         Some(DurableLocator::ScopedFile { root: r, .. }) => r == root,
-                        Some(DurableLocator::Native { .. }) => false,
+                        Some(DurableLocator::Native { resource, .. }) => {
+                            native_resources.contains(resource)
+                        }
                     }
             })
             .map(|(id, _)| id.clone())
@@ -302,7 +401,7 @@ impl ProjectGraph {
             access.owner.clone(),
             access.project.clone(),
             Some(visible),
-            access.writable,
+            writable,
             access.grants.clone(),
         )
     }

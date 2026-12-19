@@ -5,9 +5,16 @@ pub mod governed;
 mod jobs;
 mod project_graph;
 pub use project_graph::RebuildCatalogSnapshot;
+mod native_reads;
+mod operation_permits;
+#[cfg(all(test, target_os = "linux"))]
+mod owner_operation_process_tests;
+mod provider_mounts;
 mod providers;
+mod remembered_devices;
 mod route_intents;
 mod routes;
+use provider_mounts::BoundProvider;
 mod workflows;
 use async_trait::async_trait;
 use providers::{Invocation, ProviderCatalog, ProviderLease};
@@ -15,8 +22,8 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE,
-    argument_items, confirmation_summary, displayed_summary_len, reject_reserved_arguments,
+    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, argument_items,
+    confirmation_summary, displayed_summary_len, is_window_view, reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
@@ -24,8 +31,9 @@ use semwright_registry::Registry;
 use semwright_types::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
@@ -34,6 +42,42 @@ use std::{
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 
+/// Where an approval question was actually put in front of someone. Each approver marks the
+/// surface right before it shows the question, so the audit can tell a real prompt from a
+/// decision that never reached a person.
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalShown(Arc<StdMutex<Vec<&'static str>>>);
+impl ApprovalShown {
+    /// Record that the question is being shown on `surface` (`client`, `window`, `console`).
+    pub fn mark(&self, surface: &'static str) {
+        if let Ok(mut shown) = self.0.lock() {
+            shown.push(surface);
+        }
+    }
+    /// Surfaces marked so far, in order.
+    pub fn surfaces(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|shown| shown.iter().map(|surface| (*surface).to_owned()).collect())
+            .unwrap_or_default()
+    }
+    fn trace(&self, answer: &Result<ApprovalAnswer>) -> audit::ApprovalTrace {
+        let shown = self.surfaces();
+        let answer = match answer {
+            Ok(ApprovalAnswer::Once) => "approved_once",
+            Ok(ApprovalAnswer::ClientOnce) => "approved_in_client",
+            Ok(ApprovalAnswer::Session(_)) => "approved_for_session",
+            Ok(ApprovalAnswer::Declined) => "declined",
+            Err(_) if shown.is_empty() => "not_shown",
+            Err(error) if error.code == ErrorCode::ConsentRequired => "expired",
+            Err(_) => "failed",
+        };
+        audit::ApprovalTrace {
+            shown,
+            answer: answer.into(),
+        }
+    }
+}
 pub struct Approval {
     /// The broker session and request this question belongs to.
     pub session: String,
@@ -46,7 +90,17 @@ pub struct Approval {
     pub grant_offer: Option<GrantOffer>,
     /// Why an operation that a session grant would otherwise cover is being asked about.
     pub escalation: Option<&'static str>,
+    /// Present when a plugin asks to connect rather than an agent asking to run a command.
+    /// Such a question goes only to the person at the desktop.
+    pub pairing: Option<PairingPrompt>,
+    /// Filled by the approver with the surfaces it showed the question on.
+    pub shown: ApprovalShown,
 }
+/// The name under which plugin pairing questions are asked and audited. It is not a command
+/// in any catalog, so no agent can invoke or answer it.
+pub const PAIRING_COMMAND: &str = "provider.pairing";
+/// At most this many pairing questions wait for the person at once; further requests are declined.
+const MAX_PAIRING_QUESTIONS: usize = 2;
 /// The trusted operator's answer to one approval request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalAnswer {
@@ -107,12 +161,12 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
             .unwrap_or_default();
         if offer.window_capture {
             lines.push(
-                "To let Semwright capture this same window again in this session without asking, type instead:"
+                "To let Semwright capture this same window and read its text again in this session without asking, type instead:"
                     .into(),
             );
             lines.push(format!("  session-command {challenge}"));
             lines.push(format!(
-                "That permission ends after {} captures, {} minutes or the end of the session. Other windows and other actions still ask.",
+                "That permission ends after {} uses, {} minutes or the end of the session. Other windows and other actions still ask.",
                 offer.max_operations,
                 offer.ttl_seconds.div_ceil(60),
             ));
@@ -165,15 +219,79 @@ struct Events {
     sequence: u64,
     history: VecDeque<Event>,
 }
+
+// Client request IDs are fenced per session while the session lives, not in a durable
+// journal. Only the newest window is kept, so one session cannot exhaust the fence for others
+// and a long-lived session never reaches a hard capacity.
+const MAX_RECORDED_REQUEST_IDS_PER_SESSION: usize = 4_096;
+
+#[derive(Default)]
+struct SessionRequestIds {
+    order: VecDeque<[u8; 32]>,
+    seen: BTreeSet<[u8; 32]>,
+}
+
+impl SessionRequestIds {
+    fn record(&mut self, fingerprint: [u8; 32]) {
+        if self.order.len() >= MAX_RECORDED_REQUEST_IDS_PER_SESSION
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.order.push_back(fingerprint);
+        self.seen.insert(fingerprint);
+    }
+}
+
+#[derive(Default)]
+struct ActiveCallRegistry {
+    calls: BTreeMap<String, BTreeMap<String, CancellationToken>>,
+    request_ids: BTreeMap<String, SessionRequestIds>,
+}
+
+fn request_fingerprint(session: &str, request_id: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update((session.len() as u64).to_le_bytes());
+    digest.update(session.as_bytes());
+    digest.update(request_id.as_bytes());
+    digest.finalize().into()
+}
+
+struct ActiveCall {
+    broker: Arc<Broker>,
+    session: String,
+    key: String,
+}
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.broker.active_calls.lock()
+            && let Some(calls) = active.calls.get_mut(&self.session)
+        {
+            calls.remove(&self.key);
+            if calls.is_empty() {
+                active.calls.remove(&self.session);
+            }
+        }
+    }
+}
+
 pub struct Broker {
     registry: StdRwLock<ProviderCatalog>,
     policy: Policy,
     references: StdMutex<RefStore>,
+    active_calls: StdMutex<ActiveCallRegistry>,
+    #[cfg(all(test, target_os = "linux"))]
+    native_read_completion_pause: StdMutex<Option<Arc<native_reads::ReadCompletionPause>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    native_bound_read_completion_pause: StdMutex<Option<Arc<native_reads::ReadCompletionPause>>>,
     audit: Arc<audit::Audit>,
     approver: Arc<dyn Approver>,
     grants: StdMutex<GrantStore>,
     plugins: Option<Arc<Host>>,
     execution_gate: RwLock<()>,
+    pairing_questions: Arc<tokio::sync::Semaphore>,
+    remembered_devices: StdMutex<Option<remembered_devices::RememberedDevices>>,
     features: RwLock<Option<(u64, Instant, Vec<Feature>)>>,
     runtime_stop: CancellationToken,
     provider_tasks: tokio_util::task::TaskTracker,
@@ -227,10 +345,17 @@ impl Broker {
             policy,
             grants,
             references: StdMutex::new(RefStore::new(Duration::from_secs(60), 65536)),
+            active_calls: StdMutex::new(ActiveCallRegistry::default()),
+            #[cfg(all(test, target_os = "linux"))]
+            native_read_completion_pause: StdMutex::new(None),
+            #[cfg(all(test, target_os = "linux"))]
+            native_bound_read_completion_pause: StdMutex::new(None),
             audit,
             approver,
             plugins,
             execution_gate: RwLock::new(()),
+            pairing_questions: Arc::new(tokio::sync::Semaphore::new(MAX_PAIRING_QUESTIONS)),
+            remembered_devices: StdMutex::new(None),
             features: RwLock::new(None),
             runtime_stop,
             provider_tasks: tokio_util::task::TaskTracker::new(),
@@ -268,8 +393,26 @@ impl Broker {
         }
     }
     pub fn revoke_session(&self, session: &str) {
+        let pending = {
+            let mut active = self
+                .active_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A revoked session cannot submit again, so its request IDs need no fence.
+            active.request_ids.remove(session);
+            active.calls.remove(session).unwrap_or_default()
+        };
+        for cancellation in pending.into_values() {
+            cancellation.cancel();
+        }
         if let Ok(mut store) = self.references.lock() {
             store.revoke_session(session);
+        }
+        // This starts Closing; synchronous cleanup does not acknowledge drain.
+        if let Ok(catalog) = self.registry.read() {
+            for lease in catalog.providers.values() {
+                lease.operation_gate.revoke_session(session);
+            }
         }
         if let Ok(mut jobs) = self.jobs.lock() {
             jobs.revoke_session(session);
@@ -288,6 +431,20 @@ impl Broker {
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
         }
+    }
+    /// Remember approved plugins in `path`, so each is approved once rather than after every
+    /// restart. Trusted host initialization; never reachable from a command.
+    pub fn configure_remembered_devices(&self, path: &std::path::Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::invalid("Remembered device store needs a directory"))?;
+        semwright_platform_services::private_data_directory(parent)?;
+        *self
+            .remembered_devices
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Remembered devices lock poisoned"))? =
+            Some(remembered_devices::RememberedDevices::open(path));
+        Ok(())
     }
     /// Trusted host initialization from owner configuration; never reachable from a command.
     pub fn configure_governed(&self, profiles: Vec<governed::GovernedProfileConfig>) -> Result<()> {
@@ -650,10 +807,13 @@ impl Broker {
                 let id = value
                     .as_str()
                     .ok_or_else(|| Error::invalid(format!("{field} must be a reference string")))?;
-                self.references
+                let reference = self
+                    .references
                     .lock()
                     .map_err(|_| Error::new(ErrorCode::Internal, "Reference store lock poisoned"))?
-                    .get(id, session)
+                    .get(id, session)?;
+                native_reads::validate_reference(self, session, &reference)?;
+                Ok(reference)
             })
             .transpose()
     }
@@ -682,11 +842,31 @@ impl Broker {
             })
     }
     fn materialize(&self, session: &str, backend: &str, value: &mut Value) -> Result<()> {
+        self.materialize_with_native_read(session, backend, value, None)
+    }
+    fn materialize_with_native_read(
+        &self,
+        session: &str,
+        backend: &str,
+        value: &mut Value,
+        native_read: Option<&NativeReadReference>,
+    ) -> Result<()> {
+        if self
+            .provider(backend)
+            .is_some_and(|lease| lease.native_read_scope_required)
+            && native_read.is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Native resource access denied",
+            ));
+        }
         fn walk(
             session: &str,
             backend: &str,
             value: &mut Value,
             store: &mut RefStore,
+            native_read: Option<&NativeReadReference>,
             seen: &mut BTreeMap<String, String>,
             depth: usize,
         ) -> Result<()> {
@@ -709,7 +889,12 @@ impl Broker {
                     let id = if let Some(id) = seen.get(&key) {
                         id.clone()
                     } else {
-                        let id = store.insert(session, backend, target)?;
+                        let id = store.insert_with_native_read(
+                            session,
+                            backend,
+                            target,
+                            native_read.cloned(),
+                        )?;
                         seen.insert(key, id.clone());
                         id
                     };
@@ -717,7 +902,7 @@ impl Broker {
                 }
                 Value::Object(map) => {
                     for child in map.values_mut() {
-                        walk(session, backend, child, store, seen, depth + 1)?;
+                        walk(session, backend, child, store, native_read, seen, depth + 1)?;
                     }
                 }
                 Value::Array(values) => {
@@ -728,7 +913,7 @@ impl Broker {
                         ));
                     }
                     for child in values {
-                        walk(session, backend, child, store, seen, depth + 1)?;
+                        walk(session, backend, child, store, native_read, seen, depth + 1)?;
                     }
                 }
                 _ => (),
@@ -739,7 +924,15 @@ impl Broker {
             .references
             .lock()
             .map_err(|_| Error::new(ErrorCode::Internal, "Reference store lock poisoned"))?;
-        walk(session, backend, value, &mut store, &mut BTreeMap::new(), 0)
+        walk(
+            session,
+            backend,
+            value,
+            &mut store,
+            native_read,
+            &mut BTreeMap::new(),
+            0,
+        )
     }
     fn filter_apps(&self, value: &mut Value) -> Result<()> {
         let apps = &self.policy.config().apps;
@@ -766,6 +959,72 @@ impl Broker {
         }
         Ok(())
     }
+    fn track_active_call(
+        self: &Arc<Self>,
+        session: &str,
+        request_id: Option<&str>,
+        parent: &CancellationToken,
+    ) -> Result<(ActiveCall, CancellationToken)> {
+        let cancellation = parent.child_token();
+        let key = unique_id();
+        let fingerprint = request_id.map(|id| request_fingerprint(session, id));
+        let mut active = self.active_calls.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Active execution registry is unavailable",
+            )
+        })?;
+        if fingerprint.as_ref().is_some_and(|id| {
+            active
+                .request_ids
+                .get(session)
+                .is_some_and(|fence| fence.seen.contains(id))
+        }) {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Request ID was already submitted in this broker session; inspect the original result before any new effect",
+            )
+            .uncertain());
+        }
+        if self.runtime_stop.is_cancelled() {
+            return Err(Error::unavailable("Broker is shutting down"));
+        }
+        if let Some(calls) = active.calls.get(session) {
+            if calls.len() >= 256 {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "Session already has too many in-flight Core operations",
+                ));
+            }
+            if calls.contains_key(&key) {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "Duplicate active execution identity",
+                ));
+            }
+        }
+        if let Some(fingerprint) = fingerprint {
+            active
+                .request_ids
+                .entry(session.to_owned())
+                .or_default()
+                .record(fingerprint);
+        }
+        active
+            .calls
+            .entry(session.to_owned())
+            .or_default()
+            .insert(key.clone(), cancellation.clone());
+        Ok((
+            ActiveCall {
+                broker: self.clone(),
+                session: session.to_owned(),
+                key,
+            },
+            cancellation,
+        ))
+    }
+
     pub fn execute(
         self: Arc<Self>,
         session: String,
@@ -773,7 +1032,55 @@ impl Broker {
         request: ExecuteRequest,
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Envelope> + Send>> {
-        Box::pin(async move { self.execute_inner(session, id, request, cancellation).await })
+        // Reserve before the future is first polled so dropped or concurrent
+        // submissions cannot be replayed with the same session and ID.
+        let tracked = self.track_active_call(&session, Some(&id), &cancellation);
+        Box::pin(async move {
+            let (_active_call, session_cancellation) = match tracked {
+                Ok(tracked) => tracked,
+                Err(error) => {
+                    return Envelope::finish(
+                        id,
+                        request.command,
+                        "core".into(),
+                        Duration::ZERO,
+                        request.dry_run,
+                        Err(error),
+                    );
+                }
+            };
+            self.execute_inner(session, id, request, session_cancellation, None)
+                .await
+        })
+    }
+    /// Broker-originated calls (recipe, workflow and governed steps, nested observations) carry
+    /// a fresh ID that no client chose or sees before it runs, so they do not consume the
+    /// client request-ID fence. Jobs keep the fence: their ID is returned to the client.
+    pub(crate) fn execute_internal(
+        self: Arc<Self>,
+        session: String,
+        id: String,
+        request: ExecuteRequest,
+        cancellation: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Envelope> + Send>> {
+        let tracked = self.track_active_call(&session, None, &cancellation);
+        Box::pin(async move {
+            let (_active_call, session_cancellation) = match tracked {
+                Ok(tracked) => tracked,
+                Err(error) => {
+                    return Envelope::finish(
+                        id,
+                        request.command,
+                        "core".into(),
+                        Duration::ZERO,
+                        request.dry_run,
+                        Err(error),
+                    );
+                }
+            };
+            self.execute_inner(session, id, request, session_cancellation, None)
+                .await
+        })
     }
     async fn execute_inner(
         self: Arc<Self>,
@@ -781,8 +1088,23 @@ impl Broker {
         id: String,
         request: ExecuteRequest,
         cancellation: CancellationToken,
+        bound: Option<BoundProvider>,
     ) -> Envelope {
         let started = Instant::now();
+        // Bound effects cannot be replayed as unbound commands or alongside
+        // their wrappers. Reject partial recordings instead of omitting an effect.
+        let bound_execution = bound.is_some() || request.command == "providers.execute_bound";
+        let record_workflow = !bound_execution
+            && !matches!(
+                request.command.as_str(),
+                "providers.mount.observe" | "providers.release_bound"
+            );
+        if bound_execution && let Ok(mut workflows) = self.workflows.lock() {
+            workflows.invalidate(
+                &session,
+                "Provider mount bindings are ephemeral; workflow recording cannot capture bound execution",
+            );
+        }
         let descriptor = self.invocation(&request.command);
         let trace_context = descriptor.as_ref().ok().map(|invocation| {
             (
@@ -798,10 +1120,15 @@ impl Broker {
             .as_ref()
             .ok()
             .map(|invocation| invocation.capability.provenance());
-        let mut audit = match self
-            .audit
-            .begin_with_provenance(&safe_name, &id, &session, provenance)
-        {
+        let mut audit = match self.audit.begin_with_parent_provenance(
+            &safe_name,
+            &id,
+            &session,
+            provenance,
+            bound
+                .as_ref()
+                .and_then(|value| value.parent_request_id.as_deref()),
+        ) {
             Ok(scope) => scope,
             Err(error) => {
                 return Envelope::finish(
@@ -827,6 +1154,7 @@ impl Broker {
                 &request,
                 descriptor,
                 cancellation,
+                bound,
                 &mut selected,
                 &mut audit,
             )
@@ -849,7 +1177,7 @@ impl Broker {
                     .with_attribute("reason", json!(reason)),
             );
         }
-        let result = match audit.finish(&result) {
+        let result = match audit.finish_dispatch(&request, &result) {
             Ok(()) => result,
             Err(_) => Err(Error::new(
                 ErrorCode::Internal,
@@ -857,7 +1185,17 @@ impl Broker {
             )
             .uncertain()),
         };
-        if let Some((trace_descriptor, trace_metadata)) = &trace_context {
+        // Recording may start while the bound operation awaits its provider.
+        // Invalidate that recording too; canonical audit has already completed.
+        if bound_execution && let Ok(mut workflows) = self.workflows.lock() {
+            workflows.invalidate(
+                &session,
+                "Provider mount bindings are ephemeral; workflow recording cannot capture bound execution",
+            );
+        }
+        if let Some((trace_descriptor, trace_metadata)) =
+            trace_context.as_ref().filter(|_| record_workflow)
+        {
             self.record_workflow_execution(
                 &session,
                 &request,
@@ -916,6 +1254,7 @@ impl Broker {
         request: &ExecuteRequest,
         invocation: Result<Invocation>,
         cancellation: CancellationToken,
+        bound: Option<BoundProvider>,
         selected: &mut String,
         audit: &mut audit::Scope,
     ) -> Result<Value> {
@@ -929,6 +1268,15 @@ impl Broker {
             return Err(error);
         }
         capability.validate_input(&request.args)?;
+        if let Err(error) =
+            provider_mounts::require_command_mount_profile(&descriptor.name, bound.as_ref())
+        {
+            audit.decision("deny");
+            return Err(error);
+        }
+        if let Some(bound) = &bound {
+            self.check_bound_provider(session, bound, dynamic_provider.as_ref())?;
+        }
         let native_ref_capable = capability.metadata.source == SourceKind::Builtin
             || dynamic_provider
                 .as_ref()
@@ -944,6 +1292,18 @@ impl Broker {
         } else {
             None
         };
+        if request.command == "providers.execute_bound" {
+            *selected = "core".into();
+            audit.backend(selected);
+            audit.executed_provider("semwright-core", None);
+            let output = self
+                .execute_provider_bound(session, request_id, request, cancellation, audit)
+                .await?;
+            capability
+                .validate_output(&output)
+                .map_err(Error::uncertain)?;
+            return Ok(output);
+        }
         let needs_confirmation = match self.policy.enforce(
             descriptor,
             &request.args,
@@ -1002,6 +1362,7 @@ impl Broker {
                         let summary = governed.adoption_summary(session, &request.args)?;
                         // Same rule as every prompt: broker I/O waits while the operator decides.
                         let prompt_gate = tokio::select! {biased; _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")), guard=self.execution_gate.write()=>guard};
+                        let shown = ApprovalShown::default();
                         let approved = self
                             .approver
                             .approve(
@@ -1016,11 +1377,14 @@ impl Broker {
                                     // for the rest of the session.
                                     grant_offer: None,
                                     escalation: None,
+                                    pairing: None,
+                                    shown: shown.clone(),
                                 },
                                 cancellation.clone(),
                             )
                             .await;
                         drop(prompt_gate);
+                        audit.approval(shown.trace(&approved));
                         // Adoption replaces the user's file, so only the operator may approve it.
                         if matches!(
                             approved?,
@@ -1090,10 +1454,7 @@ impl Broker {
             audit.backend(selected);
             audit.executed_provider("semwright-core", None);
             let recipe: Recipe = serde_json::from_value(request.args["recipe"].clone())?;
-            let bridge = BrokerSessionExecutor {
-                broker: self.clone(),
-                session: session.into(),
-            };
+            let bridge = self.session_executor(session.to_owned());
             let output = recipe
                 .run(
                     &bridge,
@@ -1155,6 +1516,9 @@ impl Broker {
             .await?;
         audit.backend(selected);
         let selected_provider = dynamic_provider.or_else(|| self.provider(selected));
+        if let Some(bound) = &bound {
+            self.check_bound_provider(session, bound, selected_provider.as_ref())?;
+        }
         let provider_stop = if let Some(provider) = &selected_provider {
             if !provider.active() {
                 return Err(Error::unavailable(
@@ -1162,7 +1526,11 @@ impl Broker {
                 ));
             }
             audit.executed_provider(&provider.identity.id, Some(provider.generation));
-            provider.epoch.clone()
+            if bound.is_some() {
+                provider.binding_epoch.clone()
+            } else {
+                provider.epoch.clone()
+            }
         } else {
             audit.executed_provider(&capability.metadata.provider, None);
             self.runtime_stop.clone()
@@ -1184,7 +1552,10 @@ impl Broker {
             );
             write_guard = None;
         }
-        let _guards = (read_guard, write_guard);
+        let mut execution_guards = Some((read_guard, write_guard));
+        if let Some(bound) = &bound {
+            self.check_bound_provider(session, bound, selected_provider.as_ref())?;
+        }
         if request.dry_run {
             if !descriptor.dry_run {
                 return Err(Error::new(
@@ -1210,9 +1581,10 @@ impl Broker {
             // include raw input, generic UI automation, browser, filesystem and compound
             // recipe/workflow execution, whose effect depends on free-form arguments or on
             // whatever holds focus. Imported MCP tools and plugins are not eligible either.
-            // The one exception is a capture of a window the broker resolved itself: the
-            // grant is pinned to that window reference and its generation.
-            let window_capture_target = (request.command == WINDOW_CAPTURE)
+            // The one exception is looking at a window the broker resolved itself (capture
+            // or text recognition): the grant is pinned to that window reference and its
+            // generation, which listing windows does not change.
+            let window_capture_target = is_window_view(&request.command)
                 .then_some(reference.as_ref())
                 .flatten()
                 .filter(|reference| reference.target.kind == "win")
@@ -1288,6 +1660,7 @@ impl Broker {
                     None => None,
                 };
                 let offered = grant_offer.is_some();
+                let shown = ApprovalShown::default();
                 let answer = self
                     .approver
                     .approve(
@@ -1300,10 +1673,14 @@ impl Broker {
                             risk: descriptor.risk,
                             grant_offer,
                             escalation,
+                            pairing: None,
+                            shown: shown.clone(),
                         },
                         cancellation.clone(),
                     )
-                    .await?;
+                    .await;
+                audit.approval(shown.trace(&answer));
+                let answer = answer?;
                 let client_may_approve =
                     matches!(descriptor.risk, Risk::MutatingReversible | Risk::Mutating);
                 match answer {
@@ -1344,6 +1721,9 @@ impl Broker {
                 });
             }
         }
+        if let Some(bound) = &bound {
+            self.check_bound_provider(session, bound, selected_provider.as_ref())?;
+        }
         let reference = if native_ref_capable {
             self.resolve_reference(session, &request.args)?
         } else {
@@ -1359,6 +1739,24 @@ impl Broker {
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
         )?;
+        let context = Context {
+            session: session.into(),
+            request_id: request_id.into(),
+            cancellation: cancellation.child_token(),
+        };
+        let native_read = native_reads::NativeReadAdmission::admit(
+            self,
+            &context,
+            descriptor,
+            &request.args,
+            selected_provider.as_ref(),
+            bound.as_ref(),
+            (reference.as_ref(), target_reference.as_ref()),
+        )?;
+        let native_read_stop = native_read
+            .as_ref()
+            .map(native_reads::NativeReadAdmission::closing)
+            .unwrap_or_default();
         let mut args = request.args.clone();
         let is_input =
             request.command.starts_with("input.") || request.command.starts_with("pointer.");
@@ -1437,18 +1835,37 @@ impl Broker {
                 "Cancelled before dispatch",
             ));
         }
-        let context = Context {
-            session: session.into(),
-            request_id: request_id.into(),
-            cancellation: cancellation.child_token(),
-        };
+        let owner_scope = operation_permits::authority(
+            self,
+            &context,
+            descriptor,
+            request.args.get("ref").and_then(Value::as_str),
+            reference.as_ref(),
+            selected_provider.as_ref(),
+            bound.as_ref(),
+        )?;
+        // These commands observe their source through a nested Broker::execute, which takes its
+        // own gate pass. Holding this gate across that call would wait on itself, and a queued
+        // writer would block the nested read of a read-only one. Approval, if any, is done.
+        if project_graph::reenters_broker(&request.command) {
+            drop(execution_guards.take());
+        }
+        let effect_started = std::sync::atomic::AtomicBool::new(false);
+        let mux_tools = std::sync::OnceLock::new();
         let action = async {
             context.check_cancelled()?;
+            if let Some(read) = &native_read {
+                read.check(self, &context, false)?;
+            }
+            if let Some(bound) = &bound {
+                self.check_bound_provider(session, bound, selected_provider.as_ref())?;
+            }
             if selected_provider.as_ref().is_some_and(|p| !p.active()) {
                 return Err(Error::unavailable(
                     "Provider generation changed before dispatch",
                 ));
             }
+            effect_started.store(true, std::sync::atomic::Ordering::SeqCst);
             let mut output = if request.command == "ui.find" {
                 self.find(session, selected, &context, &args).await?
             } else if selected == "core" {
@@ -1464,12 +1881,42 @@ impl Broker {
                     )
                     .await?
             } else {
-                selected_provider
+                let provider = selected_provider
                     .as_ref()
-                    .ok_or_else(|| Error::unavailable("Selected provider missing"))?
-                    .execute(&context, descriptor, &args)
-                    .await?
+                    .ok_or_else(|| Error::unavailable("Selected provider missing"))?;
+                if request.command == "driver.mlt-video.av.mux"
+                    && let Some(driver) = &provider.host_driver
+                {
+                    let (result, tools) = driver
+                        .execute_observed_native_mux(&context, descriptor, &args, owner_scope)
+                        .await?;
+                    if let Some(tools) = tools {
+                        let _ = mux_tools.set(tools);
+                    }
+                    result
+                } else {
+                    provider
+                        .execute_with_owner_scope(&context, descriptor, &args, owner_scope)
+                        .await?
+                }
             };
+            if let Some(read) = &native_read {
+                #[cfg(all(test, target_os = "linux"))]
+                self.native_read_completion_checkpoint().await?;
+                // The actual provider has returned. Revalidate before exposing
+                // any page or materializing a NativeRef from that result.
+                read.check(self, &context, true).map_err(|error| {
+                    if descriptor.risk.mutates() {
+                        Error::new(
+                            ErrorCode::StaleReference,
+                            "Bound result is historical; native read admission changed",
+                        )
+                        .uncertain()
+                    } else {
+                        error
+                    }
+                })?;
+            }
             if request.command != "ui.find" {
                 if capability.metadata.source == SourceKind::Builtin {
                     self.filter_apps(&mut output)?;
@@ -1478,7 +1925,19 @@ impl Broker {
                     .as_ref()
                     .is_some_and(|provider| provider.emits_native_refs())
                 {
-                    self.materialize(session, selected, &mut output)?;
+                    self.materialize_with_native_read(
+                        session,
+                        selected,
+                        &mut output,
+                        native_read.as_ref().map(|read| read.origin()),
+                    )
+                    .map_err(|error| {
+                        if descriptor.risk.mutates() {
+                            error.uncertain()
+                        } else {
+                            error
+                        }
+                    })?;
                 }
             }
             if serde_json::to_vec(&output)?.len() > MAX_FRAME - 8192 {
@@ -1493,12 +1952,21 @@ impl Broker {
         tokio::pin!(action);
         // Signal cancellation before dropping a suspended provider invocation, including task aborts.
         let _cancel_on_drop = context.cancellation.clone().drop_guard();
-        let result = tokio::select! {
+        let mut result = tokio::select! {
             biased;
+            _=native_read_stop.cancelled()=>{
+                context.cancellation.cancel();
+                let _=tokio::time::timeout(Duration::from_millis(250), &mut action).await;
+                let error = Error::new(ErrorCode::PolicyDenied, "Native resource access denied");
+                Err(error)
+            },
             _=provider_stop.cancelled()=>{
                 context.cancellation.cancel();
                 let _=tokio::time::timeout(Duration::from_millis(250), &mut action).await;
-                Err(Error::unavailable("Provider generation invalidated during execution; inspect state before retrying").uncertain())
+                let error = Error::unavailable("Provider generation invalidated during execution; inspect state before retrying");
+                if bound.is_some() && !effect_started.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(error)
+                } else { Err(error.uncertain()) }
             },
             _=cancellation.cancelled()=>{
                 context.cancellation.cancel();
@@ -1512,6 +1980,37 @@ impl Broker {
             },
             result=&mut action=>result,
         };
+        if result.is_ok()
+            && let Some(read) = &native_read
+            && let Err(error) = read.check(self, &context, true)
+        {
+            result = Err(if descriptor.risk.mutates() {
+                Error::new(
+                    ErrorCode::StaleReference,
+                    "Bound result is historical; native read admission changed",
+                )
+                .uncertain()
+            } else {
+                error
+            });
+        }
+        if let Some(bound) = &bound
+            && result.is_ok()
+            && self
+                .check_bound_completion(session, bound, selected_provider.as_ref())
+                .is_err()
+        {
+            result = Err(Error::new(
+                ErrorCode::StaleReference,
+                "Bound result is historical; provider or mount admission changed",
+            )
+            .uncertain());
+        }
+        if result.is_ok()
+            && let Some(digest) = mux_tools.get()
+        {
+            audit.observe_native_mux_tools(digest.clone());
+        }
         if descriptor.risk.mutates() {
             *self.features.write().await = None;
             result.map_err(|e| {
@@ -1607,6 +2106,8 @@ impl Broker {
     ) -> Result<Value> {
         let session = context.session.as_str();
         match command {
+            "providers.mount.observe" => self.observe_provider_mount(session, args),
+            "providers.release_bound" => self.release_bound_provider(session, args).await,
             "doctor" => Ok(
                 json!({"project":"Semwright","version":env!("CARGO_PKG_VERSION"),"protocol":PROTOCOL_VERSION,"fake":self.fake,"environment":self.environment,"features":self.probe().await,"providers":self.provider_status()?,"policy":{"profile":self.policy.config().profile,"granted":self.policy.capabilities(),"apps":self.policy.config().apps,"shell":false,"external_confirmation":"foreground operator only; unavailable in user service"},"uptime_seconds":self.started.elapsed().as_secs(),"verification":"Runtime capability probes are not a live desktop acceptance certificate","unimplemented":[]}),
             ),
@@ -1730,10 +2231,7 @@ impl Broker {
             ),
             "recipe.validate" => {
                 let recipe: Recipe = serde_json::from_value(args["recipe"].clone())?;
-                recipe.validate(&BrokerSessionExecutor {
-                    broker: self.clone(),
-                    session: session.into(),
-                })
+                recipe.validate(&self.session_executor(session.to_owned()))
             }
             "plugin.list" => match &self.plugins {
                 Some(host) => host.list(),
@@ -1804,14 +2302,42 @@ impl Broker {
         Ok(())
     }
     pub fn session_executor(self: &Arc<Self>, session: impl Into<String>) -> BrokerSessionExecutor {
+        let session = session.into();
+        let (guard, lease, lease_error) =
+            match self.track_active_call(&session, None, &CancellationToken::new()) {
+                Ok((guard, lease)) => (Some(guard), lease, None),
+                Err(error) => {
+                    let cancelled = CancellationToken::new();
+                    cancelled.cancel();
+                    (None, cancelled, Some(error))
+                }
+            };
         BrokerSessionExecutor {
             broker: self.clone(),
-            session: session.into(),
+            session,
+            lease,
+            lease_error,
+            _lease_guard: guard,
         }
     }
 
     pub async fn shutdown(&self) {
         self.runtime_stop.cancel();
+        let outstanding = {
+            let mut active = self
+                .active_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut active.calls)
+        };
+        for calls in outstanding.into_values() {
+            for cancellation in calls.into_values() {
+                cancellation.cancel();
+            }
+        }
+        for lease in self.providers() {
+            let _ = lease.operation_gate.close();
+        }
         self.job_tasks.close();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.job_tasks.wait()).await;
         self.provider_tasks.close();
@@ -1819,6 +2345,18 @@ impl Broker {
         for backend in self.providers() {
             let _ = tokio::time::timeout(Duration::from_secs(5), backend.shutdown()).await;
         }
+    }
+}
+impl Drop for Broker {
+    fn drop(&mut self) {
+        self.runtime_stop.cancel();
+        if let Ok(catalog) = self.registry.get_mut() {
+            for lease in catalog.providers.values() {
+                let _ = lease.operation_gate.close();
+            }
+        }
+        // Drop starts Closing only; it cannot await, confirm drain or release
+        // a reservation whose native terminal remains unknown.
     }
 }
 fn event_time() -> u64 {
@@ -1836,22 +2374,54 @@ fn event_time() -> u64 {
 pub struct BrokerSessionExecutor {
     broker: Arc<Broker>,
     session: String,
+    lease: CancellationToken,
+    lease_error: Option<Error>,
+    _lease_guard: Option<ActiveCall>,
+}
+impl BrokerSessionExecutor {
+    fn require_live_lease(&self) -> Result<()> {
+        if let Some(error) = &self.lease_error {
+            return Err(error.clone());
+        }
+        if self.lease.is_cancelled() {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Session executor was revoked; renew authorization through the host",
+            ));
+        }
+        Ok(())
+    }
 }
 #[async_trait]
 impl Executor for BrokerSessionExecutor {
     fn describe(&self, command: &str) -> Result<CommandDescriptor> {
-        self.broker.describe(command)
+        self.require_live_lease()?;
+        let descriptor = self.broker.describe(command)?;
+        self.require_live_lease()?;
+        Ok(descriptor)
     }
     async fn execute(
         &self,
         request: ExecuteRequest,
         cancellation: CancellationToken,
     ) -> Result<Value> {
-        let envelope = self
-            .broker
-            .clone()
-            .execute(self.session.clone(), unique_id(), request, cancellation)
-            .await;
+        self.require_live_lease()?;
+        let call_cancellation = cancellation.child_token();
+        let pending = self.broker.clone().execute_internal(
+            self.session.clone(),
+            unique_id(),
+            request,
+            call_cancellation.clone(),
+        );
+        tokio::pin!(pending);
+        let envelope = tokio::select! {
+            biased;
+            _ = self.lease.cancelled() => {
+                call_cancellation.cancel();
+                pending.await
+            },
+            result = &mut pending => result,
+        };
         if let Some(error) = envelope.error {
             Err(error)
         } else {

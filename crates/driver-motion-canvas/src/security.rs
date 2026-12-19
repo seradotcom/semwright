@@ -303,16 +303,26 @@ pub fn inspect_png(bytes: &[u8]) -> Result<PngEvidence> {
         png::ColorType::Rgba => 4,
         _ => return Err(Error::invalid("Unexpanded PNG pixels")),
     };
-    for pixel in buffer.chunks_exact(stride) {
-        let rgba = match stride {
-            1 => [pixel[0], pixel[0], pixel[0], 255],
-            2 => [pixel[0], pixel[0], pixel[0], pixel[1]],
-            3 => [pixel[0], pixel[1], pixel[2], 255],
-            _ => [pixel[0], pixel[1], pixel[2], pixel[3]],
-        };
-        min_alpha = min_alpha.min(rgba[3]);
-        max_alpha = max_alpha.max(rgba[3]);
-        hash.update(rgba);
+    if stride == 4 {
+        // Decoded RGBA already has the canonical byte order. Hash it as one
+        // slice; millions of four-byte updates delay terminal job observation.
+        hash.update(buffer);
+        for &alpha in buffer.iter().skip(3).step_by(4) {
+            min_alpha = min_alpha.min(alpha);
+            max_alpha = max_alpha.max(alpha);
+        }
+    } else {
+        for pixel in buffer.chunks_exact(stride) {
+            let rgba = match stride {
+                1 => [pixel[0], pixel[0], pixel[0], 255],
+                2 => [pixel[0], pixel[0], pixel[0], pixel[1]],
+                3 => [pixel[0], pixel[1], pixel[2], 255],
+                _ => unreachable!("RGBA is handled without conversion"),
+            };
+            min_alpha = min_alpha.min(rgba[3]);
+            max_alpha = max_alpha.max(rgba[3]);
+            hash.update(rgba);
+        }
     }
     Ok(PngEvidence {
         width: output.width,
@@ -321,4 +331,202 @@ pub fn inspect_png(bytes: &[u8]) -> Result<PngEvidence> {
         max_alpha,
         pixel_sha256: hex::encode(hash.finalize()),
     })
+}
+
+/// Validates actual context attributes captured by the fixed native exporter.
+/// This data does not confer provider/Host authority; the manifest receipt does.
+pub fn validate_canvas_color_evidence(
+    value: &serde_json::Value,
+    width: u32,
+    height: u32,
+    expected_space: &str,
+) -> Result<()> {
+    use serde_json::Value;
+    let Some(object) = value.as_object() else {
+        return Err(Error::invalid(
+            "Native canvas color observation must be an object",
+        ));
+    };
+    let fields = ["api", "color_space", "alpha", "width", "height"];
+    if object.len() != fields.len()
+        || fields.iter().any(|key| !object.contains_key(*key))
+        || !matches!(expected_space, "srgb" | "display-p3")
+        || value.get("api").and_then(Value::as_str)
+            != Some("CanvasRenderingContext2D.getContextAttributes")
+        || value.get("color_space").and_then(Value::as_str) != Some(expected_space)
+        || value.get("alpha").and_then(Value::as_bool).is_none()
+        || value.get("width").and_then(Value::as_u64) != Some(u64::from(width))
+        || value.get("height").and_then(Value::as_u64) != Some(u64::from(height))
+    {
+        return Err(Error::invalid(
+            "Native canvas color attributes differ or are unknown",
+        ));
+    }
+    // Context alpha capability is observed, not equated with pixel opacity.
+    // Full PNG decoding establishes the actual alpha of the exported pixels.
+    Ok(())
+}
+
+#[cfg(test)]
+mod canvas_color_tests {
+    use super::*;
+    use serde_json::json;
+    fn observed() -> serde_json::Value {
+        json!({"api":"CanvasRenderingContext2D.getContextAttributes","color_space":"srgb",
+            "alpha":true,"width":1920,"height":1080})
+    }
+    #[test]
+    fn observed_canvas_color_accepts_real_context_alpha_capability() {
+        assert!(validate_canvas_color_evidence(&observed(), 1920, 1080, "srgb").is_ok());
+        let mut p3 = observed();
+        p3["color_space"] = json!("display-p3");
+        assert!(validate_canvas_color_evidence(&p3, 1920, 1080, "display-p3").is_ok());
+        assert!(validate_canvas_color_evidence(&p3, 1920, 1080, "srgb").is_err());
+    }
+    #[test]
+    fn observed_canvas_color_refuses_missing_config_substitutes_and_wrong_types() {
+        for v in [
+            json!(null),
+            json!({}),
+            json!({"color_space":"srgb","alpha":false}),
+            json!({"api":"requested-profile","color_space":"srgb","alpha":false,"width":1920,"height":1080}),
+        ] {
+            assert!(validate_canvas_color_evidence(&v, 1920, 1080, "srgb").is_err());
+        }
+        for (field, bad) in [
+            ("alpha", json!(null)),
+            ("width", json!("1920")),
+            ("height", json!(1079)),
+            ("color_space", json!("unknown")),
+            ("api", json!(null)),
+        ] {
+            let mut v = observed();
+            v[field] = bad;
+            assert!(validate_canvas_color_evidence(&v, 1920, 1080, "srgb").is_err());
+        }
+        let mut v = observed();
+        v["extra"] = json!(1);
+        assert!(validate_canvas_color_evidence(&v, 1920, 1080, "srgb").is_err());
+    }
+}
+
+#[cfg(test)]
+mod png_digest_regressions {
+    use super::*;
+    use sha2::Digest;
+    fn png_data(color: png::ColorType, depth: png::BitDepth, pixels: &[u8], width: u32) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut output, width, 1);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(pixels)
+                .unwrap();
+        }
+        output
+    }
+    fn check(data: &[u8], rgba: &[u8], min: u8, max: u8) {
+        let b = inspect_png(data).unwrap();
+        let expected = hex::encode(sha2::Sha256::digest(rgba));
+        assert_eq!(b.pixel_sha256, expected);
+        assert_eq!((b.min_alpha, b.max_alpha), (min, max));
+    }
+    #[test]
+    fn rgba_mixed_alpha_keeps_canonical_bytes() {
+        let pixels = [1, 2, 3, 0, 4, 5, 6, 127, 7, 8, 9, 255];
+        check(
+            &png_data(png::ColorType::Rgba, png::BitDepth::Eight, &pixels, 3),
+            &pixels,
+            0,
+            255,
+        );
+    }
+    #[test]
+    fn rgb_keeps_opaque_rgba_expansion() {
+        check(
+            &png_data(
+                png::ColorType::Rgb,
+                png::BitDepth::Eight,
+                &[3, 4, 5, 6, 7, 8],
+                2,
+            ),
+            &[3, 4, 5, 255, 6, 7, 8, 255],
+            255,
+            255,
+        );
+    }
+    #[test]
+    fn grayscale_keeps_rgb_replication() {
+        check(
+            &png_data(png::ColorType::Grayscale, png::BitDepth::Eight, &[0, 70], 2),
+            &[0, 0, 0, 255, 70, 70, 70, 255],
+            255,
+            255,
+        );
+    }
+    #[test]
+    fn grayscale_alpha_keeps_transparency() {
+        check(
+            &png_data(
+                png::ColorType::GrayscaleAlpha,
+                png::BitDepth::Eight,
+                &[40, 9, 120, 230],
+                2,
+            ),
+            &[40, 40, 40, 9, 120, 120, 120, 230],
+            9,
+            230,
+        );
+    }
+    #[test]
+    fn rgba_sixteen_bit_retains_existing_strip_transform() {
+        check(
+            &png_data(
+                png::ColorType::Rgba,
+                png::BitDepth::Sixteen,
+                &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0],
+                1,
+            ),
+            &[0x12, 0x56, 0x9a, 0xde],
+            0xde,
+            0xde,
+        );
+    }
+    #[test]
+    fn indexed_transparency_is_expanded_before_digest() {
+        let mut data = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut data, 2, 1);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_palette(vec![10, 20, 30, 40, 50, 60]);
+            encoder.set_trns(vec![0, 128]);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[0, 1])
+                .unwrap();
+        }
+        check(&data, &[10, 20, 30, 0, 40, 50, 60, 128], 0, 128);
+    }
+    #[test]
+    fn corrupted_compressed_pixels_still_fail() {
+        let mut data = png_data(png::ColorType::Rgba, png::BitDepth::Eight, &[1, 2, 3, 4], 1);
+        let offset = data.windows(4).position(|v| v == b"IDAT").unwrap() + 4;
+        data[offset] ^= 0x80;
+        assert!(inspect_png(&data).is_err());
+    }
+    #[test]
+    fn excessive_width_still_fails_before_decode() {
+        let data = png_data(
+            png::ColorType::Rgba,
+            png::BitDepth::Eight,
+            &vec![255; 4097 * 4],
+            4097,
+        );
+        assert!(inspect_png(&data).is_err());
+    }
 }
