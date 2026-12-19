@@ -7364,6 +7364,12 @@
           "type": "string",
           "maxLength": 80
         },
+        "image_scale": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "description": "Image pixels per window pixel of the capture that was read (Windows)"
+        },
         "elements": {
           "type": "array",
           "maxItems": 1000,
@@ -7436,6 +7442,23 @@
               },
               "center": {
                 "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer"
+                  },
+                  "y": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y"
+                ],
+                "additionalProperties": false
+              },
+              "window_center": {
+                "type": "object",
+                "description": "Windows window-pixel point equal to center, for pointer.click_at without a capture id",
                 "properties": {
                   "x": {
                     "type": "integer"
@@ -7639,6 +7662,9 @@
         "scope": {
           "type": "string",
           "maxLength": 80
+        },
+        "recognition_reused": {
+          "type": "boolean"
         }
       },
       "required": [

@@ -186,7 +186,19 @@ impl ProtocolFixture {
                             } else {
                                 json!([4, 5, 14])
                             };
-                            json!({"version": version, "version_string": "4.5.14 LTS"})
+                            json!({
+                                "version": version,
+                                "version_string": "4.5.14 LTS",
+                                "features": {
+                                    "layered_actions": true,
+                                    "modern_grease_pencil": true,
+                                    "sequencer_strips": true,
+                                    "hair_curves": true,
+                                    "bone_collections": true,
+                                    "node_interface": true,
+                                    "gltf_export": true
+                                }
+                            })
                         }
                         "driver.blender._authoring.snapshot" => {
                             if self.mode == ReplyMode::HostTimeoutDuringInspect {
