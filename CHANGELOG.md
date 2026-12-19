@@ -20,6 +20,8 @@
   Window permissions have their own limits under `[policy.session_grants.window]`: 2 hours,
   1,000 uses and 15 minutes without use by default. The approval text says that a window
   permission covers whatever that window shows next.
+- A command whose approval is answered in the Semwright window returns at once, even while the
+  agent's client still shows its own form for that question. No late answer is sent for it.
 - On Windows, windows of password managers, credential prompts and Semwright's own executables are
   left out of `window.list`, and every command that takes a window reference (capture, text
   recognition, window actions) refuses them. Protection goes by executable name. The UI Automation
