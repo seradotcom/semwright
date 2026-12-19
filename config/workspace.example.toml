@@ -30,8 +30,11 @@ write = true
 # write = true
 
 [browser]
-# Browser launch is disabled by default. To enable the Linux built-in Chromium backend,
-# uncomment both fields and pin the exact canonical executable selected by the owner.
+# Browser launch is disabled by default. To enable the built-in Chromium backend (Linux and
+# Windows), uncomment both fields and pin the exact canonical executable selected by the owner.
+# On Windows, Google Chrome or Microsoft Edge from Program Files works, for example
+# "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"; get the pin with
+# (Get-FileHash -Algorithm SHA256 '<path>').Hash.ToLower(). Re-pin after a browser update.
 # executable = "/absolute/canonical/path/to/chromium-family-executable"
 # sha256 = "<64 lowercase hexadecimal characters>"
 allowed_origins = ["http://127.0.0.1:8000"]
