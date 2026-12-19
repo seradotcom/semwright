@@ -1,0 +1,90 @@
+name: Project Graph Godot A/B simulation
+# Re-runs the Godot 4.7.2 A/B scenario in CI: real headless Godot saves and re-saves a scene,
+# and the Broker's project.asset.* routes must keep one identity, report replacement honestly,
+# refuse duplicate registers and stale If-Match retries, and enforce the explicit 4 MiB ceiling.
+defaults:
+  run:
+    shell: bash
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/core/src/project_graph.rs"
+      - "crates/core/tests/project_graph.rs"
+      - "crates/core/tests/project_graph_godot.rs"
+      - "crates/project-graph/**"
+      - "crates/platform-api/src/filesystem.rs"
+      - "crates/platform-linux-sys/src/filesystem.rs"
+      - "schemas/commands.json"
+      - ".github/workflows/project-graph-godot.yml"
+  pull_request:
+    paths:
+      - "crates/core/src/project_graph.rs"
+      - "crates/core/tests/project_graph.rs"
+      - "crates/core/tests/project_graph_godot.rs"
+      - "crates/project-graph/**"
+      - "crates/platform-api/src/filesystem.rs"
+      - "crates/platform-linux-sys/src/filesystem.rs"
+      - "schemas/commands.json"
+      - ".github/workflows/project-graph-godot.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: project-graph-godot-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+jobs:
+  godot-ab:
+    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: project-graph-godot
+      - name: Install Linux media development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev
+      - name: Install pinned Godot 4.7.2
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/godot" verification/project-graph-godot
+          curl -fL --retry 4 --retry-delay 2 \
+            "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip" \
+            -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          GODOT="$RUNNER_TEMP/godot/Godot_v4.7.2-stable_linux.x86_64"
+          echo "8d106cbe6144c2dc7e881d61d2429c1a8a76e6b22ef48bd5e48dcf934953f71e  $GODOT" | sha256sum -c -
+          "$GODOT" --version | tee verification/project-graph-godot/godot-version.log
+          echo "GODOT_BIN=$GODOT" >> "$GITHUB_ENV"
+      - name: Broker Project Graph contract tests
+        run: |
+          set -o pipefail
+          cargo test --locked -p semwright-core --test project_graph 2>&1 |
+            tee verification/project-graph-godot/broker-tests.log
+      - name: Real Godot headless A/B scenario
+        env:
+          SEMWRIGHT_TEST_GODOT_BIN: ${{ env.GODOT_BIN }}
+        run: |
+          set -o pipefail
+          cargo test --locked -p semwright-core --test project_graph_godot -- --ignored --nocapture 2>&1 |
+            tee verification/project-graph-godot/godot-ab.log
+          grep -q "^test result: ok. 1 passed" verification/project-graph-godot/godot-ab.log
+          grep -E "SEMWRIGHT_GODOT_SAVE_MODE" verification/project-graph-godot/godot-ab.log
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: project-graph-godot-evidence
+          path: verification/project-graph-godot
+          retention-days: 14

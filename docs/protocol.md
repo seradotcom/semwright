@@ -28,11 +28,22 @@ Responses use `{"type":"result","envelope":{...}}`. Other client messages are
 include `event`, `pong` and a structured `error`. The checked-in JSON Schema documents
 shape; Rust parsing/server state still supply bounds, authorization and lifecycle rules.
 
-The current server caps 64 connections, 32 sessions, 16 in-flight requests per session,
-eight per connection and 4,096 remembered request IDs per session. Hello has a five-second
-deadline, idle reads 300 seconds, writes ten seconds; session idle expiration is 1,800
-seconds. Cancellation/connection loss invalidates the request's child token. It cannot
-prove an already-dispatched application effect was rolled back.
+The current server caps 64 connections, 32 sessions by default, 16 in-flight requests per
+session, eight per connection and 4,096 remembered request IDs per session. Hello has a
+five-second deadline, idle reads 300 seconds, writes ten seconds. A session is idle when no
+connection is attached, no request is in flight and none of its jobs is queued or running.
+Idle sessions expire after 1,800 seconds; when the limit is reached, the least recently used
+idle session is forgotten to admit a new client. A connected session or one with unfinished
+work is never forgotten, so a new client then receives `ResourceExhausted` with the number
+of connected and working sessions, and the broker logs the same counts without tickets.
+A client whose idle session was forgotten receives `StaleReference` when resuming it and
+must start a new session; its refs and session grants do not carry over.
+Cancellation/connection loss invalidates the request's child token. It cannot prove an
+already-dispatched application effect was rolled back.
+
+The owner configuration key `max_sessions` changes the session limit within 4 to 128, for
+example `max_sessions = 64` in `daemon.toml`. Prefer reusing a session ticket over raising
+the limit; every retained session keeps its own refs, grants and request history.
 
 A resumption ticket is private capability material, not an approval token. Client storage
 uses `0600`, no-follow regular files and a lock around handshake/ticket replacement.

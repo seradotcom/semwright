@@ -20,7 +20,7 @@ Those runs are exact-SHA evidence, not permanent inheritance for later source ch
 SDK workflows run on affected pull requests and `main` pushes so changes to the SDK or its
 canonical dependencies receive fresh evidence.
 
-The workspace MSRV remains Rust 1.88. Cross-compilation is not counted as native execution, and
+The workspace MSRV is Rust 1.89 (raised from 1.88 in December 2026 for RUSTSEC-2026-0459). Cross-compilation is not counted as native execution, and
 portable cooperation tests do not imply real Host certification on every operating system.
 
 Unknown protocol/descriptor drift is rejected rather than approximated. Driver interfaces such as

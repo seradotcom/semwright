@@ -11,7 +11,8 @@ if (-not $Prefix) {
         $Prefix = $Here
     } else {
         if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required for user-local installation.' }
-        $Prefix = Join-Path $env:LOCALAPPDATA 'Semwright'
+        # Program files stay apart from %LOCALAPPDATA%\Semwright, the broker's runtime and state.
+        $Prefix = Join-Path $env:LOCALAPPDATA 'Programs\Semwright'
     }
 }
 $Prefix = [IO.Path]::GetFullPath($Prefix).TrimEnd('\','/')

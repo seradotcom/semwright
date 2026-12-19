@@ -13,7 +13,7 @@ import bpy
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "adapters" / "blender"))
 from semwright_blender.commands import Commands  # noqa: E402
-from semwright_blender.validation import CommandError  # noqa: E402
+from semwright_blender.validation import CommandError, ensure_nodes  # noqa: E402
 
 
 def reset():
@@ -95,7 +95,7 @@ def main():
         reset()
         collection, obj = fixture()
         material = bpy.data.materials.new("UnsafeMaterial")
-        material.use_nodes = True
+        ensure_nodes(material)
         script = material.node_tree.nodes.new("ShaderNodeScript")
         script.mode = "INTERNAL"
         obj.data.materials.append(material)

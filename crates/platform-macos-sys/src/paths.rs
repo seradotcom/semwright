@@ -14,12 +14,9 @@ fn private(path: &Path) -> Result<()> {
         .mode(0o700)
         .create(path)?;
     let m = std::fs::symlink_metadata(path)?;
-    // SAFETY: getuid has no pointer arguments.
-    if !m.is_dir()
-        || m.file_type().is_symlink()
-        || m.uid() != unsafe { libc::getuid() }
-        || m.mode() & 0o777 != 0o700
-    {
+    // SAFETY: getuid takes no arguments, cannot fail and touches no memory.
+    let uid = unsafe { libc::getuid() };
+    if !m.is_dir() || m.file_type().is_symlink() || m.uid() != uid || m.mode() & 0o777 != 0o700 {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
             "Unsafe private macOS directory",

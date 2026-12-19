@@ -41,7 +41,7 @@ In another PowerShell window, request the pairing code:
 & 'C:\path\to\semwright.exe' --json execute driver.figma.pairing.begin
 ```
 
-If policy permits this operation and requires human confirmation, type the exact `approve <challenge>` response in the broker window. Keep the returned pairing code private.
+If policy permits this operation and requires human confirmation, type the exact `approve <challenge>` response in the broker window. For ordinary edits the prompt also offers `session-command` and `session-provider` responses, which avoid one prompt per edit; see [permissions](../permissions.md#session-permissions-for-ordinary-mutations). Keep the returned pairing code private.
 
 Build `crates/driver-figma/plugin` with `npm ci --ignore-scripts` and `npm run build`. In Figma Desktop, import its `manifest.json` through Plugins > Development > Import plugin from manifest, open a disposable file, then run **Semwright Figma Bridge**. Enter the pairing code and keep the **Loopback port** field at `38471`; the plugin constructs its localhost WebSocket address. Verify the connection with `driver.figma.session.list` before authorizing mutations.
 

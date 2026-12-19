@@ -15,7 +15,7 @@ use semwright_adapters::{
 };
 use semwright_backend_api::Backend;
 use semwright_platform_api::DesktopHost;
-use semwright_platform_common::Application;
+use semwright_platform_common::{Application, TextRecognition};
 use semwright_policy::FilesystemGrant;
 use semwright_types::{Error, ErrorCode, Result};
 use std::{
@@ -29,8 +29,10 @@ pub async fn bootstrap(
     state: &Path,
     applications: BTreeMap<String, Application>,
     browser: BrowserConfig,
+    text_recognition: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     blender_socket: Option<PathBuf>,
+    blender_endpoint: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     let dbus = zbus::Connection::session().await.ok();
     let mut environment = crate::environment();
@@ -54,17 +56,21 @@ pub async fn bootstrap(
     if let Some(kwin) = kwin {
         backends.push(Arc::new(kwin));
     }
-    backends.push(Arc::new(Portal::new(
-        runtime.join("artifacts"),
-        state.join("portal"),
-    )?));
+    backends.push(Arc::new(
+        Portal::new(runtime.join("artifacts"), state.join("portal"))?
+            .with_tesseract(text_recognition.tesseract)?,
+    ));
     let blender_socket = blender_socket.unwrap_or_else(|| {
         runtime
             .parent()
             .unwrap_or(runtime)
             .join("semwright-blender/bridge.sock")
     });
-    backends.push(Arc::new(Blender::new(blender_socket)));
+    // The Unix socket (protocol 1) wins when present; otherwise the loopback endpoint file.
+    backends.push(Arc::new(Blender::new(
+        Some(blender_socket),
+        blender_endpoint,
+    )));
     backends.push(Arc::new(Chromium::new_with_grants(
         browser,
         runtime.join("browser"),

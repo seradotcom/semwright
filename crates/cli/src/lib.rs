@@ -6,6 +6,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+pub mod blender;
+pub mod connect;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -51,6 +53,27 @@ pub struct Cli {
 pub enum Command {
     /// Prepare a safe local observe-only configuration and MCP client snippet.
     Setup,
+    /// Register Semwright in MCP clients. Explicit owner action: edits only the `semwright`
+    /// entry, keeps a backup, never grants policy. Without arguments, lists clients.
+    Connect {
+        #[arg(value_enum)]
+        clients: Vec<connect::ClientKind>,
+        /// Connect every client whose configuration directory exists.
+        #[arg(long, conflicts_with = "clients")]
+        detected: bool,
+        /// Remove the semwright entry instead of adding it.
+        #[arg(long)]
+        remove: bool,
+        /// Print the entry to paste by hand and change nothing.
+        #[arg(long, conflicts_with_all = ["detected", "remove"])]
+        print: bool,
+    },
+    /// Find a local Blender, install the Semwright add-on, prepare a workspace, launch Blender
+    /// and run a first verified task. Works with the Blender you already have (4.2 or newer).
+    Blender {
+        #[command(subcommand)]
+        command: blender::BlenderCommand,
+    },
     Doctor,
     #[command(visible_alias = "capability")]
     Capabilities {
@@ -60,6 +83,11 @@ pub enum Command {
     Commands {
         #[command(subcommand)]
         command: Discovery,
+    },
+    /// Show which route each candidate command would take before anything executes.
+    Route {
+        #[command(subcommand)]
+        command: Route,
     },
     /// Universal gateway for every registered command, including application adapters.
     Execute {
@@ -191,6 +219,31 @@ pub enum Capability {
     },
 }
 #[derive(Subcommand, Debug)]
+pub enum Route {
+    /// Plan without executing: level (native, app API, accessibility, pixel input),
+    /// fidelity and the reason every other candidate was rejected. Never falls back.
+    Plan {
+        /// Candidate commands for the same intent, without arguments.
+        #[arg(
+            conflicts_with = "candidates_json",
+            required_unless_present_any = ["candidates_json", "intent"]
+        )]
+        commands: Vec<String>,
+        /// JSON array of {"command", "args"} candidates; args resolve live references.
+        #[arg(long)]
+        candidates_json: Option<String>,
+        /// Let Semwright propose the routes for an intent, such as text.set or element.activate.
+        #[arg(long)]
+        intent: Option<String>,
+        /// JSON object describing what the intent acts on (app, ref, tab, node_id, object, role, name).
+        #[arg(long, requires = "intent")]
+        target_json: Option<String>,
+        /// JSON value the intent applies, such as "new text", 42 or true.
+        #[arg(long, requires = "intent")]
+        value_json: Option<String>,
+    },
+}
+#[derive(Subcommand, Debug)]
 pub enum Discovery {
     Search {
         #[arg(default_value = "")]
@@ -305,6 +358,9 @@ pub enum Ui {
         query: Option<String>,
         #[arg(long, default_value_t = 500)]
         max_nodes: usize,
+        /// Walk depth; defaults to 32 with --app and 8 for the whole desktop.
+        #[arg(long)]
+        max_depth: Option<usize>,
     },
     Invoke {
         reference: String,
@@ -398,6 +454,30 @@ pub enum Portal {
 #[derive(Subcommand, Debug)]
 pub enum Screen {
     Capture,
+    /// Recognize text on screen (OCR) and list it as named elements with click points.
+    ReadElements {
+        /// Only return elements whose text matches.
+        #[arg(long)]
+        query: Option<String>,
+        /// Require the whole element text to match the query.
+        #[arg(long)]
+        exact: bool,
+        /// Read this window (a `win:` reference from `window list`) without the picker, where
+        /// the backend supports it (Windows).
+        #[arg(long = "ref", conflicts_with = "capture")]
+        reference: Option<String>,
+        /// Reuse an image returned earlier: a `cap:` id from `screen capture-window` or a path
+        /// from `screen capture`.
+        #[arg(long)]
+        capture: Option<String>,
+        /// Language tag to recognize (repeatable), for example en-US or es-MX.
+        #[arg(long = "language")]
+        languages: Vec<String>,
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f64,
+        #[arg(long, default_value_t = 200)]
+        max_elements: u64,
+    },
     StreamInfo,
     StreamStart {
         #[arg(long, default_value = "any")]
@@ -863,6 +943,57 @@ fn workflow_parameter(value: &str) -> Result<Value> {
     }
     Ok(json!({"name":name,"step":step,"pointer":pointer,"secret":false}))
 }
+fn route_json(text: &str) -> Result<Value> {
+    if text.len() > 262144 {
+        return Err(Error::invalid("JSON input too large"));
+    }
+    Ok(serde_json::from_str(text)?)
+}
+fn route_candidates(commands: &[String], candidates_json: &Option<String>) -> Result<Value> {
+    let candidates = match candidates_json {
+        Some(text) => {
+            let value = route_json(text)?;
+            if !value.is_array() {
+                return Err(Error::invalid("Route candidates must be a JSON array"));
+            }
+            value
+        }
+        None => json!(
+            commands
+                .iter()
+                .map(|command| json!({"command":command}))
+                .collect::<Vec<_>>()
+        ),
+    };
+    Ok(json!({"candidates":candidates}))
+}
+fn route_plan_args(
+    commands: &[String],
+    candidates_json: &Option<String>,
+    intent: &Option<String>,
+    target_json: &Option<String>,
+    value_json: &Option<String>,
+) -> Result<Value> {
+    let mut args = if commands.is_empty() && candidates_json.is_none() {
+        json!({})
+    } else {
+        route_candidates(commands, candidates_json)?
+    };
+    if let Some(intent) = intent {
+        args["intent"] = json!(intent);
+        if let Some(text) = target_json {
+            let target = route_json(text)?;
+            if !target.is_object() {
+                return Err(Error::invalid("Route target must be a JSON object"));
+            }
+            args["target"] = target;
+        }
+        if let Some(text) = value_json {
+            args["value"] = route_json(text)?;
+        }
+    }
+    Ok(args)
+}
 pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
     let (cmd, args) = match &cli.command {
         Command::Doctor => ("doctor".into(), json!({})),
@@ -896,6 +1027,19 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
         Command::Commands {
             command: Discovery::Describe { name },
         } => ("commands.describe".into(), json!({"name":name})),
+        Command::Route {
+            command:
+                Route::Plan {
+                    commands,
+                    candidates_json,
+                    intent,
+                    target_json,
+                    value_json,
+                },
+        } => (
+            "route.plan".into(),
+            route_plan_args(commands, candidates_json, intent, target_json, value_json)?,
+        ),
         Command::Execute { command, args } => (command.clone(), args.value()?),
         Command::App { command } => match command {
             App::List => ("app.list".into(), json!({})),
@@ -950,6 +1094,7 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
                 state,
                 query,
                 max_nodes,
+                max_depth,
             } => {
                 let mut s = json!({"states":state});
                 for (k, v) in [
@@ -995,10 +1140,11 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
                     put(&mut r, "target", relation_target);
                     s["relation"] = r;
                 }
-                (
-                    "ui.find".into(),
-                    json!({"selector":s,"max_nodes":max_nodes}),
-                )
+                let mut find_args = json!({"selector":s,"max_nodes":max_nodes});
+                if let Some(max_depth) = max_depth {
+                    find_args["max_depth"] = json!(max_depth);
+                }
+                ("ui.find".into(), find_args)
             }
             Ui::Invoke { reference, action } => {
                 let mut a = json!({"ref":reference});
@@ -1072,6 +1218,32 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
         },
         Command::Screen { command } => match command {
             Screen::Capture => ("screen.capture".into(), json!({})),
+            Screen::ReadElements {
+                query,
+                exact,
+                reference,
+                capture,
+                languages,
+                min_confidence,
+                max_elements,
+            } => {
+                let mut args =
+                    json!({"min_confidence": min_confidence, "max_elements": max_elements});
+                if let Some(query) = query {
+                    args["query"] = json!(query);
+                    args["match"] = json!(if *exact { "exact" } else { "contains" });
+                }
+                if let Some(reference) = reference {
+                    args["ref"] = json!(reference);
+                }
+                if let Some(capture) = capture {
+                    args["capture"] = json!(capture);
+                }
+                if !languages.is_empty() {
+                    args["languages"] = json!(languages);
+                }
+                ("screen.read_elements".into(), args)
+            }
             Screen::StreamInfo => ("screen.stream_info".into(), json!({})),
             Screen::StreamStart {
                 source,
@@ -1265,6 +1437,8 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
             command: Audit::Tail { limit },
         } => ("audit.tail".into(), json!({"limit":limit})),
         Command::Setup
+        | Command::Connect { .. }
+        | Command::Blender { .. }
         | Command::Watch { .. }
         | Command::Driver { .. }
         | Command::Mcp { .. }
@@ -1367,6 +1541,41 @@ mod tests {
             .unwrap()
             .validate_input(&r.command, &r.args)
             .unwrap();
+    }
+    #[test]
+    fn read_elements_takes_a_window_reference() {
+        let c = Cli::try_parse_from([
+            "semwright",
+            "--json",
+            "screen",
+            "read-elements",
+            "--ref",
+            "win:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--query",
+            "Save",
+            "--exact",
+        ])
+        .unwrap();
+        let r = request(&c).unwrap().unwrap();
+        assert_eq!(r.command, "screen.read_elements");
+        assert_eq!(r.args["ref"], "win:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(r.args["match"], "exact");
+        semwright_registry::Registry::builtin()
+            .unwrap()
+            .validate_input(&r.command, &r.args)
+            .unwrap();
+        assert!(
+            Cli::try_parse_from([
+                "semwright",
+                "screen",
+                "read-elements",
+                "--ref",
+                "win:a",
+                "--capture",
+                "cap:b",
+            ])
+            .is_err()
+        );
     }
     #[test]
     fn mcp_upstream_management_is_local_not_a_broker_request() {
@@ -1522,6 +1731,20 @@ mod tests {
                 "Save",
             ],
             vec!["semwright", "ui", "snapshot", "--actionable"],
+            vec![
+                "semwright",
+                "route",
+                "plan",
+                "blender.object.transform",
+                "ui.invoke",
+            ],
+            vec![
+                "semwright",
+                "route",
+                "plan",
+                "--candidates-json",
+                r#"[{"command":"blender.object.list","args":{}}]"#,
+            ],
         ] {
             let c = Cli::try_parse_from(args).unwrap();
             let r = request(&c).unwrap().unwrap();
@@ -1561,5 +1784,74 @@ mod tests {
             assert!(request(&parsed).unwrap().is_none());
             assert!(matches!(parsed.command, Command::Skill { .. }));
         }
+    }
+
+    #[test]
+    fn route_plan_requires_candidates_and_keeps_caller_order() {
+        assert!(Cli::try_parse_from(["semwright", "route", "plan"]).is_err());
+        let parsed = Cli::try_parse_from([
+            "semwright",
+            "route",
+            "plan",
+            "ui.invoke",
+            "blender.object.transform",
+        ])
+        .unwrap();
+        let request = request(&parsed).unwrap().unwrap();
+        assert_eq!(request.command, "route.plan");
+        assert_eq!(request.args["candidates"][0]["command"], "ui.invoke");
+        assert_eq!(
+            request.args["candidates"][1]["command"],
+            "blender.object.transform"
+        );
+        let object = Cli::try_parse_from([
+            "semwright",
+            "route",
+            "plan",
+            "--candidates-json",
+            r#"{"command":"ui.invoke"}"#,
+        ])
+        .unwrap();
+        assert!(request_is_invalid(&object));
+    }
+
+    #[test]
+    fn route_plan_accepts_an_intent_instead_of_candidates() {
+        let parsed = Cli::try_parse_from([
+            "semwright",
+            "route",
+            "plan",
+            "--intent",
+            "text.set",
+            "--target-json",
+            r#"{"app":"figma","node_id":"1:2"}"#,
+            "--value-json",
+            r#""Launch day""#,
+        ])
+        .unwrap();
+        let request = request(&parsed).unwrap().unwrap();
+        assert_eq!(request.command, "route.plan");
+        assert_eq!(request.args["intent"], "text.set");
+        assert_eq!(request.args["target"]["node_id"], "1:2");
+        assert_eq!(request.args["value"], "Launch day");
+        assert!(request.args.get("candidates").is_none());
+        // A target without an intent is meaningless and rejected by the parser.
+        assert!(
+            Cli::try_parse_from(["semwright", "route", "plan", "--target-json", "{}"]).is_err()
+        );
+        let list = Cli::try_parse_from([
+            "semwright",
+            "route",
+            "plan",
+            "--intent",
+            "text.set",
+            "--target-json",
+            "[]",
+        ])
+        .unwrap();
+        assert!(request_is_invalid(&list));
+    }
+    fn request_is_invalid(cli: &Cli) -> bool {
+        request(cli).is_err_and(|error| error.code == ErrorCode::InvalidArgument)
     }
 }

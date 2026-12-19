@@ -1799,3 +1799,441 @@ async fn descriptor_drift_prevents_restoring_persisted_workflow() {
         .await;
     assert_eq!(described.error.unwrap().code, ErrorCode::NotFound);
 }
+
+/// Native Blender fixture: counts executions so plans can prove they never dispatch.
+struct RouteBlender {
+    available: bool,
+    calls: AtomicUsize,
+}
+#[async_trait::async_trait]
+impl semwright_backend_api::Backend for RouteBlender {
+    fn name(&self) -> &'static str {
+        "blender"
+    }
+    fn supports(&self, command: &str) -> bool {
+        matches!(command, "blender.object.list" | "blender.object.transform")
+    }
+    fn operation_feature(&self, command: &str) -> Option<String> {
+        self.supports(command).then(|| "blender.session".into())
+    }
+    async fn probe(&self) -> Vec<semwright_types::Feature> {
+        vec![semwright_backend_api::feature(
+            "blender",
+            "blender.session",
+            self.available,
+            "Route-plan Blender fixture",
+            "",
+        )]
+    }
+    async fn execute(
+        &self,
+        _: &semwright_backend_api::Context,
+        command: &str,
+        _: &Value,
+    ) -> semwright_types::Result<Value> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match command {
+            "blender.object.list" => Ok(json!({"objects":[],"truncated":false})),
+            _ => Err(semwright_types::Error::new(
+                ErrorCode::Unsupported,
+                "Unsupported fixture operation",
+            )),
+        }
+    }
+}
+/// Accessibility fixture standing in for a live UI backend.
+struct RouteAccessibility {
+    calls: AtomicUsize,
+}
+#[async_trait::async_trait]
+impl semwright_backend_api::Backend for RouteAccessibility {
+    fn name(&self) -> &'static str {
+        "windows"
+    }
+    fn supports(&self, command: &str) -> bool {
+        command == "ui.invoke"
+    }
+    fn operation_feature(&self, command: &str) -> Option<String> {
+        self.supports(command).then(|| "ui.session".into())
+    }
+    async fn probe(&self) -> Vec<semwright_types::Feature> {
+        vec![semwright_backend_api::feature(
+            "windows",
+            "ui.session",
+            true,
+            "Route-plan accessibility fixture",
+            "",
+        )]
+    }
+    async fn execute(
+        &self,
+        _: &semwright_backend_api::Context,
+        _: &str,
+        _: &Value,
+    ) -> semwright_types::Result<Value> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"invoked":true}))
+    }
+}
+struct RouteFixture {
+    broker: Arc<Broker>,
+    blender: Arc<RouteBlender>,
+    ui: Arc<RouteAccessibility>,
+    _dir: tempfile::TempDir,
+    session: String,
+}
+impl RouteFixture {
+    fn new(blender_available: bool, apps: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+        let blender = Arc::new(RouteBlender {
+            available: blender_available,
+            calls: AtomicUsize::new(0),
+        });
+        let ui = Arc::new(RouteAccessibility {
+            calls: AtomicUsize::new(0),
+        });
+        let policy = Policy::new(PolicyConfig {
+            profile: Profile::Desktop,
+            allow: ["blender.observe", "blender.modify", "ui.invoke"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            apps: apps.iter().map(|app| app.to_string()).collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        let broker = Broker::new(
+            policy,
+            vec![blender.clone(), ui.clone()],
+            audit,
+            Arc::new(NoApprover),
+            None,
+            json!({"fixture":"route-plan"}),
+            false,
+        )
+        .unwrap();
+        Self {
+            broker,
+            blender,
+            ui,
+            _dir: dir,
+            session: unique_id(),
+        }
+    }
+    async fn call(&self, command: &str, args: Value) -> Envelope {
+        self.broker
+            .clone()
+            .execute(
+                self.session.clone(),
+                unique_id(),
+                ExecuteRequest {
+                    command: command.into(),
+                    args,
+                    dry_run: false,
+                    backend: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+    fn dispatched(&self) -> usize {
+        self.blender.calls.load(Ordering::SeqCst) + self.ui.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn route_plan_prefers_native_blender_over_accessibility_without_executing() {
+    let f = RouteFixture::new(true, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({"candidates":[
+                {"command":"ui.invoke"},
+                {"command":"blender.object.transform","args":{"name":"Cube","location":[1,2,3]}}
+            ]}),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    let selected = &plan["selected"];
+    assert_eq!(selected["index"], 1);
+    assert_eq!(selected["command"], "blender.object.transform");
+    assert_eq!(selected["route"], "blender");
+    assert_eq!(selected["provider_id"], "blender-native");
+    assert_eq!(selected["route_level"], 1);
+    assert_eq!(selected["level"], "native");
+    assert_eq!(selected["fidelity"], "exact");
+    assert_eq!(plan["candidates"][1]["status"], "selected");
+    let ui = &plan["candidates"][0];
+    assert_eq!(ui["status"], "eligible");
+    assert_eq!(ui["route"], "windows");
+    assert_eq!(ui["route_level"], 3);
+    assert_eq!(ui["fidelity"], "semantic");
+    assert_eq!(plan["escalation"]["automatic"], false);
+    assert_eq!(plan["equivalence"], "asserted_by_caller");
+    assert_eq!(f.dispatched(), 0, "planning must never dispatch");
+}
+
+#[tokio::test]
+async fn route_plan_names_the_route_execution_takes() {
+    let f = RouteFixture::new(true, &[]);
+    let plan = f
+        .call(
+            "route.plan",
+            json!({"candidates":[{"command":"blender.object.list"}]}),
+        )
+        .await;
+    assert!(plan.ok, "{plan:?}");
+    let planned = plan.data.unwrap()["selected"]["route"].clone();
+    let executed = f.call("blender.object.list", json!({})).await;
+    assert!(executed.ok, "{executed:?}");
+    assert_eq!(planned, json!(executed.execution.backend));
+    assert_eq!(f.blender.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn route_plan_shows_unavailable_native_route_instead_of_falling_back() {
+    let f = RouteFixture::new(false, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({"candidates":[
+                {"command":"blender.object.transform","args":{"name":"Cube","location":[1,2,3]}},
+                {"command":"ui.invoke"}
+            ]}),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    assert_eq!(plan["candidates"][0]["status"], "unavailable");
+    assert!(plan["candidates"][0]["route"].is_null());
+    assert_eq!(plan["selected"]["command"], "ui.invoke");
+    assert_eq!(plan["selected"]["route_level"], 3);
+    assert_eq!(f.dispatched(), 0);
+    // Execution of the native command still fails closed; the plan did not reroute it.
+    let executed = f
+        .call(
+            "blender.object.transform",
+            json!({"name":"Cube","location":[1,2,3]}),
+        )
+        .await;
+    assert!(!executed.ok);
+    assert_eq!(executed.error.unwrap().code, ErrorCode::Unavailable);
+    assert_eq!(f.dispatched(), 0);
+}
+
+#[tokio::test]
+async fn route_plan_never_selects_denied_or_unknown_candidates() {
+    let f = RouteFixture::new(true, &["org.example.Other"]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({"candidates":[
+                {"command":"blender.object.list"},
+                {"command":"example.missing.command"}
+            ]}),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    assert!(plan["selected"].is_null());
+    assert_eq!(plan["candidates"][0]["status"], "policy_denied");
+    assert_eq!(plan["candidates"][0]["route_level"], 1);
+    assert_eq!(plan["candidates"][1]["status"], "unknown_command");
+    assert_eq!(f.dispatched(), 0);
+}
+
+#[tokio::test]
+async fn route_plan_bounds_candidate_count() {
+    let f = RouteFixture::new(true, &[]);
+    let candidates: Vec<Value> = (0..9)
+        .map(|_| json!({"command":"blender.object.list"}))
+        .collect();
+    let r = f.call("route.plan", json!({"candidates":candidates})).await;
+    assert!(!r.ok);
+    assert_eq!(r.error.unwrap().code, ErrorCode::InvalidArgument);
+    let empty = f.call("route.plan", json!({"candidates":[]})).await;
+    assert!(!empty.ok);
+}
+
+#[tokio::test]
+async fn route_plan_proposes_routes_for_an_intent_without_executing() {
+    let f = RouteFixture::new(true, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({
+                "intent":"object.transform",
+                "target":{"app":"blender","object":"Cube"},
+                "value":{"location":[1,2,3]}
+            }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    assert_eq!(plan["intent"]["name"], "object.transform");
+    assert_eq!(plan["equivalence"], "declared_by_semwright");
+    let selected = &plan["selected"];
+    assert_eq!(selected["command"], "blender.object.transform");
+    assert_eq!(selected["proposed_by"], "semwright");
+    assert_eq!(selected["route_level"], 1);
+    assert_eq!(selected["args"], json!({"name":"Cube","location":[1,2,3]}));
+    assert_eq!(plan["escalation"]["automatic"], false);
+    assert_eq!(plan["escalation"]["ladder"], json!([0]));
+    assert_eq!(f.dispatched(), 0, "planning must never dispatch");
+}
+
+#[tokio::test]
+async fn route_plan_intent_reports_what_each_level_still_needs() {
+    let f = RouteFixture::new(true, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({
+                "intent":"text.set",
+                "target":{"app":"Figma","name":"Title"},
+                "value":"Launch day"
+            }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    let rows = plan["candidates"].as_array().unwrap();
+    let commands: Vec<&str> = rows
+        .iter()
+        .map(|row| row["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "driver.figma.text.patch",
+            "browser.element.fill",
+            "ui.set_text",
+            "input.type"
+        ]
+    );
+    // No Figma driver is connected in this fixture: the native route is named, not hidden.
+    assert_eq!(rows[0]["status"], "not_installed");
+    assert_eq!(rows[0]["route_level"], 1);
+    assert!(rows[0]["resolve_with"].is_null());
+    // The accessibility route needs a live element and says how to get one.
+    assert_eq!(rows[2]["status"], "needs_target");
+    assert_eq!(rows[2]["missing"], "ref");
+    assert_eq!(rows[2]["route_level"], 3);
+    assert_eq!(
+        rows[2]["resolve_with"],
+        json!({"command":"ui.find","args":{"selector":{"app":"Figma","name":{"op":"exact","value":"Title"}}}})
+    );
+    assert!(
+        plan["selected"].is_null(),
+        "nothing is planned without a target"
+    );
+    assert_eq!(plan["escalation"]["ladder"], json!([]));
+    assert_eq!(f.dispatched(), 0);
+}
+
+#[tokio::test]
+async fn route_plan_intent_keeps_stale_references_and_caller_candidates_apart() {
+    let f = RouteFixture::new(true, &[]);
+    let r = f
+        .call(
+            "route.plan",
+            json!({
+                "intent":"element.activate",
+                "target":{"ref":"ui:0123456789abcdef0123456789abcdef"},
+                "candidates":[{"command":"blender.object.list"}]
+            }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let plan = r.data.unwrap();
+    assert_eq!(plan["equivalence"], "mixed");
+    let rows = plan["candidates"].as_array().unwrap();
+    assert_eq!(rows[1]["command"], "ui.invoke");
+    assert_eq!(rows[1]["status"], "stale_reference");
+    // The pixel route needs a window reference; a ui: reference is not reused for it.
+    assert_eq!(rows[2]["command"], "pointer.click_at");
+    assert_eq!(rows[2]["status"], "needs_target");
+    assert_eq!(rows[2]["missing"], "ref");
+    assert_eq!(rows[3]["proposed_by"], "caller");
+    assert_eq!(plan["selected"]["index"], 3);
+    assert_eq!(f.dispatched(), 0);
+}
+
+#[tokio::test]
+async fn route_plan_rejects_unknown_intents_and_oversized_mixes() {
+    let f = RouteFixture::new(true, &[]);
+    let unknown = f.call("route.plan", json!({"intent":"teleport"})).await;
+    assert!(!unknown.ok);
+    assert_eq!(unknown.error.unwrap().code, ErrorCode::InvalidArgument);
+    let neither = f.call("route.plan", json!({})).await;
+    assert!(!neither.ok);
+    let candidates: Vec<Value> = (0..8)
+        .map(|_| json!({"command":"blender.object.list"}))
+        .collect();
+    let crowded = f
+        .call(
+            "route.plan",
+            json!({"intent":"text.set","target":{"app":"Figma"},"value":"x","candidates":candidates}),
+        )
+        .await;
+    assert!(!crowded.ok);
+    assert_eq!(crowded.error.unwrap().code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn executions_report_the_selected_route_and_fidelity_only_on_success() {
+    let f = RouteFixture::new(true, &[]);
+    let native = f.call("blender.object.list", json!({})).await;
+    assert!(native.ok, "{native:?}");
+    assert_eq!(native.execution.route_level, Some(1));
+    assert_eq!(
+        native.execution.fidelity,
+        Some(semwright_types::RouteFidelity::Exact)
+    );
+    let wire = serde_json::to_value(&native).unwrap();
+    assert_eq!(wire["execution"]["route_level"], 1);
+    assert_eq!(wire["execution"]["fidelity"], "exact");
+
+    let planned = f
+        .call(
+            "route.plan",
+            json!({"candidates":[{"command":"blender.object.list"}]}),
+        )
+        .await;
+    assert!(planned.ok, "{planned:?}");
+    assert_eq!(planned.execution.route_level, Some(0));
+    assert_eq!(
+        planned.execution.fidelity,
+        Some(semwright_types::RouteFidelity::Broker)
+    );
+
+    let unknown = f.call("example.missing.command", json!({})).await;
+    assert!(!unknown.ok);
+    assert_eq!(unknown.execution.route_level, None);
+    assert_eq!(unknown.execution.fidelity, None);
+    let wire = serde_json::to_value(&unknown).unwrap();
+    assert!(wire["execution"].get("route_level").is_none());
+
+    // No route is claimed for a native operation that never found a live backend.
+    let offline = RouteFixture::new(false, &[]);
+    let refused = offline.call("blender.object.list", json!({})).await;
+    assert!(!refused.ok);
+    assert_eq!(refused.execution.route_level, None);
+
+    // A request that selected a route but did not succeed (declined confirmation or a backend
+    // failure) names the selected route and claims no fidelity.
+    let unsuccessful = f
+        .call(
+            "blender.object.transform",
+            json!({"name":"Cube","location":[1,2,3]}),
+        )
+        .await;
+    assert!(!unsuccessful.ok, "{unsuccessful:?}");
+    assert_eq!(unsuccessful.execution.backend, "blender");
+    assert_eq!(unsuccessful.execution.route_level, Some(1));
+    assert_eq!(unsuccessful.execution.fidelity, None);
+    let wire = serde_json::to_value(&unsuccessful).unwrap();
+    assert!(wire["execution"].get("fidelity").is_none());
+}
