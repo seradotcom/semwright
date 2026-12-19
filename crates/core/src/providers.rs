@@ -1076,6 +1076,12 @@ impl Broker {
                             payload,
                         );
                     }
+                    Ok(ProviderSignal::PairingRequested(prompt)) => {
+                        broker.ask_pairing(&route, &lease, prompt);
+                    }
+                    Ok(ProviderSignal::PairingForgotten(token)) => {
+                        broker.forget_device(&route, &token);
+                    }
                     Ok(ProviderSignal::Progress {
                         request_id,
                         progress,
@@ -1160,6 +1166,167 @@ impl Broker {
         }
         self.job_event(&owner, "job.progress", &snapshot);
         Ok(())
+    }
+
+    /// Answer a plugin's request to connect, then give the provider only the answer. A plugin
+    /// the person approved before is recognised by its device token; any other request is put
+    /// to the person at the desktop, never to an agent or a client form, and holds the execution
+    /// gate like every approval so no desktop automation can press the button.
+    fn ask_pairing(
+        self: &Arc<Self>,
+        route: &str,
+        lease: &Arc<ProviderLease>,
+        prompt: PairingPrompt,
+    ) {
+        let lease = Arc::clone(lease);
+        if prompt.validate().is_err() || !lease.active() {
+            return;
+        }
+        let permit = Arc::clone(&self.pairing_questions).try_acquire_owned().ok();
+        let broker = Arc::downgrade(self);
+        let route = route.to_owned();
+        self.provider_tasks.spawn(async move {
+            let answer = match (permit, broker.upgrade()) {
+                (Some(_permit), Some(broker)) => {
+                    let cancellation = lease.lifetime.child_token();
+                    let answer = broker.pairing_answer(&route, &prompt, &cancellation).await;
+                    if cancellation.is_cancelled() {
+                        PairingAnswer::declined()
+                    } else {
+                        answer
+                    }
+                }
+                // Too many questions already wait for the person, or the broker is stopping.
+                _ => PairingAnswer::declined(),
+            };
+            if lease.active() {
+                let _ = lease.provider.pairing_decision(&prompt.id, answer).await;
+            }
+        });
+    }
+
+    /// The plugin holding `token` disconnected on purpose; it must be approved again next time.
+    fn forget_device(&self, route: &str, token: &DeviceToken) {
+        if let Ok(mut remembered) = self.remembered_devices.lock()
+            && let Some(remembered) = remembered.as_mut()
+        {
+            let _ = remembered.forget(route, token);
+        }
+    }
+
+    fn recognised(&self, route: &str, prompt: &PairingPrompt) -> bool {
+        let Some(token) = &prompt.remembered else {
+            return false;
+        };
+        self.remembered_devices
+            .lock()
+            .ok()
+            .and_then(|mut remembered| {
+                remembered
+                    .as_mut()
+                    .map(|remembered| remembered.recognise(route, token))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Remember a newly approved plugin. Without a store, or if saving fails, the plugin still
+    /// connects now but will be asked again next time.
+    fn remember_device(&self, route: &str, prompt: &PairingPrompt) -> Option<DeviceToken> {
+        let token = super::remembered_devices::new_token().ok()?;
+        let mut remembered = self.remembered_devices.lock().ok()?;
+        remembered
+            .as_mut()?
+            .remember(route, &prompt.client, &prompt.detail, &token)
+            .ok()?;
+        Some(token)
+    }
+
+    async fn pairing_answer(
+        &self,
+        route: &str,
+        prompt: &PairingPrompt,
+        cancellation: &CancellationToken,
+    ) -> PairingAnswer {
+        // Fail closed: a pairing that cannot be audited does not happen.
+        let Ok(mut audit) = self.audit.begin(PAIRING_COMMAND, &prompt.id, "pairing") else {
+            return PairingAnswer::declined();
+        };
+        audit.backend(route);
+        audit.executed_provider(route, None);
+        if self.recognised(route, prompt) {
+            audit.decision("allow_remembered");
+            let result = Ok(json!({"approved": true, "remembered": true}));
+            if audit.finish(&result).is_err() {
+                return PairingAnswer::declined();
+            }
+            return PairingAnswer {
+                approved: true,
+                device_token: prompt.remembered.clone(),
+            };
+        }
+        let detail = if prompt.detail.is_empty() {
+            String::new()
+        } else {
+            format!(" for \"{}\"", prompt.detail)
+        };
+        let summary = format!(
+            "{} asks to connect to Semwright{detail}. Approve only if it shows the code {}.",
+            prompt.client,
+            prompt.spaced_code()
+        );
+        let gate = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            guard = self.execution_gate.write() => Some(guard),
+        };
+        let answer = match gate {
+            Some(_gate) => {
+                let shown = ApprovalShown::default();
+                let answer = self
+                    .approver
+                    .approve(
+                        Approval {
+                            session: String::new(),
+                            request_id: prompt.id.clone(),
+                            command: PAIRING_COMMAND.into(),
+                            summary,
+                            backend: route.to_owned(),
+                            risk: Risk::PrivilegeSensitive,
+                            grant_offer: None,
+                            escalation: None,
+                            pairing: Some(prompt.clone()),
+                            shown: shown.clone(),
+                        },
+                        cancellation.clone(),
+                    )
+                    .await;
+                audit.approval(shown.trace(&answer));
+                answer
+            }
+            None => Err(Error::new(
+                ErrorCode::Cancelled,
+                "Pairing request ended before it was asked",
+            )),
+        };
+        // Only the person's own approval connects a plugin: never a client answer or a grant.
+        let approved = matches!(answer, Ok(ApprovalAnswer::Once));
+        let result = if approved {
+            audit.decision("allow_after_confirmation");
+            Ok(json!({"approved": true, "remembered": false}))
+        } else {
+            audit.decision("deny");
+            Err(answer
+                .err()
+                .unwrap_or_else(|| Error::new(ErrorCode::PolicyDenied, "Pairing was declined")))
+        };
+        // The audit record must exist before the plugin is told yes.
+        if audit.finish(&result).is_err() || !approved {
+            return PairingAnswer::declined();
+        }
+        PairingAnswer {
+            approved: true,
+            device_token: self.remember_device(route, prompt),
+        }
     }
 
     fn ingest_provider_event(

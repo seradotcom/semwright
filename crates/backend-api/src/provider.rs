@@ -36,6 +36,10 @@ pub enum ProviderSignal {
         kind: String,
         payload: Value,
     },
+    /// A plugin asks to connect to this provider. Only the person at the desktop may answer.
+    PairingRequested(semwright_types::PairingPrompt),
+    /// The plugin holding this token disconnected on purpose and must be approved again.
+    PairingForgotten(semwright_types::DeviceToken),
     Progress {
         request_id: String,
         progress: JobProgress,
@@ -131,6 +135,17 @@ pub trait Provider: Send + Sync {
     }
     async fn shutdown(&self) -> Result<()> {
         Ok(())
+    }
+    /// Deliver the person's answer to a pairing request this provider raised.
+    async fn pairing_decision(
+        &self,
+        _id: &str,
+        _answer: semwright_types::PairingAnswer,
+    ) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "Provider does not accept pairing decisions",
+        ))
     }
 }
 /// Compatibility boundary: existing Linux and application backends are providers, not rewritten drivers.
