@@ -27,6 +27,7 @@ preflight keeps its failed Windows result as historical evidence. Consult
 | Chromium | private-profile CDP adapter | real hosted browser integration on Linux development line | broader OS matrix |
 | Plugins | platform sandbox service | Linux Bubblewrap/Landlock with executed hostile plugin/driver fixtures; platform-specific Windows authority tests | independent review and broader platform/live coverage |
 | Windows | UIA, input/capture, named-pipe IPC and restricted process-launch host | run `37228279724` at source `04cf0ef7062d134b71206d832375be9545553bb4` passed native x64/ARM64 and both sealed-tool compatibility jobs; earlier fixture failures remain historical evidence | interactive consent/capture/UIPI/session/display matrix remains open under R18 |
+| Windows window capture and window-relative pointer | `screen.capture_window`, `pointer.click_at`, `pointer.drag` (WGC CreateForWindow, per-monitor DPI v2 thread, `SetCursorPos` + `SendInput`) | unit tests for coordinate mapping, scaling and drag paths; Windows cross-target Clippy; hosted Windows noninteractive jobs | not yet run on a real desktop: capture border, click accuracy at 125%/150% scaling, a secondary monitor at negative coordinates and drag cancellation remain unverified |
 
 ## Evidence anchors
 

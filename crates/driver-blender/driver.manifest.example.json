@@ -12,7 +12,8 @@
       "blender"
     ],
     "supported_versions": [
-      "4.5.14"
+      "5.3",
+      "4.5"
     ]
   },
   "transport": "stdio_v1",

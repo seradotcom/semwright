@@ -29,10 +29,51 @@ from semwright_blender_runtime.validation import CommandError  # noqa: E402
 from semwright_blender_runtime.semantic import SemanticError, SemanticStore  # noqa: E402
 from semwright_blender_runtime import semantic as semantic_module  # noqa: E402
 from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa: E402
+from semwright_blender_runtime.operations import ProfessionalOperations  # noqa: E402
 
 commands = Commands(bpy, workspace)
 semantic = SemanticStore(bpy, commands.workspace.root)
 authoring = AuthoringRuntime(bpy, commands, semantic)
+operations = ProfessionalOperations(bpy, semantic)
+
+# Fixed professional operations: command -> (method, required args, optional args).
+OPERATION_COMMANDS = {
+    "driver.blender.modifier.apply": (operations.modifier_apply, {"ref"}, set()),
+    "driver.blender.mesh.boolean": (operations.boolean, {"object_ref", "operand_ref", "operation"}, {"solver", "operand_action"}),
+    "driver.blender.mesh.remesh": (operations.remesh, {"object_ref"}, {"mode", "voxel_size", "adaptivity", "octree_depth", "scale", "sharpness", "remove_disconnected", "smooth_shading"}),
+    "driver.blender.mesh.decimate": (operations.decimate, {"object_ref"}, {"mode", "ratio", "iterations", "angle_limit", "use_symmetry", "symmetry_axis", "triangulate"}),
+    "driver.blender.mesh.normals.recalculate": (operations.normals_recalculate, {"object_ref"}, {"inside"}),
+    "driver.blender.mesh.shade.set": (operations.shade_set, {"object_ref", "mode"}, {"angle", "keep_sharp_edges"}),
+    "driver.blender.mesh.merge_by_distance": (operations.merge_by_distance, {"object_ref"}, {"distance"}),
+    "driver.blender.mesh.triangulate": (operations.triangulate, {"object_ref"}, {"quad_method", "ngon_method"}),
+    "driver.blender.mesh.separate": (operations.separate, {"object_ref"}, {"mode"}),
+    "driver.blender.object.join": (operations.join, {"object_ref", "source_refs"}, set()),
+    "driver.blender.object.origin.set": (operations.origin_set, {"object_ref", "mode"}, {"point"}),
+    "driver.blender.object.transform.apply": (operations.transform_apply, {"object_ref"}, {"location", "rotation", "scale"}),
+    "driver.blender.object.convert.mesh": (operations.convert_to_mesh, {"object_ref"}, set()),
+    "driver.blender.uv.unwrap": (operations.uv_unwrap, {"object_ref"}, {"method", "uv_layer", "margin", "angle_limit", "correct_aspect", "fill_holes"}),
+    "driver.blender.uv.pack": (operations.uv_pack, {"object_ref"}, {"uv_layer", "margin", "rotate"}),
+    "driver.blender.bake.texture": (operations.bake, {"object_ref", "image_ref", "type"}, {"samples", "margin", "uv_layer", "source_refs", "cage_extrusion", "max_ray_distance", "normal_space", "pass_filter"}),
+}
+
+OPERATION_ARGUMENT_NAMES = {
+    "driver.blender.modifier.apply": {"ref": "modifier_ref"},
+    "driver.blender.bake.texture": {"type": "bake_type"},
+}
+
+
+def run_operation(command, args):
+    method, required, optional = OPERATION_COMMANDS[command]
+    if not required.issubset(args) or not set(args).issubset(required | optional):
+        raise CommandError("InvalidArgument", "Operation arguments do not match its schema")
+    names = OPERATION_ARGUMENT_NAMES.get(command, {})
+    try:
+        return method(**{names.get(key, key): value for key, value in args.items()})
+    except (CommandError, SemanticError):
+        raise
+    except Exception as error:
+        # A failed operation must never take down the bridge loop; disclose only the class.
+        raise SemanticError("BackendFailed", "Blender failed while running the operation") from error
 
 
 def exact(stream, size):
@@ -338,6 +379,25 @@ def search_addons(args):
     return {"items": items, "truncated": matched > len(items)}
 
 
+def features():
+    """Probe the Blender APIs that whole operation families depend on.
+
+    The driver disables only the families whose API this Blender build lacks, so versions outside the
+    certified set keep every operation they can actually perform.
+    """
+    types = bpy.types
+    sequence_editor = getattr(types, "SequenceEditor", None)
+    return {
+        "layered_actions": hasattr(types, "ActionSlot") and hasattr(types, "ActionChannelbag"),
+        "modern_grease_pencil": hasattr(types, "GreasePencilDrawing"),
+        "sequencer_strips": sequence_editor is not None and "strips" in sequence_editor.bl_rna.properties,
+        "hair_curves": hasattr(bpy.data, "hair_curves") and hasattr(types, "Curves"),
+        "bone_collections": hasattr(types, "BoneCollection"),
+        "node_interface": hasattr(types, "NodeTreeInterface"),
+        "gltf_export": "io_scene_gltf2" in bpy.context.preferences.addons,
+    }
+
+
 def summary():
     type_count = sum(1 for _ in iter_types())
     categories = set()
@@ -355,6 +415,7 @@ def summary():
         "operators": operator_count,
         "available_addons": len(modules),
         "enabled_addons": len(enabled),
+        "features": features(),
         "arbitrary_python": False,
         "generic_operator_invoke": False,
     }
@@ -391,6 +452,8 @@ def dispatch(command, args):
         raise CommandError("InvalidArgument", "Blender driver request is malformed")
     if command.startswith("driver.blender._authoring."):
         return authoring.dispatch(command[len("driver.blender._authoring."):], args)
+    if command in OPERATION_COMMANDS:
+        return run_operation(command, args)
     if command == "driver.blender.semantic.summary":
         if args:
             raise CommandError("InvalidArgument", "Semantic summary accepts no arguments")

@@ -20,6 +20,14 @@
   budget, instead of the whole desktop. An app-scoped `ui.find` now defaults to depth 32 (8 for the
   whole desktop), so it reaches web content in Chromium and Electron apps; `semwright ui find`
   gained `--max-depth`.
+- Blender 5 is now the target for the Blender driver. Blender 5.3 and Blender 4.5 LTS are certified
+  and tested in CI. Other versions from 4.2 on also start: the driver checks which Blender APIs are
+  present and turns off only the operations that need a missing one, with a message that names the
+  missing API and the certified versions. `driver.blender.introspect.summary` and the driver health
+  report show the running version, whether it is certified and what is turned off. Versions older
+  than 4.2 are refused. On Blender 5, Grease Pencil operations use the renamed `grease_pencils` root,
+  the new `annotations` root is managed, and `blender.render.settings` accepts both `BLENDER_EEVEE`
+  and `BLENDER_EEVEE_NEXT`.
 - Adopted projects are better protected: Godot path checks resolve `.`, empty segments,
   backslashes, letter case and Windows trailing dots before deciding, `..` paths are refused, an
   open add-on scene cannot be changed or saved, and Blender typed and curated commands never
@@ -40,7 +48,10 @@
   that moved or was resized. The first capture of a window can be approved for the session, and
   later captures of that window then run without asking; no other secret action can be. Semantic
   routes remain preferred; `route.plan` lists `pointer.click_at` last for `element.activate`.
-  See `docs/permissions.md`.
+  See `docs/permissions.md`. Interactive acceptance on a real Windows desktop is still pending. The pixel
+  budget for Windows captures, including the picker-based `screen.capture`, rises from 4,194,304
+  (2048x2048) to 8,847,360 (4096x2160, a maximized window on a 4K monitor); each side is still at
+  most 4096.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
   desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
   session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
