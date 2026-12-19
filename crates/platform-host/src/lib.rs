@@ -4,7 +4,7 @@ use semwright_platform_api::DesktopHost;
 use semwright_platform_common::{Application, fake::FakeDesktop};
 use semwright_policy::FilesystemGrant;
 use semwright_types::Result;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use semwright_types::{Error, ErrorCode};
 use std::{
     collections::BTreeMap,
@@ -90,15 +90,25 @@ async fn native(
     _state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
-    _filesystem_grants: Vec<FilesystemGrant>,
+    filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    reject_browser_adapter(&b)?;
     let launch = application_launch(&a);
     let principal = semwright_platform_services::current_principal()?;
-    let mut backends: Vec<Arc<dyn semwright_backend_api::Backend>> = vec![Arc::new(
-        semwright_platform_windows::Windows::new(&r.join("artifacts"))?,
-    )];
+    let browser_configured = !b.executable.as_os_str().is_empty();
+    // Same contract as Linux: disabled until the owner pins an executable and digest; the
+    // backend owns a disposable profile and a loopback CDP endpoint, never the user's browser.
+    let chromium = semwright_adapters::chromium::Chromium::new_with_grants(
+        b,
+        r.join("browser"),
+        &filesystem_grants,
+    )?;
+    let mut backends: Vec<Arc<dyn semwright_backend_api::Backend>> = vec![
+        Arc::new(semwright_platform_windows::Windows::new(
+            &r.join("artifacts"),
+        )?),
+        Arc::new(chromium),
+    ];
     if !a.is_empty() {
         backends.push(Arc::new(semwright_platform_common::launch::Launcher::new(
             a,
@@ -110,19 +120,20 @@ async fn native(
             "os":"windows","native_api":"public","minimum_os":"Windows 11","application_launch":launch,
             "identity":principal,"interactive_session":"required_for_desktop_actions",
             "uia":"actor_thread","send_input":"uipi_respected","capture":"wgc_system_picker_bounded_readback",
+            "browser_cdp":if browser_configured {"owner_pinned_private_profile"} else {"disabled_until_configured"},
             "third_party_driver_sandbox":"unavailable_fail_closed"
         }),
         keepalive: Box::new(()),
     })
 }
 
-/// The private Chromium CDP adapter (`[browser]`) is still Linux-only.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// The private Chromium CDP adapter (`[browser]`) runs on Linux and Windows only.
+#[cfg(target_os = "macos")]
 fn reject_browser_adapter(b: &BrowserConfig) -> Result<()> {
     if !b.executable.as_os_str().is_empty() || !b.sha256.is_empty() {
         return Err(Error::new(
             ErrorCode::Unsupported,
-            "The configured private Chromium browser adapter is currently available only on Linux",
+            "The configured private Chromium browser adapter is currently available only on Linux and Windows",
         ));
     }
     Ok(())
