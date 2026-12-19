@@ -205,6 +205,10 @@ class RenderEngineEnumTests(unittest.TestCase):
 
 
 def main():
+    # ROOT_BY_TYPE inverts ROOTS; a shared RNA identifier would silently resolve to the last root.
+    identifiers = list(semantic.ROOTS.values())
+    assert len(identifiers) == len(set(identifiers)), sorted(i for i in identifiers if identifiers.count(i) > 1)
+    assert len(semantic.ROOT_BY_TYPE) == len(semantic.ROOTS)
     assert semantic._property_status(Prop("roughness", "FLOAT"))[0] == "managed"
     assert semantic._property_status(Prop("label", "STRING"))[0] == "managed"
     assert semantic._property_status(Prop("filepath", "STRING"))[0] == "unsupported_by_design"

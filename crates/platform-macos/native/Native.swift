@@ -198,6 +198,7 @@ public func semwrightNativeCall(_ bytes:UnsafePointer<UInt8>?,_ length:Int,_ out
         case "input.key","input.type","pointer.move","pointer.click","pointer.scroll":return try input(r)
         case "clipboard.read","clipboard.write":return try clipboard(r)
         case "screen.capture":return try await capture(r)
+        case "screen.recognize_text":return try await readText(r)
         case "shutdown":
             for (_,observer) in observers {CFRunLoopRemoveSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(observer),.defaultMode)}
             observers.removeAll();ledger.clear();artifacts?.clear();artifacts=nil

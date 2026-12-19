@@ -2973,10 +2973,13 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures-util",
+ "getrandom 0.4.4",
  "hex",
+ "hmac",
  "libc",
  "proptest",
  "semwright-backend-api",
+ "semwright-platform-api",
  "semwright-platform-services",
  "semwright-policy",
  "semwright-protocol",
@@ -3669,6 +3672,7 @@ name = "semwright-platform-host"
 version = "1.1.0"
 dependencies = [
  "semwright-adapters",
+ "semwright-backend-api",
  "semwright-platform-api",
  "semwright-platform-common",
  "semwright-platform-linux",
@@ -3702,6 +3706,7 @@ dependencies = [
  "semwright-platform-services",
  "semwright-policy",
  "semwright-protocol",
+ "semwright-screen-text",
  "semwright-types",
  "serde",
  "serde_json",
@@ -3743,8 +3748,10 @@ dependencies = [
  "proptest",
  "semwright-backend-api",
  "semwright-platform-api",
+ "semwright-platform-common",
  "semwright-platform-services",
  "semwright-protocol",
+ "semwright-screen-text",
  "semwright-types",
  "serde",
  "serde_json",
@@ -3791,7 +3798,9 @@ dependencies = [
  "proptest",
  "semwright-backend-api",
  "semwright-platform-api",
+ "semwright-platform-common",
  "semwright-platform-windows-sys",
+ "semwright-screen-text",
  "semwright-types",
  "serde",
  "serde_json",
@@ -3812,6 +3821,7 @@ dependencies = [
  "png",
  "proptest",
  "semwright-platform-api",
+ "semwright-screen-text",
  "semwright-types",
  "serde_json",
  "sha2 0.11.0",
@@ -3937,6 +3947,19 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
+]
+
+[[package]]
+name = "semwright-screen-text"
+version = "1.1.0"
+dependencies = [
+ "jsonschema",
+ "png",
+ "semwright-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

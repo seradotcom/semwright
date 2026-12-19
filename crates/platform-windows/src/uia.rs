@@ -1,6 +1,9 @@
 use crate::{events::semantic_event, roles::semantic_role};
 use semwright_backend_api::ProviderSignal;
-use semwright_platform_windows_sys::window::process_creation_time;
+use semwright_platform_windows_sys::{
+    chromium,
+    window::{self, process_creation_time},
+};
 use semwright_types::{
     Error, ErrorCode, NameOp, NativeTarget, Result, Selector, UiFacets, UiImageFacet,
     UiScrollFacet, UiSelectionFacet, UiTableFacet, UiTextFacet, UiTransformFacet, UiValueFacet,
@@ -9,7 +12,7 @@ use semwright_types::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -33,6 +36,7 @@ use uiautomation::{
     UIAutomation, UIElement, UITreeWalker,
     types::{Handle, Point, TreeScope, WindowVisualState},
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 const MAX_NODES: usize = 2_000;
@@ -40,6 +44,11 @@ const MAX_DEPTH: usize = 32;
 const MAX_CHILDREN: usize = 256;
 const MAX_TEXT: usize = 4_096;
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(1_500);
+/// Walk budget for `ui.find` scoped to one app (`app: "pid:N"`): the walk starts at that app's
+/// top-level windows, and a large Electron window has a few hundred elements.
+const SCOPED_FIND_BUDGET: Duration = Duration::from_millis(3_000);
+/// How long a first snapshot of a Chromium window waits for the web tree to appear.
+const CHROMIUM_TREE_WAIT: Duration = Duration::from_millis(1_500);
 const OBSERVED_EVENTS: &[UIEventType] = &[
     UIEventType::LayoutInvalidated,
     UIEventType::SelectionItem_ElementAddedToSelection,
@@ -114,6 +123,9 @@ struct State {
     next_revision: u64,
     event_generation: Arc<AtomicU64>,
     _events: Option<InstalledEvents>,
+    /// Chromium renderer hosts whose web tree was already requested and observed. Later
+    /// snapshots repeat the cheap requests but do not wait again.
+    chromium_ready: BTreeSet<isize>,
 }
 
 #[derive(Clone)]
@@ -304,13 +316,23 @@ fn uia_error(_: uiautomation::Error, message: &'static str) -> Error {
     Error::new(ErrorCode::BackendFailed, message)
 }
 
+/// Process generation recorded for elements whose owning process refuses a query handle.
+const PROTECTED_PROCESS_GENERATION: u64 = 0;
+
 fn stamp(element: &UIElement) -> Result<Stamp> {
     let pid = element
         .get_process_id()
         .map_err(|e| uia_error(e, "UIA process identity unavailable"))?;
     Ok(Stamp {
         pid,
-        process_start: process_creation_time(pid)?,
+        process_start: match process_creation_time(pid) {
+            Ok(start) => start,
+            // The desktop root and other elements of protected system processes stay
+            // readable. Their generation is unknown, so the RuntimeId alone pins them, and
+            // synthetic input to them is still blocked by UIPI.
+            Err(error) if error.code == ErrorCode::PermissionDenied => PROTECTED_PROCESS_GENERATION,
+            Err(error) => return Err(error),
+        },
         runtime_id: element
             .get_runtime_id()
             .map_err(|e| uia_error(e, "UIA RuntimeId unavailable"))?,
@@ -702,14 +724,30 @@ impl State {
             for _ in 0..MAX_CHILDREN {
                 direct_children += 1;
                 if depth < max_depth && *count < max_nodes && Instant::now() < deadline {
-                    children.push(self.node(
+                    match self.node(
                         child.clone(),
                         depth + 1,
                         count,
                         deadline,
                         max_nodes,
                         max_depth,
-                    )?);
+                    ) {
+                        Ok(node) => children.push(node),
+                        // One child that exited, is protected or vanished mid-walk must not
+                        // fail the whole snapshot; it is reported as partial, as find does.
+                        Err(error)
+                            if matches!(
+                                error.code,
+                                ErrorCode::StaleReference
+                                    | ErrorCode::PermissionDenied
+                                    | ErrorCode::BackendFailed
+                                    | ErrorCode::Timeout
+                            ) =>
+                        {
+                            children.push(json!({"truncated": true}));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 match self.walker.get_next_sibling(&child) {
                     Ok(next) => child = next,
@@ -868,12 +906,42 @@ impl State {
     ) -> Result<Value> {
         let max_nodes = max_nodes.clamp(1, MAX_NODES);
         let max_depth = max_depth.min(MAX_DEPTH);
-        let deadline = Instant::now() + SNAPSHOT_BUDGET;
-        let root = self
-            .automation
-            .get_root_element()
-            .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?;
-        let mut queue = VecDeque::from([(root, 0usize)]);
+        let scoped_pid = selector
+            .app
+            .as_deref()
+            .and_then(|value| value.strip_prefix("pid:"))
+            .and_then(|value| value.parse::<u32>().ok());
+        let mut queue = VecDeque::new();
+        let deadline = match scoped_pid {
+            // An app-scoped search starts at that app's top-level windows, so the budget is
+            // spent inside the app instead of on every other window of the desktop.
+            Some(pid) => {
+                let tops: Vec<HWND> = window::enumerate()?
+                    .into_iter()
+                    .filter(|w| w.pid == pid)
+                    .map(|w| w.hwnd)
+                    .collect();
+                self.request_chromium_trees_for(tops.clone());
+                for top in tops {
+                    if let Ok(element) = self
+                        .automation
+                        .element_from_handle(Handle::from(top.0 as isize))
+                    {
+                        queue.push_back((element, 1usize));
+                    }
+                }
+                Instant::now() + SCOPED_FIND_BUDGET
+            }
+            None => {
+                self.request_chromium_trees(None);
+                let root = self
+                    .automation
+                    .get_root_element()
+                    .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?;
+                queue.push_back((root, 0usize));
+                Instant::now() + SNAPSHOT_BUDGET
+            }
+        };
         let mut nodes = Vec::new();
         let mut visited = 0usize;
         let mut partial = false;
@@ -919,6 +987,7 @@ impl State {
                         if matches!(
                             error.code,
                             ErrorCode::StaleReference
+                                | ErrorCode::PermissionDenied
                                 | ErrorCode::BackendFailed
                                 | ErrorCode::Timeout
                         ) =>
@@ -989,11 +1058,21 @@ impl State {
         max_depth: usize,
     ) -> Result<Value> {
         let root = match target {
-            Some(t) => self.resolve(&t)?,
-            None => self
-                .automation
-                .get_root_element()
-                .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?,
+            Some(t) => {
+                let element = self.resolve(&t)?;
+                // Only the top-level window that holds the target gets the screen-reader
+                // requests (and their first-time wait), not every Chromium window.
+                if let Some(top) = self.top_level_hwnd(&element) {
+                    self.request_chromium_trees(Some(top));
+                }
+                element
+            }
+            None => {
+                self.request_chromium_trees(None);
+                self.automation
+                    .get_root_element()
+                    .map_err(|e| uia_error(e, "UIA desktop root unavailable"))?
+            }
         };
         self.snapshot_element(root, max_nodes, max_depth)
     }
@@ -1005,11 +1084,88 @@ impl State {
                 "Windows window reference no longer has a live HWND",
             ));
         }
+        self.request_chromium_trees(Some(hwnd));
         let root = self
             .automation
             .element_from_handle(Handle::from(hwnd))
             .map_err(|e| uia_error(e, "UIA could not resolve the revalidated HWND"))?;
         self.snapshot_element(root, max_nodes, max_depth)
+    }
+
+    /// The native handle of the desktop-level window that contains `element`, if any.
+    fn top_level_hwnd(&self, element: &UIElement) -> Option<isize> {
+        let root = self.automation.get_root_element().ok()?;
+        let mut current = element.clone();
+        for _ in 0..MAX_DEPTH * 4 {
+            let parent = self.walker.get_parent(&current).ok()?;
+            if self.automation.compare_elements(&parent, &root).ok()? {
+                let handle: isize = current.get_native_window_handle().ok()?.into();
+                return (handle != 0).then_some(handle);
+            }
+            current = parent;
+        }
+        None
+    }
+
+    /// Chromium and Electron windows publish their web content to UI Automation only
+    /// after an assistive technology asks for it. Make the requests a screen reader
+    /// makes (MSAA client object and name, UIA root, AutomationId and TextPattern) on
+    /// every renderer host of one window, or of every visible top-level Chromium window
+    /// when `hwnd` is None, then give the renderers a moment to build the tree the first
+    /// time. Best effort: failures leave the snapshot exactly as it was.
+    fn request_chromium_trees(&mut self, hwnd: Option<isize>) {
+        let tops: Vec<HWND> = match hwnd {
+            Some(hwnd) => vec![HWND(hwnd as *mut core::ffi::c_void)],
+            None => window::enumerate()
+                .map(|windows| windows.into_iter().map(|w| w.hwnd).collect())
+                .unwrap_or_default(),
+        };
+        self.request_chromium_trees_for(tops);
+    }
+
+    fn request_chromium_trees_for(&mut self, tops: Vec<HWND>) {
+        let hosts: Vec<HWND> = tops
+            .into_iter()
+            .filter(|top| chromium::is_chromium_window(*top))
+            .flat_map(chromium::render_hosts)
+            .take(64)
+            .collect();
+        let mut waiting = Vec::new();
+        for host in hosts {
+            chromium::request_msaa_tree(host);
+            let Ok(element) = self
+                .automation
+                .element_from_handle(Handle::from(host.0 as isize))
+            else {
+                continue;
+            };
+            let _ = element.get_automation_id();
+            let _ = element.get_pattern::<UITextPattern>();
+            if !self.chromium_ready.contains(&(host.0 as isize)) {
+                waiting.push((host.0 as isize, element));
+            }
+        }
+        let deadline = Instant::now() + CHROMIUM_TREE_WAIT;
+        while !waiting.is_empty() {
+            waiting.retain(|(host, element)| {
+                if self.walker.get_first_child(element).is_ok() {
+                    self.chromium_ready.insert(*host);
+                    false
+                } else {
+                    true
+                }
+            });
+            if waiting.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // A page that is genuinely empty must not cost the wait on every snapshot.
+        self.chromium_ready
+            .extend(waiting.into_iter().map(|(host, _)| host));
+        if self.chromium_ready.len() > 256 {
+            self.chromium_ready.clear();
+        }
     }
 
     fn inspect(&mut self, target: NativeTarget) -> Result<Value> {
@@ -1272,6 +1428,7 @@ impl UiaActor {
                     next_revision: 0,
                     event_generation: actor_generation,
                     _events: events,
+                    chromium_ready: BTreeSet::new(),
                 };
                 let _ = ready_tx.send(Ok(events_active));
                 while let Ok(call) = rx.recv() {
@@ -1426,6 +1583,27 @@ fn dispatch(state: &mut State, call: Call) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_child_branch_marks_the_snapshot_partial() {
+        let marker = |id: &str| json!({"kind":"ui","identity":id,"revision":1,"fingerprint":id,"app":"pid:1"});
+        let tree = json!({
+            "$ref": marker("root"),
+            "role": "window",
+            "children_count": 2,
+            "children": [
+                {"$ref": marker("child"), "role": "pane", "children": []},
+                // A child whose process is protected or exited mid-walk.
+                {"truncated": true}
+            ]
+        });
+        let mut nodes = Vec::new();
+        let mut partial = false;
+        State::flatten_snapshot_node(tree, None, &mut nodes, &mut partial).unwrap();
+        assert!(partial);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["children_count"], json!(2));
+    }
 
     fn target(identity: &str) -> NativeTarget {
         NativeTarget {

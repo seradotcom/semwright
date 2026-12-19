@@ -114,6 +114,19 @@
     ],
     "untrusted_metadata": false
   },
+  "blender.file.inspect": {
+    "aliases": [],
+    "app": "org.blender.Blender",
+    "object_types": [],
+    "provider": "blender-native",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "blender",
+      "file"
+    ],
+    "untrusted_metadata": false
+  },
   "blender.file.open": {
     "aliases": [],
     "app": "org.blender.Blender",
@@ -128,6 +141,19 @@
     "untrusted_metadata": false
   },
   "blender.file.save": {
+    "aliases": [],
+    "app": "org.blender.Blender",
+    "object_types": [],
+    "provider": "blender-native",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "blender",
+      "file"
+    ],
+    "untrusted_metadata": false
+  },
+  "blender.file.save_new": {
     "aliases": [],
     "app": "org.blender.Blender",
     "object_types": [],
@@ -1091,6 +1117,19 @@
       "screen",
       "capture",
       "window"
+    ],
+    "untrusted_metadata": false
+  },
+  "screen.read_elements": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "screen",
+      "read_elements"
     ],
     "untrusted_metadata": false
   },

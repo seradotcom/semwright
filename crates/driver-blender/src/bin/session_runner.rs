@@ -83,6 +83,7 @@ mod linux {
     const EXPORT_SCOPE_PY: &str =
         include_str!("../../../../adapters/blender/semwright_blender/export_scope.py");
     const SEMANTIC_PY: &str = include_str!("../semantic.py");
+    const OPERATIONS_PY: &str = include_str!("../operations.py");
     const COMMANDS_PY: &str =
         include_str!("../../../../adapters/blender/semwright_blender/commands.py");
     const COMMANDS_JSON: &str =
@@ -189,6 +190,39 @@ mod linux {
         Ok(())
     }
 
+    /// Finds the one `MAJOR.MINOR` resource directory an official Blender archive ships beside
+    /// its executable (for example `4.5` or `5.3`). Zero or several mean the runtime mount is not
+    /// a single Blender release, so the session refuses to guess.
+    fn version_resource_dir(runtime: &Path) -> io::Result<PathBuf> {
+        let mut found = None;
+        for entry in fs::read_dir(runtime)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some((major, minor)) = name.split_once('.') else {
+                continue;
+            };
+            let numeric = |part: &str| {
+                !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit())
+            };
+            if !numeric(major) || !numeric(minor) {
+                continue;
+            }
+            if found.replace(entry.path()).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Blender runtime mount holds more than one version resource directory",
+                ));
+            }
+        }
+        found.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Blender runtime mount has no version resource directory",
+            )
+        })
+    }
+
     fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true).mode(0o600);
@@ -212,6 +246,7 @@ mod linux {
         write_private(&package.join("commands.json"), COMMANDS_JSON.as_bytes())?;
         write_private(&package.join("validation.py"), VALIDATION_PY.as_bytes())?;
         write_private(&package.join("semantic.py"), SEMANTIC_PY.as_bytes())?;
+        write_private(&package.join("operations.py"), OPERATIONS_PY.as_bytes())?;
         write_private(
             &package.join("authoring_native.py"),
             AUTHORING_PY.as_bytes(),
@@ -259,14 +294,10 @@ mod linux {
         ensure_dir(&args.workspace, "workspace mount")?;
         ensure_dir(&args.runtime, "Blender runtime mount")?;
         ensure_dir(&args.fontconfig, "font-config mount")?;
-        for relative in [
-            "lib",
-            "4.5/scripts",
-            "4.5/extensions",
-            "4.5/datafiles",
-            "4.5/python",
-        ] {
-            ensure_dir(&args.runtime.join(relative), "Blender runtime component")?;
+        ensure_dir(&args.runtime.join("lib"), "Blender runtime component")?;
+        let version_root = version_resource_dir(&args.runtime)?;
+        for relative in ["", "scripts", "extensions", "datafiles", "python"] {
+            ensure_dir(&version_root.join(relative), "Blender runtime component")?;
         }
 
         let log_path = session.join("blender.log");
@@ -278,7 +309,6 @@ mod linux {
             .open(&log_path)?;
         let log_err = log.try_clone()?;
         let native_log = log.try_clone()?;
-        let version_root = args.runtime.join("4.5");
         let user = session.join("user");
 
         let gpu_grant = std::env::var("SEMWRIGHT_NVIDIA_GPU").ok();
@@ -722,6 +752,20 @@ mod linux {
     mod diagnostic_tests {
         use super::*;
         use std::os::unix::fs::{MetadataExt, symlink};
+        #[test]
+        fn version_resource_dir_accepts_exactly_one_release_directory() {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("lib")).unwrap();
+            assert!(version_resource_dir(root.path()).is_err());
+            fs::create_dir(root.path().join("5.3")).unwrap();
+            fs::create_dir(root.path().join("5.3x")).unwrap();
+            assert_eq!(
+                version_resource_dir(root.path()).unwrap(),
+                root.path().join("5.3")
+            );
+            fs::create_dir(root.path().join("4.5")).unwrap();
+            assert!(version_resource_dir(root.path()).is_err());
+        }
         #[test]
         fn nvidia_handoff_requires_both_markers_and_immutable_descriptor() {
             assert!(take_nvidia_policy_fd(None, None).unwrap().is_none());

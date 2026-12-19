@@ -576,6 +576,12 @@ pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
     read_verified_private_data_file(path, max_bytes, false, false).map(|_| ())
 }
 
+/// Verifies a private data file and returns its bytes, read through the same handle whose
+/// owner, DACL, link count, size and identity were checked, so the path is opened only once.
+pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    read_verified_private_data_file(path, max_bytes, false, true)
+}
+
 fn read_verified_private_data_file(
     path: &Path,
     max_bytes: u64,
@@ -2869,6 +2875,22 @@ impl SandboxLauncher for WindowsSandbox {
 #[cfg(test)]
 mod verifier_tests {
     use super::*;
+
+    #[test]
+    fn read_and_execute_grants_are_not_restricted_rights() {
+        // The mask Windows writes for "RX" on Program Files (BUILTIN\Users, app packages).
+        let read_execute = 0x0012_00a9;
+        assert_eq!(
+            read_execute & untrusted_acl_restricted_mask(false, false),
+            0
+        );
+        // Read access to private data is still confidential.
+        assert_ne!(read_execute & untrusted_acl_restricted_mask(true, false), 0);
+        assert_ne!(
+            FILE_GENERIC_WRITE.0 & untrusted_acl_restricted_mask(false, false),
+            0
+        );
+    }
 
     #[test]
     fn read_only_ancestor_rights_do_not_grant_mutation() {

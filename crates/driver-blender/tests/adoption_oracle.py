@@ -60,7 +60,8 @@ modifier = boat.modifiers.new("Ocean", "NODES")
 modifier.node_group = waves
 
 paint = bpy.data.materials.new("HullPaint")
-paint.use_nodes = True
+if paint.node_tree is None:  # Blender 4.x; Blender 5 materials always have nodes
+    paint.use_nodes = True
 paint.node_tree.nodes.new("ShaderNodeScript")
 
 ocean = bpy.data.materials.new("OceanPlain")

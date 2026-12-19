@@ -27,7 +27,13 @@ class WindowsContractTests(unittest.TestCase):
             self.assertIn("windows", BY_NAME[name].get("backends", []), name)
 
     def test_windows_input_surface_matches_portable_shapes(self):
-        self.assertNotIn("input.key", windows_commands())
+        self.assertIn("input.key", windows_commands())
+        key = BY_NAME["input.key"]["input_schema"]
+        self.assertEqual(set(key["required"]), {"ref", "keysym"})
+        self.assertEqual(
+            set(key["properties"]["modifiers"]["items"]["enum"]),
+            {"ctrl", "shift", "alt", "meta"},
+        )
         self.assertEqual(
             set(BY_NAME["pointer.move"]["input_schema"]["required"]),
             {"ref", "dx", "dy"},

@@ -24,6 +24,7 @@ REF_PREFIX = "blender-rna/v1"
 # intentionally absent because they cross ambient UI/configuration or executable-code boundaries.
 ROOTS = {
     "actions": "Action",
+    "annotations": "Annotation",
     "armatures": "Armature",
     "brushes": "Brush",
     "cache_files": "CacheFile",
@@ -395,6 +396,18 @@ def _coerce_scalar(value, prop, ptype, owner=None, bpy_module=None):
             raise ValueError("bounded UTF-8 string required")
         return value
     raise ValueError("unsupported RNA value kind")
+
+
+GREASE_ROOTS = frozenset({"grease_pencils", "grease_pencils_v3"})
+
+
+def _modern_grease(item):
+    """True for layered Grease Pencil data (GreasePencilv3 in Blender 4.x, GreasePencil in 5.x)."""
+    try:
+        layers = item.bl_rna.properties["layers"]
+        return _text(getattr(layers.fixed_type, "identifier", ""), 256) == "GreasePencilLayer"
+    except (AttributeError, KeyError, TypeError):
+        return False
 
 
 class SemanticError(Exception):
@@ -968,7 +981,7 @@ class SemanticStore:
         if collection.get(name) is not None:
             raise SemanticError("Conflict", "Datablock name already exists; implicit suffixing is forbidden")
         simple = {
-            "actions", "armatures", "brushes", "cameras", "collections", "grease_pencils",
+            "actions", "annotations", "armatures", "brushes", "cameras", "collections", "grease_pencils",
             "grease_pencils_v3", "hair_curves", "lattices", "linestyles", "masks", "materials", "meshes",
             "metaballs", "palettes", "particles", "pointclouds", "scenes", "speakers",
             "volumes", "worlds",
@@ -2114,15 +2127,26 @@ class SemanticStore:
             raise SemanticError("InvalidArgument", "Sequence effect type is invalid")
         input1 = self._sequence_input(root, scene_name, input1_ref)
         input2 = self._sequence_input(root, scene_name, input2_ref)
+        # ``frame_end == 0`` lets Blender derive the span from the inputs on every version. Any other
+        # end must lie after the start: Blender 4 refuses it, and Blender 5 would read ``length=0``
+        # as "derive from the inputs", so refuse it here to keep both series identical.
+        if frame_end and frame_end <= frame_start:
+            raise SemanticError("InvalidArgument", "Sequence effect end frame must be after its start frame")
+        # Blender 5 replaced the exclusive ``frame_end`` keyword with ``length``.
+        parameters = editor.strips.bl_rna.functions["new_effect"].parameters
+        if "length" in parameters:
+            span = {"length": frame_end - frame_start} if frame_end else {}
+        else:
+            span = {"frame_end": frame_end}
         try:
             strip = editor.strips.new_effect(
                 name,
                 effect_type,
                 channel,
                 frame_start,
-                frame_end=frame_end,
                 input1=input1,
                 input2=input2,
+                **span,
             )
         except Exception as error:
             raise SemanticError("InvalidArgument", "Blender rejected Sequence effect creation or inputs") from error
@@ -2444,9 +2468,8 @@ class SemanticStore:
         }
     def _require_grease_pencil(self, reference):
         root, name, path, grease = self._resolve(reference)
-        identifier = _text(getattr(getattr(grease, "bl_rna", None), "identifier", ""), 256)
-        if root != "grease_pencils_v3" or path or identifier != "GreasePencilv3":
-            raise SemanticError("InvalidArgument", "Operation requires a root modern GreasePencilv3 ref")
+        if root not in GREASE_ROOTS or path or not _modern_grease(grease):
+            raise SemanticError("InvalidArgument", "Operation requires a root modern Grease Pencil ref")
         return root, name, path, grease
 
     def grease_layer_add(self, grease_ref, name, set_active=True):
@@ -2470,9 +2493,8 @@ class SemanticStore:
 
     def grease_layer_remove(self, layer_ref):
         root, anchor_name, parent_path, grease, layer = self._collection_parent(layer_ref, "layers")
-        identifier = _text(getattr(getattr(grease, "bl_rna", None), "identifier", ""), 256)
-        if root != "grease_pencils_v3" or identifier != "GreasePencilv3":
-            raise SemanticError("InvalidArgument", "Layer parent is not modern GreasePencilv3 data")
+        if root not in GREASE_ROOTS or not _modern_grease(grease):
+            raise SemanticError("InvalidArgument", "Layer parent is not modern Grease Pencil data")
         try:
             grease.layers.remove(layer)
         except Exception as error:
@@ -2511,7 +2533,7 @@ class SemanticStore:
     def _require_grease_drawing(self, drawing_ref):
         root, name, path, drawing = self._resolve(drawing_ref)
         identifier = _text(getattr(getattr(drawing, "bl_rna", None), "identifier", ""), 256)
-        if root != "grease_pencils_v3" or identifier != "GreasePencilDrawing":
+        if root not in GREASE_ROOTS or identifier != "GreasePencilDrawing":
             raise SemanticError("InvalidArgument", "Operation requires a modern GreasePencilDrawing ref")
         return root, name, path, drawing
 
@@ -3261,6 +3283,7 @@ ID_TYPE_ROOTS = {
     "POINTCLOUD": "pointclouds", "SCENE": "scenes", "KEY": "shape_keys", "SOUND": "sounds",
     "SPEAKER": "speakers", "TEXTURE": "textures", "VOLUME": "volumes", "WORLD": "worlds",
 }
+ROOT_BY_TYPE = {identifier: root for root, identifier in ROOTS.items()}
 
 # Derived from other authored state: matrices from location/rotation/scale and parenting,
 # dimensions from the evaluated bounds of the object's data. Setting them as independent values
@@ -3304,7 +3327,10 @@ def _id_target(value):
     """Return a portable identity for a persistent ID, "embedded" or "external"."""
     if bool(getattr(value, "is_embedded_data", False)):
         return "embedded"
-    root = ID_TYPE_ROOTS.get(str(getattr(value, "id_type", "")))
+    # The RNA type decides first: Blender 5 reuses id_type GREASEPENCIL for Annotation data and
+    # GREASEPENCIL_V3 for the renamed grease_pencils root. id_type covers subclasses (lights, nodes).
+    identifier = str(getattr(getattr(value, "bl_rna", None), "identifier", ""))
+    root = ROOT_BY_TYPE.get(identifier) or ID_TYPE_ROOTS.get(str(getattr(value, "id_type", "")))
     if root is None or getattr(value, "library", None) is not None:
         return "external"
     return {"root": root, "name": _text(getattr(value, "name", ""), MAX_NAME)}
@@ -3907,6 +3933,14 @@ def _script_nodes(tree):
     return sum(1 for node in getattr(tree, "nodes", ()) or () if getattr(node, "bl_idname", "") == "ShaderNodeScript")
 
 
+def _adoption_ops_root(root, item):
+    # Blender 4.x keeps the modern data in grease_pencils_v3; Blender 5 renamed that root to
+    # grease_pencils. Either way the typed layer/stroke operations apply only to modern data.
+    if root in GREASE_ROOTS:
+        return "grease_pencils_v3" if _modern_grease(item) else None
+    return root
+
+
 def _adoption_entry(root, item):
     name = _adoption_text(getattr(item, "name", ""))
     entry = {
@@ -3915,7 +3949,7 @@ def _adoption_entry(root, item):
         "coverage": "semantic",
         "protected": False,
         "reason": "Datablock edited with typed operations",
-        "ops": list(ADOPTION_GENERIC_OPS) + list(ADOPTION_ROOT_OPS.get(root, ())),
+        "ops": list(ADOPTION_GENERIC_OPS) + list(ADOPTION_ROOT_OPS.get(_adoption_ops_root(root, item), ())),
         "controls": [],
         "details": {"rna_type": _adoption_text(getattr(getattr(item, "bl_rna", None), "identifier", ""))},
     }
