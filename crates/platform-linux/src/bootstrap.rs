@@ -31,6 +31,7 @@ pub async fn bootstrap(
     browser: BrowserConfig,
     filesystem_grants: Vec<FilesystemGrant>,
     blender_socket: Option<PathBuf>,
+    blender_endpoint: Option<PathBuf>,
 ) -> Result<DesktopHost> {
     let dbus = zbus::Connection::session().await.ok();
     let mut environment = crate::environment();
@@ -64,7 +65,11 @@ pub async fn bootstrap(
             .unwrap_or(runtime)
             .join("semwright-blender/bridge.sock")
     });
-    backends.push(Arc::new(Blender::new(blender_socket)));
+    // The Unix socket (protocol 1) wins when present; otherwise the loopback endpoint file.
+    backends.push(Arc::new(Blender::new(
+        Some(blender_socket),
+        blender_endpoint,
+    )));
     backends.push(Arc::new(Chromium::new_with_grants(
         browser,
         runtime.join("browser"),
