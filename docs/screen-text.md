@@ -87,7 +87,11 @@ The command requires the `screen.capture` permission and is approved like a scre
   when the image came from a window (`ref` or a `cap:` id), the result includes
   `"capture": {"id": "cap:…"}`. Pass that id with an element's `center` to `pointer.click_at`
   (`{"ref": "win:…", "capture": "cap:…", "x": …, "y": …}`) and the broker maps the point to the
-  window, refusing if the window moved or was resized.
+  window, refusing if the window moved or was resized. Each element also carries
+  `window_center`, the same point in window frame pixels, and the result reports `image_scale`
+  (image pixels per window pixel). `screen.capture_window` reduces large windows by default,
+  while `ref` reads at full size; `window_center` is the same in both, and `pointer.click_at`
+  accepts it without a capture id. A minimized window is refused at once: restore it first.
 - **`kind`** is `text` for a run of words, `text_span` when the query matched some words inside a
   longer run (the box covers just those words), and `button_like` when a rectangle closes around
   the text. Then `control_bounds` is that rectangle and `center` is its center. `button_like` means
@@ -97,9 +101,18 @@ The command requires the `screen.capture` permission and is approved like a scre
   separate elements when the gap between them is wider than about one line height.
 - **`confidence`** is between 0 and 1. `confidence_source` is `engine` when the recognizer
   reported it and `estimated` when Semwright derived it from the text's shape (Windows). Estimated
-  values never exceed 0.85.
-- **`ambiguous`** is `true` when several elements match the query equally well. Pick one
-  explicitly; never act on the first one blindly.
+  values never exceed 0.85. The estimate lowers runs of one repeated letter (a color palette read
+  as `oooooooo`) and letters and digits shuffled together (`c9v`), and ignores interface glyphs
+  such as the `>` of a collapsed panel, so a `min_confidence` around 0.6 drops noise and keeps
+  labels. It is still a guess about the text, not a measure of the recognizer.
+- **`ambiguous`** is `true` when several elements match the query equally well, counting every
+  match even when `max_elements` returns fewer. Pick one explicitly; never act on the first one
+  blindly.
+- **Dark themes.** Box detection lowers its contrast threshold on dark backgrounds, where
+  buttons are a fill or border only a few luma steps from the panel. On Windows a second
+  recognition pass over a flattened, high-contrast copy of the image adds words the first pass
+  missed, such as light-gray values in dark input fields; words both passes read keep the first
+  reading.
 
 ## Trust
 

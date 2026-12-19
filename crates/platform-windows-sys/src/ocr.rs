@@ -5,7 +5,7 @@
 //! confidence, so callers mark Windows results as estimated.
 use semwright_screen_text::{
     Engine, Line, Recognition, Rect, Word,
-    raster::{Raster, normalize_polarity, recognition_scale},
+    raster::{Raster, flatten_background, normalize_polarity, recognition_scale},
 };
 use semwright_types::{Error, ErrorCode, Result};
 use windows::{
@@ -137,6 +137,12 @@ fn collect(result: &OcrResult, width: u32, height: u32) -> windows::core::Result
 }
 
 /// Recognizes text in `raster`. Boxes are returned in the raster's own pixels.
+///
+/// Two passes over the same pixels: the polarity-normalized image, then a flattened,
+/// high-contrast copy that only adds words the first pass missed. Windows.Media.Ocr drops
+/// dim text on dark themes (light-gray values in Blender fields, timeline numbers) that the
+/// second image turns into black on white. The result depends only on the image and the
+/// languages.
 pub fn recognize(raster: &Raster, languages: &[String]) -> Result<Recognition> {
     let raster = raster.clone();
     let languages = languages.to_vec();
@@ -145,37 +151,53 @@ pub fn recognize(raster: &Raster, languages: &[String]) -> Result<Recognition> {
         let max_side =
             OcrEngine::MaxImageDimension().map_err(failed("Windows OCR limits are unavailable"))?;
         let scale = recognition_scale(raster.width, raster.height, max_side, MAX_SCALED_PIXELS);
-        let prepared = normalize_polarity(&raster);
-        let prepared = if scale == 1.0 {
-            prepared
-        } else {
-            prepared.scaled(scale)
-        };
-        // Gray BGRA: recognition does not need color and this keeps one input format.
-        let mut bgra = Vec::with_capacity(prepared.luma.len() * 4);
-        for v in &prepared.luma {
-            bgra.extend_from_slice(&[*v, *v, *v, 255]);
-        }
-        let writer = DataWriter::new().map_err(failed("Windows OCR buffer unavailable"))?;
-        writer
-            .WriteBytes(&bgra)
-            .map_err(failed("Windows OCR buffer write failed"))?;
-        let buffer = writer
-            .DetachBuffer()
-            .map_err(failed("Windows OCR buffer unavailable"))?;
-        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-            &buffer,
-            BitmapPixelFormat::Bgra8,
-            prepared.width as i32,
-            prepared.height as i32,
+        let first = recognize_prepared(&engine, &resize(normalize_polarity(&raster), scale))?
+            .unscale(scale, raster.width, raster.height);
+        // The second pass is an improvement, never a requirement.
+        Ok(
+            match recognize_prepared(&engine, &resize(flatten_background(&raster), scale)) {
+                Ok(second) => {
+                    first.merge_missing(second.unscale(scale, raster.width, raster.height))
+                }
+                Err(_) => first,
+            },
         )
-        .map_err(failed("Windows OCR bitmap creation failed"))?;
-        let result = engine
-            .RecognizeAsync(&bitmap)
-            .and_then(|operation| operation.join())
-            .map_err(failed("Windows text recognition failed"))?;
-        let recognition = collect(&result, prepared.width, prepared.height)
-            .map_err(failed("Windows text recognition result was unreadable"))?;
-        Ok(recognition.unscale(scale, raster.width, raster.height))
     })
+}
+
+fn resize(raster: Raster, scale: f64) -> Raster {
+    if scale == 1.0 {
+        raster
+    } else {
+        raster.scaled(scale)
+    }
+}
+
+/// One recognition of an already prepared image, in that image's pixels.
+fn recognize_prepared(engine: &OcrEngine, prepared: &Raster) -> Result<Recognition> {
+    // Gray BGRA: recognition does not need color and this keeps one input format.
+    let mut bgra = Vec::with_capacity(prepared.luma.len() * 4);
+    for v in &prepared.luma {
+        bgra.extend_from_slice(&[*v, *v, *v, 255]);
+    }
+    let writer = DataWriter::new().map_err(failed("Windows OCR buffer unavailable"))?;
+    writer
+        .WriteBytes(&bgra)
+        .map_err(failed("Windows OCR buffer write failed"))?;
+    let buffer = writer
+        .DetachBuffer()
+        .map_err(failed("Windows OCR buffer unavailable"))?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Bgra8,
+        prepared.width as i32,
+        prepared.height as i32,
+    )
+    .map_err(failed("Windows OCR bitmap creation failed"))?;
+    let result = engine
+        .RecognizeAsync(&bitmap)
+        .and_then(|operation| operation.join())
+        .map_err(failed("Windows text recognition failed"))?;
+    collect(&result, prepared.width, prepared.height)
+        .map_err(failed("Windows text recognition result was unreadable"))
 }

@@ -4,7 +4,7 @@
 //! channel. It lives in broker memory, is bound to one broker session, one provider
 //! generation, one resolved application and a risk ceiling, and it is consumed by a bounded
 //! number of operations. Sensitive risk classes are never grantable, with one narrow
-//! exception: repeated captures of one already-approved window (see [`WINDOW_CAPTURE`]).
+//! exception: looking again at one already-approved window (see [`WINDOW_VIEW_COMMANDS`]).
 //! Nothing in the wire protocol can create, extend or inspect a grant.
 use semwright_types::{Error, Result, Risk, unique_id};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,17 @@ use std::{
 /// The one `secret_access` command a session grant may cover, and only for the exact window
 /// reference the operator approved. The broker supplies the window identity, never the client.
 pub const WINDOW_CAPTURE: &str = "screen.capture_window";
+/// Text recognition over a fresh capture of a window reference. It reads exactly the pixels a
+/// [`WINDOW_CAPTURE`] of that window would, so the two share one window permission.
+pub const WINDOW_READ_ELEMENTS: &str = "screen.read_elements";
+/// The `secret_access` commands a window permission covers. Each one only looks at the one
+/// broker-resolved window the operator approved.
+pub const WINDOW_VIEW_COMMANDS: [&str; 2] = [WINDOW_CAPTURE, WINDOW_READ_ELEMENTS];
+
+/// Whether `command` only looks at one broker-resolved window.
+pub fn is_window_view(command: &str) -> bool {
+    WINDOW_VIEW_COMMANDS.contains(&command)
+}
 
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_GRANTS: usize = 64;
@@ -91,7 +102,7 @@ impl SessionGrantConfig {
     /// Whether this exact operation may be covered: an ordinary mutation, or a capture of one
     /// broker-resolved window.
     pub fn grantable_request(&self, request: &GrantRequest<'_>) -> bool {
-        if request.command == WINDOW_CAPTURE {
+        if is_window_view(request.command) {
             return self.enabled && request.risk == Risk::SecretAccess && request.target.is_some();
         }
         request.target.is_none() && self.grantable(request.risk)
@@ -120,7 +131,7 @@ pub struct GrantRequest<'a> {
     pub risk: Risk,
     /// Size of the largest collection in the validated arguments; see [`argument_items`].
     pub items: usize,
-    /// Broker-resolved target the grant is pinned to. Only [`WINDOW_CAPTURE`] sets it.
+    /// Broker-resolved target the grant is pinned to. Only [`WINDOW_VIEW_COMMANDS`] set it.
     pub target: Option<&'a str>,
 }
 
@@ -159,7 +170,8 @@ pub struct GrantOffer {
     pub max_operations: u32,
     pub max_operations_per_minute: u32,
     pub max_items_per_operation: u32,
-    /// The permission covers captures of the approved window only.
+    /// The permission covers looking at the approved window only: capturing it and reading
+    /// its text.
     pub window_capture: bool,
 }
 
@@ -203,7 +215,7 @@ impl Grant {
                 .is_none_or(|command| command == request.command)
             && self.target.as_deref() == request.target
             && if self.target.is_some() {
-                request.command == WINDOW_CAPTURE && request.risk == self.ceiling
+                is_window_view(request.command) && request.risk == self.ceiling
             } else {
                 rank(request.risk).is_some_and(|risk| Some(risk) <= rank(self.ceiling))
             }
@@ -296,13 +308,10 @@ impl GrantStore {
         if !self.config.grantable_request(request) {
             return None;
         }
-        // A window capture permission never widens to a provider: it stays on this command
-        // and this window whatever scope the operator picked.
-        let scope = if request.target.is_some() {
-            GrantScope::Command
-        } else {
-            scope
-        };
+        // A window permission never widens to a provider: whatever scope the operator picked,
+        // it covers only looking at this one window (capture and text recognition).
+        let window = request.target.is_some();
+        let scope = if window { GrantScope::Command } else { scope };
         self.grants
             .retain(|grant| grant.expires > now && !grant.covers(request));
         if self.grants.len() >= MAX_ACTIVE_GRANTS {
@@ -315,7 +324,7 @@ impl GrantStore {
             provider: request.provider.into(),
             generation: request.generation,
             app: request.app.map(String::from),
-            command: (scope == GrantScope::Command).then(|| request.command.into()),
+            command: (scope == GrantScope::Command && !window).then(|| request.command.into()),
             target: request.target.map(String::from),
             ceiling: request.risk,
             expires: now + Duration::from_secs(self.config.ttl_seconds),
@@ -485,6 +494,44 @@ mod tests {
             &capture,
             now + Duration::from_secs(SessionGrantConfig::default().ttl_seconds + 1)
         ));
+    }
+
+    #[test]
+    fn one_window_permission_covers_capture_and_text_recognition_of_that_window() {
+        let mut store = store();
+        let now = Instant::now();
+        let capture = GrantRequest {
+            command: WINDOW_CAPTURE,
+            risk: Risk::SecretAccess,
+            target: Some("windows:win:aa#1"),
+            ..request(WINDOW_CAPTURE, Risk::SecretAccess)
+        };
+        let read = GrantRequest {
+            command: WINDOW_READ_ELEMENTS,
+            ..capture
+        };
+        // Text recognition is offered the same window permission.
+        assert!(store.offer(&read).unwrap().window_capture);
+        // Approved on a text read, the permission also covers a capture of that window...
+        store.issue(&read, GrantScope::Command, now).unwrap();
+        assert!(covered(&mut store, &read, now));
+        assert!(covered(&mut store, &capture, now));
+        // ...and nothing else: not another window, not an untargeted read, not other secrets.
+        let other_window = GrantRequest {
+            target: Some("windows:win:bb#1"),
+            ..read
+        };
+        assert!(!covered(&mut store, &other_window, now));
+        let untargeted = GrantRequest {
+            target: None,
+            ..read
+        };
+        assert!(!covered(&mut store, &untargeted, now));
+        assert!(store.offer(&untargeted).is_none());
+        for command in ["screen.capture", "clipboard.read", "ui.read_text"] {
+            let other = GrantRequest { command, ..read };
+            assert!(!covered(&mut store, &other, now), "{command}");
+        }
     }
 
     #[test]

@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
+  first task, the Blender Preservation Challenge. A model recolors one chair whose material is
+  shared with three other objects, once with arbitrary Python and once with Semwright's typed
+  commands, and an independent checker reads the saved file to confirm nothing else changed. CI
+  runs reference plans on Blender 5.3.1 and 4.5.17; model runs are manual. See
+  [Semwright Evals](evals/README.md).
+- `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
+  dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
+  recognition pass over a flattened, high-contrast copy of the image adds words the first pass
+  missed, such as light-gray values in dark fields. The estimated Windows confidence now marks
+  repeated-letter and shuffled letter/digit noise as weak and ignores interface glyphs such as a
+  panel's `>`, so `min_confidence` drops noise instead of labels. `ambiguous` counts every match,
+  also those beyond `max_elements`. Windows results add `window_center` and `image_scale` so a
+  full-size read and a reduced `screen.capture_window` agree on coordinates, and capturing a
+  minimized window fails at once instead of timing out.
+- Blender generic writes no longer change shared data silently. `semantic.property.set/reset`,
+  `semantic.relation.set/link/unlink` and `node.add/remove/link/unlink` refuse with `Conflict` when
+  the datablock they change is used by two or more Objects, for example a color inside a Material
+  that several Objects use, or a Mesh shared by several Objects. The message names up to eight of
+  those Objects and says how to proceed; pass `allow_shared: true` to change all of them. Writes to
+  an Object's own state are not affected, and effect replays pass `allow_shared`. The new
+  `driver.blender.semantic.datablock.copy` copies a datablock under a new exact name, so one Object
+  can get its own copy of a shared Material. See
+  [Shared data guard](docs/blender/CAPABILITIES.md#shared-data-guard).
+- Fewer approval prompts when an agent looks at one window. On Windows, listing windows no longer
+  gives every window a new reference, and a title change keeps the window's reference, so an
+  approval for that window keeps working. `screen.read_elements` on a window `ref` shares the
+  window permission of `screen.capture_window`: one **Approve for this session** covers both for
+  that window. Reading an unchanged window again reuses the previous text recognition
+  (`recognition_reused: true`) instead of running OCR again.
+- Audit records now say which approval questions were actually shown and where (`approval.shown`)
+  and how each one ended (`approval.answer`), so prompts can be counted exactly.
 - The Blender add-on closes a connection that has not authenticated within two seconds, and
   unauthenticated connections no longer take the slots that run commands. On Windows the broker
   reads `bridge.json` through the handle it verified, and the add-on warns when
