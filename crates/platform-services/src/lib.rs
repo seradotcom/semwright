@@ -41,6 +41,16 @@ pub fn protect_owner_only_file(path: &Path) -> Result<()> {
     semwright_platform_windows_sys::paths::ensure_owner_only_file(path)
 }
 
+/// Kill-on-close containment for a child created with `CREATE_SUSPENDED`; see
+/// `semwright_platform_windows_sys::job::contain_suspended_child`.
+#[cfg(target_os = "windows")]
+pub use semwright_platform_windows_sys::job::{ProcessJob, contain_suspended_child};
+/// True when this process runs as LocalSystem, which must never own an interactive browser.
+#[cfg(target_os = "windows")]
+pub fn running_as_local_system() -> Result<bool> {
+    Ok(semwright_platform_windows_sys::identity::current_user_sid()? == "S-1-5-18")
+}
+
 #[cfg(target_os = "windows")]
 pub fn try_lock_session_file(file: &std::fs::File) -> Result<bool> {
     semwright_platform_windows_sys::paths::try_lock_session_file(file)
