@@ -12,7 +12,7 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -31,7 +31,15 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::{
+        Message as WsMessage,
+        handshake::server::{
+            ErrorResponse, Request as HandshakeRequest, Response as HandshakeResponse,
+        },
+    },
+};
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -52,6 +60,13 @@ const RESUME_CREDENTIAL_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(150);
 /// Plugins that may wait for the person's answer at once.
 const MAX_PENDING_PAIRINGS: usize = 4;
+/// Any local peer can ask to pair without a secret, so after a request that was put to the person
+/// and not approved, the bridge asks nobody for a while. This bounds how often an unauthenticated
+/// peer can raise the window and hold the broker's execution gate.
+#[cfg(not(test))]
+const PAIRING_COOLDOWN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const PAIRING_COOLDOWN: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -321,6 +336,8 @@ struct HubState {
     last_document: Option<String>,
     /// Plugins currently waiting for the person to answer a pairing question.
     pending_pairings: Arc<AtomicUsize>,
+    /// No pairing question is asked before this instant.
+    pairing_quiet_until: Arc<StdMutex<Option<Instant>>>,
 }
 
 fn issue_resume_credential(
@@ -920,7 +937,16 @@ where
     So: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let events = events.ok_or(PairingRefusal::Unavailable)?;
-    let counter = Arc::clone(&state.read().await.pending_pairings);
+    let (counter, quiet_until) = {
+        let state = state.read().await;
+        (
+            Arc::clone(&state.pending_pairings),
+            Arc::clone(&state.pairing_quiet_until),
+        )
+    };
+    if pairing_quiet(&quiet_until) {
+        return Err(PairingRefusal::Busy);
+    }
     let _slot = PendingPairingSlot::take(counter).ok_or(PairingRefusal::Busy)?;
     let prompt = PairingPrompt {
         id: random_hex::<16>().0,
@@ -948,24 +974,53 @@ where
     bridge_log("pairing_requested", serde_json::Map::new());
     let deadline = tokio::time::sleep(PAIRING_TIMEOUT);
     tokio::pin!(deadline, answer);
-    loop {
+    let outcome = loop {
         tokio::select! {
             answer = &mut answer => {
-                return match answer {
+                break match answer {
                     Ok(PairingAnswer { approved: true, device_token }) => Ok(device_token),
                     Ok(_) => Err(PairingRefusal::Declined),
                     // The host did not negotiate pairing, or refused the request unasked.
                     Err(_) => Err(PairingRefusal::Unavailable),
                 };
             }
-            _ = &mut deadline => return Err(PairingRefusal::Declined),
+            _ = &mut deadline => break Err(PairingRefusal::Declined),
             inbound = source.next() => match inbound {
                 // The plugin says nothing until it is answered; it may only leave.
                 Some(Ok(frame)) if frame.is_ping() || frame.is_pong() => {}
-                _ => return Err(PairingRefusal::Declined),
+                _ => break Err(PairingRefusal::Declined),
             },
         }
+    };
+    // Declined, expired or abandoned: the question may already have been on screen.
+    if outcome == Err(PairingRefusal::Declined) {
+        quiet_pairing(&quiet_until);
     }
+    outcome
+}
+
+fn pairing_quiet(quiet_until: &StdMutex<Option<Instant>>) -> bool {
+    // A poisoned lock fails closed: nobody is asked.
+    quiet_until
+        .lock()
+        .map(|until| until.is_some_and(|until| Instant::now() < until))
+        .unwrap_or(true)
+}
+
+fn quiet_pairing(quiet_until: &StdMutex<Option<Instant>>) {
+    if let Ok(mut until) = quiet_until.lock() {
+        *until = Some(Instant::now() + PAIRING_COOLDOWN);
+    }
+}
+
+/// A WebSocket `Origin` that names a web page. Figma runs the plugin UI in an iframe with an
+/// opaque origin (`null`), and local programs usually send none, so refusing page origins keeps
+/// ordinary browser tabs from asking to pair. It is a filter, not authentication.
+fn web_page_origin(origin: Option<&str>) -> bool {
+    origin.is_some_and(|origin| {
+        let origin = origin.trim().to_ascii_lowercase();
+        origin.starts_with("http://") || origin.starts_with("https://")
+    })
 }
 
 #[cfg(windows)]
@@ -998,7 +1053,17 @@ async fn serve_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let ws = match accept_async(stream).await {
+    let mut origin: Option<String> = None;
+    let record_origin = |request: &HandshakeRequest,
+                         response: HandshakeResponse|
+     -> Result<HandshakeResponse, ErrorResponse> {
+        origin = request
+            .headers()
+            .get("origin")
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+        Ok(response)
+    };
+    let ws = match accept_hdr_async(stream, record_origin).await {
         Ok(ws) => ws,
         Err(error) => {
             bridge_log(
@@ -1168,6 +1233,17 @@ where
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = hex::encode(nonce_bytes);
     match &auth_mode {
+        AuthMode::Approval { .. } if web_page_origin(origin.as_deref()) => {
+            bridge_log("pairing_refused_web_origin", serde_json::Map::new());
+            let _ = send_ws(
+                &mut sink,
+                &Message::Close {
+                    reason: PairingRefusal::Unavailable.reason().into(),
+                },
+            )
+            .await;
+            return Err(BridgeError::Auth);
+        }
         AuthMode::Approval {
             document_name,
             remembered,
@@ -2561,6 +2637,30 @@ mod tests {
         (ws, code)
     }
 
+    fn pair_request(session: &str) -> Message {
+        Message::PairRequest {
+            protocol: BRIDGE_PROTOCOL_VERSION,
+            plugin_build: "test-plugin".into(),
+            figma_api: "1.138.0".into(),
+            editor_type: "figma".into(),
+            session_id: session.into(),
+            document_id: "test-document".into(),
+            document_name: String::new(),
+            generation: 1,
+            revision: 0,
+            capabilities: vec![],
+            device_token: None,
+        }
+    }
+
+    async fn pairing_client(hub: &BridgeHub, session: &str) -> Client {
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", hub.port()))
+            .await
+            .expect("connect loopback bridge");
+        send_client(&mut ws, &pair_request(session)).await;
+        ws
+    }
+
     async fn pairing_question(
         events: &mut mpsc::UnboundedReceiver<DriverChildEvent>,
     ) -> (PairingPrompt, PairingDecision) {
@@ -2707,6 +2807,67 @@ mod tests {
             Message::Close { reason } if reason == "pairing_declined"
         ));
         assert!(hub.sessions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_declined_pairing_quiets_new_requests_for_a_while() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let hub = BridgeHub::start_on(0, Some(event_tx))
+            .await
+            .expect("start bridge");
+        let (mut ws, _) = request_pairing(&hub, "first", "").await;
+        let (_, decision) = pairing_question(&mut event_rx).await;
+        answer(&decision, PairingAnswer::declined());
+        assert!(matches!(
+            recv_client(&mut ws).await,
+            Message::Close { reason } if reason == "pairing_declined"
+        ));
+
+        // During the cool-down the person is not asked again.
+        let mut retry = pairing_client(&hub, "retry").await;
+        assert!(matches!(
+            recv_client(&mut retry).await,
+            Message::Close { reason } if reason == "pairing_busy"
+        ));
+        assert!(event_rx.try_recv().is_err());
+
+        tokio::time::sleep(PAIRING_COOLDOWN + Duration::from_millis(100)).await;
+        let (_ws, _) = request_pairing(&hub, "later", "").await;
+        drop(pairing_question(&mut event_rx).await);
+    }
+
+    #[tokio::test]
+    async fn a_web_page_cannot_ask_to_pair() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let hub = BridgeHub::start_on(0, Some(event_tx))
+            .await
+            .expect("start bridge");
+        let mut request = format!("ws://127.0.0.1:{}", hub.port())
+            .into_client_request()
+            .expect("client request");
+        request.headers_mut().insert(
+            "origin",
+            "https://example.com".parse().expect("origin header"),
+        );
+        let (mut ws, _) = connect_async(request)
+            .await
+            .expect("connect loopback bridge");
+        send_client(&mut ws, &pair_request("web")).await;
+        assert!(matches!(
+            recv_client(&mut ws).await,
+            Message::Close { reason } if reason == "pairing_unavailable"
+        ));
+        assert!(event_rx.try_recv().is_err());
+        assert!(hub.sessions().await.is_empty());
+    }
+
+    #[test]
+    fn only_web_page_origins_are_refused() {
+        assert!(web_page_origin(Some("https://example.com")));
+        assert!(web_page_origin(Some(" HTTP://localhost:3000")));
+        assert!(!web_page_origin(Some("null")));
+        assert!(!web_page_origin(None));
     }
 
     #[tokio::test]
