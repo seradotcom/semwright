@@ -243,8 +243,8 @@ async fn run(args: Args) -> Result<()> {
         &state.join("projects"),
         semwright_platform_services::current_user_principal()?,
     )?;
-    if let Some(governed) = &config.governed_blender {
-        broker.configure_governed_blender(governed.clone())?;
+    if !config.governed.is_empty() {
+        broker.configure_governed(config.governed.clone())?;
     }
     for path in &config.plugins {
         broker.install_manifest(config::manifest(path)?)?;

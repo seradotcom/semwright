@@ -142,7 +142,7 @@ assert rigged_entry["details"]["addon_properties"] == ["rigging_addon"], rigged_
 assert "rigging_addon" not in {control["name"] for control in rigged_entry["controls"]}
 
 notes_entry = check("texts/notes.py", "code", False)
-assert notes_entry["ops"] == ["governed.blender.propose", "governed.blender.apply"]
+assert notes_entry["ops"] == ["governed.propose", "governed.apply"]
 check("texts/startup.py", "code", True)
 linked_entry = check("objects/SharedRock", "opaque", True)
 assert linked_entry["ops"] == []

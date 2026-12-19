@@ -1,10 +1,11 @@
-//! Governed execution of a code-running Blender MCP tool.
+//! Governed execution of an application's code-running MCP tool.
 //!
 //! The upstream tool never touches the user's file. It runs against a shadow copy in a directory
-//! that is the only writable mount of its sandbox; the Blender driver then reads the effect and
-//! reproduces it with typed changes. The user approves effects, never the script. Every step
-//! re-enters the broker through an [`Executor`], so each nested call receives its own policy,
-//! approval and audit pass.
+//! that is the only writable mount of its sandbox. With an effect adapter, the application's
+//! driver then reads the effect and reproduces it with typed changes; without one, the change is
+//! offered as a whole-document adoption with digests and sizes. The user approves effects, never
+//! the script. Every step re-enters the broker through an [`Executor`], so each nested call
+//! receives its own policy, approval and audit pass.
 //!
 //! Everything a plan is computed from or adopts (the pristine base, the frozen target, digest
 //! checks and read-backs) lives in a frozen directory the upstream does not mount. The shadow
@@ -18,8 +19,6 @@ use std::{collections::BTreeMap, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
 const HANDOFF: &str = "artifact.handoff";
-const EFFECT_PLAN: &str = "driver.blender.effect.plan";
-const EFFECT_APPLY: &str = "driver.blender.effect.apply";
 /// Plans live in broker memory only; a bound keeps an agent from accumulating them.
 const MAX_PLANS: usize = 64;
 /// One session cannot take every plan slot from the others.
@@ -29,6 +28,7 @@ const MAX_SUMMARY_OPAQUE: usize = 32;
 /// Upstream output is untrusted text for the agent; larger results are summarized by size.
 const MAX_UPSTREAM_OUTPUT: usize = 16 * 1024;
 const MAX_CODE_BYTES: usize = 262_144;
+const MAX_PROFILES: usize = 16;
 
 fn default_shadow_directory() -> String {
     "semwright-shadow".into()
@@ -38,18 +38,20 @@ fn default_frozen_directory() -> String {
     "semwright-frozen".into()
 }
 
-/// Owner configuration. `root` must name the policy filesystem root whose path is the Blender
-/// driver workspace, and the upstream must mount `<root>/<shadow_directory>` writable at
-/// `upstream_shadow_directory`, with no other view of the workspace. In particular it must not
-/// see `<root>/<frozen_directory>`.
+/// One governed application, configured by the owner. `root` must name the policy filesystem
+/// root that holds its documents, and the upstream must mount `<root>/<shadow_directory>`
+/// writable at `upstream_shadow_directory`, with no other view of the workspace. In particular it
+/// must not see `<root>/<frozen_directory>`. Two profiles sharing a root need distinct directories.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GovernedBlenderConfig {
-    /// Imported capability that runs Python against a `.blend` path in a background Blender.
+pub struct GovernedProfileConfig {
+    /// Name agents pass as `profile`, such as `blender`.
+    pub name: String,
+    /// Imported capability that runs code against a document path in a background process.
     pub tool: String,
     /// Argument of `tool` that receives the script.
     pub code_argument: String,
-    /// Argument of `tool` that receives the shadow `.blend` path as the upstream sees it.
+    /// Argument of `tool` that receives the shadow document path as the upstream sees it.
     pub path_argument: String,
     /// Imported capabilities that run code in a live session. They are always refused.
     #[serde(default)]
@@ -61,6 +63,17 @@ pub struct GovernedBlenderConfig {
     #[serde(default = "default_frozen_directory")]
     pub frozen_directory: String,
     pub upstream_shadow_directory: String,
+    /// File name suffix every governed document has, such as `.blend`.
+    pub document_suffix: String,
+    /// Recorded on every copy of a document; optional, as for any handoff.
+    #[serde(default)]
+    pub semantic_type: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    /// Driver namespace that implements `<adapter>.effect.plan` and `<adapter>.effect.apply`,
+    /// such as `driver.blender`. Without one, a change can only be adopted as a whole document.
+    #[serde(default)]
+    pub adapter: Option<String>,
 }
 
 fn directory_name(value: &str) -> bool {
@@ -79,10 +92,28 @@ fn simple_name(value: &str, max: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
-impl GovernedBlenderConfig {
+/// `type/subtype` as `artifact.handoff` accepts it.
+fn content_type(value: &str) -> bool {
+    value.len() <= 96
+        && value.split_once('/').is_some_and(|(kind, sub)| {
+            [kind, sub].iter().all(|part| {
+                part.as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+            })
+        })
+}
+
+impl GovernedProfileConfig {
     pub fn validate(&self) -> Result<()> {
         let names = [&self.tool, &self.code_argument, &self.path_argument];
-        if names.iter().any(|name| !simple_name(name, 128))
+        let suffix = self.document_suffix.strip_prefix('.').unwrap_or("");
+        if !directory_name(&self.name)
+            || self.name.contains('.')
+            || names.iter().any(|name| !simple_name(name, 128))
             || self.code_argument == self.path_argument
             || self.denied_tools.len() > 16
             || self
@@ -101,10 +132,24 @@ impl GovernedBlenderConfig {
                 .split('/')
                 .skip(1)
                 .any(|segment| !simple_name(segment, 64) || matches!(segment, "." | ".."))
+            || suffix.is_empty()
+            || suffix.len() > 16
+            || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            || [&self.semantic_type, &self.media_type]
+                .into_iter()
+                .flatten()
+                .any(|value| !content_type(value))
+            || self.adapter.as_ref().is_some_and(|adapter| {
+                !simple_name(adapter, 96)
+                    || adapter.starts_with('.')
+                    || adapter.ends_with('.')
+                    || adapter.contains("..")
+            })
         {
-            return Err(Error::invalid(
-                "Governed Blender configuration is outside its bounds",
-            ));
+            return Err(Error::invalid(format!(
+                "Governed profile {} is outside its bounds",
+                self.name
+            )));
         }
         Ok(())
     }
@@ -113,7 +158,8 @@ impl GovernedBlenderConfig {
 #[derive(Debug, Clone)]
 struct GovernedPlan {
     session: String,
-    blend: String,
+    profile: String,
+    document: String,
     /// Frozen directory of this plan; the upstream cannot write it.
     directory: String,
     base_sha256: String,
@@ -125,14 +171,22 @@ struct GovernedPlan {
     replay_state: String,
 }
 
-pub struct GovernedBlender {
-    config: GovernedBlenderConfig,
+/// The governed profiles of one broker and the plans proposed through them.
+pub struct GovernedController {
+    profiles: BTreeMap<String, GovernedProfileConfig>,
     plans: Mutex<BTreeMap<String, GovernedPlan>>,
 }
 
-fn blend_path(value: &str) -> Result<&str> {
+/// A copy made by `artifact.handoff`: what it copied, by digest and size.
+struct Copied {
+    sha256: String,
+    bytes: u64,
+}
+
+fn document_path<'a>(value: &'a str, suffix: &str) -> Result<&'a str> {
     let valid = value.len() <= 1024
-        && value.ends_with(".blend")
+        && value.len() > suffix.len()
+        && value.ends_with(suffix)
         && value
             .as_bytes()
             .first()
@@ -146,9 +200,9 @@ fn blend_path(value: &str) -> Result<&str> {
     if valid {
         Ok(value)
     } else {
-        Err(Error::invalid(
-            "blend must be a workspace-relative .blend path",
-        ))
+        Err(Error::invalid(format!(
+            "document must be a workspace-relative {suffix} path"
+        )))
     }
 }
 
@@ -158,34 +212,84 @@ fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::invalid(format!("{name} must be a string")))
 }
 
-fn sha256_of(output: &Value) -> Result<String> {
-    output
+fn copied(output: &Value) -> Result<Copied> {
+    let sha256 = output
         .get("sha256")
         .and_then(Value::as_str)
         .filter(|digest| digest.len() == 64)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProtocolMismatch,
-                "Artifact handoff returned no digest",
-            )
-            .uncertain()
-        })
+        .map(str::to_owned);
+    match (sha256, output.get("bytes").and_then(Value::as_u64)) {
+        (Some(sha256), Some(bytes)) => Ok(Copied { sha256, bytes }),
+        _ => Err(Error::new(
+            ErrorCode::ProtocolMismatch,
+            "Artifact handoff returned no digest or size",
+        )
+        .uncertain()),
+    }
 }
 
-impl GovernedBlender {
-    pub fn new(config: GovernedBlenderConfig) -> Result<Self> {
-        config.validate()?;
+impl GovernedController {
+    pub fn new(profiles: Vec<GovernedProfileConfig>) -> Result<Self> {
+        if profiles.is_empty() || profiles.len() > MAX_PROFILES {
+            return Err(Error::invalid(format!(
+                "Configure 1..={MAX_PROFILES} governed profiles"
+            )));
+        }
+        let mut by_name = BTreeMap::new();
+        for profile in profiles {
+            profile.validate()?;
+            if by_name.contains_key(&profile.name) {
+                return Err(Error::invalid(format!(
+                    "Duplicate governed profile {}",
+                    profile.name
+                )));
+            }
+            by_name.insert(profile.name.clone(), profile);
+        }
+        // A tool one profile governs must not be another profile's denied live tool, and two
+        // profiles must not share a shadow or frozen directory in the same root.
+        let all: Vec<&GovernedProfileConfig> = by_name.values().collect();
+        for (index, a) in all.iter().enumerate() {
+            for b in &all[index + 1..] {
+                let shared_directory = a.root == b.root
+                    && [&a.shadow_directory, &a.frozen_directory]
+                        .iter()
+                        .any(|dir| **dir == b.shadow_directory || **dir == b.frozen_directory);
+                if a.denied_tools.contains(&b.tool)
+                    || b.denied_tools.contains(&a.tool)
+                    || a.tool == b.tool
+                    || shared_directory
+                {
+                    return Err(Error::invalid(format!(
+                        "Governed profiles {} and {} overlap",
+                        a.name, b.name
+                    )));
+                }
+            }
+        }
         Ok(Self {
-            config,
+            profiles: by_name,
             plans: Mutex::new(BTreeMap::new()),
         })
     }
 
+    pub fn profiles(&self) -> impl Iterator<Item = &GovernedProfileConfig> {
+        self.profiles.values()
+    }
+
     /// A live-session code tool of a governed upstream is refused; there is no fallback to the
-    /// file-oriented route or to the live scene.
+    /// file-oriented route or to the live session.
     pub fn denies(&self, command: &str) -> bool {
-        self.config.denied_tools.iter().any(|name| name == command)
+        self.profiles
+            .values()
+            .any(|profile| profile.denied_tools.iter().any(|name| name == command))
+    }
+
+    fn profile(&self, args: &Value) -> Result<&GovernedProfileConfig> {
+        let name = text(args, "profile")?;
+        self.profiles
+            .get(name)
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown governed profile"))
     }
 
     fn plans(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, GovernedPlan>>> {
@@ -203,21 +307,26 @@ impl GovernedBlender {
     async fn handoff(
         &self,
         executor: &dyn Executor,
+        profile: &GovernedProfileConfig,
         source: &str,
         destination: &str,
         overwrite: bool,
         expected_sha256: Option<&str>,
         cancellation: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<Copied> {
         let mut args = json!({
-            "source_root": self.config.root,
+            "source_root": profile.root,
             "source_path": source,
-            "destination_root": self.config.root,
+            "destination_root": profile.root,
             "destination_path": destination,
             "overwrite": overwrite,
-            "semantic_type": "model/3d",
-            "media_type": "application/x-blender",
         });
+        if let Some(semantic_type) = &profile.semantic_type {
+            args["semantic_type"] = json!(semantic_type);
+        }
+        if let Some(media_type) = &profile.media_type {
+            args["media_type"] = json!(media_type);
+        }
         if let Some(expected) = expected_sha256 {
             args["expected_sha256"] = json!(expected);
         }
@@ -232,20 +341,27 @@ impl GovernedBlender {
                 cancellation.clone(),
             )
             .await?;
-        sha256_of(&output)
+        copied(&output)
     }
 
     /// Fails with `Conflict` when the real file no longer has the bytes the plan started from.
     async fn check_base(
         &self,
         executor: &dyn Executor,
+        profile: &GovernedProfileConfig,
         plan: &GovernedPlan,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        let check = format!("{}/check-{}.blend", plan.directory, unique_id());
+        let check = format!(
+            "{}/check-{}{}",
+            plan.directory,
+            unique_id(),
+            profile.document_suffix
+        );
         self.handoff(
             executor,
-            &plan.blend,
+            profile,
+            &plan.document,
             &check,
             false,
             Some(&plan.base_sha256),
@@ -262,7 +378,9 @@ impl GovernedBlender {
         args: &Value,
         cancellation: CancellationToken,
     ) -> Result<Value> {
-        let blend = blend_path(text(args, "blend")?)?.to_owned();
+        let profile = self.profile(args)?;
+        let suffix = &profile.document_suffix;
+        let document = document_path(text(args, "document")?, suffix)?.to_owned();
         let code = text(args, "code")?;
         if code.is_empty() || code.len() > MAX_CODE_BYTES {
             return Err(Error::invalid("code must be 1..=262144 bytes"));
@@ -281,35 +399,44 @@ impl GovernedBlender {
             }
         }
         let plan_id = unique_id();
-        let directory = format!("{}/{plan_id}", self.config.frozen_directory);
-        let base = format!("{directory}/base.blend");
-        let target = format!("{directory}/target.blend");
-        let work = format!("{}/{plan_id}/work.blend", self.config.shadow_directory);
-        let base_sha256 = self
-            .handoff(executor, &blend, &base, false, None, &cancellation)
+        let directory = format!("{}/{plan_id}", profile.frozen_directory);
+        let base = format!("{directory}/base{suffix}");
+        let target = format!("{directory}/target{suffix}");
+        let work = format!("{}/{plan_id}/work{suffix}", profile.shadow_directory);
+        let base_copy = self
+            .handoff(
+                executor,
+                profile,
+                &document,
+                &base,
+                false,
+                None,
+                &cancellation,
+            )
             .await?;
         self.handoff(
             executor,
+            profile,
             &base,
             &work,
             false,
-            Some(&base_sha256),
+            Some(&base_copy.sha256),
             &cancellation,
         )
         .await?;
         let mut tool_args = Map::new();
-        tool_args.insert(self.config.code_argument.clone(), json!(code));
+        tool_args.insert(profile.code_argument.clone(), json!(code));
         tool_args.insert(
-            self.config.path_argument.clone(),
+            profile.path_argument.clone(),
             json!(format!(
-                "{}/{plan_id}/work.blend",
-                self.config.upstream_shadow_directory
+                "{}/{plan_id}/work{suffix}",
+                profile.upstream_shadow_directory
             )),
         );
         let upstream = executor
             .execute(
                 ExecuteRequest {
-                    command: self.config.tool.clone(),
+                    command: profile.tool.clone(),
                     args: Value::Object(tool_args),
                     dry_run: false,
                     backend: None,
@@ -318,37 +445,60 @@ impl GovernedBlender {
             )
             .await?;
         // Freeze the shadow result so a late write by the upstream cannot change what is approved.
-        let target_sha256 = self
-            .handoff(executor, &work, &target, false, None, &cancellation)
-            .await?;
-        let report = executor
-            .execute(
-                ExecuteRequest {
-                    command: EFFECT_PLAN.into(),
-                    args: json!({"base": base, "target": target}),
-                    dry_run: false,
-                    backend: None,
-                },
-                cancellation.clone(),
+        let target_copy = self
+            .handoff(
+                executor,
+                profile,
+                &work,
+                &target,
+                false,
+                None,
+                &cancellation,
             )
             .await?;
-        // The plan is only meaningful for the exact bytes that were pinned; anything that wrote the
-        // frozen inputs while the driver read them voids the proposal.
-        for (path, expected) in [(&base, &base_sha256), (&target, &target_sha256)] {
-            let check = format!("{directory}/check-{}.blend", unique_id());
-            self.handoff(executor, path, &check, false, Some(expected), &cancellation)
-                .await
-                .map_err(|error| {
-                    if error.code == ErrorCode::Conflict {
-                        Error::new(
-                            ErrorCode::Conflict,
-                            "A plan input changed while it was read; the proposal is void",
-                        )
-                    } else {
-                        error
-                    }
-                })?;
-        }
+        let report = match &profile.adapter {
+            Some(adapter) => {
+                let report = executor
+                    .execute(
+                        ExecuteRequest {
+                            command: format!("{adapter}.effect.plan"),
+                            args: json!({"base": base, "target": target}),
+                            dry_run: false,
+                            backend: None,
+                        },
+                        cancellation.clone(),
+                    )
+                    .await?;
+                // The plan is only meaningful for the exact bytes that were pinned; anything that
+                // wrote the frozen inputs while the driver read them voids the proposal.
+                for (path, expected) in [(&base, &base_copy.sha256), (&target, &target_copy.sha256)]
+                {
+                    let check = format!("{directory}/check-{}{suffix}", unique_id());
+                    self.handoff(
+                        executor,
+                        profile,
+                        path,
+                        &check,
+                        false,
+                        Some(expected),
+                        &cancellation,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if error.code == ErrorCode::Conflict {
+                            Error::new(
+                                ErrorCode::Conflict,
+                                "A plan input changed while it was read; the proposal is void",
+                            )
+                        } else {
+                            error
+                        }
+                    })?;
+                }
+                report
+            }
+            None => file_plan(&document, &base_copy, &target_copy),
+        };
         let typed = report
             .get("typed")
             .filter(|value| value.is_array())
@@ -371,9 +521,10 @@ impl GovernedBlender {
         let fully_typed = report["fully_typed"].as_bool().unwrap_or(false);
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(&json!([
             plan_id,
-            blend,
-            base_sha256,
-            target_sha256,
+            profile.name,
+            document,
+            base_copy.sha256,
+            target_copy.sha256,
             typed,
             opaque,
             base_state,
@@ -388,9 +539,10 @@ impl GovernedBlender {
         let output = json!({
             "plan_id": plan_id,
             "plan_digest": digest,
-            "blend": blend,
-            "base_sha256": base_sha256,
-            "target_sha256": target_sha256,
+            "profile": profile.name,
+            "document": document,
+            "base_sha256": base_copy.sha256,
+            "target_sha256": target_copy.sha256,
             "typed": typed,
             "opaque": opaque,
             "fully_typed": fully_typed,
@@ -403,10 +555,11 @@ impl GovernedBlender {
             plan_id,
             GovernedPlan {
                 session: session.into(),
-                blend,
+                profile: profile.name.clone(),
+                document,
                 directory,
-                base_sha256,
-                target_sha256,
+                base_sha256: base_copy.sha256,
+                target_sha256: target_copy.sha256,
                 digest,
                 typed,
                 opaque,
@@ -438,6 +591,12 @@ impl GovernedBlender {
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown governed plan"))
     }
 
+    fn plan_profile(&self, plan: &GovernedPlan) -> Result<&GovernedProfileConfig> {
+        self.profiles
+            .get(&plan.profile)
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "Governed plan lost its profile"))
+    }
+
     pub async fn apply(
         &self,
         executor: &dyn Executor,
@@ -449,7 +608,7 @@ impl GovernedBlender {
             .get("typed_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        {
+        let adapter = {
             let plans = self.plans()?;
             let plan = plans
                 .get(text(args, "plan_id")?)
@@ -469,15 +628,21 @@ impl GovernedBlender {
                     "Plan has no typed changes to apply",
                 ));
             }
-        }
+            self.plan_profile(plan)?
+                .adapter
+                .clone()
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "Typed plan without an adapter"))?
+        };
         let plan = self.take(session, args)?;
-        self.check_base(executor, &plan, &cancellation).await?;
+        let profile = self.plan_profile(&plan)?;
+        self.check_base(executor, profile, &plan, &cancellation)
+            .await?;
         let applied = executor
             .execute(
                 ExecuteRequest {
-                    command: EFFECT_APPLY.into(),
+                    command: format!("{adapter}.effect.apply"),
                     args: json!({
-                        "path": plan.blend,
+                        "path": plan.document,
                         "typed": plan.typed,
                         "expected_base": plan.base_state,
                         "expected_state": plan.replay_state,
@@ -490,11 +655,14 @@ impl GovernedBlender {
             .await?;
         Ok(json!({
             "plan_id": text(args, "plan_id")?,
-            "blend": plan.blend,
+            "profile": plan.profile,
+            "document": plan.document,
             "applied": applied["applied"],
             "verified": applied["verified"],
             "persisted": applied["persisted"],
             "dropped_opaque": plan.opaque,
+            // Only typed operations reached the real file; dropped opaque content did not.
+            "route_fidelity": RouteFidelity::governed(0, 0),
         }))
     }
 
@@ -512,7 +680,8 @@ impl GovernedBlender {
             .map(|entry| json!({"id": entry["id"], "kind": entry["kind"]}))
             .collect();
         Ok(json!({
-            "replace": plan.blend,
+            "profile": plan.profile,
+            "replace": plan.document,
             "with_shadow_sha256": plan.target_sha256,
             "typed_changes": plan.typed.as_array().map_or(0, Vec::len),
             "opaque_changes": opaque.len(),
@@ -530,23 +699,28 @@ impl GovernedBlender {
         cancellation: CancellationToken,
     ) -> Result<Value> {
         let plan = self.take(session, args)?;
-        self.check_base(executor, &plan, &cancellation).await?;
-        let target = format!("{}/target.blend", plan.directory);
+        let profile = self.plan_profile(&plan)?;
+        self.check_base(executor, profile, &plan, &cancellation)
+            .await?;
+        let suffix = &profile.document_suffix;
+        let target = format!("{}/target{suffix}", plan.directory);
         self.handoff(
             executor,
+            profile,
             &target,
-            &plan.blend,
+            &plan.document,
             true,
             Some(&plan.target_sha256),
             &cancellation,
         )
         .await?;
         // Reading the real file back proves the adopted bytes are what persisted.
-        let readback = format!("{}/adopted-{}.blend", plan.directory, unique_id());
+        let readback = format!("{}/adopted-{}{suffix}", plan.directory, unique_id());
         let verified = match self
             .handoff(
                 executor,
-                &plan.blend,
+                profile,
+                &plan.document,
                 &readback,
                 false,
                 Some(&plan.target_sha256),
@@ -560,10 +734,13 @@ impl GovernedBlender {
         };
         Ok(json!({
             "plan_id": text(args, "plan_id")?,
-            "blend": plan.blend,
+            "profile": plan.profile,
+            "document": plan.document,
             "adopted_sha256": plan.target_sha256,
             "verified": verified,
             "opaque": plan.opaque,
+            // Adoption replaces the whole file, so it is opaque whatever the plan typed.
+            "route_fidelity": RouteFidelity::OpaqueAdopt,
         }))
     }
 
@@ -585,14 +762,42 @@ impl GovernedBlender {
     }
 }
 
+/// Plan of a profile without an effect adapter: nothing is typed, and a changed document is one
+/// opaque whole-document adoption described by digest and size. The file digests stand in for
+/// semantic states, which nothing reads.
+fn file_plan(document: &str, base: &Copied, target: &Copied) -> Value {
+    let opaque = if base.sha256 == target.sha256 {
+        vec![]
+    } else {
+        vec![json!({
+            "id": {"document": document},
+            "kind": "document",
+            "before": {"sha256": base.sha256, "bytes": base.bytes},
+            "after": {"sha256": target.sha256, "bytes": target.bytes},
+        })]
+    };
+    json!({
+        "rounds": 0,
+        "typed": [],
+        "fully_typed": opaque.is_empty(),
+        "opaque": opaque,
+        "base_state": base.sha256,
+        "replay_state": base.sha256,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 
-    fn config() -> GovernedBlenderConfig {
-        GovernedBlenderConfig {
+    const EFFECT_PLAN: &str = "driver.blender.effect.plan";
+    const EFFECT_APPLY: &str = "driver.blender.effect.apply";
+
+    fn config() -> GovernedProfileConfig {
+        GovernedProfileConfig {
+            name: "blender".into(),
             tool: "mcp.blender.run".into(),
             code_argument: "code".into(),
             path_argument: "blend_file".into(),
@@ -601,7 +806,34 @@ mod tests {
             shadow_directory: default_shadow_directory(),
             frozen_directory: default_frozen_directory(),
             upstream_shadow_directory: "/workspace/shadow".into(),
+            document_suffix: ".blend".into(),
+            semantic_type: Some("model/3d".into()),
+            media_type: Some("application/x-blender".into()),
+            adapter: Some("driver.blender".into()),
         }
+    }
+
+    /// A profile with no effect adapter: changes are adopted as whole documents.
+    fn notes() -> GovernedProfileConfig {
+        GovernedProfileConfig {
+            name: "notes".into(),
+            tool: "mcp.notes.run".into(),
+            code_argument: "script".into(),
+            path_argument: "file".into(),
+            denied_tools: vec!["mcp.notes.live".into()],
+            root: "workspace".into(),
+            shadow_directory: "notes-shadow".into(),
+            frozen_directory: "notes-frozen".into(),
+            upstream_shadow_directory: "/workspace/notes".into(),
+            document_suffix: ".txt".into(),
+            semantic_type: None,
+            media_type: None,
+            adapter: None,
+        }
+    }
+
+    fn controller() -> GovernedController {
+        GovernedController::new(vec![config(), notes()]).unwrap()
     }
 
     /// In-memory stand-in for the broker: files are byte strings keyed by path.
@@ -621,6 +853,7 @@ mod tests {
         fn new(plan: Value) -> Self {
             let mut files = BTreeMap::new();
             files.insert("scene.blend".to_owned(), b"BLENDER-base".to_vec());
+            files.insert("notes/todo.txt".to_owned(), b"first draft".to_vec());
             Self {
                 files: StdMutex::new(files),
                 calls: StdMutex::new(vec![]),
@@ -672,8 +905,9 @@ mod tests {
                     if args["overwrite"] == false && files.contains_key(&destination) {
                         return Err(Error::new(ErrorCode::Conflict, "exists"));
                     }
+                    let size = bytes.len();
                     files.insert(destination, bytes);
-                    Ok(json!({"copied": true, "sha256": sha}))
+                    Ok(json!({"copied": true, "sha256": sha, "bytes": size}))
                 }
                 "mcp.blender.run" => {
                     let path = args["blend_file"].as_str().unwrap();
@@ -686,6 +920,16 @@ mod tests {
                         files.insert(format!("{directory}/{name}"), bytes.clone());
                     }
                     Ok(json!({"stdout": "ok"}))
+                }
+                "mcp.notes.run" => {
+                    let path = args["file"].as_str().unwrap();
+                    let local = path.replacen("/workspace/notes", "notes-shadow", 1);
+                    assert!(args["script"].is_string());
+                    self.files
+                        .lock()
+                        .unwrap()
+                        .insert(local, self.upstream_writes.clone());
+                    Ok(json!({"stdout": "edited"}))
                 }
                 EFFECT_PLAN => {
                     let mut files = self.files.lock().unwrap();
@@ -736,14 +980,13 @@ mod tests {
         plan
     }
 
-    async fn propose(governed: &GovernedBlender, fake: &Fake) -> Value {
+    fn blend_args() -> Value {
+        json!({"profile": "blender", "document": "scene.blend", "code": "import bpy"})
+    }
+
+    async fn propose(governed: &GovernedController, fake: &Fake) -> Value {
         governed
-            .propose(
-                fake,
-                "s1",
-                &json!({"blend": "scene.blend", "code": "import bpy"}),
-                CancellationToken::new(),
-            )
+            .propose(fake, "s1", &blend_args(), CancellationToken::new())
             .await
             .unwrap()
     }
@@ -752,46 +995,81 @@ mod tests {
     fn configuration_is_bounded() {
         assert!(config().validate().is_ok());
         for broken in [
-            GovernedBlenderConfig {
+            GovernedProfileConfig {
                 code_argument: "blend_file".into(),
                 ..config()
             },
-            GovernedBlenderConfig {
+            GovernedProfileConfig {
                 denied_tools: vec!["mcp.blender.run".into()],
                 ..config()
             },
-            GovernedBlenderConfig {
+            GovernedProfileConfig {
                 shadow_directory: ".hidden".into(),
                 ..config()
             },
-            GovernedBlenderConfig {
+            GovernedProfileConfig {
                 frozen_directory: default_shadow_directory(),
                 ..config()
             },
-            GovernedBlenderConfig {
+            GovernedProfileConfig {
                 frozen_directory: "-frozen".into(),
                 ..config()
             },
-            GovernedBlenderConfig {
+            GovernedProfileConfig {
                 upstream_shadow_directory: "workspace/shadow".into(),
                 ..config()
             },
-            GovernedBlenderConfig {
+            GovernedProfileConfig {
                 upstream_shadow_directory: "/workspace/../etc".into(),
                 ..config()
             },
         ] {
             assert!(broken.validate().is_err(), "{broken:?}");
         }
-        let governed = GovernedBlender::new(config()).unwrap();
+        for broken in [
+            GovernedProfileConfig {
+                document_suffix: "blend".into(),
+                ..config()
+            },
+            GovernedProfileConfig {
+                name: "a.b".into(),
+                ..config()
+            },
+            GovernedProfileConfig {
+                adapter: Some("driver..blender".into()),
+                ..config()
+            },
+            GovernedProfileConfig {
+                media_type: Some("not a type".into()),
+                ..config()
+            },
+        ] {
+            assert!(broken.validate().is_err(), "{broken:?}");
+        }
+        let governed = controller();
         assert!(governed.denies("mcp.blender.live"));
+        assert!(governed.denies("mcp.notes.live"));
         assert!(!governed.denies("mcp.blender.run"));
+        assert!(GovernedController::new(vec![]).is_err());
+        assert!(GovernedController::new(vec![config(), config()]).is_err());
+        // One profile cannot govern a tool another profile denies.
+        let overlapping = GovernedProfileConfig {
+            denied_tools: vec!["mcp.notes.run".into()],
+            ..config()
+        };
+        assert!(GovernedController::new(vec![overlapping, notes()]).is_err());
+        let shared = GovernedProfileConfig {
+            shadow_directory: default_shadow_directory(),
+            frozen_directory: "notes-frozen".into(),
+            ..notes()
+        };
+        assert!(GovernedController::new(vec![config(), shared]).is_err());
     }
 
     #[test]
-    fn blend_paths_stay_inside_the_workspace() {
+    fn document_paths_stay_inside_the_workspace() {
         for good in ["scene.blend", "shots/a b-1.blend"] {
-            assert!(blend_path(good).is_ok(), "{good}");
+            assert!(document_path(good, ".blend").is_ok(), "{good}");
         }
         for bad in [
             "/etc/x.blend",
@@ -801,13 +1079,13 @@ mod tests {
             "x.txt",
             "a//b.blend",
         ] {
-            assert!(blend_path(bad).is_err(), "{bad}");
+            assert!(document_path(bad, ".blend").is_err(), "{bad}");
         }
     }
 
     #[tokio::test]
     async fn the_upstream_only_sees_a_shadow_copy_and_the_real_file_is_untouched() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let fake = Fake::new(typed_plan());
         let proposal = propose(&governed, &fake).await;
         assert_eq!(
@@ -850,7 +1128,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_script_that_rewrites_a_sibling_base_cannot_forge_the_plan() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let mut fake = Fake::new(opaque_plan());
         // The script copies its result over `base.blend` next to its working file, which is the
         // forgery that would make the plan report no changes if the base lived in the mount.
@@ -877,16 +1155,11 @@ mod tests {
     #[tokio::test]
     async fn a_plan_input_rewritten_while_it_is_read_voids_the_proposal() {
         for input in ["base.blend", "target.blend"] {
-            let governed = GovernedBlender::new(config()).unwrap();
+            let governed = controller();
             let mut fake = Fake::new(typed_plan());
             fake.during_plan = vec![(input.into(), b"BLENDER-forged".to_vec())];
             let error = governed
-                .propose(
-                    &fake,
-                    "s1",
-                    &json!({"blend": "scene.blend", "code": "import bpy"}),
-                    CancellationToken::new(),
-                )
+                .propose(&fake, "s1", &blend_args(), CancellationToken::new())
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::Conflict, "{input}");
@@ -897,29 +1170,19 @@ mod tests {
 
     #[tokio::test]
     async fn one_session_cannot_take_every_plan_slot() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let fake = Fake::new(typed_plan());
         for _ in 0..MAX_PLANS_PER_SESSION {
             propose(&governed, &fake).await;
         }
         let error = governed
-            .propose(
-                &fake,
-                "s1",
-                &json!({"blend": "scene.blend", "code": "import bpy"}),
-                CancellationToken::new(),
-            )
+            .propose(&fake, "s1", &blend_args(), CancellationToken::new())
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ResourceExhausted);
         assert!(
             governed
-                .propose(
-                    &fake,
-                    "s2",
-                    &json!({"blend": "scene.blend", "code": "import bpy"}),
-                    CancellationToken::new(),
-                )
+                .propose(&fake, "s2", &blend_args(), CancellationToken::new(),)
                 .await
                 .is_ok()
         );
@@ -927,7 +1190,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_replays_typed_changes_on_the_real_file_once() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let fake = Fake::new(typed_plan());
         let proposal = propose(&governed, &fake).await;
         let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
@@ -940,6 +1203,7 @@ mod tests {
         let (command, apply_args) = calls.last().unwrap();
         assert_eq!(command, EFFECT_APPLY);
         assert_eq!(apply_args["path"], "scene.blend");
+        assert_eq!(applied["route_fidelity"], "typed_after_shadow");
         assert_eq!(apply_args["expected_base"], "b".repeat(64));
         assert_eq!(apply_args["expected_state"], "a".repeat(64));
         drop(calls);
@@ -952,7 +1216,7 @@ mod tests {
 
     #[tokio::test]
     async fn plans_belong_to_their_session_and_digest() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let fake = Fake::new(typed_plan());
         let proposal = propose(&governed, &fake).await;
         let other = governed
@@ -985,7 +1249,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_changed_real_file_is_a_conflict_and_nothing_is_applied() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let fake = Fake::new(typed_plan());
         let proposal = propose(&governed, &fake).await;
         fake.files
@@ -1008,7 +1272,7 @@ mod tests {
 
     #[tokio::test]
     async fn opaque_changes_need_an_explicit_choice() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let fake = Fake::new(opaque_plan());
         let proposal = propose(&governed, &fake).await;
         let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
@@ -1028,7 +1292,7 @@ mod tests {
 
     #[tokio::test]
     async fn adopt_replaces_the_real_file_with_the_frozen_shadow_and_reads_it_back() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let fake = Fake::new(opaque_plan());
         let proposal = propose(&governed, &fake).await;
         let id = proposal["plan_id"].as_str().unwrap().to_owned();
@@ -1041,6 +1305,7 @@ mod tests {
         let summary: Value =
             serde_json::from_str(&governed.adoption_summary("s1", &args).unwrap()).unwrap();
         assert_eq!(summary["replace"], "scene.blend");
+        assert_eq!(summary["profile"], "blender");
         assert_eq!(summary["opaque_changes"], 1);
         assert_eq!(
             summary["opaque"],
@@ -1051,12 +1316,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(adopted["verified"], true);
+        assert_eq!(adopted["route_fidelity"], "opaque_adopt");
         assert_eq!(fake.file("scene.blend").unwrap(), b"BLENDER-target");
     }
 
     #[tokio::test]
     async fn a_known_apply_failure_consumes_the_plan_without_retry() {
-        let governed = GovernedBlender::new(config()).unwrap();
+        let governed = controller();
         let mut fake = Fake::new(typed_plan());
         fake.apply_error = Some(ErrorCode::Conflict);
         let proposal = propose(&governed, &fake).await;
@@ -1074,5 +1340,119 @@ mod tests {
             1
         );
         assert_eq!(fake.file("scene.blend").unwrap(), b"BLENDER-base");
+    }
+
+    fn notes_args() -> Value {
+        json!({"profile": "notes", "document": "notes/todo.txt", "code": "rewrite()"})
+    }
+
+    #[tokio::test]
+    async fn without_an_adapter_a_changed_file_is_one_whole_document_adoption() {
+        let governed = controller();
+        let fake = Fake::new(typed_plan());
+        let proposal = governed
+            .propose(&fake, "s1", &notes_args(), CancellationToken::new())
+            .await
+            .unwrap();
+        let id = proposal["plan_id"].as_str().unwrap().to_owned();
+        // No driver is asked to read the effect; the upstream only saw its shadow copy.
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .all(|(c, _)| c == HANDOFF || c == "mcp.notes.run")
+        );
+        let (_, upstream) = calls.iter().find(|(c, _)| c == "mcp.notes.run").unwrap();
+        assert_eq!(upstream["file"], format!("/workspace/notes/{id}/work.txt"));
+        assert_eq!(fake.file("notes/todo.txt").unwrap(), b"first draft");
+        assert_eq!(proposal["typed"], json!([]));
+        assert_eq!(proposal["fully_typed"], false);
+        assert_eq!(
+            proposal["opaque"],
+            json!([{
+                "id": {"document": "notes/todo.txt"},
+                "kind": "document",
+                "before": {"sha256": hex::encode(Sha256::digest(b"first draft")), "bytes": 11},
+                "after": {"sha256": hex::encode(Sha256::digest(b"BLENDER-target")), "bytes": 14},
+            }])
+        );
+
+        let args = json!({"plan_id": id, "plan_digest": proposal["plan_digest"]});
+        let mut typed_only = args.clone();
+        typed_only["typed_only"] = json!(true);
+        let refused = governed
+            .apply(&fake, "s1", &typed_only, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.code,
+            ErrorCode::Conflict,
+            "there is nothing typed to apply"
+        );
+
+        let summary: Value =
+            serde_json::from_str(&governed.adoption_summary("s1", &args).unwrap()).unwrap();
+        assert_eq!(summary["profile"], "notes");
+        assert_eq!(summary["replace"], "notes/todo.txt");
+        let adopted = governed
+            .adopt(&fake, "s1", &args, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(adopted["verified"], true);
+        assert_eq!(adopted["route_fidelity"], "opaque_adopt");
+        assert_eq!(fake.file("notes/todo.txt").unwrap(), b"BLENDER-target");
+        // Every copy a file plan makes stays in its own profile's directories.
+        for (command, args) in fake.calls.lock().unwrap().iter() {
+            if command == HANDOFF {
+                let destination = args["destination_path"].as_str().unwrap();
+                assert!(
+                    destination.starts_with("notes-frozen/")
+                        || destination.starts_with("notes-shadow/")
+                        || destination == "notes/todo.txt",
+                    "{destination}"
+                );
+                assert!(args.get("semantic_type").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_file_has_nothing_to_adopt() {
+        let governed = controller();
+        let mut fake = Fake::new(typed_plan());
+        fake.upstream_writes = b"first draft".to_vec();
+        let proposal = governed
+            .propose(&fake, "s1", &notes_args(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(proposal["opaque"], json!([]));
+        assert_eq!(proposal["fully_typed"], true);
+    }
+
+    #[tokio::test]
+    async fn profiles_are_named_and_documents_keep_their_suffix() {
+        let governed = controller();
+        let fake = Fake::new(typed_plan());
+        let unknown = governed
+            .propose(
+                &fake,
+                "s1",
+                &json!({"profile": "godot", "document": "scene.blend", "code": "x"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::NotFound);
+        let wrong_suffix = governed
+            .propose(
+                &fake,
+                "s1",
+                &json!({"profile": "notes", "document": "scene.blend", "code": "x"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_suffix.code, ErrorCode::InvalidArgument);
+        assert!(fake.commands().is_empty());
     }
 }
