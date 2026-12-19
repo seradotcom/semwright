@@ -88,8 +88,10 @@ bound to a live `win:` reference from `window.list`; none of them can address th
   that restarted, gets a new reference and asks again. The PNG is reduced so its longest edge is at most `max_edge` (default
   1568 pixels), saved as a private artifact that is deleted after two minutes, and its SHA-256 is
   recorded. `semwright-mcp` hands the image to the model as MCP image content after checking the
-  file against that size and hash; pass `include_image: false` to keep only the file. The audit
-  log never contains image bytes.
+  file against that size and hash. With `include_image: false` the image is not handed over and,
+  on Windows, no file is written at all: it stays in broker memory for two minutes, usable only
+  through its capture id (text recognition, aimed clicks). The audit log never contains image
+  bytes.
 - `pointer.click_at` and `pointer.drag` (`input.pointer` grant, `mutating`) click, double-click or
   drag inside that window. The window must be in the foreground. With `capture`, `x` and `y` are
   pixels of that capture's image and the broker converts them; without it they are whole window
@@ -192,7 +194,7 @@ client in `execution.policy_decision`.
 An operation that put a question to someone also carries `approval`: `shown` lists where the
 question actually went (`client` when it was delivered to the requesting client, `window` for the
 broker's approval window, `console` for the terminal), and `answer` is one of `approved_once`,
-`approved_in_client`, `approved_for_session`, `declined`, `expired`, `failed` or `not_shown`
+`approved_for_session`, `declined`, `expired`, `cancelled`, `failed` or `not_shown`
 (no surface could show it). Counting records with a non-empty `shown` gives the number of
 prompts a person saw, rather than the number of decisions.
 
