@@ -358,6 +358,9 @@ pub enum Ui {
         query: Option<String>,
         #[arg(long, default_value_t = 500)]
         max_nodes: usize,
+        /// Walk depth; defaults to 32 with --app and 8 for the whole desktop.
+        #[arg(long)]
+        max_depth: Option<usize>,
     },
     Invoke {
         reference: String,
@@ -1067,6 +1070,7 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
                 state,
                 query,
                 max_nodes,
+                max_depth,
             } => {
                 let mut s = json!({"states":state});
                 for (k, v) in [
@@ -1112,10 +1116,11 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
                     put(&mut r, "target", relation_target);
                     s["relation"] = r;
                 }
-                (
-                    "ui.find".into(),
-                    json!({"selector":s,"max_nodes":max_nodes}),
-                )
+                let mut find_args = json!({"selector":s,"max_nodes":max_nodes});
+                if let Some(max_depth) = max_depth {
+                    find_args["max_depth"] = json!(max_depth);
+                }
+                ("ui.find".into(), find_args)
             }
             Ui::Invoke { reference, action } => {
                 let mut a = json!({"ref":reference});

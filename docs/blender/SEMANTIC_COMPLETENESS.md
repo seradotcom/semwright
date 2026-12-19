@@ -116,6 +116,8 @@ Blender 5 is the official target. The driver certifies two release series and st
 
 The probe (`features()` in `src/bridge.py`) checks layered Actions, layered Grease Pencil, the strip-based Sequencer, hair Curves, bone collections, node tree interfaces and the bundled glTF exporter. A disabled family answers `Unsupported` with the missing API and the certified versions. `driver.blender.introspect.summary` and the driver health report include the running version, whether it is certified and the disabled features. On an uncertified version, any failure that could come from Blender itself names that version, so a version problem is never reported as an ordinary failure. Risky operations keep the same approval rules on every version.
 
+Where the evidence comes from: the semantic, adoption and professional operations oracles run on both certified series in `blender-semantic.yml`. This sandboxed driver runs on Linux only, so its evidence is Linux evidence; macOS and Windows runs of the certified series come from the add-on bridge. The authoring, adversarial lab, Tideling and effects lanes still pin Blender 4.5.14 and have no Blender 5 evidence yet.
+
 Version differences the shared code handles:
 
 - EEVEE is `BLENDER_EEVEE_NEXT` in 4.2 to 4.5 and `BLENDER_EEVEE` in 5.x. `blender.render.settings` accepts either name and applies the one the running Blender registers.

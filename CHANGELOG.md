@@ -2,11 +2,31 @@
 
 ## Unreleased
 
+- Chromium and Electron apps (Chrome, Edge, VS Code, Slack) are visible to
+  `ui.snapshot` and `ui.find`. On Windows Semwright asks these apps for their web accessibility tree
+  the way a screen reader does; on macOS it sets `AXManualAccessibility`. A launch key can also set
+  `chromium_accessibility = true` to start the app with `--force-renderer-accessibility`. See
+  [Chromium and Electron apps](docs/chromium-accessibility.md).
+- `app.launch` works on Windows and macOS, with the same owner-configured, digest-pinned launch
+  keys as Linux.
+- `input.key` works on Windows and accepts `modifiers` for shortcuts such as Ctrl+S. Shortcuts that
+  act on the desktop shell (Alt+Tab, Alt+F4, Windows-key chords) are refused. Backends that cannot
+  hold modifiers yet refuse them instead of dropping them.
+- On Windows a desktop `ui.snapshot` no longer fails as a whole when one window belongs to a
+  process that exited or cannot be queried; that branch is skipped and the snapshot is marked
+  partial. The desktop root itself, owned by the protected `csrss.exe` process, is now readable
+  without elevation, and `window.list` skips windows it cannot give a stable reference.
+- On Windows `ui.find` scoped to an app (`app: "pid:N"`) walks only that app's windows, with its own
+  budget, instead of the whole desktop. An app-scoped `ui.find` now defaults to depth 32 (8 for the
+  whole desktop), so it reaches web content in Chromium and Electron apps; `semwright ui find`
+  gained `--max-depth`.
 - The Chromium DOM backend (`browser.*`) now runs on Windows with Google Chrome or Microsoft Edge,
   so web apps are driven by DOM operations instead of pixels. It keeps the Linux contract: disabled
   until the owner pins the executable and its SHA-256, a disposable owner-only profile, a loopback
   DevTools endpoint, the origin allowlist, and the usual policy, approval and audit. Every browser
   process runs in a Windows Job Object, so nothing is left running after shutdown.
+- Blender sequence effects now refuse an end frame at or before the start frame on every Blender
+  version. Before, Blender 5 silently took the span from the inputs instead.
 - Blender 5 is now the target for the Blender driver. Blender 5.3 and Blender 4.5 LTS are certified
   and tested in CI. Other versions from 4.2 on also start: the driver checks which Blender APIs are
   present and turns off only the operations that need a missing one, with a message that names the

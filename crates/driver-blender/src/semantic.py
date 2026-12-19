@@ -2016,10 +2016,15 @@ class SemanticStore:
             raise SemanticError("InvalidArgument", "Sequence effect type is invalid")
         input1 = self._sequence_input(root, scene_name, input1_ref)
         input2 = self._sequence_input(root, scene_name, input2_ref)
+        # ``frame_end == 0`` lets Blender derive the span from the inputs on every version. Any other
+        # end must lie after the start: Blender 4 refuses it, and Blender 5 would read ``length=0``
+        # as "derive from the inputs", so refuse it here to keep both series identical.
+        if frame_end and frame_end <= frame_start:
+            raise SemanticError("InvalidArgument", "Sequence effect end frame must be after its start frame")
         # Blender 5 replaced the exclusive ``frame_end`` keyword with ``length``.
         parameters = editor.strips.bl_rna.functions["new_effect"].parameters
         if "length" in parameters:
-            span = {"length": max(frame_end - frame_start, 0)} if frame_end else {}
+            span = {"length": frame_end - frame_start} if frame_end else {}
         else:
             span = {"frame_end": frame_end}
         try:
