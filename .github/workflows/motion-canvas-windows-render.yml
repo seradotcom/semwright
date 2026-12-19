@@ -1,0 +1,121 @@
+name: Motion Canvas Windows render
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/driver-motion-canvas/**'
+      - 'crates/driver-host/**'
+      - 'crates/platform-windows-sys/**'
+      - 'crates/platform-host/**'
+      - 'integrations/motion-canvas/runtime/**'
+      - 'packaging/windows-node/**'
+      - '.github/workflows/motion-canvas-windows-render.yml'
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows-node:
+    # A source build takes hours; never cancel one that is running, reuse it from cache.
+    # Node 22's vcbuild only finds Visual Studio 2022, which windows-2022 provides.
+    runs-on: windows-2022
+    timeout-minutes: 330
+    outputs:
+      node_sha256: ${{ steps.digest.outputs.node_sha256 }}
+    concurrency:
+      group: motion-canvas-windows-node-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/windows-node
+          key: windows-node-x64-${{ hashFiles('packaging/windows-node/**') }}
+      - name: Build Node with the AppContainer pipe fix
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: packaging/windows-node/build.sh "$RUNNER_TEMP/windows-node"
+      - name: Check the built Node can start a child process
+        run: |
+          "$RUNNER_TEMP/windows-node/node.exe" -e "const r=require('node:child_process').spawnSync(process.execPath,['-v'],{encoding:'utf8',timeout:10000}); if(r.status!==0) process.exit(1); console.log(r.stdout.trim())"
+      - id: digest
+        name: Record the Node digest
+        run: echo "node_sha256=$(sha256sum "$RUNNER_TEMP/windows-node/node.exe" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      # The cache can be evicted between jobs; hand the exact binary to the render job.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows-node-x64
+          path: ${{ runner.temp }}/windows-node/node.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-render:
+    needs: windows-node
+    runs-on: windows-2025
+    timeout-minutes: 60
+    concurrency:
+      group: motion-canvas-windows-render-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: motion-canvas-windows-render
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '22.22.0'
+          cache: npm
+          cache-dependency-path: integrations/motion-canvas/runtime/package-lock.json
+      - name: Install exact runtime without package scripts
+        working-directory: integrations/motion-canvas/runtime
+        run: npm ci --ignore-scripts
+      - name: Runtime contract tests
+        working-directory: integrations/motion-canvas/runtime
+        run: npm test
+      - name: Install pinned Firefox and Chromium into the runtime bundle
+        working-directory: integrations/motion-canvas/runtime
+        run: npx --no-install playwright install firefox chromium chromium-headless-shell
+      - name: Probe exact runtime outside the sandbox
+        working-directory: integrations/motion-canvas/runtime
+        run: npm run probe
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: windows-node-x64
+          path: ${{ runner.temp }}/windows-node
+      - name: Stage owner-pinned Node tool for Driver Host
+        env:
+          NODE_SHA256: ${{ needs.windows-node.outputs.node_sha256 }}
+        run: |
+          tool="$RUNNER_TEMP/semwright-motion-node.exe"
+          cp "$RUNNER_TEMP/windows-node/node.exe" "$tool"
+          actual="$(sha256sum "$tool" | awk '{print $1}')"
+          test -n "$NODE_SHA256" && test "$actual" = "$NODE_SHA256"
+          mkdir -p verification/motion-canvas-windows
+          echo "node_sha256=$(sha256sum "$tool" | awk '{print $1}')" > verification/motion-canvas-windows/runtime-tool-attestation.txt
+          cat verification/motion-canvas-windows/runtime-tool-attestation.txt
+      - name: Real render through the Windows Driver Host sandbox
+        env:
+          SEMWRIGHT_TEST_MOTION_CANVAS_RENDER: '1'
+          SEMWRIGHT_TEST_MOTION_RUNTIME: ${{ github.workspace }}\integrations\motion-canvas\runtime
+          SEMWRIGHT_TEST_MOTION_NODE: ${{ runner.temp }}\semwright-motion-node.exe
+          SEMWRIGHT_TEST_MOTION_EVIDENCE: ${{ github.workspace }}\verification\motion-canvas-windows\artifacts
+        run: |
+          cargo test --locked -p semwright-driver-motion-canvas --test windows_live -- --ignored --nocapture 2>&1 |
+            tee verification/motion-canvas-windows/render.log
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: motion-canvas-windows-render-evidence
+          path: verification/motion-canvas-windows
+          if-no-files-found: warn
