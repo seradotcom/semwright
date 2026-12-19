@@ -519,6 +519,11 @@ mod tests {
             route_level("screen.capture", "portal", builtin),
             RouteLevel::PixelInput
         );
+        // Recognized text is inferred from pixels: never ranked with accessibility.
+        assert_eq!(
+            route_level("screen.read_elements", "windows", builtin),
+            RouteLevel::PixelInput
+        );
         assert_eq!(
             route_level("window.move", "windows", builtin),
             RouteLevel::Native

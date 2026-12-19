@@ -69,6 +69,7 @@ semwright-effect-governance = { path = "crates/effect-governance", version = "=1
 semwright-av-composition = { path = "crates/av-composition", version = "=1.1.0" }
 semwright-motion-authoring = { path = "crates/motion-authoring", version = "=1.1.0" }
 semwright-media-time = { path = "crates/media-time", version = "=1.1.0" }
+semwright-screen-text = { path = "crates/screen-text", version = "=1.1.0" }
 semwright-audio-authoring = { path = "crates/audio-authoring", version = "=1.1.0" }
 semwright-audio-domain = { path = "crates/audio-domain", version = "=1.1.0" }
 semwright-video-domain = { path = "crates/video-domain", version = "=1.1.0" }

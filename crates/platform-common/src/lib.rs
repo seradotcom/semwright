@@ -80,6 +80,16 @@ pub fn is_command_host(executable: &std::path::Path) -> bool {
     )
 }
 
+/// Owner configuration for `screen.read_elements`. Only Linux runs an external recognizer;
+/// Windows and macOS use the system OCR and need nothing here.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextRecognition {
+    /// Digest-pinned Tesseract executable. Without it, Linux text recognition stays unavailable;
+    /// the broker never searches `PATH` for it. `args` and `cwd` must be left empty.
+    pub tesseract: Option<Application>,
+}
+
 #[cfg(test)]
 fn fixture_root(path: &std::path::Path) -> PathBuf {
     #[cfg(target_os = "windows")]

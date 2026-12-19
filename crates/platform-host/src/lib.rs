@@ -3,10 +3,10 @@
 use semwright_adapters::blender::Blender;
 use semwright_adapters::chromium::BrowserConfig;
 use semwright_platform_api::DesktopHost;
-use semwright_platform_common::{Application, fake::FakeDesktop};
+use semwright_platform_common::{Application, TextRecognition, fake::FakeDesktop};
 use semwright_policy::FilesystemGrant;
 use semwright_types::Result;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use semwright_types::{Error, ErrorCode};
 use std::{
     collections::BTreeMap,
@@ -21,6 +21,7 @@ pub async fn bootstrap(
     state: &Path,
     applications: BTreeMap<String, Application>,
     browser: BrowserConfig,
+    text_recognition: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     blender_socket: Option<PathBuf>,
     blender_endpoint: Option<PathBuf>,
@@ -41,6 +42,7 @@ pub async fn bootstrap(
         state,
         applications,
         browser,
+        text_recognition,
         filesystem_grants,
         blender_socket,
         blender_endpoint,
@@ -56,11 +58,25 @@ async fn native(
     state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
+    t: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     s: Option<PathBuf>,
     e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
-    semwright_platform_linux::bootstrap(r, state, a, b, filesystem_grants, s, e).await
+    semwright_platform_linux::bootstrap(r, state, a, b, t, filesystem_grants, s, e).await
+}
+
+/// Windows and macOS read text with the system OCR; a pinned Tesseract there would be ignored,
+/// so it is refused instead.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn reject_external_recognizer(t: &TextRecognition) -> Result<()> {
+    if t.tesseract.is_some() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "text_recognition.tesseract is used only on Linux; this system reads text with its own OCR",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -69,10 +85,12 @@ async fn native(
     _state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
+    t: TextRecognition,
     _filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
     e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
+    reject_external_recognizer(&t)?;
     reject_browser_adapter(&b)?;
     let launch = application_launch(&a);
     let mut backends: Vec<Arc<dyn semwright_backend_api::Backend>> = vec![Arc::new(
@@ -98,10 +116,12 @@ async fn native(
     _state: &Path,
     a: BTreeMap<String, Application>,
     b: BrowserConfig,
+    t: TextRecognition,
     filesystem_grants: Vec<FilesystemGrant>,
     _s: Option<PathBuf>,
     e: Option<PathBuf>,
 ) -> Result<DesktopHost> {
+    reject_external_recognizer(&t)?;
     let launch = application_launch(&a);
     let principal = semwright_platform_services::current_principal()?;
     let browser_configured = !b.executable.as_os_str().is_empty();
