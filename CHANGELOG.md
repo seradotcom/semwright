@@ -8,7 +8,15 @@
   commands, and an independent checker reads the saved file to confirm nothing else changed. CI
   runs reference plans on Blender 5.3.1 and 4.5.17; model runs are manual. See
   [Semwright Evals](evals/README.md).
-
+- `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
+  dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
+  recognition pass over a flattened, high-contrast copy of the image adds words the first pass
+  missed, such as light-gray values in dark fields. The estimated Windows confidence now marks
+  repeated-letter and shuffled letter/digit noise as weak and ignores interface glyphs such as a
+  panel's `>`, so `min_confidence` drops noise instead of labels. `ambiguous` counts every match,
+  also those beyond `max_elements`. Windows results add `window_center` and `image_scale` so a
+  full-size read and a reduced `screen.capture_window` agree on coordinates, and capturing a
+  minimized window fails at once instead of timing out.
 - Blender generic writes no longer change shared data silently. `semantic.property.set/reset`,
   `semantic.relation.set/link/unlink` and `node.add/remove/link/unlink` refuse with `Conflict` when
   the datablock they change is used by two or more Objects, for example a color inside a Material
