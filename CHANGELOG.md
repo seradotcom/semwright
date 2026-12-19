@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Unattended runs: the owner can let an agent keep working while nobody is at the computer.
+  `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
+  and a failure limit) makes every operation that would ask a person return at once with
+  `ConsentRequired` and a `deferred` object instead of waiting, and records it as pending for the
+  owner. A run never adds authority. It ends on any of its limits and then refuses changes until
+  the owner closes it. On Windows, changes to the desktop are deferred while the screen is locked.
+  `run.report` and the report files list what was done, pending and failed. See
+  [Unattended runs](docs/unattended.md).
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
   human interventions (approval questions a person actually saw, by answer and surface) and
   unneeded authority (session grants issued during the task that it never used).

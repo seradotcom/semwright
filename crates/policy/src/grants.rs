@@ -283,9 +283,11 @@ impl Grant {
     }
 }
 impl Grant {
-    /// Neither past its absolute end nor unused for longer than its idle limit.
-    fn live(&self, now: Instant) -> bool {
-        self.expires > now && now.saturating_duration_since(self.last_used) < self.idle
+    /// Neither past its absolute end nor unused for longer than its idle limit. `idle_held`
+    /// keeps the absolute end and drops only the idle limit.
+    fn live(&self, now: Instant, idle_held: bool) -> bool {
+        self.expires > now
+            && (idle_held || now.saturating_duration_since(self.last_used) < self.idle)
     }
 }
 fn rank(risk: Risk) -> Option<u8> {
@@ -299,13 +301,27 @@ fn rank(risk: Risk) -> Option<u8> {
 pub struct GrantStore {
     config: SessionGrantConfig,
     grants: Vec<Grant>,
+    idle_held: bool,
 }
 impl GrantStore {
     pub fn new(config: SessionGrantConfig) -> Self {
         Self {
             config,
             grants: Vec::new(),
+            idle_held: false,
         }
+    }
+    /// While an owner-started unattended run is active, a long step (a render, an export)
+    /// must not end the permissions the owner gave before leaving. Holding drops only the
+    /// idle limit: every grant keeps its absolute end, budgets and rate. Releasing restarts
+    /// each grant's idle clock at `now`, so none ends the moment the run does.
+    pub fn hold_idle(&mut self, held: bool, now: Instant) {
+        if self.idle_held && !held {
+            for grant in &mut self.grants {
+                grant.last_used = now;
+            }
+        }
+        self.idle_held = held;
     }
     /// Time, budget and idle limits for a permission issued on `request`.
     fn limits(&self, request: &GrantRequest<'_>) -> (u64, u32, u64) {
@@ -344,7 +360,8 @@ impl GrantStore {
         if !self.config.grantable_request(request) {
             return Authorization::NotCovered;
         }
-        self.grants.retain(|grant| grant.live(now));
+        let idle_held = self.idle_held;
+        self.grants.retain(|grant| grant.live(now, idle_held));
         let Some(index) = self.grants.iter().position(|grant| grant.covers(request)) else {
             return Authorization::NotCovered;
         };
@@ -400,8 +417,9 @@ impl GrantStore {
         // it covers only looking at this one window (capture and text recognition).
         let window = request.target.is_some();
         let scope = if window { GrantScope::Command } else { scope };
+        let idle_held = self.idle_held;
         self.grants
-            .retain(|grant| grant.live(now) && !grant.covers(request));
+            .retain(|grant| grant.live(now, idle_held) && !grant.covers(request));
         if self.grants.len() >= MAX_ACTIVE_GRANTS {
             self.grants.remove(0);
         }
@@ -668,6 +686,33 @@ mod tests {
             &mut store,
             &change,
             now + idle * 2 + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn an_unattended_run_holds_only_the_idle_limit() {
+        let mut store = store();
+        let now = Instant::now();
+        let change = request("node.fill.set", Risk::MutatingReversible);
+        store.issue(&change, GrantScope::Command, now).unwrap();
+        let config = SessionGrantConfig::default();
+        let idle = Duration::from_secs(config.idle_seconds);
+        store.hold_idle(true, now);
+        // A long render: no use for two idle periods, the permission stays.
+        let later = now + idle * 2;
+        assert!(covered(&mut store, &change, later));
+        // Releasing restarts the idle clock instead of ending the permission at once.
+        let released = later + Duration::from_secs(60);
+        store.hold_idle(false, released);
+        assert!(covered(&mut store, &change, released + idle / 2));
+        // The absolute end is never held.
+        let mut store = self::store();
+        store.issue(&change, GrantScope::Command, now).unwrap();
+        store.hold_idle(true, now);
+        assert!(!covered(
+            &mut store,
+            &change,
+            now + Duration::from_secs(config.ttl_seconds + 1)
         ));
     }
 

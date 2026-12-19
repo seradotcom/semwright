@@ -12112,6 +12112,221 @@
     ]
   },
   {
+    "name": "run.start",
+    "version": "1.0",
+    "description": "Ask the owner to start an unattended run: for up to max_minutes (at most 12 hours), operations that would ask a person are set aside as pending instead of waiting, and every change counts against max_operations and max_consecutive_failures. A run never adds authority: what needed approval still does not run until the owner approves it in Semwright. Only the owner can start a run, in Semwright's own approval surface; a client can only decline. All limits are required.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "max_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 720
+        },
+        "max_operations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "max_consecutive_failures": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "max_minutes",
+        "max_operations",
+        "max_consecutive_failures"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": true,
+      "maxProperties": 32,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "none",
+            "active",
+            "ended"
+          ]
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "privilege_sensitive",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": true,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "run.status",
+    "version": "1.0",
+    "description": "Return the unattended run's state, limits, counters and remaining time, without its pending items.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": true,
+      "maxProperties": 32,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "none",
+            "active",
+            "ended"
+          ]
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "run.report",
+    "version": "1.0",
+    "description": "Return the unattended run's full report: what was done, what is pending for the owner and why, what failed, and what stays outside Semwright. Also refreshes the report files in the broker's state directory. Never an approval.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": true,
+      "maxProperties": 32,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "none",
+            "active",
+            "ended"
+          ]
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "run.stop",
+    "version": "1.0",
+    "description": "End the active unattended run. Needs no approval because it only removes what the run allowed; changes are then refused until the owner closes the run.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": true,
+      "maxProperties": 32,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "none",
+            "active",
+            "ended"
+          ]
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "mutating_reversible",
+    "idempotency": "idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "run.close",
+    "version": "1.0",
+    "description": "Ask the owner to close an unattended run after reviewing its report. Afterwards operations ask a person again as usual. The report stays on disk.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": true,
+      "maxProperties": 32,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "none",
+            "active",
+            "ended"
+          ]
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "privilege_sensitive",
+    "idempotency": "idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": true,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "version": "1.0",
     "requires": [
       "desktop.observe"
@@ -21266,7 +21481,10 @@
                 "media_inputs": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["video_sha256", "audio_sha256"],
+                  "required": [
+                    "video_sha256",
+                    "audio_sha256"
+                  ],
                   "properties": {
                     "video_sha256": {
                       "type": "string",
