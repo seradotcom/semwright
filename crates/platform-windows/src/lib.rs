@@ -92,6 +92,56 @@ fn hash_window(pid: u32, start: u64, hwnd: isize) -> String {
     s
 }
 
+/// Executables whose windows Semwright never lists, captures, reads or sends input to:
+/// password managers, Windows credential and sign-in prompts, and Semwright itself (its
+/// approval window must never be clickable by an agent). Compared case-insensitively with the
+/// file name of the window's process image.
+const PROTECTED_EXECUTABLES: &[&str] = &[
+    "1password.exe",
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "dashlane.exe",
+    "lastpass.exe",
+    "enpass.exe",
+    "nordpass.exe",
+    "roboform.exe",
+    "keeperpasswordmanager.exe",
+    "proton pass.exe",
+    "protonpass.exe",
+    "credentialuibroker.exe",
+    "consent.exe",
+    "logonui.exe",
+    "semwrightd.exe",
+    "semwright-mcp.exe",
+    "semwright.exe",
+    "semwright-sandbox.exe",
+];
+
+fn protected_image(image: Option<&Path>) -> bool {
+    image
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            PROTECTED_EXECUTABLES.contains(&name.as_str())
+        })
+}
+
+/// Whether a window belongs to a protected process. The broker's own windows (its approval
+/// window) are covered by its executable name; matching by process id instead would also hide
+/// windows of any program that embeds the backend, such as a test fixture.
+fn protected_window(w: &window::NativeWindow) -> bool {
+    protected_image(w.image.as_deref())
+}
+
+fn protected_error() -> Error {
+    Error::new(
+        ErrorCode::PermissionDenied,
+        "This window belongs to a password manager, a credential prompt or Semwright itself; Semwright never reads or controls it",
+    )
+}
+
 fn target(args: &Value) -> Result<NativeTarget> {
     let value = args
         .get("_target")
@@ -344,7 +394,9 @@ impl Windows {
                     "Windows HWND was destroyed or reused",
                 )
             })?;
-        let _ = live;
+        if protected_window(&live) {
+            return Err(protected_error());
+        }
         Ok(hwnd)
     }
 
@@ -366,6 +418,11 @@ impl Windows {
         let listed = window::enumerate()?;
         self.forget_missing(&listed)?;
         for w in listed {
+            // Password managers, credential prompts and Semwright's own windows are never
+            // listed, so their titles do not reach the agent either.
+            if protected_window(&w) {
+                continue;
+            }
             // A window whose process exited during the listing, or whose process is
             // protected, cannot be given a stable reference; leave it out instead of
             // failing the whole list.
@@ -704,7 +761,17 @@ impl Backend for Windows {
                     ));
                 }
                 let raw = self.resolve_window(&t)?.0 as isize;
-                pixels::capture_window(&self.captures, &self.artifacts, ctx, &t, raw, args).await
+                let mut captured =
+                    pixels::capture_window(&self.captures, &self.artifacts, ctx, &t, raw, args)
+                        .await?;
+                // A capture the agent did not ask to see stays inside Semwright: the agent gets
+                // its id (for text recognition and clicks), not the file.
+                if captured["include_image"] == json!(false)
+                    && let Some(fields) = captured.as_object_mut()
+                {
+                    fields.remove("path");
+                }
+                Ok(captured)
             }
             "clipboard.read" => {
                 let max_bytes = args
@@ -971,6 +1038,25 @@ impl Windows {
 mod contract_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn password_managers_and_semwright_windows_are_protected() {
+        for image in [
+            r"C:\Users\a\AppData\Local\1Password\app\8\1Password.exe",
+            r"C:\Program Files\KeePassXC\KeePassXC.exe",
+            r"C:\Windows\System32\CredentialUIBroker.exe",
+            r"C:\Users\a\AppData\Local\Semwright\bin\semwrightd.exe",
+        ] {
+            assert!(protected_image(Some(Path::new(image))), "{image}");
+        }
+        for image in [
+            r"C:\Windows\notepad.exe",
+            r"C:\Program Files\Blender\blender.exe",
+        ] {
+            assert!(!protected_image(Some(Path::new(image))), "{image}");
+        }
+        assert!(!protected_image(None));
+    }
 
     #[test]
     fn numeric_helpers_enforce_portable_contract_bounds() {
