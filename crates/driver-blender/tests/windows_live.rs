@@ -125,9 +125,9 @@ fn manifest(executable: PathBuf, runner: &Path, blender: &Path, series: &str) ->
         resources: DriverResources {
             open_files: 512,
             processes: 64,
-            cpu_seconds: 600,
+            cpu_seconds: 300,
             operation_cpu_seconds: 0,
-            address_space_bytes: 8_589_934_592,
+            address_space_bytes: 4_294_967_296,
             file_size_bytes: 1_073_741_824,
         },
         request_timeout_ms: 300_000,
