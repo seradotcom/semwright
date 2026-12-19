@@ -148,7 +148,14 @@ jobs:
           cargo clippy --locked -p semwright-adapters -p semwright-cli -p semwright-daemon -p semwright-platform-host --all-targets -- -D warnings
           cargo test --locked -p semwright-adapters -p semwright-cli -- blender
       - name: Build CLI and broker
-        run: cargo build --locked -p semwright-daemon --bin semwrightd -p semwright-cli --bin semwright
+        # Setup refuses an incomplete bundle, so build every companion it checks for.
+        run: >-
+          cargo build --locked
+          -p semwright-daemon --bin semwrightd
+          -p semwright-cli --bin semwright
+          -p semwright-mcp --bin semwright-mcp
+          -p semwright-tui --bin semwright-inspect
+          -p semwright-plugin-host --bin semwright-sandbox
       - name: Stage the macOS native host library beside the broker
         if: runner.os == 'macOS'
         run: |
