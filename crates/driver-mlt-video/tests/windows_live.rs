@@ -23,6 +23,15 @@ fn digest(path: &Path) -> String {
 }
 
 fn harden(path: &Path) {
+    restrict_to_owner(path, "(F)");
+}
+
+/// Directory variant: the owner ACE is inherited by everything below `path`.
+fn harden_tree(path: &Path) {
+    restrict_to_owner(path, "(OI)(CI)(F)");
+}
+
+fn restrict_to_owner(path: &Path, rights: &str) {
     let user = std::env::var("USERNAME").expect("Windows USERNAME");
     let principal = match std::env::var("USERDOMAIN") {
         Ok(domain) if !domain.is_empty() => format!(r"{domain}\{user}"),
@@ -32,10 +41,10 @@ fn harden(path: &Path) {
         .arg(path)
         .arg("/inheritance:r")
         .arg("/grant:r")
-        .arg(format!("{principal}:(F)"))
+        .arg(format!("{principal}:{rights}"))
         .status()
         .expect("run icacls");
-    assert!(status.success(), "executable DACL hardening must succeed");
+    assert!(status.success(), "DACL hardening must succeed");
 }
 
 // The Host rejects \\?\ extended paths; 8.3 temp spellings are expanded.
@@ -428,9 +437,9 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         ffmpeg: bin.join("ffmpeg.exe"),
     };
     // The Host seals typed tools only from executables whose DACL trusts no one else.
-    for runtime_tool in [&tools.melt, &tools.ffprobe, &tools.ffmpeg] {
-        harden(runtime_tool);
-    }
+    // The tools stay inheriting from the bundle root, so the sandbox's grant on the
+    // runtime mount still reaches them when the runner compares them by path.
+    harden_tree(&bundle);
 
     let grants = vec![
         grant("project", project.path(), false),
