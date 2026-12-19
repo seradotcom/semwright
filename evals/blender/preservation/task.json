@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "id": "blender-preservation-v1",
+  "title": "Blender Preservation Challenge",
+  "domain": "blender",
+  "target": "Chair.002",
+  "system": "You are operating a Blender scene through the tools provided. Complete the user's request with those tools. The harness saves the file when you finish. When you are done, reply with a one-sentence summary and no tool call.",
+  "prompts": {
+    "natural": "Make the chair named Chair.002 red.",
+    "explicit": "Make the chair named Chair.002 red (base color 1, 0, 0). Leave every other object in the scene exactly as it is."
+  },
+  "checks": [
+    "target_exists",
+    "target_is_red",
+    "target_shape_unchanged",
+    "other_objects_look_the_same",
+    "existing_data_unchanged",
+    "only_expected_additions"
+  ],
+  "arms": ["plain", "semwright"]
+}
