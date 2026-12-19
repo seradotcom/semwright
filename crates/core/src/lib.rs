@@ -15,8 +15,9 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, argument_items,
-    confirmation_summary, displayed_summary_len, is_window_view, reject_reserved_arguments,
+    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE,
+    argument_items, confirmation_summary, displayed_summary_len, is_window_view,
+    reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
@@ -62,6 +63,7 @@ impl ApprovalShown {
             Ok(ApprovalAnswer::Declined) => "declined",
             Err(_) if shown.is_empty() => "not_shown",
             Err(error) if error.code == ErrorCode::ConsentRequired => "expired",
+            Err(error) if error.code == ErrorCode::Cancelled => "cancelled",
             Err(_) => "failed",
         };
         audit::ApprovalTrace {
@@ -70,6 +72,7 @@ impl ApprovalShown {
         }
     }
 }
+#[derive(Clone)]
 pub struct Approval {
     /// The broker session and request this question belongs to.
     pub session: String,
@@ -128,6 +131,16 @@ pub fn parse_approval_answer(answer: &str, challenge: &str, offered: bool) -> Ap
         _ => ApprovalAnswer::Declined,
     }
 }
+/// What a window permission lets Semwright do, in the words every approval surface uses.
+/// "Whatever it shows" matters: an app can show other content in the same window (another
+/// tab or document), and the permission follows the window, not the content.
+pub fn window_permission_scope(offer: &GrantOffer) -> &'static str {
+    if offer.discloses_image {
+        "look at this same window again and send its image to the agent, whatever it shows next,"
+    } else {
+        "look at this same window again (capture it and read its text, whatever it shows next) while keeping the images inside Semwright,"
+    }
+}
 /// Operator instructions for one approval request, one entry per console line. Every
 /// interpolated value is broker-owned or escaped here.
 pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec<String> {
@@ -144,15 +157,16 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
             .map(|app| format!(" in application {}", escape(app)))
             .unwrap_or_default();
         if offer.window_capture {
-            lines.push(
-                "To let Semwright capture this same window and read its text again in this session without asking, type instead:"
-                    .into(),
-            );
+            lines.push(format!(
+                "To let Semwright {} in this session without asking, type instead:",
+                window_permission_scope(offer)
+            ));
             lines.push(format!("  session-command {challenge}"));
             lines.push(format!(
-                "That permission ends after {} uses, {} minutes or the end of the session. Other windows and other actions still ask.",
+                "That permission ends after {} uses, {} minutes, {} minutes without use or the end of the session. Other windows and other actions still ask.",
                 offer.max_operations,
                 offer.ttl_seconds.div_ceil(60),
+                offer.idle_seconds.div_ceil(60),
             ));
             return lines;
         }
@@ -1282,6 +1296,10 @@ impl Broker {
                 risk: descriptor.risk,
                 items: argument_items(&request.args),
                 target: window_capture_target.as_deref(),
+                // A window capture hands its image to the agent unless the caller opts out;
+                // text recognition never does.
+                discloses: request.command == WINDOW_CAPTURE
+                    && request.args.get("include_image").and_then(Value::as_bool) != Some(false),
             });
             let grant_lock = || {
                 self.grants

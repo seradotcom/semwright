@@ -2067,6 +2067,8 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: false,
+            discloses_image: false,
+            idle_seconds: 600,
         }),
     );
     let text = lines.join("\n");
@@ -2096,11 +2098,16 @@ fn window_capture_console_offer_is_limited_to_that_window() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: true,
+            discloses_image: false,
+            idle_seconds: 900,
         }),
     );
     let text = lines.join("\n");
     assert!(text.contains("session-command abc123"));
     assert!(text.contains("this same window"));
+    assert!(text.contains("whatever it shows next"));
+    assert!(text.contains("keeping the images inside Semwright"));
+    assert!(text.contains("15 minutes without use"));
     assert!(!text.contains("session-provider"));
 }
 
