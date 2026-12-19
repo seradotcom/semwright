@@ -41,6 +41,14 @@ The plugin asks Semwright to connect as soon as it opens; nothing has to be type
 
 Semwright remembers an approved plugin. After Figma or Semwright restarts, the plugin reconnects on its own without asking again. Pressing **Disconnect** in the plugin makes Semwright forget it, so the next connection asks again. Semwright also forgets a plugin that has not connected for 180 days. The broker stores only a SHA-256 digest of each plugin's device token, in `pairing/remembered-devices.json` under its state directory; deleting that file forgets every plugin.
 
+### What a connection request can do
+
+Asking to connect needs no secret, so any program on this computer that can reach the bridge's loopback port (38471 by default) can raise the question. While it is on screen, agent work through Semwright waits for the answer. Approving a request whose code the plugin does not show gives that program the plugin's place in Semwright and a device token that stays valid until you press **Disconnect** or it goes unused for 180 days. To limit this:
+
+- After a request is declined, expires or is abandoned, the bridge asks nobody for 30 seconds. Requests in that time are refused as busy without showing anything.
+- At most four requests wait at once, and the broker shows at most two pairing questions at a time.
+- Requests from a web page (a WebSocket `Origin` starting with `http://` or `https://`) are refused before anything is shown. Figma runs the plugin with an opaque origin, so this keeps ordinary browser tabs out. It is a filter, not authentication: a local program can send any origin it likes.
+
 ### Pairing code fallback
 
 A broker or driver without approval-based pairing (driver protocol before v9) makes the plugin open **Use a pairing code instead**. Request the code in another PowerShell window:
