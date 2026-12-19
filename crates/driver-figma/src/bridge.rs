@@ -279,6 +279,8 @@ struct SessionHandle {
 struct HubState {
     sessions: BTreeMap<String, SessionHandle>,
     resume: BTreeMap<String, ResumeCredential>,
+    /// Document of the most recently authenticated plugin session.
+    last_document: Option<String>,
 }
 
 fn issue_resume_credential(
@@ -387,11 +389,28 @@ async fn bind_loopback_listeners(
             if matches!(
                 error.kind(),
                 ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
-            ) => {}
+            ) || ipv6_family_unsupported(&error) => {}
         Err(_) => return Err(BridgeError::Io),
     }
 
     Ok((addr, listeners, hosts))
+}
+
+/// Hosts with IPv6 disabled report EAFNOSUPPORT, which std does not map to `Unsupported`.
+#[cfg(unix)]
+fn ipv6_family_unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+
+/// Windows reports WSAEAFNOSUPPORT (10047) when the IPv6 stack is unavailable.
+#[cfg(windows)]
+fn ipv6_family_unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(10047)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ipv6_family_unsupported(_: &std::io::Error) -> bool {
+    false
 }
 
 pub struct BridgeHub {
@@ -1056,7 +1075,7 @@ where
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(MAX_PENDING);
     let pending = Arc::new(Mutex::new(BTreeMap::new()));
     let expired = Arc::new(Mutex::new(BTreeSet::new()));
-    let superseded = {
+    let (superseded, document_changed) = {
         let mut guard = state.write().await;
         if guard
             .sessions
@@ -1065,7 +1084,11 @@ where
         {
             return Err(BridgeError::Stale);
         }
-        guard.sessions.insert(
+        let document_changed = guard
+            .last_document
+            .replace(document_id.clone())
+            .is_some_and(|previous| previous != document_id);
+        let superseded = guard.sessions.insert(
             session_id.clone(),
             SessionHandle {
                 info: SessionInfo {
@@ -1084,8 +1107,17 @@ where
                 pending: Arc::clone(&pending),
                 expired: Arc::clone(&expired),
             },
-        )
+        );
+        (superseded, document_changed)
     };
+    // Work now targets another document: tell the broker so that standing operator
+    // permissions granted while editing the previous one do not carry over.
+    if document_changed && let Some(events) = &events {
+        let _ = events.send(DriverChildEvent::Event {
+            kind: semwright_types::provider_event::CONTEXT_CHANGED.into(),
+            payload: json!({"reason": "document"}),
+        });
+    }
     if let Some(old) = superseded {
         bridge_log(
             "supersession",
@@ -1449,6 +1481,68 @@ mod tests {
 
     async fn authenticate(hub: &BridgeHub, session: &str, generation: u64) -> Client {
         authenticate_at(hub, "127.0.0.1", session, generation).await
+    }
+
+    async fn authenticate_document(hub: &BridgeHub, session: &str, document: &str) -> Client {
+        let url = format!("ws://127.0.0.1:{}", hub.port());
+        let (mut ws, _) = connect_async(url).await.expect("connect loopback bridge");
+        send_client(
+            &mut ws,
+            &Message::Hello {
+                protocol: BRIDGE_PROTOCOL_VERSION,
+                plugin_build: "test-plugin".into(),
+                figma_api: "1.138.0".into(),
+                editor_type: "figma".into(),
+                session_id: session.into(),
+                document_id: document.into(),
+                generation: 1,
+                revision: 0,
+                capabilities: vec!["design".into()],
+            },
+        )
+        .await;
+        let nonce = match recv_client(&mut ws).await {
+            Message::Challenge { nonce, .. } => nonce,
+            other => panic!("expected server challenge, got {other:?}"),
+        };
+        let proof = hub.secret.proof(&nonce, session, 1);
+        send_client(
+            &mut ws,
+            &Message::Authenticate {
+                session_id: session.into(),
+                generation: 1,
+                proof,
+            },
+        )
+        .await;
+        assert!(matches!(recv_client(&mut ws).await, Message::Ready { .. }));
+        ws
+    }
+
+    #[tokio::test]
+    async fn session_for_another_document_reports_a_context_change() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let hub = BridgeHub::start_on(0, Some(event_tx))
+            .await
+            .expect("start bridge");
+        let _first = authenticate_document(&hub, "first", "document-a").await;
+        let _same = authenticate_document(&hub, "same", "document-a").await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the first document and further sessions on it are not a context change"
+        );
+        let _other = authenticate_document(&hub, "other", "document-b").await;
+        let event = timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("driver event timeout")
+            .expect("driver event channel closed");
+        match event {
+            DriverChildEvent::Event { kind, payload } => {
+                assert_eq!(kind, semwright_types::provider_event::CONTEXT_CHANGED);
+                assert_eq!(payload["reason"], "document");
+            }
+            other => panic!("unexpected child event: {other:?}"),
+        }
     }
 
     async fn wait_for_no_sessions(hub: &BridgeHub) {

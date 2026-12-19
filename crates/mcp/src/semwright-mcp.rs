@@ -11,6 +11,10 @@ struct Args {
     socket: Option<PathBuf>,
     #[arg(long)]
     session_file: Option<PathBuf>,
+    /// Start the sibling broker with the owner's config when it is not running.
+    /// Creates only the observe-only config through `semwright setup` when none exists.
+    #[arg(long, env = "SEMWRIGHT_MCP_START_BROKER")]
+    start_broker: bool,
 }
 #[tokio::main]
 async fn main() {
@@ -25,7 +29,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .socket
         .map(Ok)
         .unwrap_or_else(semwright_protocol::default_socket)?;
-    let handler = semwright_mcp::Server::new(socket, args.session_file)?;
+    let mut handler = semwright_mcp::Server::new(socket, args.session_file)?;
+    if args.start_broker {
+        handler = handler.with_autostart(semwright_mcp::autostart::Autostart::from_current_exe()?);
+    }
     let server = handler.serve(rmcp::transport::stdio()).await?;
     server.waiting().await?;
     Ok(())

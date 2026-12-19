@@ -38,6 +38,7 @@ fn recording_command(command: &str) -> bool {
         "events.",
         "plugin.",
         "project.",
+        "route.",
     ]
     .iter()
     .any(|prefix| command.starts_with(prefix))

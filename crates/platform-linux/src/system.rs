@@ -94,7 +94,7 @@ impl System {
         semwright_platform_services::verify_application_executable(&app.executable, &app.sha256)?;
         let mut command = Command::new(&app.executable);
         command
-            .args(&app.args)
+            .args(app.launch_args())
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
         // These are desktop routing values, not an inherited arbitrary environment.
@@ -112,6 +112,10 @@ impl System {
                 command.env(k, v);
             }
         }
+        if app.chromium_accessibility {
+            // Electron reads this at startup in addition to the Chromium switch.
+            command.env("ACCESSIBILITY_ENABLED", "1");
+        }
         if let Some(cwd) = &app.cwd {
             command.current_dir(cwd);
         }
@@ -120,6 +124,18 @@ impl System {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(false);
+        // A launched application must not inherit the broker's controlling terminal: in
+        // foreground approval mode that terminal carries the operator prompt, and an app
+        // processing untrusted content could otherwise redraw the prompt or read the answer.
+        // SAFETY: setsid is async-signal-safe and touches no memory shared with the parent.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         ctx.check_cancelled()?;
         let mut child = command.spawn()?;
         let pid = child.id().ok_or_else(|| {
@@ -412,6 +428,7 @@ mod tests {
                 sha256,
                 args: vec![],
                 cwd: None,
+                chromium_accessibility: false,
             },
         )
     }
@@ -434,5 +451,52 @@ mod tests {
         let mut applications = BTreeMap::new();
         applications.insert("fixture".to_owned(), missing_digest);
         assert!(System::new(applications).is_err());
+    }
+
+    #[tokio::test]
+    async fn launched_application_runs_in_its_own_session_without_the_broker_terminal() {
+        let directory = tempfile::tempdir().expect("application fixture directory");
+        let executable = directory.path().join("fixture-sleep");
+        std::fs::copy("/usr/bin/sleep", &executable).expect("copy sleep fixture");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500))
+            .expect("fixture permissions");
+        let executable = std::fs::canonicalize(executable).expect("canonical fixture path");
+        let sha256 = hex::encode(Sha256::digest(
+            std::fs::read(&executable).expect("read fixture"),
+        ));
+        let mut applications = BTreeMap::new();
+        applications.insert(
+            "sleeper".to_owned(),
+            Application {
+                executable,
+                sha256,
+                args: vec!["30".into()],
+                cwd: None,
+                chromium_accessibility: false,
+            },
+        );
+        let system = System::new(applications).expect("system backend");
+        let ctx = Context {
+            session: "a".repeat(32),
+            request_id: "b".repeat(32),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        };
+        let launched = system.launch(&ctx, "sleeper").await.expect("launch");
+        let pid = launched["pid"].as_u64().expect("pid") as libc::pid_t;
+        // SAFETY: getsid takes a plain PID and has no other preconditions.
+        let child_session = unsafe { libc::getsid(pid) };
+        // SAFETY: as above, for the current process.
+        let own_session = unsafe { libc::getsid(0) };
+        assert_eq!(child_session, pid, "launched app must lead its own session");
+        assert_ne!(child_session, own_session);
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("child stat");
+        let fields: Vec<&str> = stat.rsplit_once(") ").expect("stat").1.split(' ').collect();
+        assert_eq!(
+            fields[4], "0",
+            "launched app must have no controlling terminal"
+        );
+        for process in system.processes.lock().await.values_mut() {
+            let _ = process.child.kill().await;
+        }
     }
 }

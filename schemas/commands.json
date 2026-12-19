@@ -965,6 +965,319 @@
     ]
   },
   {
+    "name": "governed.blender.propose",
+    "version": "1.0",
+    "description": "Run the configured Blender MCP code tool on a shadow copy of a workspace .blend, then express its effect as typed changes plus declared opaque residue. The real file is not modified.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "blend": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 262144
+        }
+      },
+      "required": [
+        "blend",
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "blend": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "base_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "target_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "typed": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "opaque": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "fully_typed": {
+          "type": "boolean"
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "upstream_result": {},
+        "upstream_result_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "untrusted_content": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest",
+        "blend",
+        "base_sha256",
+        "target_sha256",
+        "typed",
+        "opaque",
+        "fully_typed",
+        "rounds",
+        "upstream_result",
+        "upstream_result_bytes",
+        "untrusted_content"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 300000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "governed.blender.apply",
+    "version": "1.0",
+    "description": "Replay a proposed plan's typed changes on the real .blend through the Blender driver; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "typed_only": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "blend": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "applied": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "persisted": {
+          "type": "boolean"
+        },
+        "dropped_opaque": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        }
+      },
+      "required": [
+        "plan_id",
+        "blend",
+        "applied",
+        "verified",
+        "persisted",
+        "dropped_opaque"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 300000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "governed.blender.adopt",
+    "version": "1.0",
+    "description": "Replace the real .blend with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "blend": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "adopted_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "opaque": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        }
+      },
+      "required": [
+        "plan_id",
+        "blend",
+        "adopted_sha256",
+        "verified",
+        "opaque"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "destructive",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 300000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "governed.blender.discard",
+    "version": "1.0",
+    "description": "Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the shadow directory.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "plan_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "discarded": {
+          "type": "boolean",
+          "const": true
+        },
+        "shadow_files_retained": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "plan_id",
+        "discarded",
+        "shadow_files_retained"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed.blender"
+    ],
+    "risk": "mutating",
+    "idempotency": "idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "name": "app.list",
     "version": "1.0",
     "description": "Enumerate accessible applications; incomplete accessibility is reported.",
@@ -1003,7 +1316,7 @@
   {
     "name": "app.launch",
     "version": "1.0",
-    "description": "Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. The current native application-launch backend is Linux-only; unsupported hosts fail closed rather than interpreting the key as an ambient executable.",
+    "description": "Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -5663,7 +5976,7 @@
   {
     "name": "input.key",
     "version": "1.0",
-    "description": "Send a keysym through an explicitly enabled input backend with focus precondition.",
+    "description": "Send one key, optionally with held modifiers (a shortcut such as Ctrl+S), through an explicitly enabled input backend with a focus precondition. Keys are X11 keysyms. Modifiers are supported on Windows; other backends refuse them rather than drop them. Shortcuts that act on the desktop shell instead of the focused window (Alt+Tab, Alt+F4, Ctrl+Esc, Windows-key chords) are refused.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -5671,6 +5984,20 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 4294967295
+        },
+        "modifiers": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "ctrl",
+              "shift",
+              "alt",
+              "meta"
+            ]
+          }
         },
         "ref": {
           "type": "string",
@@ -5773,7 +6100,8 @@
     "backends": [
       "portal",
       "x11",
-      "macos"
+      "macos",
+      "windows"
     ]
   },
   {
@@ -6124,6 +6452,344 @@
     ]
   },
   {
+    "name": "pointer.click_at",
+    "version": "1.0",
+    "description": "Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^win:[0-9a-f]{32}$"
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "capture": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^cap:[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "ref",
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "sent": {
+          "const": true
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2
+        },
+        "point": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "screen": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "capture": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
+        },
+        "coordinate_space": {
+          "const": "window_frame_pixels"
+        },
+        "delivery_verified": {
+          "const": false
+        }
+      },
+      "required": [
+        "sent",
+        "button",
+        "count",
+        "point",
+        "screen",
+        "capture",
+        "coordinate_space",
+        "delivery_verified"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "input.pointer"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 10000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "windows"
+    ]
+  },
+  {
+    "name": "pointer.drag",
+    "version": "1.0",
+    "description": "Last-resort pixel route: press at one point inside a referenced window, move to another point inside the same window and release. Points follow pointer.click_at rules.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^win:[0-9a-f]{32}$"
+        },
+        "from": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "to": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "capture": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^cap:[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "ref",
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "sent": {
+          "const": true
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "middle",
+            "right"
+          ]
+        },
+        "from": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "to": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "screen_from": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "screen_to": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "capture": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
+        },
+        "coordinate_space": {
+          "const": "window_frame_pixels"
+        },
+        "delivery_verified": {
+          "const": false
+        }
+      },
+      "required": [
+        "sent",
+        "button",
+        "from",
+        "to",
+        "screen_from",
+        "screen_to",
+        "steps",
+        "capture",
+        "coordinate_space",
+        "delivery_verified"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "input.pointer"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 15000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "windows"
+    ]
+  },
+  {
     "name": "pointer.scroll",
     "version": "1.0",
     "description": "Scroll through the approved pointer backend; no raw coordinate fallback.",
@@ -6439,6 +7105,554 @@
           "additionalProperties": false
         }
       ]
+    },
+    "requires": [
+      "screen.capture"
+    ],
+    "risk": "secret_access",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 120000,
+    "dry_run": true,
+    "interactive_consent": true,
+    "backends": [
+      "portal",
+      "macos",
+      "windows"
+    ]
+  },
+  {
+    "name": "screen.capture_window",
+    "version": "1.0",
+    "description": "Capture one frame of a window already resolved by window.list, without a picker, as a private expiring PNG that MCP clients also receive as an image. Use for verification and evidence, or as a last resort when no semantic route exists. Returns a capture id that pointer.click_at and pointer.drag accept.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^win:[0-9a-f]{32}$"
+        },
+        "max_edge": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 4096
+        },
+        "include_image": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "capture": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^cap:[0-9a-f]{32}$"
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "mime_type": {
+          "const": "image/png"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "window_width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "window_height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "image_scale": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "origin": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "additionalProperties": false
+        },
+        "dpi_scale": {
+          "type": "number",
+          "minimum": 0
+        },
+        "coordinate_space": {
+          "const": "window_frame_pixels"
+        },
+        "include_image": {
+          "type": "boolean"
+        },
+        "expires_in_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "warning": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "capture",
+        "path",
+        "mime_type",
+        "bytes",
+        "sha256",
+        "width",
+        "height",
+        "window_width",
+        "window_height",
+        "image_scale",
+        "origin",
+        "dpi_scale",
+        "coordinate_space",
+        "include_image",
+        "expires_in_seconds",
+        "warning"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "screen.capture"
+    ],
+    "risk": "secret_access",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 20000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "windows"
+    ]
+  },
+  {
+    "name": "screen.read_elements",
+    "version": "1.0",
+    "description": "Recognize text in a screen capture with the operating system's OCR (Tesseract pinned by the owner on Linux) and return it as named elements with boxes, centers and confidence. On Windows a window ref is captured without the picker, with the same approval as screen.capture_window; otherwise the user selects the capture. Inferred from pixels: prefer ui.* elements when they exist.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(ui|win|app|dom|tab|screen|process):[0-9a-f]{32}$",
+          "description": "Window to capture without the system picker, where the backend supports it"
+        },
+        "capture": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "A capture id or artifact path returned earlier by this backend's screen capture"
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Return only elements whose text matches"
+        },
+        "match": {
+          "type": "string",
+          "enum": [
+            "contains",
+            "exact"
+          ]
+        },
+        "min_confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "max_elements": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "include_words": {
+          "type": "boolean"
+        },
+        "detect_boxes": {
+          "type": "boolean"
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 35,
+            "pattern": "^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$"
+          },
+          "maxItems": 4
+        },
+        "keep_image": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "engine": {
+          "type": "string",
+          "enum": [
+            "windows_media_ocr",
+            "apple_vision",
+            "tesseract"
+          ]
+        },
+        "provenance": {
+          "const": "ocr"
+        },
+        "fidelity": {
+          "const": "visual"
+        },
+        "image": {
+          "type": "object",
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
+        },
+        "coordinate_space": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "elements": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "text_span",
+                  "button_like"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "maxLength": 8192
+              },
+              "bounds": {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer"
+                  },
+                  "y": {
+                    "type": "integer"
+                  },
+                  "width": {
+                    "type": "integer"
+                  },
+                  "height": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y",
+                  "width",
+                  "height"
+                ],
+                "additionalProperties": false
+              },
+              "control_bounds": {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer"
+                  },
+                  "y": {
+                    "type": "integer"
+                  },
+                  "width": {
+                    "type": "integer"
+                  },
+                  "height": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y",
+                  "width",
+                  "height"
+                ],
+                "additionalProperties": false
+              },
+              "center": {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer"
+                  },
+                  "y": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y"
+                ],
+                "additionalProperties": false
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "confidence_source": {
+                "type": "string",
+                "enum": [
+                  "engine",
+                  "estimated"
+                ]
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "words": {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "maxLength": 512
+                    },
+                    "bounds": {
+                      "type": "object",
+                      "properties": {
+                        "x": {
+                          "type": "integer"
+                        },
+                        "y": {
+                          "type": "integer"
+                        },
+                        "width": {
+                          "type": "integer"
+                        },
+                        "height": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "x",
+                        "y",
+                        "width",
+                        "height"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "confidence": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "confidence_source": {
+                      "type": "string",
+                      "enum": [
+                        "engine",
+                        "estimated"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "text",
+                    "bounds",
+                    "confidence",
+                    "confidence_source"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "name",
+              "bounds",
+              "center",
+              "confidence",
+              "confidence_source",
+              "line"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "matches": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ambiguous": {
+          "type": "boolean"
+        },
+        "trust_note": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "capture": {
+          "type": "object",
+          "properties": {
+            "artifact": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "path": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "id": {
+              "type": "string",
+              "maxLength": 80
+            },
+            "mime_type": {
+              "const": "image/png"
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4096
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4096
+            },
+            "expires_in_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "selection": {
+              "type": "string",
+              "maxLength": 80
+            },
+            "coordinate_space": {
+              "type": "string",
+              "maxLength": 80
+            },
+            "logical_bounds": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "width": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "height": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "width",
+                "height"
+              ],
+              "additionalProperties": false
+            },
+            "point_pixel_scale": {
+              "type": "number",
+              "minimum": 0
+            },
+            "output_scale": {
+              "type": "number",
+              "minimum": 0
+            },
+            "display_identity": {
+              "type": "string",
+              "maxLength": 256
+            }
+          },
+          "additionalProperties": false
+        },
+        "scope": {
+          "type": "string",
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "engine",
+        "provenance",
+        "fidelity",
+        "image",
+        "coordinate_space",
+        "elements",
+        "total",
+        "truncated",
+        "trust_note"
+      ],
+      "additionalProperties": false
     },
     "requires": [
       "screen.capture"
@@ -7674,6 +8888,14 @@
                   "maxLength": 256
                 },
                 "maxItems": 256
+              },
+              "materials": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "maxItems": 256
               }
             },
             "required": [
@@ -7766,6 +8988,14 @@
               "maxItems": 3
             },
             "collections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "maxItems": 256
+            },
+            "materials": {
               "type": "array",
               "items": {
                 "type": "string",
@@ -7879,6 +9109,14 @@
               "maxItems": 3
             },
             "collections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "maxItems": 256
+            },
+            "materials": {
               "type": "array",
               "items": {
                 "type": "string",
@@ -8048,6 +9286,14 @@
               "maxItems": 3
             },
             "collections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "maxItems": 256
+            },
+            "materials": {
               "type": "array",
               "items": {
                 "type": "string",
@@ -8441,6 +9687,7 @@
           "type": "string",
           "enum": [
             "CYCLES",
+            "BLENDER_EEVEE",
             "BLENDER_EEVEE_NEXT"
           ]
         },
@@ -8782,6 +10029,138 @@
     "timeout_ms": 30000,
     "dry_run": true,
     "interactive_consent": true,
+    "backends": [
+      "blender"
+    ]
+  },
+  {
+    "name": "blender.file.save_new",
+    "version": "1.0",
+    "description": "Save a copy of the current scene as a new .blend in the workspace; never replaces an existing file.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "changed": {
+          "type": "boolean",
+          "const": true
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "copy": {
+          "type": "boolean",
+          "const": true
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "changed",
+        "path",
+        "copy",
+        "bytes",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "blender.modify"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 30000,
+    "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "blender"
+    ]
+  },
+  {
+    "name": "blender.file.inspect",
+    "version": "1.0",
+    "description": "List the objects and materials stored in a workspace .blend without opening it.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "objects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "maxItems": 2000
+        },
+        "materials": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "maxItems": 2000
+        }
+      },
+      "required": [
+        "path",
+        "bytes",
+        "sha256",
+        "objects",
+        "materials"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "blender.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 30000,
+    "dry_run": true,
+    "interactive_consent": false,
     "backends": [
       "blender"
     ]
@@ -10240,6 +11619,468 @@
     "idempotency": "read_only",
     "timeout_ms": 10000,
     "dry_run": true,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "route.plan",
+    "version": "1.0",
+    "description": "Plan, without executing, which route an action would take: native operation (1), application API or MCP (2), accessibility element (3) or pixel input (4). Name an intent and Semwright proposes the equivalent routes it knows at every level, or pass candidate commands whose equivalence the caller asserts, or both. Selects the lowest available, non-denied level, explains every rejection and says what an unplannable route still needs. Never falls back automatically; execution re-checks policy.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "candidates"
+          ]
+        },
+        {
+          "required": [
+            "intent"
+          ]
+        }
+      ],
+      "properties": {
+        "intent": {
+          "enum": [
+            "text.set",
+            "text.read",
+            "element.activate",
+            "value.set",
+            "toggle.set",
+            "option.select",
+            "object.transform",
+            "app.open"
+          ]
+        },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "app": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "ref": {
+              "type": "string",
+              "maxLength": 80,
+              "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+            },
+            "tab": {
+              "type": "string",
+              "maxLength": 80,
+              "pattern": "^(ui|win|app|dom|tab|frame|screen|process):[0-9a-f]{32}$"
+            },
+            "node_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "object": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "role": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        },
+        "value": {},
+        "candidates": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "args": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "selected",
+        "candidates",
+        "equivalence",
+        "escalation",
+        "execution_rechecks"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "selected": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "index",
+                "command",
+                "route",
+                "provider_id",
+                "route_level",
+                "level",
+                "fidelity",
+                "status",
+                "reason"
+              ],
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "command": {
+                  "type": "string"
+                },
+                "route": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "provider_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "route_level": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 4
+                },
+                "level": {
+                  "enum": [
+                    "broker",
+                    "native",
+                    "app_api",
+                    "accessibility",
+                    "pixel_input",
+                    null
+                  ]
+                },
+                "fidelity": {
+                  "enum": [
+                    "broker",
+                    "exact",
+                    "structured",
+                    "typed_after_shadow",
+                    "bulk_after_shadow",
+                    "opaque_adopt",
+                    "semantic",
+                    "visual",
+                    null
+                  ]
+                },
+                "status": {
+                  "enum": [
+                    "selected",
+                    "eligible",
+                    "unavailable",
+                    "unsupported",
+                    "policy_denied",
+                    "unknown_command",
+                    "stale_reference",
+                    "invalid_reference",
+                    "needs_target",
+                    "not_installed"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "risk": {
+                  "type": "string"
+                },
+                "policy_preview": {
+                  "type": "object"
+                },
+                "fixture": {
+                  "const": true
+                },
+                "args": {
+                  "type": "object"
+                },
+                "proposed_by": {
+                  "enum": [
+                    "semwright",
+                    "caller"
+                  ]
+                },
+                "note": {
+                  "type": "string"
+                },
+                "missing": {
+                  "type": "string"
+                },
+                "resolve_with": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "command",
+                        "args"
+                      ],
+                      "properties": {
+                        "command": {
+                          "type": "string"
+                        },
+                        "args": {
+                          "type": "object"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "command",
+              "route",
+              "provider_id",
+              "route_level",
+              "level",
+              "fidelity",
+              "status",
+              "reason"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "command": {
+                "type": "string"
+              },
+              "route": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "route_level": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 4
+              },
+              "level": {
+                "enum": [
+                  "broker",
+                  "native",
+                  "app_api",
+                  "accessibility",
+                  "pixel_input",
+                  null
+                ]
+              },
+              "fidelity": {
+                "enum": [
+                  "broker",
+                  "exact",
+                  "structured",
+                  "typed_after_shadow",
+                  "bulk_after_shadow",
+                  "opaque_adopt",
+                  "semantic",
+                  "visual",
+                  null
+                ]
+              },
+              "status": {
+                "enum": [
+                  "selected",
+                  "eligible",
+                  "unavailable",
+                  "unsupported",
+                  "policy_denied",
+                  "unknown_command",
+                  "stale_reference",
+                  "invalid_reference",
+                  "needs_target",
+                  "not_installed"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "risk": {
+                "type": "string"
+              },
+              "policy_preview": {
+                "type": "object"
+              },
+              "fixture": {
+                "const": true
+              },
+              "args": {
+                "type": "object"
+              },
+              "proposed_by": {
+                "enum": [
+                  "semwright",
+                  "caller"
+                ]
+              },
+              "note": {
+                "type": "string"
+              },
+              "missing": {
+                "type": "string"
+              },
+              "resolve_with": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "command",
+                      "args"
+                    ],
+                    "properties": {
+                      "command": {
+                        "type": "string"
+                      },
+                      "args": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "equivalence": {
+          "enum": [
+            "asserted_by_caller",
+            "declared_by_semwright",
+            "mixed"
+          ]
+        },
+        "escalation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "automatic",
+            "allowed_after",
+            "forbidden_after",
+            "how"
+          ],
+          "properties": {
+            "automatic": {
+              "const": false
+            },
+            "allowed_after": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "forbidden_after": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "how": {
+              "type": "string"
+            },
+            "ladder": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "execution_rechecks": {
+          "const": true
+        },
+        "intent": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "description"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": false,
     "interactive_consent": false,
     "backends": [
       "core"
@@ -18995,7 +20836,7 @@
   {
     "name": "project.asset.register",
     "version": "1.0",
-    "description": "Register one logical file asset and immediately reconcile its bounded current observation.",
+    "description": "Register one logical file asset and immediately reconcile its bounded current observation. A path that already has a live identity is rejected with Conflict instead of creating a duplicate.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -19027,7 +20868,8 @@
         "max_bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 4194304
+          "maximum": 4194304,
+          "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
         }
       },
       "required": [
@@ -19158,6 +21000,14 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256
+        },
+        "expected_revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^rev_[0-9a-f]{32}$",
+          "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
         }
       },
       "required": [
@@ -19225,7 +21075,16 @@
         "max_bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 4194304
+          "maximum": 4194304,
+          "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+        },
+        "expected_revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^rev_[0-9a-f]{32}$",
+          "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
         }
       },
       "required": [
@@ -19306,7 +21165,16 @@
         "max_bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 4194304
+          "maximum": 4194304,
+          "description": "Inclusive observation ceiling in bytes; defaults to and may not exceed 4194304 (4 MiB). A larger file fails with ResourceExhausted and nothing is recorded."
+        },
+        "expected_revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^rev_[0-9a-f]{32}$",
+          "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
         }
       },
       "required": [
@@ -19372,6 +21240,14 @@
         "asset": {
           "type": "string",
           "pattern": "^asset_[0-9a-f]{32}$"
+        },
+        "expected_revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^rev_[0-9a-f]{32}$",
+          "description": "If-Match precondition: the asset's current latest revision, or null when none has been observed. A mismatch fails with Conflict and changes nothing."
         }
       },
       "required": [

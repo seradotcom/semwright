@@ -1,12 +1,12 @@
 # Blender semantic completeness
 
-Target runtime: **Blender 4.5.14 LTS**.
+Target runtime: **Blender 5.3** (latest stable). Certified runtimes: **Blender 5.3.1** and **Blender 4.5.17 LTS**, both verified end to end in CI. See [Blender versions](#blender-versions).
 
 Semwright calls the first-party Blender driver semantically complete inside the managed persistent-authoring boundary defined here. Completeness does not mean mirroring every Python method, editor action or context-sensitive operator. It means an agent can discover, address, inspect and mutate the supported Blender authoring model without falling back to pixels, coordinates, arbitrary Python or generic `bpy.ops` invocation.
 
 ## Generic RNA substrate
 
-The version-pinned substrate provides:
+The substrate provides, on every certified runtime:
 
 - allowlisted persistent `bpy.data` roots and generation-bound opaque refs;
 - root-type and concrete RNA type discovery/description;
@@ -31,7 +31,7 @@ Deep relation traversal means one persistent root can reach subobjects such as m
 | Cameras / lights / light probes / worlds | Managed | datablock lifecycle + RNA properties/relations |
 | Modifiers | Managed | modifier lifecycle + RNA properties |
 | Constraints | Managed | Object and PoseBone constraint lifecycle + RNA properties |
-| Blender 4.5 Actions | Managed | Action slots, layers, keyframe strips, channelbags and F-Curves |
+| Layered Actions (Blender 4.4+) | Managed | Action slots, layers, keyframe strips, channelbags and F-Curves |
 | F-Curves | Managed | keyframe lifecycle, typed F-Curve modifiers and generic RNA editing |
 | NLA | Managed | track/strip lifecycle + RNA |
 | Sequence Editor | Managed | editor ensure; scoped media/datablock/meta/effect strips; strip modifiers; removal |
@@ -53,6 +53,7 @@ Deep relation traversal means one persistent root can reach subobjects such as m
 | Compositor / shader / texture node trees | Managed | node-tree traversal and generic node graph semantics |
 | Scoped file-backed assets | Managed | allowlisted image/sound/font/movie/cache/volume loading from workspace |
 | Render settings / still render | Managed | curated render commands + nested RNA settings |
+| Professional modeling / UV / bake actions | Managed | 16 fixed typed operations (modifier apply, boolean, remesh, decimate, normals, shading, merge, triangulate, separate, join, origin, transform apply, convert, UV unwrap/pack, texture bake) |
 | Add-ons / operators | Discovery only | bounded introspection; no generic invocation |
 
 ## Property classification
@@ -65,15 +66,22 @@ Every property in the managed RNA graph is classified as one of:
 - `runtime_owned`: metadata/back-references/evaluated runtime state;
 - `unsupported_by_design`: crosses code, filesystem, network or ambient-authority boundaries.
 
-The CI-generated `RNA_COVERAGE.json` is produced by the pinned Blender 4.5.14 runtime. Certification requires:
+CI generates `RNA_COVERAGE.json` from each certified Blender runtime. Certification requires, per runtime:
 
 - zero unclassified persistent ID types;
 - zero unresolved relation target types;
-- zero unavailable declared roots;
+- only the version-specific roots below unavailable;
 - at least 1,000 reachable authoring RNA types;
 - no `*_OT_*` operator classes in the reachable authoring graph;
 - no Window/Screen/Area/Region/Space/Operator/UI runtime types in that graph;
-- distinct managed roots for `GreasePencil` and `GreasePencilv3`, with modern Layer/Frame/Drawing RNA reachable.
+- a managed root for layered Grease Pencil data, with modern Layer/Frame/Drawing RNA reachable.
+
+| Runtime | Managed roots | Reachable RNA types | Unavailable roots | Layered Grease Pencil root |
+|---|---:|---:|---|---|
+| Blender 5.3.1 | 34 | 1,392 | `grease_pencils_v3` (renamed) | `grease_pencils` (`GreasePencil`) |
+| Blender 4.5.17 LTS | 34 | 1,255 | `annotations` (added in 5.0) | `grease_pencils_v3` (`GreasePencilv3`) |
+
+Counts come from `crates/driver-blender/tools/rna_coverage.py` (December 2026); CI recomputes them on every run. Blender 5 split the old Grease Pencil data in two: layered Grease Pencil moved to `grease_pencils`, and legacy annotation data became the `Annotation` ID under the new `annotations` root. The typed Grease Pencil operations accept the layered root of whichever version is running.
 
 The full matrix is retained as a CI artifact instead of committing tens of thousands of generated property rows to Git.
 
@@ -91,4 +99,27 @@ Semantic completeness does **not** authorize:
 - Window/Screen/Workspace/editor runtime state;
 - network access.
 
-Where Blender 4.5 exposes lifecycle only through context-sensitive operators and no dedicated context-safe wrapper exists, that lifecycle remains outside the generic semantic substrate rather than becoming an escape hatch. The bounded armature Edit Mode transaction is an explicit reviewed exception: the operator and transition are fixed internally and are not agent-selectable.
+Where Blender exposes lifecycle only through context-sensitive operators and no dedicated context-safe wrapper exists, that lifecycle remains outside the generic semantic substrate rather than becoming an escape hatch. The bounded armature Edit Mode transaction is an explicit reviewed exception: the operator and transition are fixed internally and are not agent-selectable.
+
+The professional operations in `crates/driver-blender/src/operations.py` are a second reviewed exception of the same kind. Each capability maps to one fixed Blender operator or data API call; operator identifiers, modes, context, output targets and every argument outside the typed schema are fixed internally, and the driver's catalog test rejects any operator call in that file outside the reviewed list. Context-free data APIs (bmesh, Mesh methods, modifiers) are used wherever Blender offers them.
+
+## Blender versions
+
+Blender 5 is the official target. The driver certifies two release series and still runs on others:
+
+| Blender | Status | What happens |
+|---|---|---|
+| 5.3.x | Certified | Full operation set, verified in CI. |
+| 4.5.x LTS | Certified | Full operation set, verified in CI. |
+| 4.2 or newer, other series (for example 5.2, or 6.x when it ships) | Compatibility mode | The driver starts, probes the APIs each operation family needs and turns off only the families this Blender lacks. Reports state the version and that it is not certified. |
+| Older than 4.2 | Refused | The driver does not start and names the certified versions. |
+
+The probe (`features()` in `src/bridge.py`) checks layered Actions, layered Grease Pencil, the strip-based Sequencer, hair Curves, bone collections, node tree interfaces and the bundled glTF exporter. A disabled family answers `Unsupported` with the missing API and the certified versions. `driver.blender.introspect.summary` and the driver health report include the running version, whether it is certified and the disabled features. On an uncertified version, any failure that could come from Blender itself names that version, so a version problem is never reported as an ordinary failure. Risky operations keep the same approval rules on every version.
+
+Where the evidence comes from: the semantic, adoption and professional operations oracles run on both certified series in `blender-semantic.yml`. This sandboxed driver runs on Linux only, so its evidence is Linux evidence; macOS and Windows runs of the certified series come from the add-on bridge. The authoring, adversarial lab, Tideling and effects lanes still pin Blender 4.5.14 and have no Blender 5 evidence yet.
+
+Version differences the shared code handles:
+
+- EEVEE is `BLENDER_EEVEE_NEXT` in 4.2 to 4.5 and `BLENDER_EEVEE` in 5.x. `blender.render.settings` accepts either name and applies the one the running Blender registers.
+- `Material.use_nodes` and `World.use_nodes` are deprecated in 5.x (removal planned for 6.0) because node trees are always on. The code reads and writes the flag only where it still exists and is not deprecated.
+- Layered Grease Pencil lives in `grease_pencils_v3` on 4.x and in `grease_pencils` on 5.x (see the RNA coverage table).

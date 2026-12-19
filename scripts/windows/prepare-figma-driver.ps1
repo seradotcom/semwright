@@ -70,7 +70,7 @@ if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash.ToLowerInvaria
     throw 'Installed driver digest changed during copying; do not enable it.'
 }
 $manifest = [ordered]@{
-    manifest_version = 1; protocol = 2; id = 'figma'; version = '1.0.0'; publisher = 'semwright'
+    manifest_version = 1; protocol = 2; id = 'figma'; version = '1.1.0'; publisher = 'semwright'
     executable = $installed; sha256 = $expected
     application = @{ desktop_id = $null; process_names = @('figma', 'Figma'); supported_versions = @() }
     transport = 'stdio_v1'; mounts = @(); system_config = @(); network = $false; loopback_port = 38471

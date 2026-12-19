@@ -4,10 +4,11 @@ import hashlib
 import struct
 import tempfile
 import os
+import secrets
 import stat
 from pathlib import Path
 
-from .validation import CommandError, validate
+from .validation import CommandError, ensure_nodes, validate
 from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
@@ -27,14 +28,23 @@ def require_new(items, name):
 
 class Workspace:
     def __init__(self, root):
-        self.root = Path(root)
-        if not self.root.is_absolute() or self.root == Path("/") or self.root.resolve(strict=True) != self.root:
-            raise ValueError("Blender workspace must be a canonical absolute non-root directory")
+        root = Path(root)
+        if not root.is_absolute():
+            raise ValueError("Blender workspace must be an absolute directory")
+        # The owner names the root once; keep its canonical form so later checks compare like
+        # with like (macOS /var -> /private/var, Windows 8.3 short names).
+        try:
+            self.root = root.resolve(strict=True)
+        except OSError:
+            raise ValueError("Blender workspace must exist") from None
+        if self.root.parent == self.root:
+            raise ValueError("Blender workspace must not be a filesystem root")
         if not self.root.is_dir():
             raise ValueError("Blender workspace must exist")
 
     def path(self, relative, suffix, existing=False):
-        if (not isinstance(relative, str) or not relative or "\x00" in relative
+        # Workspace paths use "/" on every OS; backslashes and drive or stream colons are refused.
+        if (not isinstance(relative, str) or not relative or any(c in relative for c in "\x00\\:")
                 or relative.startswith("/") or any(p in ("", ".", "..") for p in relative.split("/"))):
             raise CommandError("PolicyDenied", "Path must be a clean relative workspace path")
         path = self.root.joinpath(relative)
@@ -61,7 +71,28 @@ class Workspace:
 def object_info(obj):
     return {"name": obj.name, "type": obj.type, "location": list(obj.location),
             "rotation": list(obj.rotation_euler), "scale": list(obj.scale),
-            "collections": [collection.name for collection in obj.users_collection]}
+            "collections": [collection.name for collection in obj.users_collection],
+            "materials": [slot.material.name for slot in list(getattr(obj, "material_slots", ()))[:256]
+                          if slot.material is not None]}
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
+
+
+def publish_new(temporary, target):
+    """Move a finished file into place without ever replacing an existing one."""
+    if os.name == "nt":
+        os.rename(temporary, target)  # Windows rename refuses an existing target.
+        return
+    os.link(temporary, target)  # link() refuses an existing target atomically.
+    os.unlink(temporary)
 
 
 def _cycles_devices(preferences):
@@ -81,6 +112,23 @@ def _cycles_device_info(device):
         if not isinstance(result[key], str) or len(result[key]) > 256 or "\x00" in result[key]:
             raise CommandError("ResourceExhausted", "Cycles device identity exceeds its bounded contract")
     return result
+
+
+EEVEE_IDENTIFIERS = ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
+
+
+def render_engine_identifier(scene, engine):
+    """Map either EEVEE spelling to the one this Blender build registers.
+
+    Blender 4.2-4.5 calls EEVEE `BLENDER_EEVEE_NEXT`; Blender 5 renamed it back to `BLENDER_EEVEE`.
+    """
+    if engine not in EEVEE_IDENTIFIERS:
+        return engine
+    available = {item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items}
+    for candidate in (engine,) + EEVEE_IDENTIFIERS:
+        if candidate in available:
+            return candidate
+    return engine
 
 
 def configure_cycles(bpy, scene, device, backend):
@@ -226,7 +274,7 @@ class Commands:
             material.diffuse_color = args.get("color", [0.8, 0.8, 0.8, 1.0])
             material.roughness = args.get("roughness", 0.5)
             material.metallic = args.get("metallic", 0.0)
-            material.use_nodes = True
+            ensure_nodes(material)
             shader = material.node_tree.nodes.get("Principled BSDF")
             if shader is not None:
                 shader.inputs["Base Color"].default_value = material.diffuse_color
@@ -244,7 +292,7 @@ class Commands:
                 obj.data.materials.append(material)
             return {"changed": True}
         if command == "blender.render.settings":
-            target_engine = args.get("engine", scene.render.engine)
+            target_engine = render_engine_identifier(scene, args.get("engine", scene.render.engine))
             if ("device" in args or "backend" in args) and target_engine != "CYCLES":
                 raise CommandError("Unsupported", "Device selection is supported for Cycles only")
             if args.get("device") == "CPU" and args.get("backend", "AUTO") != "AUTO":
@@ -256,7 +304,7 @@ class Commands:
             scene.render.resolution_percentage = 100
             if "engine" in args:
                 try:
-                    scene.render.engine = args["engine"]
+                    scene.render.engine = render_engine_identifier(scene, args["engine"])
                 except TypeError as error:
                     raise CommandError("Unsupported", "Requested render engine is absent") from error
             if "samples" in args:
@@ -291,6 +339,17 @@ class Commands:
                 raise CommandError("BackendFailed", "Save did not finish")
             os.chmod(target, 0o600)
             return {"changed": True, "path": args["path"], "copy": True}
+        if command == "blender.file.save_new":
+            return self.save_new(args)
+        if command == "blender.file.inspect":
+            target = self.workspace.path(args["path"], ".blend", existing=True)
+            digest, size = file_digest(target)
+            # Reading names through the library loader leaves the open scene untouched.
+            with bpy.data.libraries.load(target, link=False) as (source, _destination):
+                objects = [str(name) for name in list(source.objects)[:2000]]
+                materials = [str(name) for name in list(source.materials)[:2000]]
+            return {"path": args["path"], "bytes": size, "sha256": digest,
+                    "objects": objects, "materials": materials}
         if command == "blender.file.open":
             target = self.workspace.path(args["path"], ".blend", existing=True)
             # Opening user-provided .blend files must not authorize embedded Python/driver scripts.
@@ -299,6 +358,30 @@ class Commands:
                 raise CommandError("BackendFailed", "Open did not finish")
             return {"changed": True, "path": args["path"], "use_scripts": False}
         raise CommandError("Unsupported", "Unimplemented host command")
+
+    def save_new(self, args):
+        target = self.workspace.path(args["path"], ".blend")
+        if os.path.lexists(target):
+            raise CommandError("Conflict", "File exists; save_new never replaces a file")
+        directory = os.path.dirname(target)
+        temporary = os.path.join(directory, f".semwright-save-{secrets.token_hex(8)}.blend")
+        try:
+            result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
+            if "FINISHED" not in result:
+                raise CommandError("BackendFailed", "Save did not finish")
+            os.chmod(temporary, 0o600)
+            try:
+                publish_new(temporary, target)
+            except FileExistsError as error:
+                raise CommandError("Conflict", "File exists; save_new never replaces a file") from error
+        finally:
+            for leftover in (temporary, temporary + "1"):
+                try:
+                    os.unlink(leftover)
+                except FileNotFoundError:
+                    pass
+        digest, size = file_digest(target)
+        return {"changed": True, "path": args["path"], "copy": True, "bytes": size, "sha256": digest}
 
     def export_glb(self, args):
         """One fixed exporter, a closed collection and a new atomic artifact."""

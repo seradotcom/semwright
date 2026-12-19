@@ -32,17 +32,158 @@ Some native window managers expose class identifiers rather than desktop-file ID
 
 Named filesystem grants use `[[policy.filesystem]]`, with `name`, canonical absolute
 `path`, `read` and `write`. Roots may not overlap daemon runtime, state, configuration,
-`/proc`, `/sys`, `/dev` or `/run`. A root must not be `/`. The Linux implementation uses
+`/proc`, `/sys`, `/dev` or `/run`. A root must not be `/`. Credential, autostart and PATH
+locations in the home directory (such as `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/autostart`,
+`~/.config/systemd`, `~/.local/bin` and shell startup files) cannot be granted as a whole, through
+an ancestor or for writing; a read-only grant of one file inside one remains possible. The Linux implementation uses
 FD-relative resolution and atomic writes; it does not merely compare string prefixes.
 See [security](security.md) for trusted-root and application-path limitations.
 
 Risk classes `destructive`, `secret_access`, `code_execution` and `privilege_sensitive`
 always need human approval after capability checks. `confirm_mutations=true` adds a gate
-for ordinary mutations. Run the daemon **in the foreground** with `--approval-console`.
-The operator types the exact challenge on that terminal. Other broker I/O is blocked
-while the prompt is active. No `confirmed:true`, `--yes`, MCP elicitation response or
-recipe input substitutes for this decision. A systemd user service has no approval
-console and returns `ConsentRequired`.
+for ordinary mutations. The broker asks the person at the desktop in one of two ways:
+
+- `--approval-dialog`: a broker-owned desktop window with the buttons **Approve once**,
+  **Approve for this session** (only when a session permission is offered) and **Decline**.
+  Windows uses a task dialog, macOS `osascript`, and Linux `zenity` from `/usr/bin` in a
+  graphical session. Closing the window, Escape, or no answer within two minutes declines.
+  **Approve for this session** issues the narrowest permission, `session-command`. A broker
+  started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
+  (no graphical session, no `zenity`), the broker still starts; ordinary changes can then be
+  approved only in a client form (below) and every other approval is refused.
+- `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
+  its terminal. This mode also offers `session-provider`.
+
+In `--approval-dialog` mode, an MCP client that supports form elicitation is asked first about
+ordinary changes (`mutating_reversible` and `mutating`) to its own requests. It shows **Approve
+once**, **Decline** and **Open the Semwright window**. A client's answer cannot be attributed to a
+person (a client can answer forms with a hook or an automatic mode), so it can approve only that
+single operation, and the operation is recorded as `allow_after_client_confirmation` rather than
+`allow_after_confirmation`. Session permissions, and every `destructive`, `secret_access`,
+`code_execution` or `privilege_sensitive` action, are asked only in the broker's window. A client
+that cannot show the form, or fails to, falls back to the window; a dismissed form declines.
+
+Apart from those single ordinary approvals, the question and the answer stay inside the broker process. Other broker I/O,
+including Semwright's own desktop input, is blocked while the question is open, so an agent
+cannot use Semwright to answer it. No `confirmed:true`, `--yes` or recipe input substitutes for
+this decision, and an MCP elicitation response counts only as the single ordinary approval
+described above. A tool outside Semwright that controls the same
+desktop could still press the window's buttons; use the console mode when that matters. A
+systemd user service has no approval console and returns `ConsentRequired`.
+
+## Last-resort pixel route (Windows)
+
+Semantic routes come first: application drivers, then UI Automation (`ui.*`). When a surface
+exposes neither, three commands let an agent see a window and act on it by position. Each one is
+bound to a live `win:` reference from `window.list`; none of them can address the whole screen.
+
+- `screen.capture_window` (`screen.capture` grant, `secret_access`) takes one frame of that window
+  with Windows.Graphics.Capture, without the system picker. Windows draws its capture border
+  around the window while the frame is taken. It is approved like any other `secret_access`
+  action, with one difference: the approval window also offers **Approve for this session**, which
+  lets later captures of that same window reference in that session run without asking, within the
+  usual session permission limits. It is the only `secret_access` command a session permission can
+  cover; it never extends to another window, another command or another session, and a window
+  whose title or process changed gets a new reference and asks again. The PNG is reduced so its longest edge is at most `max_edge` (default
+  1568 pixels), saved as a private artifact that is deleted after two minutes, and its SHA-256 is
+  recorded. `semwright-mcp` hands the image to the model as MCP image content after checking the
+  file against that size and hash; pass `include_image: false` to keep only the file. The audit
+  log never contains image bytes.
+- `pointer.click_at` and `pointer.drag` (`input.pointer` grant, `mutating`) click, double-click or
+  drag inside that window. The window must be in the foreground. With `capture`, `x` and `y` are
+  pixels of that capture's image and the broker converts them; without it they are whole window
+  pixels. A capture id belongs to the session that took it and aims clicks for ten minutes. The
+  broker refuses a point outside the window or off every monitor, a point another window covers,
+  a capture from a different window, and a window resized since the capture. It checks the window
+  position again immediately before the input, so a window that moved in between is not clicked.
+  A drag checks the end point again before releasing the button: if the window moved or another
+  window now covers that point, it presses Escape to cancel the drag, then releases the button and
+  reports a conflict. Capture files left by a broker that stopped early are deleted when the
+  broker starts again.
+
+Coordinates are physical pixels. Image pixel (0, 0) is the top-left corner of the window's visible
+frame, the same rectangle the capture shows. The broker measures the window, the monitors and the
+cursor with a per-monitor DPI aware thread, so that positions are meant to stay exact on scaled
+displays and on monitors left of or above the primary one. That is the design; it has not yet been
+exercised on a real desktop (see [compatibility](compatibility.md)). The result reports `origin` (the frame's top-left on the
+virtual desktop), `dpi_scale` and `image_scale`. A click reports `delivery_verified: false`:
+verify the effect with `ui.*`, a driver, or a fresh capture.
+
+## Session permissions for ordinary mutations
+
+Typing one challenge per edit does not scale to real work, and an operator who approves the
+same prompt a hundred times stops reading it. When `confirm_mutations=true`, the approval
+prompt for an ordinary mutation (`mutating_reversible` or `mutating`) of an installed driver
+therefore offers three answers on the same trusted console (the approval window offers the
+first two as **Approve once** and **Approve for this session**):
+
+| Answer | Effect |
+|---|---|
+| `approve <challenge>` | This operation only. |
+| `session-command <challenge>` | This operation, and later uses of the same command. |
+| `session-provider <challenge>` | This operation, and any command of the same provider at this risk or lower. |
+
+A session permission is a decision by the operator, never by the client. It exists only in
+broker memory and is bound to the broker session, the provider and its current generation,
+the resolved target application and the approved risk as a ceiling. A permission approved
+for a reversible edit does not cover a non-reversible one. It is not persisted, not
+transferable to another session, and not visible to or extendable by the wire protocol.
+
+Only typed driver operations are eligible. Builtin commands such as raw keyboard and pointer
+input, generic UI automation, browser control, filesystem writes, recipes and workflow replay
+keep one prompt per operation: their effect depends on free-form arguments or on whatever
+currently holds focus, so one approval says little about the next call. Imported MCP tools
+and plugins are not eligible either. The one exception is `screen.capture_window`, described above: its permission is pinned to
+one window reference and covers no other command.
+
+The broker returns to the operator, with a fresh prompt, when any of these happens:
+
+- the command is `destructive`, `secret_access`, `code_execution` or `privilege_sensitive`.
+  These classes ask every time and never carry a session offer;
+- the request falls outside the permission: another session, provider, provider generation,
+  application, command (for `session-command`) or a higher risk;
+- the permission reaches `max_operations` or `ttl_seconds`;
+- more than `max_operations_per_minute` operations arrive within one minute;
+- one operation carries a collection larger than `max_items_per_operation` in its
+  arguments, for example a long list of node identifiers. The broker asks about that
+  operation and keeps the permission for the small ones that follow;
+- the provider reports that it now works on a different document, project or scene (the
+  `context.changed` provider event). The Figma driver emits it when a plugin session for
+  another document connects;
+- an operation ends with an uncertain outcome, or `max_consecutive_failures` operations
+  fail in a row;
+- the session ends or the broker restarts.
+
+These triggers are fixed broker rules. No model output, Skill text or client argument can
+relax them. Limits are owner configuration and are read only at startup:
+
+```toml
+[policy.session_grants]
+enabled = true                  # false: one prompt per operation, no session offer
+ttl_seconds = 1800              # 1..=28800
+max_operations = 200            # 1..=10000
+max_operations_per_minute = 60  # 1..=600
+max_consecutive_failures = 3    # 1..=100
+max_items_per_operation = 25    # 1..=10000
+```
+
+When a prompt appears for an operation that a permission would otherwise cover, the console
+states the reason on an `Asked because:` line.
+
+The size check counts the largest array or nested object anywhere in the validated
+arguments. It needs no provider cooperation and no knowledge of field names, so it applies
+equally to every driver. It is deliberately conservative: a long list that is not a list of
+targets also asks.
+
+Every audit record of an operation that created or used a session permission carries its
+`grant` identifier. The approving operation is recorded as `allow_after_confirmation` and
+later covered operations as `allow_under_grant`, so the full extent of one operator decision
+can be reconstructed from the audit chain. The same decision string is returned to the
+client in `execution.policy_decision`.
+
+Application scope, capability grants, filesystem roots and `policy.deny` are evaluated for
+every operation before a session permission is consulted. A session permission can only
+remove a repeated prompt; it cannot authorize anything that policy would deny.
 
 Portal permission is an additional boundary. Approving a broker action does not dismiss
 a compositor's chooser; approving a chooser does not grant every command in the broker.

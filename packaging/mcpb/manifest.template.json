@@ -1,0 +1,34 @@
+{
+  "manifest_version": "0.3",
+  "name": "semwright",
+  "display_name": "Semwright",
+  "version": "@VERSION@",
+  "description": "Let Claude use real desktop apps like Blender and Godot through typed, permission-checked operations.",
+  "long_description": "Semwright gives Claude typed operations for real applications (Blender, Godot, LibreOffice, OBS and more) instead of raw clicks or unrestricted scripts. Every action goes through a local broker that enforces your policy and keeps an audit trail.\n\nThe extension starts the local broker on demand with an **observe-only** policy. Nothing on your computer is changed until you widen the policy yourself, and sensitive actions always need your approval.",
+  "author": {
+    "name": "Semwright",
+    "url": "https://semwright.com"
+  },
+  "homepage": "https://semwright.com",
+  "documentation": "https://github.com/seradotcom/semwright/blob/main/docs/quickstart.md",
+  "support": "https://github.com/seradotcom/semwright/issues",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/seradotcom/semwright.git"
+  },
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["blender", "godot", "desktop", "automation", "governance", "mcp"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/bin/@MCP_BINARY@",
+    "mcp_config": {
+      "command": "${__dirname}/server/bin/@MCP_BINARY@",
+      "args": ["--start-broker"],
+      "env": {}
+    }
+  },
+  "tools_generated": true,
+  "compatibility": {
+    "platforms": ["@PLATFORM@"]
+  }
+}

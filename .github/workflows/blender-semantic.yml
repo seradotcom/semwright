@@ -11,6 +11,7 @@ on:
       - "schemas/builtin-provenance.json"
       - ".github/workflows/blender-semantic.yml"
       - "scripts/dev/ci-driver-bwrap-profile.sh"
+      - "scripts/ci/fetch-blender.sh"
 
 permissions:
   contents: read
@@ -23,10 +24,24 @@ env:
 
 jobs:
   blender-semantic:
+    name: Blender ${{ matrix.blender }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      # Certified series: the latest stable Blender 5 release and the 4.5 LTS line.
+      matrix:
+        include:
+          - blender: "5.3.1"
+            series: "5.3"
+            version_line: "Blender 5.3.1"
+            sha256: 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe
+          - blender: "4.5.17"
+            series: "4.5"
+            version_line: "Blender 4.5.17 LTS"
+            sha256: b7d09d1aa7c346fed1e56390e815dbf1589d47324734fbad9e2007fe75ca0b8d
     env:
-      SEMWRIGHT_TEST_BLENDER_ROOT: /usr/local/blender-4.5.14-linux-x64
+      SEMWRIGHT_TEST_BLENDER_ROOT: /usr/local/blender-${{ matrix.blender }}-linux-x64
     defaults:
       run:
         shell: bash
@@ -37,24 +52,26 @@ jobs:
           toolchain: 1.98.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          key: blender-semantic
+          key: blender-semantic-${{ matrix.series }}
       - name: Install verified Blender and sandbox dependencies
         env:
-          BLENDER_URL: https://download.blender.org/release/Blender4.5/blender-4.5.14-linux-x64.tar.xz
-          BLENDER_SHA256: 9ba871ff2ecd36526b77432745980b7e6664ecd0c7ca11c48849073dcfe06da3
+          BLENDER_URL: https://download.blender.org/release/Blender${{ matrix.series }}/blender-${{ matrix.blender }}-linux-x64.tar.xz
+          BLENDER_SHA256: ${{ matrix.sha256 }}
+          BLENDER_VERSION_LINE: ${{ matrix.version_line }}
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap fontconfig xz-utils libpipewire-0.3-dev
-          curl --fail --location --retry 3 --output /tmp/blender.tar.xz "$BLENDER_URL"
-          echo "$BLENDER_SHA256  /tmp/blender.tar.xz" | sha256sum --check -
+          bash scripts/ci/fetch-blender.sh "${BLENDER_URL#https://download.blender.org/release/}" "$BLENDER_SHA256" /tmp/blender.tar.xz
           sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
           rm -f /tmp/blender.tar.xz
           mkdir -p verification/blender-semantic
           "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --version | head -5 | tee verification/blender-semantic/version.log
-          test "$("$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --version | head -1)" = "Blender 4.5.14 LTS"
+          test "$("$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --version | head -1)" = "$BLENDER_VERSION_LINE"
           sha256sum "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" | tee verification/blender-semantic/blender-executable-sha256.log
           bwrap --version | tee verification/blender-semantic/bwrap-version.log
       - name: Preflight scoped Driver Host Bubblewrap
+        env:
+          SERIES: ${{ matrix.series }}
         run: |
           bash scripts/dev/ci-driver-bwrap-profile.sh verification/blender-semantic/sandbox-setup.log
           test -d /etc/fonts
@@ -71,11 +88,11 @@ jobs:
             --setenv HOME /home
             --setenv PYTHONNOUSERSITE 1
             --setenv LD_LIBRARY_PATH /workspace/blender-runtime/lib
-            --setenv BLENDER_SYSTEM_RESOURCES /workspace/blender-runtime/4.5
-            --setenv BLENDER_SYSTEM_SCRIPTS /workspace/blender-runtime/4.5/scripts
-            --setenv BLENDER_SYSTEM_EXTENSIONS /workspace/blender-runtime/4.5/extensions
-            --setenv BLENDER_SYSTEM_DATAFILES /workspace/blender-runtime/4.5/datafiles
-            --setenv BLENDER_SYSTEM_PYTHON /workspace/blender-runtime/4.5/python
+            --setenv BLENDER_SYSTEM_RESOURCES "/workspace/blender-runtime/$SERIES"
+            --setenv BLENDER_SYSTEM_SCRIPTS "/workspace/blender-runtime/$SERIES/scripts"
+            --setenv BLENDER_SYSTEM_EXTENSIONS "/workspace/blender-runtime/$SERIES/extensions"
+            --setenv BLENDER_SYSTEM_DATAFILES "/workspace/blender-runtime/$SERIES/datafiles"
+            --setenv BLENDER_SYSTEM_PYTHON "/workspace/blender-runtime/$SERIES/python"
             --setenv BLENDER_USER_RESOURCES /tmp/blender-user
           )
           bwrap "${bwrap_args[@]}" -- /plugin/tools/blender --version
@@ -92,14 +109,19 @@ jobs:
           print(json.dumps(summary, sort_keys=True))
           assert summary["unmapped_persistent_ids"] == 0, summary["unmapped_persistent_id_names"]
           assert summary["missing_relation_targets"] == [], summary["missing_relation_targets"]
-          assert summary["unavailable_roots"] == 0, summary["unavailable_roots"]
           assert summary["reachable_rna_types"] >= 1000, summary["reachable_rna_types"]
           reachable=set(data["reachable_rna_types"])
           roots=data["roots"]
-          assert roots["grease_pencils"]["status"] == "managed_root", roots["grease_pencils"]
-          assert roots["grease_pencils_v3"]["status"] == "managed_root", roots["grease_pencils_v3"]
+          # Blender 5 renamed grease_pencils_v3 to grease_pencils and moved legacy data to annotations.
+          blender5 = data["blender_version_tuple"][0] >= 5
+          expected_unavailable = {"grease_pencils_v3"} if blender5 else {"annotations"}
+          unavailable = {root for root, item in roots.items() if item["status"] == "unavailable_in_pinned_build"}
+          assert unavailable == expected_unavailable, unavailable
+          modern = "grease_pencils" if blender5 else "grease_pencils_v3"
+          assert roots[modern]["status"] == "managed_root", roots[modern]
           assert roots["grease_pencils"]["rna_type"] == "GreasePencil", roots["grease_pencils"]
-          assert roots["grease_pencils_v3"]["rna_type"] == "GreasePencilv3", roots["grease_pencils_v3"]
+          if not blender5:
+              assert roots["grease_pencils_v3"]["rna_type"] == "GreasePencilv3", roots["grease_pencils_v3"]
           for identifier in ("GreasePencilLayer","GreasePencilFrame","GreasePencilDrawing"):
               assert identifier in reachable, f"modern Grease Pencil RNA type missing: {identifier}"
           assert not any("_OT_" in identifier for identifier in reachable), "operator classes escaped semantic boundary"
@@ -108,8 +130,27 @@ jobs:
           PY
       - name: Bounded semantic security and adversarial refs
         run: |
-          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py
+          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py
           python3 crates/driver-blender/tests/semantic_security.py
+      - name: Effect snapshot oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1             --python crates/driver-blender/tests/semantic_state_oracle.py             2>&1 | tee verification/blender-semantic/semantic-state-oracle.log
+          grep -q "semantic state oracle passed" verification/blender-semantic/semantic-state-oracle.log
+      - name: Adoption scan oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/adoption_oracle.py \
+            2>&1 | tee verification/blender-semantic/adoption-oracle.log
+          grep -q "ADOPTION_ORACLE PASS" verification/blender-semantic/adoption-oracle.log
+      - name: Professional operations oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/operations_oracle.py \
+            2>&1 | tee verification/blender-semantic/operations-oracle.log
+          grep -q "operations oracle: all professional operations verified" verification/blender-semantic/operations-oracle.log
       - name: Build semantic driver and sandbox
         run: |
           cargo build --locked -p semwright-driver-blender \
@@ -118,6 +159,7 @@ jobs:
             -p semwright-cli --bin semwright \
             -p semwright-daemon --bin semwrightd
           cargo test --locked -p semwright-driver-blender --bin semwright-blender-driver -- --nocapture
+          cargo test --locked -p semwright-driver-blender --lib effect:: -- --nocapture
       - name: Direct framed protocol probe
         run: |
           VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="semwright-driver-blender") | .version')
@@ -125,7 +167,7 @@ jobs:
             --driver "$GITHUB_WORKSPACE/target/debug/semwright-blender-driver" \
             --version "$VERSION" \
             --blender-root "$SEMWRIGHT_TEST_BLENDER_ROOT"
-      - name: Real semantic DriverProvider against Blender 4.5.14
+      - name: Real semantic DriverProvider against Blender ${{ matrix.blender }}
         env:
           SEMWRIGHT_TEST_BLENDER: "1"
           SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
@@ -145,13 +187,13 @@ jobs:
             --python demos/tideling/automation/export_contract_test.py 2>&1 | tee verification/blender-semantic/glb-export.log
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: blender-driver-${{ github.sha }}
+          name: blender-driver-${{ matrix.blender }}-${{ github.sha }}
           path: target/debug/semwright-blender-driver
           retention-days: 7
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: blender-semantic-evidence-${{ github.sha }}
+          name: blender-semantic-evidence-${{ matrix.blender }}-${{ github.sha }}
           path: verification/blender-semantic
           retention-days: 14
 

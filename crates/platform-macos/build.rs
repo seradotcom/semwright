@@ -6,6 +6,7 @@ fn main() {
         "Accessibility.swift",
         "Input.swift",
         "Capture.swift",
+        "TextRecognition.swift",
         "Platform.swift",
     ] {
         println!("cargo:rerun-if-changed=native/{f}");
@@ -68,6 +69,7 @@ fn main() {
         "Accessibility.swift",
         "Input.swift",
         "Capture.swift",
+        "TextRecognition.swift",
         "Platform.swift",
     ] {
         c.arg(format!("native/{f}"));
@@ -79,6 +81,7 @@ fn main() {
         "ScreenCaptureKit",
         "ImageIO",
         "UniformTypeIdentifiers",
+        "Vision",
         "Security",
         "ServiceManagement",
         "Carbon",

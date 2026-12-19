@@ -95,6 +95,23 @@ jobs:
           cp validated-manifest/V1_DISTRIBUTION_MANIFEST.json publish/
           cp validated-manifest/SHA256SUMS publish/
           (cd publish && sha256sum -c SHA256SUMS)
+      - name: Add Claude Desktop bundles and the one-command installers
+        run: |
+          set -euo pipefail
+          # The .mcpb files were built from the packages verified above; the installers
+          # look up each package in SHA256SUMS, so every added asset is listed there too.
+          extras=()
+          while IFS= read -r -d '' file; do extras+=("$file"); done < \
+            <(find release-assets -type f -name '*.mcpb' -print0 | sort -z)
+          test "${#extras[@]}" -eq 4
+          extras+=(scripts/install/install.sh scripts/install/install.ps1)
+          for file in "${extras[@]}"; do
+            name=$(basename "$file")
+            test ! -e "publish/$name"
+            cp "$file" "publish/$name"
+            (cd publish && sha256sum "$name") >> publish/SHA256SUMS
+          done
+          (cd publish && sha256sum -c SHA256SUMS)
       - name: Require pre-existing GitHub Release for this exact tag
         run: gh release view "$GITHUB_REF_NAME" >/dev/null
       - name: Publish certified assets only after explicit approval and all gates
