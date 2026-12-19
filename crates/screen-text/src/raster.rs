@@ -170,18 +170,15 @@ impl Raster {
     }
 }
 
-/// Flips light-on-dark regions (filled buttons, dark toolbars) to dark-on-light. Recognizers
-/// often miss inverted text; the decision uses the local median so glyphs do not flip themselves.
-pub fn normalize_polarity(raster: &Raster) -> Raster {
-    const RADIUS: i64 = 10;
-    const DARK: u8 = 110;
+/// Median of the square neighborhood of every pixel (Huang's sliding histogram, one row at a
+/// time). Text strokes are thin, so the median is the local background.
+fn local_median(raster: &Raster, radius: i64) -> Vec<u8> {
     let (w, h) = (raster.width as i64, raster.height as i64);
-    let mut out = raster.luma.clone();
+    let mut out = vec![0u8; raster.luma.len()];
     for y in 0..h {
-        // Huang's sliding histogram median, one row at a time.
         let mut hist = [0u32; 256];
         let mut count = 0u32;
-        let rows = (y - RADIUS).max(0)..=(y + RADIUS).min(h - 1);
+        let rows = (y - radius).max(0)..=(y + radius).min(h - 1);
         let add = |hist: &mut [u32; 256], count: &mut u32, x: i64, delta: i32| {
             if x < 0 || x >= w {
                 return;
@@ -197,13 +194,13 @@ pub fn normalize_polarity(raster: &Raster) -> Raster {
                 }
             }
         };
-        for x in -RADIUS..=RADIUS {
+        for x in -radius..=radius {
             add(&mut hist, &mut count, x, 1);
         }
         for x in 0..w {
             if x > 0 {
-                add(&mut hist, &mut count, x - RADIUS - 1, -1);
-                add(&mut hist, &mut count, x + RADIUS, 1);
+                add(&mut hist, &mut count, x - radius - 1, -1);
+                add(&mut hist, &mut count, x + radius, 1);
             }
             let half = count / 2;
             let mut seen = 0u32;
@@ -215,16 +212,60 @@ pub fn normalize_polarity(raster: &Raster) -> Raster {
                     break;
                 }
             }
-            if median < DARK {
-                let i = (y * w + x) as usize;
-                out[i] = 255 - out[i];
-            }
+            out[(y * w + x) as usize] = median;
         }
     }
+    out
+}
+
+/// Neighborhood radius for the background estimate: wider than a glyph stroke at UI sizes.
+const BACKGROUND_RADIUS: i64 = 10;
+
+/// Flips light-on-dark regions (filled buttons, dark toolbars) to dark-on-light. Recognizers
+/// often miss inverted text; the decision uses the local median so glyphs do not flip themselves.
+pub fn normalize_polarity(raster: &Raster) -> Raster {
+    const DARK: u8 = 110;
+    let median = local_median(raster, BACKGROUND_RADIUS);
+    let luma = raster
+        .luma
+        .iter()
+        .zip(&median)
+        .map(|(v, m)| if *m < DARK { 255 - v } else { *v })
+        .collect();
     Raster {
         width: raster.width,
         height: raster.height,
-        luma: out,
+        luma,
+    }
+}
+
+/// Dark text on a white page, whatever the theme: polarity is normalized, the local background
+/// is subtracted and the remaining contrast is amplified. Light-gray values in dark input fields
+/// ("0 m" in Blender) and dim labels keep only a small luma step from their background, which
+/// recognizers treat as noise; here they end up near black on white. Used for a second
+/// recognition pass that only adds words the first pass missed.
+pub fn flatten_background(raster: &Raster) -> Raster {
+    const GAIN: u32 = 3;
+    const NOISE: u32 = 6;
+    let normalized = normalize_polarity(raster);
+    let background = local_median(&normalized, BACKGROUND_RADIUS);
+    let luma = normalized
+        .luma
+        .iter()
+        .zip(&background)
+        .map(|(v, bg)| {
+            let ink = (*bg as u32).saturating_sub(*v as u32);
+            if ink <= NOISE {
+                255
+            } else {
+                255 - (ink * GAIN).min(255) as u8
+            }
+        })
+        .collect();
+    Raster {
+        width: raster.width,
+        height: raster.height,
+        luma,
     }
 }
 
@@ -241,6 +282,25 @@ pub fn recognition_scale(width: u32, height: u32, max_side: u32, max_pixels: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flattening_turns_dim_text_on_a_dark_field_into_black_on_white() {
+        // Dark field (84) with a light-gray glyph column (150), as in Blender's value fields.
+        let (w, h) = (60u32, 30u32);
+        let mut luma = vec![84u8; (w * h) as usize];
+        for y in 10..20 {
+            for x in 28..31 {
+                luma[(y * w + x) as usize] = 150;
+            }
+        }
+        let flat = flatten_background(&Raster::new(w, h, luma).unwrap());
+        assert_eq!(flat.get(5, 5), 255, "background becomes white");
+        assert!(
+            flat.get(29, 15) < 80,
+            "glyph becomes dark: {}",
+            flat.get(29, 15)
+        );
+    }
 
     #[test]
     fn bgra_and_png_round_trip_to_the_same_luma() {
