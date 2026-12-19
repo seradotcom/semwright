@@ -67,6 +67,22 @@ fn validate_selected_setup_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn setup_data_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("SEMWRIGHT_DATA_DIR").map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// The configuration directory `semwright setup` selects when none is given.
+fn default_setup_config_directory() -> Result<PathBuf> {
+    setup_config_directory(None, setup_data_root().as_deref())
+}
+
 fn setup_config_directory(explicit: Option<&Path>, data_root: Option<&Path>) -> Result<PathBuf> {
     #[cfg(not(target_os = "windows"))]
     let _ = data_root;
@@ -189,10 +205,7 @@ fn setup_result(cli: &Cli) -> Result<Value> {
         Command::Setup { config_dir } => config_dir.as_deref(),
         _ => None,
     };
-    #[cfg(target_os = "windows")]
-    let data_root = std::env::var_os("SEMWRIGHT_DATA_DIR").map(PathBuf::from);
-    #[cfg(not(target_os = "windows"))]
-    let data_root: Option<PathBuf> = None;
+    let data_root = setup_data_root();
     let config_dir = setup_config_directory(explicit, data_root.as_deref())?;
     let current = std::env::current_exe()?;
     let bin_dir = current
@@ -315,14 +328,8 @@ fn setup_result_with_data_root(
     } else {
         None
     };
-    if !selected
-        && !data_config
-        && let Some(parent) = config_dir.parent()
-        && !cli.dry_run
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     if !selected && !data_config && !cli.dry_run {
+        blender::create_config_parent(config_dir)?;
         semwright_platform_services::private_directory(config_dir)?;
     }
 
@@ -1492,6 +1499,15 @@ async fn local(cli: &Cli) -> Result<bool> {
             let result = connect_result(cli, clients, *detected, *remove, *print)?;
             print_connect(&result, cli.json)?;
         }
+        Command::Blender { command } => {
+            return blender::run_local(
+                command,
+                default_setup_config_directory,
+                cli.json,
+                cli.dry_run,
+            )
+            .await;
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 *shell,
@@ -1645,7 +1661,23 @@ async fn run(cli: &Cli) -> Result<i32> {
         .clone()
         .map(Ok)
         .unwrap_or_else(|| ipc::default_session_ticket(&socket))?;
-    let mut client = ipc::connect_persistent(&socket, &ticket).await?;
+    let connected = ipc::connect_persistent(&socket, &ticket).await;
+    if let Command::Blender {
+        command: blender::BlenderCommand::FirstTask { workspace },
+    } = &cli.command
+    {
+        let broker_config = default_setup_config_directory()
+            .ok()
+            .map(|directory| directory.join("daemon.toml"));
+        return blender::first_task(
+            connected,
+            workspace.as_deref(),
+            broker_config.as_deref(),
+            cli.json,
+        )
+        .await;
+    }
+    let mut client = connected?;
     if let Command::Skill { command } = &cli.command {
         return manage_skill_remote(cli, command, &mut client).await;
     }

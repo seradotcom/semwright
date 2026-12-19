@@ -151,3 +151,71 @@ impl SandboxCpuAccounting for ProcessJob {
         Ok(Duration::from_nanos(nanos))
     }
 }
+
+/// Place a child that was created with `CREATE_SUSPENDED` in a kill-on-close Job Object, then
+/// resume it. Every process the child creates afterwards inherits the Job, so dropping the
+/// returned guard (or calling `terminate`) ends the whole process tree. The child must not have
+/// run any code yet; otherwise descendants created before assignment would escape containment.
+pub fn contain_suspended_child(
+    process: std::os::windows::io::RawHandle,
+    pid: u32,
+) -> Result<ProcessJob> {
+    let job = ProcessJob::new(None, None, None)?;
+    job.assign_suspended_process(HANDLE(process))?;
+    resume_process_threads(pid)?;
+    Ok(job)
+}
+
+fn resume_process_threads(pid: u32) -> Result<()> {
+    use windows::Win32::System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        },
+        Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+    };
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: this guard exclusively owns the HANDLE and closes it once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let failed = || {
+        Error::new(
+            ErrorCode::SandboxDenied,
+            "Contained child process could not be resumed",
+        )
+    };
+    // SAFETY: a system-wide thread snapshot; the handle is owned by the guard below.
+    let snapshot =
+        Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }.map_err(|_| failed())?);
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut resumed = 0usize;
+    // SAFETY: `entry` is a correctly-sized, writable THREADENTRY32 and the snapshot is live.
+    let mut next = unsafe { Thread32First(snapshot.0, &mut entry) };
+    while next.is_ok() {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: open only the resume right for a thread of our own suspended child.
+            let thread = Owned(
+                unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) }
+                    .map_err(|_| failed())?,
+            );
+            // SAFETY: the thread handle is live and carries THREAD_SUSPEND_RESUME.
+            if unsafe { ResumeThread(thread.0) } == u32::MAX {
+                return Err(failed());
+            }
+            resumed += 1;
+        }
+        // SAFETY: same live snapshot and correctly-sized entry as above.
+        next = unsafe { Thread32Next(snapshot.0, &mut entry) };
+    }
+    if resumed == 0 {
+        return Err(failed());
+    }
+    Ok(())
+}

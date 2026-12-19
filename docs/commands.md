@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-173 built-in descriptors. A descriptor is not proof of live backend support.
+176 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -49,7 +49,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `portal.stop` | `desktop.observe` | mutating_reversible | 10000 ms | portal |
 | `portal.status` | `desktop.observe` | read_only | 10000 ms | portal |
 | `portal.restore.clear` | `desktop.observe` | mutating | 10000 ms | portal |
-| `input.key` | `input.keyboard` | mutating | 10000 ms | portal, x11, macos |
+| `input.key` | `input.keyboard` | mutating | 10000 ms | portal, x11, macos, windows |
 | `input.type` | `input.keyboard` | mutating | 10000 ms | portal, macos, windows |
 | `pointer.move` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
 | `pointer.click` | `input.pointer` | mutating | 10000 ms | portal, x11, macos, windows |
@@ -58,6 +58,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `pointer.scroll` | `input.pointer` | mutating | 10000 ms | portal, macos, windows |
 | `screen.capture` | `screen.capture` | secret_access | 120000 ms | portal, macos, windows |
 | `screen.capture_window` | `screen.capture` | secret_access | 20000 ms | windows |
+| `screen.read_elements` | `screen.capture` | secret_access | 120000 ms | portal, macos, windows |
 | `screen.stream_info` | `desktop.observe` | read_only | 10000 ms | portal |
 | `screen.stream.start` | `screen.capture` | secret_access | 120000 ms | portal |
 | `screen.stream.capture` | `screen.capture` | secret_access | 45000 ms | portal |
@@ -90,6 +91,8 @@ for many backends at this stage; strengthening them is a release gate.
 | `blender.export.glb` | `blender.modify` | mutating | 120000 ms | blender |
 | `blender.file.save` | `blender.modify` | destructive | 30000 ms | blender |
 | `blender.file.open` | `blender.modify` | destructive | 30000 ms | blender |
+| `blender.file.save_new` | `blender.modify` | mutating | 30000 ms | blender |
+| `blender.file.inspect` | `blender.observe` | read_only | 30000 ms | blender |
 | `browser.status` | `browser.observe` | read_only | 60000 ms | chromium |
 | `browser.launch` | `browser.modify` | code_execution | 60000 ms | chromium |
 | `browser.tab.list` | `browser.observe` | read_only | 60000 ms | chromium |
@@ -509,7 +512,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `app.launch`
 
-Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. The current native application-launch backend is Linux-only; unsupported hosts fail closed rather than interpreting the key as an ambient executable.
+Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1286,7 +1289,7 @@ Idempotency: `idempotent`. Dry run: `true`.
 
 ## `input.key`
 
-Send a keysym through an explicitly enabled input backend with focus precondition.
+Send one key, optionally with held modifiers (a shortcut such as Ctrl+S), through an explicitly enabled input backend with a focus precondition. Keys are X11 keysyms. Modifiers are supported on Windows; other backends refuse them rather than drop them. Shortcuts that act on the desktop shell instead of the focused window (Alt+Tab, Alt+F4, Ctrl+Esc, Windows-key chords) are refused.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1298,6 +1301,20 @@ Idempotency: `non_idempotent`. Dry run: `true`.
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295
+    },
+    "modifiers": {
+      "type": "array",
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "ctrl",
+          "shift",
+          "alt",
+          "meta"
+        ]
+      }
     },
     "ref": {
       "type": "string",
@@ -1621,6 +1638,73 @@ Idempotency: `non_idempotent`. Dry run: `true`.
   "required": [
     "ref"
   ],
+  "additionalProperties": false
+}
+```
+
+## `screen.read_elements`
+
+Recognize text in a screen capture with the operating system's OCR (Tesseract pinned by the owner on Linux) and return it as named elements with boxes, centers and confidence. On Windows a window ref is captured without the picker, with the same approval as screen.capture_window; otherwise the user selects the capture. Inferred from pixels: prefer ui.* elements when they exist.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ref": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^(ui|win|app|dom|tab|screen|process):[0-9a-f]{32}$",
+      "description": "Window to capture without the system picker, where the backend supports it"
+    },
+    "capture": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "A capture id or artifact path returned earlier by this backend's screen capture"
+    },
+    "query": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Return only elements whose text matches"
+    },
+    "match": {
+      "type": "string",
+      "enum": [
+        "contains",
+        "exact"
+      ]
+    },
+    "min_confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "max_elements": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "include_words": {
+      "type": "boolean"
+    },
+    "detect_boxes": {
+      "type": "boolean"
+    },
+    "languages": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 35,
+        "pattern": "^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$"
+      },
+      "maxItems": 4
+    },
+    "keep_image": {
+      "type": "boolean"
+    }
+  },
+  "required": [],
   "additionalProperties": false
 }
 ```
@@ -2358,6 +2442,7 @@ Idempotency: `idempotent`. Dry run: `true`.
       "type": "string",
       "enum": [
         "CYCLES",
+        "BLENDER_EEVEE",
         "BLENDER_EEVEE_NEXT"
       ]
     },
@@ -2465,6 +2550,50 @@ Idempotency: `destructive`. Dry run: `true`.
 Open an existing .blend with automatic Python execution disabled.
 
 Idempotency: `destructive`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `blender.file.save_new`
+
+Save a copy of the current scene as a new .blend in the workspace; never replaces an existing file.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `blender.file.inspect`
+
+List the objects and materials stored in a workspace .blend without opening it.
+
+Idempotency: `read_only`. Dry run: `true`.
 
 ```json
 {

@@ -8,6 +8,8 @@ pub mod pe;
 #[cfg(target_os = "windows")]
 pub mod capture;
 #[cfg(target_os = "windows")]
+pub mod chromium;
+#[cfg(target_os = "windows")]
 pub mod clipboard;
 #[cfg(target_os = "windows")]
 pub mod console;
@@ -25,6 +27,8 @@ pub mod input;
 pub mod job;
 #[cfg(target_os = "windows")]
 pub mod launch;
+#[cfg(target_os = "windows")]
+pub mod ocr;
 #[cfg(target_os = "windows")]
 pub mod paths;
 #[cfg(target_os = "windows")]

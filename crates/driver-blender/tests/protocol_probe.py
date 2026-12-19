@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import select
 import struct
 import subprocess
@@ -77,7 +78,10 @@ def main():
     blender=blender_root/"blender"
     if not blender.is_file():
         raise RuntimeError(f"Blender executable missing: {blender}")
-    for relative in ("lib","4.5/scripts","4.5/extensions","4.5/datafiles","4.5/python"):
+    series=[entry.name for entry in blender_root.iterdir() if entry.is_dir() and re.fullmatch(r"[0-9]+\.[0-9]+",entry.name)]
+    if len(series)!=1:
+        raise RuntimeError(f"expected one Blender MAJOR.MINOR resource directory, found: {sorted(series)}")
+    for relative in ("lib",f"{series[0]}/scripts",f"{series[0]}/extensions",f"{series[0]}/datafiles",f"{series[0]}/python"):
         if not (blender_root/relative).is_dir():
             raise RuntimeError(f"Blender runtime missing: {relative}")
     with tempfile.TemporaryDirectory(prefix="semwright-blender-probe-") as workspace:

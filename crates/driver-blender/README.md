@@ -63,6 +63,12 @@ reopened and `persisted` reports whether the saved state still matches (`destruc
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
 
+Common editor actions that Blender only offers as context-sensitive operators (modifier apply,
+booleans, remesh, decimate, normals, shading, merge by distance, triangulate, separate, join,
+origin, transform apply, convert to mesh, UV unwrap/pack and texture bake) are exposed as 16 fixed,
+typed operations. Each one is reviewed individually in `src/operations.py`; the agent never picks
+the operator, its context or an output path. See `docs/blender/CAPABILITIES.md`.
+
 ## Typed GLB handoff
 
 `driver.blender.export.glb` is the supported game-asset handoff primitive. It exports exactly one
@@ -101,13 +107,16 @@ the result as a typed 3D-model handoff without granting generic Blender operator
 The deep driver no longer discovers Blender from `/usr/bin`, `/usr/local/bin` or ambient
 `PATH`. The owner must explicitly grant the supported Blender runtime:
 
-1. a read-only `blender-runtime` mount containing the portable Blender 4.5.14 LTS directory; and
+1. a read-only `blender-runtime` mount containing a portable Blender directory (certified: 5.3.x
+   and 4.5.x LTS; see `docs/blender/SEMANTIC_COMPLETENESS.md` for other versions); and
 2. a `blender-executable` tool grant for that runtime's exact `blender` executable, pinned by
    SHA-256 and materialized by Driver Host as `/plugin/tools/blender`.
 
-The driver verifies that the portable runtime contains the expected `lib` and `4.5/*` resource
-directories, configures Blender's system-resource environment to those read-only paths, and refuses
-to start unless the binary reports exactly `Blender 4.5.14 LTS`.
+The session runner verifies that the portable runtime contains `lib` and exactly one `MAJOR.MINOR`
+resource directory (for example `5.3`) with its `scripts`, `extensions`, `datafiles` and `python`
+subdirectories, and configures Blender's system-resource environment to those read-only paths. The
+driver then reads the version Blender reports: 5.3.x and 4.5.x run as certified, other versions from
+4.2 on run in compatibility mode with probed operation families, and older versions are refused.
 
 See `driver.manifest.example.json` for the manifest side. The daemon policy must map both logical
 roots to the same owner-approved portable installation, for example:
@@ -115,13 +124,13 @@ roots to the same owner-approved portable installation, for example:
 ```toml
 [[policy.filesystem]]
 name = "blender-runtime"
-path = "/home/user/.local/opt/blender-4.5.14"
+path = "/home/user/.local/opt/blender-5.3.1"
 read = true
 write = false
 
 [[policy.filesystem]]
 name = "blender-executable"
-path = "/home/user/.local/opt/blender-4.5.14/blender"
+path = "/home/user/.local/opt/blender-5.3.1/blender"
 read = true
 write = false
 ```
@@ -135,7 +144,7 @@ The DriverProvider pins the Rust driver ELF by SHA-256 and launches it through B
 Landlock. The Blender executable is separately digest-attested as an owner-pinned sealed tool.
 The driver starts Blender with `--background --factory-startup --disable-autoexec`, a private
 temporary user/runtime directory and a single writable owner-granted workspace. Network access is
-disabled. The accepted live target is Blender 4.5.14 LTS.
+disabled. The live targets are Blender 5.3.1 and Blender 4.5.17 LTS.
 
 The driver requires read-only access to `/etc/fonts`, the read-only portable Blender runtime and a
 writable `workspace` grant. Blender itself remains a large native application; the sandbox reduces
@@ -143,9 +152,9 @@ authority but is not a claim that Blender or third-party add-ons are memory-safe
 
 ## Verification
 
-The native GitHub Actions job downloads Blender 4.5.14 LTS from blender.org, verifies the published
-archive SHA-256, and then exercises the same portable-runtime/sealed-tool architecture expected in
-production. The job is expected to run:
+The native GitHub Actions jobs download Blender 5.3.1 and 4.5.17 LTS from blender.org, verify the published
+archive SHA-256, and then exercise the same portable-runtime/sealed-tool architecture expected in
+production. Each job is expected to run:
 
 1. the pinned Blender RNA coverage inventory;
 2. the real typed GLB adapter contract, including path/overwrite/dependency denials;
