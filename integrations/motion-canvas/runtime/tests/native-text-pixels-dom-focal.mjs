@@ -1,4 +1,4 @@
-/** Actual Motion Canvas 3.17.2/Firefox fixture; no Driver Host or G2 claim.
+/** Actual Motion Canvas 3.17.2/Firefox fixture; it does not run through the Driver Host.
  * The frozen ec546358 and text-pixel observer modules each draw one unchanged frame per
  * selected case. Exact RGBA equality checks that observation does not edit it.
  */
@@ -300,7 +300,7 @@ function decodeObservedMask(mask,width,height){
 let browser, server, output, watchdog, cgroup, phase = 'arguments';
 const result = {schema:'semwright.motion-native-text-pixels-dom-focal/1', selected_cases:selected,
   production_Native_calls:0, Driver_Host_calls:0, production_frames_rendered:0,
-  G2_accepted:false, F_accepted:false, automatic_retry:false, cases:[]};
+  automatic_retry:false, cases:[]};
 async function retain(name, value) {
   const raw = Buffer.from(JSON.stringify(value, null, 2) + '\n');
   assert(raw.length <= 2 * 1024 * 1024, 'receipt size');
@@ -512,7 +512,7 @@ try {
   result.cgroup_memory_peak_bytes=Number((await fs.readFile(path.join(cgroup,'memory.peak'),'utf8')).trim());
   result.production_frames_rendered=0;result.focal_actual_Canvas2D_draws=result.cases.reduce((count,row)=>count+row.actual_view_render_calls,0);result.explicit_scene_render_calls=result.cases.length*2;
   await retain('terminal.original.json',result);
-  process.stdout.write(JSON.stringify({status:result.status,cases:result.cases.length,G2_accepted:false,F_accepted:false})+'\n');
+  process.stdout.write(JSON.stringify({status:result.status,cases:result.cases.length})+'\n');
 } catch (error) {
   result.status='REAL_TEXT_PIXEL_DOM_FOCAL_FAILED';result.phase=phase;
   result.error={name:error?.name??'Error',message:String(error?.message??error).slice(0,2000)};

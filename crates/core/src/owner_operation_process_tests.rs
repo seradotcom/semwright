@@ -357,7 +357,7 @@ impl Fixture {
                 });
                 if let Err(secondary) = retained {
                     eprintln!(
-                        "SEC07 registration refusal custody failed: {secondary:?}; original={error:?}"
+                        "Ownership registration refusal custody failed: {secondary:?}; original={error:?}"
                     );
                 }
             }
@@ -2239,7 +2239,7 @@ async fn prepare_graph_runtime(
                 && absent.starts_with("project:")
                 && marker.len() >= 16
                 && marker.len() <= 128,
-            "SEC07 source does not contain distinct owned, foreign and absent resources",
+            "Ownership source does not contain distinct owned, foreign and absent resources",
         )?;
     }
     if program.database == "copied" {
@@ -2973,7 +2973,7 @@ async fn linux_motionwright_graph_native_revoke_before_enter_and_retained_commit
     run_graph_case("default", Some("commit"), "after-current").await;
 }
 
-// SEC07 controls retain the actual Host9 path and the same application Store.
+// Ownership controls retain the actual Host9 path and the same application Store.
 // The source tool's JSON is fixture data only; Core creates all live grants.
 fn security_query(resource: &str, scope: &str, reference: Option<&str>) -> Value {
     let mut query = json!({"resource":resource,"scope":scope,"limit":1});
@@ -3269,7 +3269,7 @@ impl GraphFixture {
         require(
             foreign_before["project"]["id"] == source["security"]["foreign_project"]["id"]
                 && foreign_before["project"]["title"] == marker,
-            "Foreign-existing SEC07 fixture was not independently reopened from the same Store",
+            "Foreign-existing ownership fixture was not independently reopened from the same Store",
         )?;
         let own_before = self.readback("motionwright.sqlite3").await?;
         let sentinels = security_secret_sentinels(&own_before, &foreign_before)?;
@@ -3444,7 +3444,7 @@ impl GraphFixture {
         // the real public mutation, then independently reopen its exact result.
         let scene = graph_field(&source["project"]["scenes"][0], "id")?;
         let subresource = format!("scene:{scene}");
-        let review_body = "SEC07 own-project subresource mutation control";
+        let review_body = "Own-project subresource mutation control";
         self.start_public(
             "driver.motionwright.review.add",
             json!({
@@ -3512,7 +3512,7 @@ impl GraphFixture {
         let original_envelopes_checked =
             security_verify_retained_envelopes(self.root(), &sentinels)?;
         graph_write_json(
-            &self.root().join("SEC07_RESULT.json"),
+            &self.root().join("OWNERSHIP_RESULT.json"),
             &json!({
                 "schema":"motionwright.sec07-host9-case/1","case":"own-foreign-absent",
                 "native_context":"REAL_CORE_HOST9","same_store_foreign_readback":true,
@@ -3670,7 +3670,7 @@ impl GraphFixture {
             "Two-grant read controls modified either same-Store project",
         )?;
         graph_write_json(
-            &self.root().join("SEC07_RESULT.json"),
+            &self.root().join("OWNERSHIP_RESULT.json"),
             &json!({
                 "schema":"motionwright.sec07-host9-case/1","case":"two-live-grants-crossed-refs",
                 "native_context":"REAL_CORE_HOST9","both_resources_independently_authorized":true,
@@ -3717,7 +3717,7 @@ impl GraphFixture {
             "Protected provider with no read grant reached the application",
         )?;
         graph_write_json(
-            &self.root().join("SEC07_RESULT.json"),
+            &self.root().join("OWNERSHIP_RESULT.json"),
             &json!({
                 "schema":"motionwright.sec07-host9-case/1","case":"default-deny","policy_mode":mode,
                 "native_context":"REAL_CORE_HOST9","driver_capability_granted":true,
@@ -3826,7 +3826,7 @@ impl GraphFixture {
             "Fresh legitimate initial read did not remain available after origin expiry",
         )?;
         graph_write_json(
-            &self.root().join("SEC07_RESULT.json"),
+            &self.root().join("OWNERSHIP_RESULT.json"),
             &json!({
                 "schema":"motionwright.sec07-host9-case/1","case":"origin-expiry-before-fresh",
                 "native_context":"REAL_CORE_HOST9","native_ref_own_ttl_still_live":true,
@@ -3968,7 +3968,7 @@ impl GraphFixture {
         let original_envelopes_checked =
             security_verify_retained_envelopes(self.root(), &sentinels)?;
         graph_write_json(
-            &self.root().join("SEC07_RESULT.json"),
+            &self.root().join("OWNERSHIP_RESULT.json"),
             &json!({
                 "schema":"motionwright.sec07-host9-case/1",
                 "case":if outer {"expiry-after-bound-wrapper-await"}
@@ -3990,7 +3990,7 @@ impl GraphFixture {
 async fn run_security_case(mode: &'static str, scenario: &'static str) {
     let mut fixture = GraphFixture::new_security(mode)
         .await
-        .expect("real SEC07 Core/Host9 fixture setup");
+        .expect("real ownership Core/Host9 fixture setup");
     let scenario_result = match tokio::time::timeout(Duration::from_secs(50), async {
         match scenario {
             "own-foreign-absent" => fixture.security_own_foreign_absent().await,
@@ -4012,7 +4012,7 @@ async fn run_security_case(mode: &'static str, scenario: &'static str) {
                     .security_invalidate_after_provider_await(true, true)
                     .await
             }
-            _ => Err(Error::invalid("Unknown closed SEC07 scenario")),
+            _ => Err(Error::invalid("Unknown closed ownership scenario")),
         }
     })
     .await
@@ -4020,7 +4020,7 @@ async fn run_security_case(mode: &'static str, scenario: &'static str) {
         Ok(result) => result,
         Err(_) => Err(Error::new(
             ErrorCode::Timeout,
-            "Original SEC07 scenario exceeded its deadline",
+            "Original ownership scenario exceeded its deadline",
         )
         .uncertain()),
     };
@@ -4036,7 +4036,7 @@ async fn run_security_case(mode: &'static str, scenario: &'static str) {
     );
     assert!(
         scenario_result.is_ok() && cleanup.is_ok() && retained.is_ok(),
-        "real SEC07 scenario: {scenario_result:?}; physical cleanup: {cleanup:?}; custody: {retained:?}"
+        "real ownership scenario: {scenario_result:?}; physical cleanup: {cleanup:?}; custody: {retained:?}"
     );
 }
 

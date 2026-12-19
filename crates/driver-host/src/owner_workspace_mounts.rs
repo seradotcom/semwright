@@ -32,7 +32,6 @@ pub(super) fn owner_workspace_mount_bindings(
     host_loopback: Option<(&str, &Path)>,
     captured: Result<Bindings>,
 ) -> Result<Bindings> {
-    // BEGIN OWNER WORKSPACE PROJECTION
     let captured = captured?;
     // An unsupported/empty capsule implementation grants no mount authority.
     // Keep ordinary provider availability; never synthesize a path capsule.
@@ -111,7 +110,6 @@ pub(super) fn owner_workspace_mount_bindings(
         return Err(mismatch("Captured workspace mount set is incomplete"));
     }
     Ok(retained)
-    // END OWNER WORKSPACE PROJECTION
 }
 
 #[cfg(test)]

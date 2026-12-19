@@ -20,4 +20,4 @@ tar archive has sorted regular members, mode 0644, uid/gid/mtime 0 and gzip
 mtime 0. The SDK includes source, archive and license in its development
 package and embeds the archive/provenance in generated projects.
 
-This source adaptation is not render, Native, G2/G3 or legal acceptance.
+This source adaptation does not by itself establish rendering, native-host or legal review.
