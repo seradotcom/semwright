@@ -161,6 +161,13 @@ token (HMAC-SHA256 over random nonces), so another program on the machine cannot
 pose as it. The add-on removes `bridge.json` when it stops. On Linux, when `XDG_RUNTIME_DIR` is
 set, the add-on also serves a private Unix socket checked by user id, and the broker prefers it.
 
+A connection that has not proven the token within two seconds is closed, and unauthenticated
+connections have their own small budget, so a program that connects and stays silent cannot hold
+up commands. On Windows, keep `bridge.json` inside your user profile (by default
+`%LOCALAPPDATA%\Semwright\blender`). If `SEMWRIGHT_BLENDER_ENDPOINT_DIR` points elsewhere, the
+add-on prints a warning in Blender's console, because the broker refuses an endpoint file that
+other users can read or change.
+
 ## 5. Run the first task
 
 Wait until the Blender window is open, then:

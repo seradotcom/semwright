@@ -324,9 +324,10 @@ fn read_private_endpoint(path: &Path) -> Result<Vec<u8>> {
     }
     std::fs::symlink_metadata(path).map_err(open_error)?;
     // Owner (current user, SYSTEM or Administrators), DACL without other readers or writers,
-    // no reparse points, single link and the size budget are all enforced by handle here.
-    semwright_platform_services::verify_private_data_file(path, MAX_ENDPOINT_BYTES)?;
-    read_bounded(std::fs::File::open(path).map_err(open_error)?)
+    // no reparse points, single link and the size budget are all enforced by handle, and the
+    // bytes come from that same handle, so the file is never reopened by path after the checks.
+    let bytes = semwright_platform_services::read_private_data_file(path, MAX_ENDPOINT_BYTES)?;
+    read_bounded(bytes.as_slice())
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
