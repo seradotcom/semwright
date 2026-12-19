@@ -7,8 +7,13 @@ use semwright_types::{Error, ErrorCode, Result};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// How long a question stays open before it counts as declined.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a question stays open by default. Long enough for a person who stepped away from
+/// the screen; the owner can change it with `approval_timeout_seconds`.
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Bounds for `approval_timeout_seconds`. While a question is open the broker pauses its own
+/// desktop control, so the upper bound keeps one unanswered question from stalling it for long.
+pub const MIN_APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_APPROVAL_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const TITLE: &str = "Semwright approval";
 pub const APPROVE_ONCE: &str = "Approve once";
 pub const APPROVE_SESSION: &str = "Approve for this session";
@@ -86,15 +91,15 @@ pub fn describe(approval: &Approval) -> (String, String) {
 }
 
 /// The heading and body shown in the window.
-pub fn question(approval: &Approval) -> (String, String) {
+pub fn question(approval: &Approval, timeout: Duration) -> (String, String) {
     let (heading, mut body) = describe(approval);
     if let Some(offer) = &approval.grant_offer {
         body.push_str("\n\n");
         body.push_str(&session_note(offer));
     }
     body.push_str(&format!(
-        "\n\nSemwright pauses its own desktop control while this window is open. Closing it, or no answer within {} minutes, declines.",
-        APPROVAL_TIMEOUT.as_secs() / 60
+        "\n\nSemwright pauses its own desktop control while this window is open. Closing it, or no answer within {}, declines.",
+        minutes(timeout)
     ));
     (heading, body)
 }
@@ -115,6 +120,25 @@ fn session_note(offer: &GrantOffer) -> String {
     )
 }
 
+fn minutes(timeout: Duration) -> String {
+    match timeout.as_secs().div_ceil(60) {
+        1 => "1 minute".into(),
+        count => format!("{count} minutes"),
+    }
+}
+
+/// The result an agent receives when nobody answered. Nothing ran, so the agent can safely ask
+/// the person in its own conversation and try again.
+pub fn expired(timeout: Duration) -> Error {
+    Error::new(
+        ErrorCode::ConsentRequired,
+        format!(
+            "Nobody answered the Semwright approval window within {}, so nothing ran. Ask the user to watch for the Semwright approval window (it may be behind other windows or flashing in the taskbar), then try again.",
+            minutes(timeout)
+        ),
+    )
+}
+
 fn cancelled() -> Error {
     Error::new(
         ErrorCode::Cancelled,
@@ -122,17 +146,15 @@ fn cancelled() -> Error {
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn expired() -> Error {
-    Error::new(
-        ErrorCode::ConsentRequired,
-        "Approval expired before dispatch",
-    )
+pub struct DesktopDialog {
+    timeout: Duration,
 }
 
-pub struct DesktopDialog;
-
 impl DesktopDialog {
+    pub fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+
     /// Refuse to start when this host cannot show the window, instead of failing every approval.
     pub fn validate() -> Result<()> {
         platform::validate()
@@ -150,8 +172,15 @@ impl Approver for DesktopDialog {
             return Err(cancelled());
         }
         let offered = approval.grant_offer.is_some();
-        let (heading, body) = question(&approval);
-        let choice = platform::ask(&heading, &body, &buttons(offered), &cancellation).await?;
+        let (heading, body) = question(&approval, self.timeout);
+        let choice = platform::ask(
+            &heading,
+            &body,
+            &buttons(offered),
+            self.timeout,
+            &cancellation,
+        )
+        .await?;
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
@@ -162,6 +191,7 @@ impl Approver for DesktopDialog {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
+    use semwright_platform_services::DesktopAnswer;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -175,23 +205,23 @@ mod platform {
         heading: &str,
         body: &str,
         labels: &[&'static str],
+        timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Choice> {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
-        let (heading, body, labels) = (heading.to_owned(), body.to_owned(), labels.to_vec());
+        let (heading, body, shown) = (heading.to_owned(), body.to_owned(), labels.to_vec());
         let decline = labels.len() - 1;
         let mut worker = tokio::task::spawn_blocking(move || {
             semwright_platform_services::ask_on_desktop(
                 TITLE,
                 &heading,
                 &body,
-                &labels,
+                &shown,
                 decline,
-                APPROVAL_TIMEOUT,
+                timeout,
                 &worker_stop,
             )
-            .map(|pressed| pressed.and_then(|index| labels.get(index).copied()))
         });
         let outcome = tokio::select! {
             outcome = &mut worker => outcome,
@@ -202,9 +232,17 @@ mod platform {
                 return Err(cancelled());
             }
         };
-        let pressed = outcome
+        let ended = outcome
             .map_err(|_| Error::new(ErrorCode::Internal, "Approval window worker failed"))??;
-        Ok(pressed.map(choice_for_label).unwrap_or(Choice::Decline))
+        match ended {
+            DesktopAnswer::Pressed(index) => Ok(labels
+                .get(index)
+                .copied()
+                .map(choice_for_label)
+                .unwrap_or(Choice::Decline)),
+            DesktopAnswer::Closed => Ok(Choice::Decline),
+            DesktopAnswer::Expired => Err(expired(timeout)),
+        }
     }
 }
 
@@ -215,9 +253,11 @@ mod platform {
     const OSASCRIPT: &str = "/usr/bin/osascript";
     /// The question arrives as arguments, never as script text, so no requester-controlled
     /// value is parsed as AppleScript. Cancel (Escape) and the timeout raise or report decline.
-    const SCRIPT: [&str; 6] = [
+    /// `activate` brings the dialog in front of other applications' windows.
+    const SCRIPT: [&str; 7] = [
         "on run argv",
-        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 4 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after 120",
+        "activate",
+        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 5 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after ((item 4 of argv) as integer)",
         "if gave up of answer then return \"\"",
         "return button returned of answer",
         "end run",
@@ -238,6 +278,7 @@ mod platform {
         heading: &str,
         body: &str,
         labels: &[&'static str],
+        timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Choice> {
         let mut command = tokio::process::Command::new(OSASCRIPT);
@@ -248,14 +289,15 @@ mod platform {
             .arg(TITLE)
             .arg(heading)
             .arg(format!("{heading}\n\n{body}"))
+            .arg(timeout.as_secs().to_string())
             .args(labels);
-        let output = run(command, cancellation).await?;
+        let output = run(command, timeout, cancellation).await?;
         if !output.status.success() {
             return Ok(Choice::Decline);
         }
         let pressed = String::from_utf8_lossy(&output.stdout);
         match pressed.trim() {
-            "" => Err(expired()),
+            "" => Err(expired(timeout)),
             label => Ok(choice_for_label(label)),
         }
     }
@@ -294,6 +336,7 @@ mod platform {
         heading: &str,
         body: &str,
         labels: &[&'static str],
+        timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Choice> {
         let program = zenity().ok_or_else(|| Error::unavailable("zenity is not installed"))?;
@@ -307,22 +350,23 @@ mod platform {
             .arg(format!("--text={heading}\n\n{body}"))
             .arg(format!("--ok-label={APPROVE_ONCE}"))
             .arg(format!("--cancel-label={DECLINE}"))
-            .arg(format!("--timeout={}", APPROVAL_TIMEOUT.as_secs()));
+            .arg(format!("--timeout={}", timeout.as_secs()));
         if labels.contains(&APPROVE_SESSION) {
             command.arg(format!("--extra-button={APPROVE_SESSION}"));
         }
-        let output = run(command, cancellation).await?;
+        let output = run(command, timeout, cancellation).await?;
         zenity_choice(
             output.status.code(),
             &String::from_utf8_lossy(&output.stdout),
+            timeout,
         )
     }
 
     /// zenity prints an extra button's label and exits 1; Cancel also exits 1 with no output.
-    pub fn zenity_choice(code: Option<i32>, stdout: &str) -> Result<Choice> {
+    pub fn zenity_choice(code: Option<i32>, stdout: &str, timeout: Duration) -> Result<Choice> {
         match code {
             Some(0) => Ok(Choice::Once),
-            Some(ZENITY_TIMEOUT) => Err(expired()),
+            Some(ZENITY_TIMEOUT) => Err(expired(timeout)),
             Some(1) if stdout.trim() == APPROVE_SESSION => Ok(Choice::Session),
             _ => Ok(Choice::Decline),
         }
@@ -343,6 +387,7 @@ mod platform {
         _: &str,
         _: &str,
         _: &[&'static str],
+        _: Duration,
         _: &CancellationToken,
     ) -> Result<Choice> {
         Err(Error::unavailable(
@@ -356,6 +401,7 @@ mod platform {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn run(
     mut command: tokio::process::Command,
+    timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<std::process::Output> {
     command
@@ -367,8 +413,8 @@ async fn run(
         .spawn()
         .map_err(|_| Error::unavailable("The approval window could not be opened"))?;
     tokio::select! {
-        output = tokio::time::timeout(APPROVAL_TIMEOUT + Duration::from_secs(5), child.wait_with_output()) => {
-            output.map_err(|_| expired())?.map_err(Error::from)
+        output = tokio::time::timeout(timeout + Duration::from_secs(5), child.wait_with_output()) => {
+            output.map_err(|_| expired(timeout))?.map_err(Error::from)
         }
         _ = cancellation.cancelled() => Err(cancelled()),
     }
@@ -433,7 +479,7 @@ mod tests {
 
     #[test]
     fn requester_text_cannot_reorder_or_restyle_the_question() {
-        let (_, body) = question(&approval(None));
+        let (_, body) = question(&approval(None), DEFAULT_APPROVAL_TIMEOUT);
         assert!(!body.contains('\u{202e}'));
         assert!(body.contains("\\u{202e}gnp.exe\\nApprove once"));
         assert!(!body.contains(APPROVE_SESSION));
@@ -442,25 +488,46 @@ mod tests {
 
     #[test]
     fn session_terms_are_explained_only_when_offered() {
-        let (heading, body) = question(&approval(Some(offer())));
+        let (heading, body) = question(&approval(Some(offer())), DEFAULT_APPROVAL_TIMEOUT);
         assert_eq!(heading, "Allow driver.figma.frame.delete?");
         assert!(body.contains("up to 50 operations or 15 minutes"));
         assert!(body.contains("more than 25 items"));
+    }
+
+    #[test]
+    fn the_window_states_the_configured_wait() {
+        let (_, body) = question(&approval(None), Duration::from_secs(600));
+        assert!(body.contains("no answer within 10 minutes, declines"));
+        let (_, body) = question(&approval(None), Duration::from_secs(60));
+        assert!(body.contains("no answer within 1 minute, declines"));
+    }
+
+    #[test]
+    fn an_expired_question_tells_the_agent_to_ask_the_user() {
+        let error = expired(Duration::from_secs(600));
+        assert_eq!(error.code, ErrorCode::ConsentRequired);
+        assert!(error.outcome_known);
+        assert!(error.message.contains("within 10 minutes, so nothing ran"));
+        assert!(error.message.contains("Ask the user"));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn zenity_exit_codes_map_to_choices() {
         use platform::zenity_choice;
-        assert_eq!(zenity_choice(Some(0), "").unwrap(), Choice::Once);
+        let timeout = DEFAULT_APPROVAL_TIMEOUT;
+        assert_eq!(zenity_choice(Some(0), "", timeout).unwrap(), Choice::Once);
         assert_eq!(
-            zenity_choice(Some(1), &format!("{APPROVE_SESSION}\n")).unwrap(),
+            zenity_choice(Some(1), &format!("{APPROVE_SESSION}\n"), timeout).unwrap(),
             Choice::Session
         );
-        assert_eq!(zenity_choice(Some(1), "").unwrap(), Choice::Decline);
-        assert_eq!(zenity_choice(None, "").unwrap(), Choice::Decline);
         assert_eq!(
-            zenity_choice(Some(5), "").unwrap_err().code,
+            zenity_choice(Some(1), "", timeout).unwrap(),
+            Choice::Decline
+        );
+        assert_eq!(zenity_choice(None, "", timeout).unwrap(), Choice::Decline);
+        assert_eq!(
+            zenity_choice(Some(5), "", timeout).unwrap_err().code,
             ErrorCode::ConsentRequired
         );
     }
@@ -469,7 +536,7 @@ mod tests {
     async fn a_cancelled_request_never_opens_a_window() {
         let token = CancellationToken::new();
         token.cancel();
-        let error = DesktopDialog
+        let error = DesktopDialog::new(DEFAULT_APPROVAL_TIMEOUT)
             .approve(approval(Some(offer())), token)
             .await
             .unwrap_err();

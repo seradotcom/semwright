@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The approval window now waits 10 minutes instead of 2 (`approval_timeout_seconds` in
+  `daemon.toml`, 30 to 3600). It comes to the front, and on Windows its taskbar button flashes until
+  it does. When nobody answers, the agent receives `ConsentRequired` saying that nothing ran and
+  that it should ask the user and try again.
 - The Chromium DOM backend (`browser.*`) now runs on Windows with Google Chrome or Microsoft Edge,
   so web apps are driven by DOM operations instead of pixels. It keeps the Linux contract: disabled
   until the owner pins the executable and its SHA-256, a disposable owner-only profile, a loopback
