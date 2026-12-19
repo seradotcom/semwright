@@ -71,6 +71,11 @@ EXECUTABLE_IDENTIFIERS = {
 SENSITIVE_RELATIONS = {"driver", "drivers", "library", "script", "text"}
 RUNTIME_RELATIONS = {"id_data", "original", "override_library", "library_weak_reference", "user"}
 DOMAIN_SPECIFIC_POINTERS = {("Object", "data")}
+UNCOPYABLE_ROOTS = {
+    "objects": "Object copies need collection membership; use driver.blender.semantic.object.create",
+    "scenes": "Scene copies need dedicated scene semantics",
+    "shape_keys": "Shape keys belong to their geometry and are copied with it",
+}
 SENSITIVE_STRING_FRAGMENTS = {"filepath", "directory", "filename", "url", "uri", "command", "module", "script", "expression"}
 
 
@@ -899,6 +904,39 @@ class SemanticStore:
             raise SemanticError("Unsupported", "Blender rejected datablock creation for this root") from error
         self.changed()
         return {"ref": self._ref(root, item.name), "root": root, "name": item.name, "rna_type": _text(getattr(getattr(item, "bl_rna", None), "identifier", ""), 256), "changed": True, "generation": self.generation}
+
+    def datablock_copy(self, reference, name):
+        """Copy one root datablock under a new name; the copy starts with no users."""
+        root, _source_name, path, item = self._resolve(reference)
+        if path:
+            raise SemanticError("InvalidArgument", "Datablock copy requires a root datablock ref")
+        if not isinstance(name, str) or not name.strip() or len(name) > 128 or "\x00" in name:
+            raise SemanticError("InvalidArgument", "Datablock name is invalid")
+        if root in UNCOPYABLE_ROOTS:
+            raise SemanticError("Unsupported", UNCOPYABLE_ROOTS[root])
+        blocker = adoption_blocker(item)
+        if blocker is not None:
+            raise SemanticError("PolicyDenied", f"Semwright does not copy this datablock because {blocker}")
+        collection = self._root(root)
+        if collection.get(name) is not None:
+            raise SemanticError("Conflict", "Datablock name already exists; implicit suffixing is forbidden")
+        try:
+            copy = item.copy()
+        except Exception as error:
+            raise SemanticError("Unsupported", "Blender rejected the datablock copy") from error
+        try:
+            copy.name = name
+            renamed = copy.name == name
+        except Exception:
+            renamed = False
+        if not renamed:
+            try:
+                collection.remove(copy)
+            except Exception:
+                pass
+            raise SemanticError("Conflict", "Blender did not accept the copy name; implicit suffixing is forbidden")
+        self.changed()
+        return {"ref": self._ref(root, copy.name), "root": root, "name": copy.name, "rna_type": _text(getattr(getattr(copy, "bl_rna", None), "identifier", ""), 256), "changed": True, "generation": self.generation}
 
     def datablock_remove(self, reference):
         root, name, path, item = self._resolve(reference)
@@ -3980,7 +4018,7 @@ SemanticStore.adoption = _store_adoption
 # because the change cannot be saved where it belongs. semantic_security.py checks this list
 # against every SemanticStore method that changes state.
 WRITE_TARGET_METHODS = (
-    "rename", "custom_set", "custom_remove", "datablock_remove", "relation_link",
+    "rename", "custom_set", "custom_remove", "datablock_copy", "datablock_remove", "relation_link",
     "relation_unlink", "relation_set", "armature_bone_add", "armature_bone_remove",
     "armature_bone_parent_set", "pose_constraint_add", "pose_constraint_remove",
     "bone_collection_add", "bone_collection_remove", "bone_collection_assign",
@@ -4010,6 +4048,143 @@ WRITE_TARGET_METHODS = (
 )
 
 
+# --- Shared data guard ---------------------------------------------------------------------------
+#
+# A generic write lands in one persistent ID, and every Object that uses that ID, directly or
+# through other IDs, sees the change. Setting a color inside a Material's node tree recolors every
+# Object using the Material; editing a Mesh shared by three Objects changes all three. Writes whose
+# owning ID is used by two or more Objects are refused unless the caller passes allow_shared, so a
+# change meant for one Object never spreads silently. Writes owned by an Object are never guarded.
+
+SHARED_MAX_DEPTH = 8
+SHARED_MAX_VISITED = 4096
+SHARED_NAMED_OBJECTS = 8
+SHARED_HINTS = {
+    "copy": "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them.",
+    "object_data": "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them.",
+    "slot_link": "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them.",
+}
+
+# Generic writes into the content of the ID that their first ref resolves into.
+SHARED_GUARD_METHODS = (
+    "property_set", "property_reset", "relation_set", "relation_link", "relation_unlink",
+    "node_add", "node_remove", "node_link", "node_unlink",
+)
+
+
+def shared_message(detail):
+    names = ", ".join(detail["objects"])
+    if detail["count"] > len(detail["objects"]):
+        names += ", ..."
+    count = f"{detail['count']}" + ("" if detail["complete"] else " or more")
+    return f"{detail['rna_type']} '{detail['name']}' is shared by {count} objects ({names}). {SHARED_HINTS[detail['hint']]}"
+
+
+class SharedDataError(SemanticError):
+    """A write refused because it would change several Objects; `shared` is bounded structured data."""
+
+    def __init__(self, detail):
+        super().__init__("Conflict", shared_message(detail))
+        self.shared = detail
+
+
+def _write_owner(store, reference, property_id=None):
+    """The persistent ID a write through `reference` changes, and the hint for a refusal.
+
+    Embedded IDs (a Material's node tree) belong to the ID that embeds them; a path that leaves its
+    root through a pointer to another ID (an Object's `data`) writes into that ID instead.
+    """
+    root, name, path, _item = store._resolve(reference)
+    current = store._root(root).get(name)
+    owner = current
+    for step in path:
+        relation = getattr(current, step[1])
+        current = relation if step[0] == "p" else relation[step[2]]
+        if _is_id(current) and not current.is_embedded_data:
+            owner = current
+    slot_type = getattr(store.bpy.types, "MaterialSlot", None)
+    if property_id == "material" and slot_type is not None and isinstance(current, slot_type) and _text(getattr(current, "link", ""), 16) == "DATA":
+        # A DATA-linked slot stores its material in the Object data, which other Objects may share.
+        data = getattr(getattr(current, "id_data", None), "data", None)
+        if _is_id(data):
+            return data, "slot_link"
+    return owner, None
+
+
+def _affected_objects(store, owner):
+    """Objects that see a change to `owner`, following users transitively; (objects, complete)."""
+    object_type = store.bpy.types.Object
+    if isinstance(owner, object_type):
+        return [owner], True
+    seen = {owner}
+    frontier = [owner]
+    objects = {}
+    for _depth in range(SHARED_MAX_DEPTH):
+        if not frontier:
+            return list(objects.values()), True
+        try:
+            users = store.bpy.data.user_map(subset=frontier)
+        except Exception as error:
+            raise SemanticError("BackendFailed", "Blender could not report the users of the written datablock") from error
+        following = []
+        for key in frontier:
+            for user in users.get(key, ()):
+                if user in seen:
+                    continue
+                if len(seen) >= SHARED_MAX_VISITED:
+                    return list(objects.values()), False
+                seen.add(user)
+                if isinstance(user, object_type):
+                    objects[user.as_pointer()] = user
+                else:
+                    following.append(user)
+        frontier = following
+    return list(objects.values()), not frontier
+
+
+def _require_unshared(store, reference, property_id=None):
+    owner, hint = _write_owner(store, reference, property_id)
+    if isinstance(owner, store.bpy.types.Object):
+        return
+    objects, complete = _affected_objects(store, owner)
+    if len(objects) < 2 and complete:
+        return
+    if hint is None:
+        hint = "object_data" if any(getattr(obj, "data", None) == owner for obj in objects) else "copy"
+    names = sorted(_text(obj.name, MAX_NAME) for obj in objects)
+    raise SharedDataError({
+        "rna_type": _text(getattr(getattr(owner, "bl_rna", None), "identifier", ""), 64),
+        "name": _text(getattr(owner, "name", ""), MAX_NAME),
+        "objects": names[:SHARED_NAMED_OBJECTS],
+        "count": len(objects),
+        "complete": complete,
+        "hint": hint,
+    })
+
+
+def _guard_shared(method):
+    """Adds the keyword-only `allow_shared` argument to a generic content write."""
+
+    first, second = method.__code__.co_varnames[1:3]
+
+    def guarded(self, *args, allow_shared=False, **kwargs):
+        if not isinstance(allow_shared, bool):
+            raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
+        reference = args[0] if args else kwargs.get(first)
+        property_id = args[1] if len(args) > 1 else kwargs.get(second)
+        if not allow_shared and isinstance(reference, str):
+            _require_unshared(self, reference, property_id if isinstance(property_id, str) else None)
+        return method(self, *args, **kwargs)
+
+    guarded.__name__ = method.__name__
+    guarded.__doc__ = method.__doc__
+    guarded.__wrapped__ = method
+    return guarded
+
+
+for _name in SHARED_GUARD_METHODS:
+    setattr(SemanticStore, _name, _guard_shared(getattr(SemanticStore, _name)))
+
 def _require_local(store, reference):
     root, name, _path, item = store._resolve(reference)
     owner = getattr(item, "id_data", None) or item
@@ -4020,7 +4195,7 @@ def _require_local(store, reference):
 
 
 def _guard_write_target(method):
-    first = method.__code__.co_varnames[1]
+    first = getattr(method, "__wrapped__", method).__code__.co_varnames[1]
 
     def guarded(self, *args, **kwargs):
         reference = args[0] if args else kwargs.get(first)
