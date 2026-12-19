@@ -3626,6 +3626,7 @@ name = "semwright-platform-host"
 version = "1.1.0"
 dependencies = [
  "semwright-adapters",
+ "semwright-backend-api",
  "semwright-platform-api",
  "semwright-platform-common",
  "semwright-platform-linux",
@@ -3700,6 +3701,7 @@ dependencies = [
  "proptest",
  "semwright-backend-api",
  "semwright-platform-api",
+ "semwright-platform-common",
  "semwright-platform-services",
  "semwright-protocol",
  "semwright-types",
@@ -3748,6 +3750,7 @@ dependencies = [
  "proptest",
  "semwright-backend-api",
  "semwright-platform-api",
+ "semwright-platform-common",
  "semwright-platform-windows-sys",
  "semwright-types",
  "serde",

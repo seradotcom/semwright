@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HWND, LPARAM, RECT, WPARAM},
         System::Threading::{
             GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -75,11 +75,20 @@ pub fn process_creation_time(pid: u32) -> Result<u64> {
     // SAFETY: query-only process handle, explicitly closed below.
     let handle =
         // SAFETY: the HWND/process handle and output storage come from the synchronous Win32 enumeration/query path and remain valid for this call.
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|_| {
-            Error::new(
-                ErrorCode::StaleReference,
-                "Windows process no longer exists",
-            )
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|error| {
+            // Protected system processes (csrss.exe owns the UIA desktop root) refuse even a
+            // limited query handle to a normal user. That is not a vanished process.
+            if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                Error::new(
+                    ErrorCode::PermissionDenied,
+                    "Windows process is protected and cannot be queried",
+                )
+            } else {
+                Error::new(
+                    ErrorCode::StaleReference,
+                    "Windows process no longer exists",
+                )
+            }
         })?;
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
