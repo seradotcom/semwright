@@ -32,7 +32,8 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-            SetThreadDpiAwarenessContext, SystemParametersInfoForDpi,
+            LogicalToPhysicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
+            SystemParametersInfoForDpi,
         },
         Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
@@ -45,20 +46,21 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GA_ROOT, GetAncestor,
-            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK, HICON,
-            HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDI_INFORMATION, IDI_WARNING,
-            KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
-            LLMHF_LOWER_IL_INJECTED, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, NONCLIENTMETRICSW, PostMessageW,
-            PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS,
-            SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow,
-            SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
-            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-            WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
-            WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-            WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-            WM_XBUTTONDOWN, WNDCLASSEXW, WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
+            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+            GetWindowThreadProcessId, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+            IDI_INFORMATION, IDI_WARNING, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+            LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LoadCursorW,
+            LoadIconW, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
+            NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
+            ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+            TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+            WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+            WNDCLASSEXW, WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_OVERLAPPED, WS_POPUP,
         },
     },
 };
@@ -341,15 +343,60 @@ struct Ui {
 struct HookClick {
     at: Instant,
     injected: bool,
+    /// Whether the hook's point lies on the visible card.
+    on_card: bool,
 }
 
 /// Whether the card may treat its own button message as a person's click: the hook must
-/// have seen the matching event moments ago, not injected. The hook's point is not compared
-/// with the card, because Windows can hand the hook and the window different coordinate
-/// spaces when display scaling is on; a synthetic click still fails, since the hook marks it
-/// injected, and a posted message fails, since the hook saw no event for it.
+/// have seen the matching event moments ago, not injected, on the card. A synthetic click
+/// fails because the hook marks it injected; a posted message fails because the hook saw no
+/// matching person's click on the card.
 fn real_click(seen: Option<HookClick>) -> bool {
-    seen.is_some_and(|click| !click.injected && click.at.elapsed() < REAL_CLICK_WINDOW)
+    seen.is_some_and(|click| {
+        !click.injected && click.on_card && click.at.elapsed() < REAL_CLICK_WINDOW
+    })
+}
+
+/// Whether a low-level hook point lies on the visible card. The card's rectangle is tested
+/// directly: called from inside the hook, `WindowFromPoint` returned no window over the card's
+/// buttons on a scaled display. The rectangle is also tested in physical pixels, in case the
+/// hook and this thread's window queries disagree on scaling.
+fn on_card(ui: &Ui, point: POINT) -> bool {
+    let window = ui.card_window;
+    if window.is_null() || ui.card.is_none() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: plain queries on the card window this thread owns.
+    if unsafe { IsWindowVisible(window) } == 0 || unsafe { GetWindowRect(window, &mut rect) } == 0 {
+        return false;
+    }
+    if contains(&rect, point) {
+        return true;
+    }
+    let mut top_left = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let mut bottom_right = POINT {
+        x: rect.right,
+        y: rect.bottom,
+    };
+    // SAFETY: converts points in place for the card's monitor; failure leaves them unused.
+    let converted = unsafe {
+        LogicalToPhysicalPointForPerMonitorDPI(window, &mut top_left) != 0
+            && LogicalToPhysicalPointForPerMonitorDPI(window, &mut bottom_right) != 0
+    };
+    converted
+        && contains(
+            &RECT {
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            },
+            point,
+        )
 }
 
 thread_local! {
@@ -1146,14 +1193,19 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let injected = info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
         let message = wparam as u32;
+        let mut on_the_card = false;
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
-            let click = HookClick {
-                at: Instant::now(),
-                injected,
-            };
-            with_ui(|ui| match message {
-                WM_LBUTTONDOWN => ui.last_down = Some(click),
-                _ => ui.last_up = Some(click),
+            with_ui(|ui| {
+                on_the_card = on_card(ui, info.pt);
+                let click = HookClick {
+                    at: Instant::now(),
+                    injected,
+                    on_card: on_the_card,
+                };
+                match message {
+                    WM_LBUTTONDOWN => ui.last_down = Some(click),
+                    _ => ui.last_up = Some(click),
+                }
             });
         }
         let button = matches!(
@@ -1175,7 +1227,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 )
             };
             let report = with_ui(|ui| {
-                if own_window(ui, target) {
+                if on_the_card || on_card(ui, info.pt) || own_window(ui, target) {
                     false
                 } else {
                     report_activity(ui)
@@ -1215,23 +1267,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_recent_person_click_counts() {
+    fn only_a_recent_person_click_on_the_card_counts() {
         let now = Instant::now();
-        assert!(real_click(Some(HookClick {
-            at: now,
-            injected: false
-        })));
-        assert!(!real_click(Some(HookClick {
-            at: now,
-            injected: true
-        })));
+        let click = |at, injected, on_card| {
+            Some(HookClick {
+                at,
+                injected,
+                on_card,
+            })
+        };
+        assert!(real_click(click(now, false, true)));
+        assert!(!real_click(click(now, true, true)));
+        assert!(!real_click(click(now, false, false)));
         assert!(!real_click(None));
         let old = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
         if old != now {
-            assert!(!real_click(Some(HookClick {
-                at: old,
-                injected: false
-            })));
+            assert!(!real_click(click(old, false, true)));
         }
     }
 
