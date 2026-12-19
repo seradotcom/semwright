@@ -66,7 +66,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/mlt-runtime/bin/melt.exe" -version 2>&1 | head -5 | tee verification/mlt-windows/melt-version.log
           "$RUNNER_TEMP/mlt-runtime/bin/ffprobe.exe" -version 2>&1 | head -3 | tee verification/mlt-windows/ffprobe-version.log
-          ls "$RUNNER_TEMP/mlt-runtime/bin/lib/mlt" | tee verification/mlt-windows/mlt-modules.log
+          find "$RUNNER_TEMP/mlt-runtime/bin/lib/mlt" -maxdepth 1 -type f -printf "%f\n" | sort | tee verification/mlt-windows/mlt-modules.log
           "$RUNNER_TEMP/mlt-runtime/bin/melt.exe" -query producers 2>&1 | tee verification/mlt-windows/melt-producers.log
       - name: MLT driver checks on Windows
         run: |
