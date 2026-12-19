@@ -5269,6 +5269,13 @@ impl DriverProvider {
                 id: response_id,
                 error,
             } if response_id == id => {
+                // Live driver test suites can opt in to see the driver's own class and
+                // message before redaction. Product builds never enable this feature.
+                #[cfg(feature = "tool-failure-diagnostics")]
+                eprintln!(
+                    "driver failure before redaction: code={:?} message={}",
+                    error.code, error.message
+                );
                 // Retain existing text redaction. Only a fixed typed, bounded
                 // compatibility field crosses this boundary; it grants no authority.
                 let mut public = Error::new(
