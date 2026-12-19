@@ -14,23 +14,6 @@ from .export_scope import inspect_export_closure
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
 
 
-def canonical_existing(path):
-    """Canonical form of an existing path.
-
-    Inside the Windows AppContainer sandbox the final-path query behind ``resolve`` needs the
-    mount manager, which is denied. The Host already hands over canonical grant paths, so there
-    the path itself is accepted when it exists and is not a reparse point.
-    """
-    try:
-        return path.resolve(strict=True)
-    except OSError:
-        if os.name != "nt":
-            raise
-    if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        raise OSError("path is a reparse point")
-    return path
-
-
 def require_named(items, name):
     value = items.get(name)
     if value is None:
@@ -51,7 +34,7 @@ class Workspace:
         # The owner names the root once; keep its canonical form so later checks compare like
         # with like (macOS /var -> /private/var, Windows 8.3 short names).
         try:
-            self.root = canonical_existing(root)
+            self.root = root.resolve(strict=True)
         except OSError:
             raise ValueError("Blender workspace must exist") from None
         if self.root.parent == self.root:
@@ -71,8 +54,7 @@ class Workspace:
         for segment in Path(relative).parts[:-1]:
             current = current / segment
             meta = current.lstat()
-            if (not stat.S_ISDIR(meta.st_mode)
-                    or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            if not stat.S_ISDIR(meta.st_mode):
                 raise CommandError("PolicyDenied", "Directory links and missing parents are not allowed")
         try:
             meta = path.lstat()
@@ -81,7 +63,7 @@ class Workspace:
         except FileNotFoundError:
             if existing:
                 raise CommandError("NotFound", "Input file does not exist")
-        if canonical_existing(current) != current:
+        if current.resolve(strict=True) != current:
             raise CommandError("PolicyDenied", "Workspace path has changed")
         return str(path)
 

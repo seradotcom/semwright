@@ -278,14 +278,7 @@ async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
     let caps = Provider::capabilities(provider.as_ref()).await.unwrap();
     assert!(caps.len() >= 80);
 
-    // The first call starts the persistent session; on failure show the runner's private audit.
-    let status = match call(&provider, &caps, "driver.blender.status", json!({})).await {
-        Ok(status) => status,
-        Err(error) => panic!(
-            "Blender session did not start: {error:?}\n{}",
-            native_failures(workspace.path())
-        ),
-    };
+    let status = must(&provider, &caps, "driver.blender.status", json!({})).await;
     println!("status: {status:#}");
     assert_eq!(status["arbitrary_python"], false);
 
