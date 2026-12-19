@@ -2940,6 +2940,7 @@ dependencies = [
  "libc",
  "proptest",
  "semwright-backend-api",
+ "semwright-platform-api",
  "semwright-platform-services",
  "semwright-policy",
  "semwright-protocol",
