@@ -1,10 +1,6 @@
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
 #[path = "session_runner/native_failure.rs"]
 mod native_failure;
-
-#[cfg(windows)]
-#[path = "session_runner/windows.rs"]
-mod windows;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -1206,15 +1202,8 @@ fn main() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 fn main() {
-    if windows::run().is_err() {
-        std::process::exit(2);
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn main() {
-    eprintln!("Blender persistent session runner is available on Linux and Windows only");
+    eprintln!("Blender persistent session runner is currently available on Linux only");
     std::process::exit(2);
 }
