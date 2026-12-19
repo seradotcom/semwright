@@ -1,4 +1,4 @@
-//! Bounded length-prefixed JSON protocol over peer-authenticated local IPC. TCP is deliberately absent.
+//! Bounded length-prefixed JSON over local IPC with platform peer checks. TCP is deliberately absent.
 use semwright_types::{
     Envelope, Error, ErrorCode, EventEnvelope, ExecuteRequest, MAX_FRAME, PROTOCOL_VERSION, Result,
 };
@@ -201,7 +201,13 @@ fn validate_client_peer(stream: &UnixStream) -> Result<()> {
 }
 #[cfg(target_os = "windows")]
 fn validate_client_peer(stream: &NamedPipeClient) -> Result<()> {
-    semwright_platform_services::validate_windows_client_peer(stream).map(|_| ())
+    semwright_platform_services::validate_windows_broker_peer(stream)
+}
+/// Bind later connections from this process to the broker it just spawned.
+#[cfg(target_os = "windows")]
+pub fn retain_spawned_broker(child: &std::process::Child) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    semwright_platform_services::retain_windows_spawned_broker(child.as_raw_handle())
 }
 
 pub struct Client {

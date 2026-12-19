@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use semwright_platform_api::launch::WorkspaceMountBinding;
 use semwright_platform_api::launch::{
     ExecutableVerifier, MaterializedMount, MaterializedTool, Mount, MountClass,
     SANDBOX_HOST_TOOL_CHILD_ENV, SANDBOX_HOST_TOOL_CWD_ENV, SANDBOX_HOST_TOOL_TYPED_ARGS_ENV,
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::{
     io::Read,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
@@ -357,7 +358,113 @@ fn open_pidfd(pid: u32) -> Result<Option<OwnedFd>> {
     Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
 }
 
+fn require_live_mount_process(pidfd: &OwnedFd) -> Result<()> {
+    let mut entry = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized entry and a live owned pidfd; nonblocking poll.
+    let result = unsafe { libc::poll(&mut entry, 1, 0) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::StaleReference,
+            "The sandbox instance for this workspace binding is no longer live",
+        ))
+    }
+}
+
+struct LinuxWorkspaceMountBinding {
+    mount: Mount,
+    mounted_root: std::fs::File,
+    child_root_path: std::path::PathBuf,
+    child_pidfd: OwnedFd,
+}
+impl LinuxWorkspaceMountBinding {
+    fn open_instance(path: &Path) -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.file_type().is_symlink() || (!metadata.is_dir() && !metadata.is_file()) {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Workspace binding requires a regular file or directory instance",
+            ));
+        }
+        Ok(file)
+    }
+    fn capture(mount: &Mount, child_pid: u32, child_pidfd: &OwnedFd) -> Result<Self> {
+        mount.validate()?;
+        if mount.class != MountClass::Workspace {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                "Only workspace mounts can be exposed through this binding",
+            ));
+        }
+        require_live_mount_process(child_pidfd)?;
+        let destination = materialized_destination(mount)?;
+        let relative = Path::new(&destination).strip_prefix("/").map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Sandbox workspace destination is not absolute",
+            )
+        })?;
+        let child_root_path =
+            std::path::PathBuf::from(format!("/proc/{child_pid}/root")).join(relative);
+        let mounted_root = Self::open_instance(&child_root_path)?;
+        let binding = Self {
+            mount: mount.clone(),
+            mounted_root,
+            child_root_path,
+            child_pidfd: duplicate_pidfd(child_pidfd)?,
+        };
+        binding.validate_current()?;
+        Ok(binding)
+    }
+    fn same_instance(&self, file: &std::fs::File) -> Result<bool> {
+        let expected = self.mounted_root.metadata()?;
+        let observed = file.metadata()?;
+        Ok(expected.dev() == observed.dev()
+            && expected.ino() == observed.ino()
+            && expected.file_type() == observed.file_type())
+    }
+}
+impl WorkspaceMountBinding for LinuxWorkspaceMountBinding {
+    fn mount(&self) -> &Mount {
+        &self.mount
+    }
+    fn root_instance_identity(&self) -> Result<String> {
+        self.validate_current()?;
+        let identity = crate::filesystem::retained_directory_identity(self.mounted_root.as_fd())?;
+        self.validate_current()?;
+        Ok(identity)
+    }
+    fn validate_current(&self) -> Result<()> {
+        require_live_mount_process(&self.child_pidfd)?;
+        if std::fs::canonicalize(&self.mount.source)? != self.mount.source {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Owner workspace root now traverses a different path",
+            ));
+        }
+        let current_owner = Self::open_instance(&self.mount.source)?;
+        let current_sandbox = Self::open_instance(&self.child_root_path)?;
+        if !self.same_instance(&current_owner)? || !self.same_instance(&current_sandbox)? {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Owner path or sandbox mount instance was replaced",
+            ));
+        }
+        require_live_mount_process(&self.child_pidfd)
+    }
+}
+
 struct LinuxSandboxChild {
+    workspace_mounts: Vec<Mount>,
     monitor: Child,
     child_pid: u32,
     child_pidfd: Option<OwnedFd>,
@@ -368,6 +475,25 @@ struct LinuxSandboxChild {
 impl SandboxChildControl for LinuxSandboxChild {
     fn id(&self) -> Option<u32> {
         Some(self.child_pid)
+    }
+
+    fn workspace_mount_bindings(&self) -> Result<Vec<Arc<dyn WorkspaceMountBinding>>> {
+        let pidfd = self.child_pidfd.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::StaleReference,
+                "Sandbox process has already exited",
+            )
+        })?;
+        self.workspace_mounts
+            .iter()
+            .map(|mount| {
+                Ok(Arc::new(LinuxWorkspaceMountBinding::capture(
+                    mount,
+                    self.child_pid,
+                    pidfd,
+                )?) as Arc<dyn WorkspaceMountBinding>)
+            })
+            .collect()
     }
 
     async fn kill(&mut self) -> Result<()> {
@@ -938,7 +1064,8 @@ impl SandboxLauncher for LinuxSandbox {
                 "Platform sandbox process failed to start",
             )
         })?;
-        // Do not retain an extra writer in the parent after the child starts.
+        // Command retains the configured writer. Drop it so EOF reflects child
+        // writers, not a parent-owned duplicate. The default command is unchanged.
         if observing_stderr {
             drop(command);
         }
@@ -979,6 +1106,12 @@ impl SandboxLauncher for LinuxSandbox {
             stdin,
             stdout,
             Box::new(LinuxSandboxChild {
+                workspace_mounts: s
+                    .mounts
+                    .iter()
+                    .filter(|mount| mount.class == MountClass::Workspace)
+                    .cloned()
+                    .collect(),
                 monitor,
                 child_pid,
                 child_pidfd,
@@ -992,6 +1125,173 @@ impl SandboxLauncher for LinuxSandbox {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Default)]
+    struct StderrObservation {
+        bytes: std::sync::Mutex<Vec<u8>>,
+        terminal: std::sync::Mutex<Option<SandboxStderrTerminal>>,
+    }
+
+    impl SandboxStderrObserver for StderrObservation {
+        fn started(&self) {}
+        fn bytes(&self, bytes: &[u8]) {
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+        }
+        fn terminal(&self, terminal: SandboxStderrTerminal) {
+            *self.terminal.lock().unwrap() = Some(terminal);
+        }
+    }
+
+    fn await_stderr(observation: &StderrObservation) -> SandboxStderrTerminal {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(terminal) = *observation.terminal.lock().unwrap() {
+                return terminal;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stderr drain did not become terminal"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_stderr_drains_before_synchronous_metadata_wait_on_one_runtime_thread() {
+        let observed = Arc::new(StderrObservation::default());
+        let (read_fd, write_fd) = bwrap_info_pipe().unwrap();
+        let writer = write_fd.as_raw_fd();
+        // This fixture writes far more than a pipe buffer before reporting its
+        // PID. The parent then blocks in the real metadata reader on this same
+        // current-thread runtime. Only the independent drain can make progress.
+        let script = format!(
+            "i=0; while [ $i -lt 16384 ]; do printf 0123456789abcdef >&2; i=$((i+1)); done; printf '{{\"child-pid\":%s}}' $$ > /proc/self/fd/{writer}"
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(private_stderr_pipe(observed.clone()).unwrap());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        drop(write_fd);
+        assert!(read_bwrap_child_pid(&read_fd, &mut child).unwrap() > 0);
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(await_stderr(&observed), SandboxStderrTerminal::Eof);
+        let bytes = observed.bytes.lock().unwrap();
+        assert_eq!(bytes.len(), 16 * 16384);
+        assert!(
+            bytes
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .all(|chunk| chunk == b"0123456789abcdef")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_stderr_early_metadata_failure_keeps_original_bytes_and_error() {
+        let observed = Arc::new(StderrObservation::default());
+        let (read_fd, write_fd) = bwrap_info_pipe().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf 'original pre-Hello failure' >&2; exit 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(private_stderr_pipe(observed.clone()).unwrap());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        drop(write_fd);
+        let error = read_bwrap_child_pid(&read_fd, &mut child).unwrap_err();
+        assert_eq!(error.code, ErrorCode::SandboxDenied);
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        assert_eq!(await_stderr(&observed), SandboxStderrTerminal::Eof);
+        assert_eq!(
+            *observed.bytes.lock().unwrap(),
+            b"original pre-Hello failure"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_stderr_reader_survives_a_successful_handshake_boundary_and_cleanup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let observed = Arc::new(StderrObservation::default());
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "printf ready; read answer; printf 'post-Hello stderr' >&2",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(private_stderr_pipe(observed.clone()).unwrap());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let mut ready = [0; 5];
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .await
+            .unwrap();
+        assert_eq!(&ready, b"ready");
+        assert!(observed.terminal.lock().unwrap().is_none());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"continue\n")
+            .await
+            .unwrap();
+        assert!(
+            child.wait().await.unwrap().success(),
+            "observer did not break child stderr"
+        );
+        assert_eq!(await_stderr(&observed), SandboxStderrTerminal::Eof);
+        assert_eq!(*observed.bytes.lock().unwrap(), b"post-Hello stderr");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_stderr_observer_failure_does_not_break_the_child_pipe() {
+        struct FailedObserver(std::sync::Mutex<Option<SandboxStderrTerminal>>);
+        impl SandboxStderrObserver for FailedObserver {
+            fn started(&self) {}
+            fn bytes(&self, _: &[u8]) {
+                panic!("synthetic observer failure");
+            }
+            fn terminal(&self, terminal: SandboxStderrTerminal) {
+                *self.0.lock().unwrap() = Some(terminal);
+            }
+        }
+        let observed = Arc::new(FailedObserver(std::sync::Mutex::new(None)));
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 16384 ]; do printf 0123456789abcdef >&2; i=$((i+1)); done",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(private_stderr_pipe(observed.clone()).unwrap());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        assert!(
+            child.wait().await.unwrap().success(),
+            "failed observer still drains and discards"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(terminal) = *observed.0.lock().unwrap() {
+                assert_eq!(terminal, SandboxStderrTerminal::Interrupted);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn already_exited_child_does_not_become_a_sandbox_denial() {
@@ -1103,6 +1403,110 @@ mod tests {
             paths
                 .iter()
                 .all(|path| !path.contains("dri") && !path.contains("modeset") && *path != "/dev")
+        );
+    }
+}
+
+#[cfg(test)]
+mod workspace_binding_instance_tests {
+    use super::*;
+    fn fixture(path: &Path) -> LinuxWorkspaceMountBinding {
+        LinuxWorkspaceMountBinding {
+            mount: Mount {
+                source: path.to_path_buf(),
+                class: MountClass::Workspace,
+                logical_name: "manim-runtime".into(),
+                read_only: true,
+                execute: false,
+            },
+            mounted_root: LinuxWorkspaceMountBinding::open_instance(path).unwrap(),
+            child_root_path: path.to_path_buf(),
+            child_pidfd: open_pidfd(std::process::id()).unwrap().unwrap(),
+        }
+    }
+    #[test]
+    fn mount_identity_matches_the_actual_retained_local_root() {
+        use semwright_platform_api::filesystem::ScopedFilesystem;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("root");
+        std::fs::create_dir(&path).unwrap();
+        let binding = fixture(&path);
+        let identity = binding.root_instance_identity().unwrap();
+        let local = crate::filesystem::LinuxFilesystem
+            .open_root_with_identity(&path, true, false, &identity)
+            .unwrap();
+        assert_eq!(local.root_instance_identity().unwrap(), identity);
+        assert!(binding.mount().read_only);
+        assert!(!binding.mount().execute);
+    }
+
+    #[test]
+    fn mount_identity_refuses_replacement_while_local_root_keeps_original_custody() {
+        use semwright_platform_api::filesystem::ScopedFilesystem;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("root");
+        let retained = directory.path().join("original-root");
+        std::fs::create_dir(&path).unwrap();
+        let binding = fixture(&path);
+        let identity = binding.root_instance_identity().unwrap();
+        let local = crate::filesystem::LinuxFilesystem
+            .open_root_with_identity(&path, true, false, &identity)
+            .unwrap();
+        std::fs::rename(&path, &retained).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let changed = binding.root_instance_identity();
+        assert_eq!(local.root_instance_identity().unwrap(), identity);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&retained, &path).unwrap();
+        assert_eq!(changed.unwrap_err().code, ErrorCode::StaleReference);
+        assert_eq!(binding.root_instance_identity().unwrap(), identity);
+    }
+
+    #[test]
+    fn file_workspace_binding_does_not_claim_directory_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.sqlite3");
+        std::fs::write(&path, b"fixture").unwrap();
+        let binding = fixture(&path);
+        binding.validate_current().unwrap();
+        assert_eq!(
+            binding.root_instance_identity().unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn retained_root_rejects_replacement_at_the_same_owner_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root");
+        std::fs::create_dir(&path).unwrap();
+        let binding = fixture(&path);
+        binding.validate_current().unwrap();
+        let old = dir.path().join("old-root");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            binding.validate_current().unwrap_err().code,
+            ErrorCode::StaleReference
+        );
+        let original = std::fs::metadata(&old).unwrap();
+        assert_eq!(
+            binding.mounted_root.metadata().unwrap().ino(),
+            original.ino()
+        );
+    }
+    #[test]
+    fn retained_root_rejects_owner_path_redirected_by_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root");
+        std::fs::create_dir(&path).unwrap();
+        let binding = fixture(&path);
+        let old = dir.path().join("old-root");
+        std::fs::rename(&path, &old).unwrap();
+        std::os::unix::fs::symlink(&old, &path).unwrap();
+        assert_eq!(
+            binding.validate_current().unwrap_err().code,
+            ErrorCode::StaleReference
         );
     }
 }

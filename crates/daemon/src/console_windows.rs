@@ -90,6 +90,7 @@ impl Approver for Console {
         let terminal = InputGuard(ConsoleTerminal::open()?);
         terminal.0.flush()?;
         let challenge = unique_id()[..12].to_owned();
+        approval.shown.mark("console");
         terminal.0.write(&format!(
             "\r\nSEMWRIGHT HUMAN APPROVAL\r\nCommand: {}\r\nBackend: {}\r\nRisk: {:?}\r\n{}\r\n{}Broker desktop I/O is locked while this question is pending.\r\n{}\r\n> ",
             escaped(&approval.command),

@@ -55,3 +55,13 @@ fn private_data_rejects_empty_or_oversized_sources() {
     harden_file(&oversized);
     assert!(verify_private_data_file(&oversized, 4096).is_err());
 }
+
+#[test]
+fn private_data_verification_bound_may_exceed_the_read_budget() {
+    // Project Graph databases are verified against a 64 MiB bound without being read.
+    let directory = tempfile::tempdir().expect("private-data directory");
+    let database = directory.path().join("project.sqlite3");
+    std::fs::write(&database, b"database").expect("write private data");
+    harden_file(&database);
+    verify_private_data_file(&database, 64 * 1024 * 1024).expect("verify large bound");
+}

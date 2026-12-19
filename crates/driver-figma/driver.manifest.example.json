@@ -1,6 +1,6 @@
 {
   "manifest_version": 1,
-  "protocol": 2,
+  "protocol": 9,
   "id": "figma",
   "version": "1.1.0",
   "publisher": "semwright",
@@ -30,6 +30,7 @@
     "events": true,
     "progress": true,
     "artifacts": true,
-    "health": true
+    "health": true,
+    "pairing": true
   }
 }
