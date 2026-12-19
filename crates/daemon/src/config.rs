@@ -57,6 +57,12 @@ pub struct Config {
     /// work are never evicted, so raising this only helps many simultaneous clients.
     #[serde(default = "max_sessions")]
     pub max_sessions: usize,
+    /// How long the broker's approval window waits for an answer before nothing runs.
+    #[serde(default = "approval_timeout_seconds")]
+    pub approval_timeout_seconds: u64,
+}
+fn approval_timeout_seconds() -> u64 {
+    crate::approval_dialog::DEFAULT_APPROVAL_TIMEOUT.as_secs()
 }
 fn max_sessions() -> usize {
     crate::server::DEFAULT_MAX_SESSIONS
@@ -86,6 +92,7 @@ impl Default for Config {
             audit_max_bytes: audit_bytes(),
             audit_retention: retention(),
             max_sessions: max_sessions(),
+            approval_timeout_seconds: approval_timeout_seconds(),
         }
     }
 }
@@ -158,7 +165,21 @@ fn parse(text: &str) -> Result<Config> {
             range.end()
         )));
     }
+    let wait = crate::approval_dialog::MIN_APPROVAL_TIMEOUT.as_secs()
+        ..=crate::approval_dialog::MAX_APPROVAL_TIMEOUT.as_secs();
+    if !wait.contains(&config.approval_timeout_seconds) {
+        return Err(Error::invalid(format!(
+            "approval_timeout_seconds must be between {} and {}",
+            wait.start(),
+            wait.end()
+        )));
+    }
     Ok(config)
+}
+impl Config {
+    pub fn approval_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.approval_timeout_seconds)
+    }
 }
 pub fn driver_manifest(path: &Path) -> Result<DriverManifest> {
     let manifest: DriverManifest = serde_json::from_str(&owner_text(path, 1_048_576)?)?;
@@ -505,6 +526,27 @@ trust_driver_everything = true
             };
             assert_eq!(error.code, ErrorCode::InvalidArgument);
             assert!(error.message.contains("max_sessions"));
+        }
+    }
+
+    #[test]
+    fn approval_timeout_defaults_to_ten_minutes_and_is_bounded() {
+        let config = parse("").unwrap();
+        assert_eq!(
+            config.approval_timeout(),
+            std::time::Duration::from_secs(600)
+        );
+        let config = parse("approval_timeout_seconds = 120").unwrap();
+        assert_eq!(
+            config.approval_timeout(),
+            std::time::Duration::from_secs(120)
+        );
+        for value in [0, 29, 3601] {
+            let Err(error) = parse(&format!("approval_timeout_seconds = {value}")) else {
+                panic!("approval_timeout_seconds = {value} was accepted");
+            };
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(error.message.contains("approval_timeout_seconds"));
         }
     }
 }

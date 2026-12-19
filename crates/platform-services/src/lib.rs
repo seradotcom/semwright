@@ -15,7 +15,7 @@ pub use semwright_platform_macos_sys::filesystem::Root;
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::console::ConsoleTerminal;
 #[cfg(target_os = "windows")]
-pub use semwright_platform_windows_sys::dialog::ask as ask_on_desktop;
+pub use semwright_platform_windows_sys::dialog::{DesktopAnswer, ask as ask_on_desktop};
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::filesystem::Root;
 
