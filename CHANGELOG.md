@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Chromium DOM backend (`browser.*`) now runs on Windows with Google Chrome or Microsoft Edge,
+  so web apps are driven by DOM operations instead of pixels. It keeps the Linux contract: disabled
+  until the owner pins the executable and its SHA-256, a disposable owner-only profile, a loopback
+  DevTools endpoint, the origin allowlist, and the usual policy, approval and audit. Every browser
+  process runs in a Windows Job Object, so nothing is left running after shutdown.
 - Blender sequence effects now refuse an end frame at or before the start frame on every Blender
   version. Before, Blender 5 silently took the span from the inputs instead.
 - Blender 5 is now the target for the Blender driver. Blender 5.3 and Blender 4.5 LTS are certified
