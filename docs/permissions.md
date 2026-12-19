@@ -49,7 +49,8 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
   graphical session. Closing the window, Escape, or no answer within two minutes declines.
   **Approve for this session** issues the narrowest permission, `session-command`. A broker
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
-  (no graphical session, no `zenity`), the broker still starts and every approval is refused.
+  (no graphical session, no `zenity`), the broker still starts; ordinary changes can then be
+  approved only in a client form (below) and every other approval is refused.
 - `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
   its terminal. This mode also offers `session-provider`.
 
@@ -57,16 +58,56 @@ In `--approval-dialog` mode, an MCP client that supports form elicitation is ask
 ordinary changes (`mutating_reversible` and `mutating`) to its own requests. It shows **Approve
 once**, **Decline** and **Open the Semwright window**. A client's answer cannot be attributed to a
 person (a client can answer forms with a hook or an automatic mode), so it can approve only that
-single operation. Session permissions, and every `destructive`, `secret_access`,
+single operation, and the operation is recorded as `allow_after_client_confirmation` rather than
+`allow_after_confirmation`. Session permissions, and every `destructive`, `secret_access`,
 `code_execution` or `privilege_sensitive` action, are asked only in the broker's window. A client
 that cannot show the form, or fails to, falls back to the window; a dismissed form declines.
 
 Apart from those single ordinary approvals, the question and the answer stay inside the broker process. Other broker I/O,
 including Semwright's own desktop input, is blocked while the question is open, so an agent
-cannot use Semwright to answer it. No `confirmed:true`, `--yes`, MCP elicitation response or
-recipe input substitutes for this decision. A tool outside Semwright that controls the same
+cannot use Semwright to answer it. No `confirmed:true`, `--yes` or recipe input substitutes for
+this decision, and an MCP elicitation response counts only as the single ordinary approval
+described above. A tool outside Semwright that controls the same
 desktop could still press the window's buttons; use the console mode when that matters. A
 systemd user service has no approval console and returns `ConsentRequired`.
+
+## Last-resort pixel route (Windows)
+
+Semantic routes come first: application drivers, then UI Automation (`ui.*`). When a surface
+exposes neither, three commands let an agent see a window and act on it by position. Each one is
+bound to a live `win:` reference from `window.list`; none of them can address the whole screen.
+
+- `screen.capture_window` (`screen.capture` grant, `secret_access`) takes one frame of that window
+  with Windows.Graphics.Capture, without the system picker. Windows draws its capture border
+  around the window while the frame is taken. It is approved like any other `secret_access`
+  action, with one difference: the approval window also offers **Approve for this session**, which
+  lets later captures of that same window reference in that session run without asking, within the
+  usual session permission limits. It is the only `secret_access` command a session permission can
+  cover; it never extends to another window, another command or another session, and a window
+  whose title or process changed gets a new reference and asks again. The PNG is reduced so its longest edge is at most `max_edge` (default
+  1568 pixels), saved as a private artifact that is deleted after two minutes, and its SHA-256 is
+  recorded. `semwright-mcp` hands the image to the model as MCP image content after checking the
+  file against that size and hash; pass `include_image: false` to keep only the file. The audit
+  log never contains image bytes.
+- `pointer.click_at` and `pointer.drag` (`input.pointer` grant, `mutating`) click, double-click or
+  drag inside that window. The window must be in the foreground. With `capture`, `x` and `y` are
+  pixels of that capture's image and the broker converts them; without it they are whole window
+  pixels. A capture id belongs to the session that took it and aims clicks for ten minutes. The
+  broker refuses a point outside the window or off every monitor, a point another window covers,
+  a capture from a different window, and a window resized since the capture. It checks the window
+  position again immediately before the input, so a window that moved in between is not clicked.
+  A drag checks the end point again before releasing the button: if the window moved or another
+  window now covers that point, it presses Escape to cancel the drag, then releases the button and
+  reports a conflict. Capture files left by a broker that stopped early are deleted when the
+  broker starts again.
+
+Coordinates are physical pixels. Image pixel (0, 0) is the top-left corner of the window's visible
+frame, the same rectangle the capture shows. The broker measures the window, the monitors and the
+cursor with a per-monitor DPI aware thread, so that positions are meant to stay exact on scaled
+displays and on monitors left of or above the primary one. That is the design; it has not yet been
+exercised on a real desktop (see [compatibility](compatibility.md)). The result reports `origin` (the frame's top-left on the
+virtual desktop), `dpi_scale` and `image_scale`. A click reports `delivery_verified: false`:
+verify the effect with `ui.*`, a driver, or a fresh capture.
 
 ## Session permissions for ordinary mutations
 
@@ -92,7 +133,8 @@ Only typed driver operations are eligible. Builtin commands such as raw keyboard
 input, generic UI automation, browser control, filesystem writes, recipes and workflow replay
 keep one prompt per operation: their effect depends on free-form arguments or on whatever
 currently holds focus, so one approval says little about the next call. Imported MCP tools
-and plugins are not eligible either.
+and plugins are not eligible either. The one exception is `screen.capture_window`, described above: its permission is pinned to
+one window reference and covers no other command.
 
 The broker returns to the operator, with a fresh prompt, when any of these happens:
 

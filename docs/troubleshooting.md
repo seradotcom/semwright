@@ -12,6 +12,7 @@
 | `ConsentRequired` in a service | No controlling operator console | Stop service; use an explicitly foreground approved operation |
 | Portal chooser missing/cancelled | Matching portal/backend in your real login session | Inspect portal services and retry only after explicit user intent |
 | AT-SPI empty/partial tree | Accessibility service/app support, node/depth budget | Use a known accessible fixture; do not infer there are no controls |
+| `ResourceExhausted` broker session limit | Counts in the error and the broker log: connected sessions versus sessions with unfinished work | Close Semwright clients you no longer use or let work finish; raise `max_sessions` (4 to 128) only for many simultaneous clients. Never stop another broker to free a slot |
 | `StaleReference` | Same session, time elapsed, app/tree generation | Re-observe and resolve intent; never force-use or rewrite a stale ID |
 | Duplicate `Save` controls | Discovery count/candidates and ancestry | Refine exact semantics or choose a verified ref; do not pick the first |
 | Window input refused | Expected window focus and explicit input grants | Re-observe focus; do not silently route to global input |

@@ -205,6 +205,10 @@ class RenderEngineEnumTests(unittest.TestCase):
 
 
 def main():
+    # ROOT_BY_TYPE inverts ROOTS; a shared RNA identifier would silently resolve to the last root.
+    identifiers = list(semantic.ROOTS.values())
+    assert len(identifiers) == len(set(identifiers)), sorted(i for i in identifiers if identifiers.count(i) > 1)
+    assert len(semantic.ROOT_BY_TYPE) == len(semantic.ROOTS)
     assert semantic._property_status(Prop("roughness", "FLOAT"))[0] == "managed"
     assert semantic._property_status(Prop("label", "STRING"))[0] == "managed"
     assert semantic._property_status(Prop("filepath", "STRING"))[0] == "unsupported_by_design"
@@ -259,11 +263,33 @@ def main():
     for token in forbidden:
         assert token not in source, token
 
+    check_write_targets_are_guarded()
     result = unittest.TextTestRunner(verbosity=2).run(
         unittest.defaultTestLoader.loadTestsFromTestCase(RenderEngineEnumTests))
     if not result.wasSuccessful():
         raise AssertionError("render engine instance enum tests failed")
     print("blender semantic security tests: ok")
+
+
+def check_write_targets_are_guarded():
+    """Every state-changing method whose first argument is a ref must refuse linked data."""
+    import ast
+
+    source = SEMANTIC.read_text()
+    tree = ast.parse(source)
+    expected = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "SemanticStore":
+            for function in node.body:
+                if not isinstance(function, ast.FunctionDef):
+                    continue
+                arguments = [argument.arg for argument in function.args.args[1:]]
+                body = ast.get_source_segment(source, function)
+                if "self.changed()" in body and arguments and (arguments[0] == "reference" or arguments[0].endswith("_ref")):
+                    expected.add(function.name)
+    assert expected == set(semantic.WRITE_TARGET_METHODS), sorted(expected ^ set(semantic.WRITE_TARGET_METHODS))
+    for name in expected:
+        assert getattr(getattr(semantic.SemanticStore, name), "__wrapped__", None) is not None, name
 
 
 if __name__ == "__main__":

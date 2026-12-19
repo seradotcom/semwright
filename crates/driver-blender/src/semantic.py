@@ -24,6 +24,7 @@ REF_PREFIX = "blender-rna/v1"
 # intentionally absent because they cross ambient UI/configuration or executable-code boundaries.
 ROOTS = {
     "actions": "Action",
+    "annotations": "Annotation",
     "armatures": "Armature",
     "brushes": "Brush",
     "cache_files": "CacheFile",
@@ -395,6 +396,18 @@ def _coerce_scalar(value, prop, ptype, owner=None, bpy_module=None):
             raise ValueError("bounded UTF-8 string required")
         return value
     raise ValueError("unsupported RNA value kind")
+
+
+GREASE_ROOTS = frozenset({"grease_pencils", "grease_pencils_v3"})
+
+
+def _modern_grease(item):
+    """True for layered Grease Pencil data (GreasePencilv3 in Blender 4.x, GreasePencil in 5.x)."""
+    try:
+        layers = item.bl_rna.properties["layers"]
+        return _text(getattr(layers.fixed_type, "identifier", ""), 256) == "GreasePencilLayer"
+    except (AttributeError, KeyError, TypeError):
+        return False
 
 
 class SemanticError(Exception):
@@ -968,7 +981,7 @@ class SemanticStore:
         if collection.get(name) is not None:
             raise SemanticError("Conflict", "Datablock name already exists; implicit suffixing is forbidden")
         simple = {
-            "actions", "armatures", "brushes", "cameras", "collections", "grease_pencils",
+            "actions", "annotations", "armatures", "brushes", "cameras", "collections", "grease_pencils",
             "grease_pencils_v3", "hair_curves", "lattices", "linestyles", "masks", "materials", "meshes",
             "metaballs", "palettes", "particles", "pointclouds", "scenes", "speakers",
             "volumes", "worlds",
@@ -1002,6 +1015,9 @@ class SemanticStore:
         root, name, path, item = self._resolve(reference)
         if path:
             raise SemanticError("InvalidArgument", "Datablock removal requires a root datablock ref")
+        blocker = adoption_blocker(item)
+        if blocker is not None:
+            raise SemanticError("PolicyDenied", f"Semwright does not delete this datablock because {blocker}")
         if root == "scenes":
             if len(self.bpy.data.scenes) <= 1:
                 raise SemanticError("Conflict", "Blender must retain at least one Scene")
@@ -2111,15 +2127,26 @@ class SemanticStore:
             raise SemanticError("InvalidArgument", "Sequence effect type is invalid")
         input1 = self._sequence_input(root, scene_name, input1_ref)
         input2 = self._sequence_input(root, scene_name, input2_ref)
+        # ``frame_end == 0`` lets Blender derive the span from the inputs on every version. Any other
+        # end must lie after the start: Blender 4 refuses it, and Blender 5 would read ``length=0``
+        # as "derive from the inputs", so refuse it here to keep both series identical.
+        if frame_end and frame_end <= frame_start:
+            raise SemanticError("InvalidArgument", "Sequence effect end frame must be after its start frame")
+        # Blender 5 replaced the exclusive ``frame_end`` keyword with ``length``.
+        parameters = editor.strips.bl_rna.functions["new_effect"].parameters
+        if "length" in parameters:
+            span = {"length": frame_end - frame_start} if frame_end else {}
+        else:
+            span = {"frame_end": frame_end}
         try:
             strip = editor.strips.new_effect(
                 name,
                 effect_type,
                 channel,
                 frame_start,
-                frame_end=frame_end,
                 input1=input1,
                 input2=input2,
+                **span,
             )
         except Exception as error:
             raise SemanticError("InvalidArgument", "Blender rejected Sequence effect creation or inputs") from error
@@ -2441,9 +2468,8 @@ class SemanticStore:
         }
     def _require_grease_pencil(self, reference):
         root, name, path, grease = self._resolve(reference)
-        identifier = _text(getattr(getattr(grease, "bl_rna", None), "identifier", ""), 256)
-        if root != "grease_pencils_v3" or path or identifier != "GreasePencilv3":
-            raise SemanticError("InvalidArgument", "Operation requires a root modern GreasePencilv3 ref")
+        if root not in GREASE_ROOTS or path or not _modern_grease(grease):
+            raise SemanticError("InvalidArgument", "Operation requires a root modern Grease Pencil ref")
         return root, name, path, grease
 
     def grease_layer_add(self, grease_ref, name, set_active=True):
@@ -2467,9 +2493,8 @@ class SemanticStore:
 
     def grease_layer_remove(self, layer_ref):
         root, anchor_name, parent_path, grease, layer = self._collection_parent(layer_ref, "layers")
-        identifier = _text(getattr(getattr(grease, "bl_rna", None), "identifier", ""), 256)
-        if root != "grease_pencils_v3" or identifier != "GreasePencilv3":
-            raise SemanticError("InvalidArgument", "Layer parent is not modern GreasePencilv3 data")
+        if root not in GREASE_ROOTS or not _modern_grease(grease):
+            raise SemanticError("InvalidArgument", "Layer parent is not modern Grease Pencil data")
         try:
             grease.layers.remove(layer)
         except Exception as error:
@@ -2508,7 +2533,7 @@ class SemanticStore:
     def _require_grease_drawing(self, drawing_ref):
         root, name, path, drawing = self._resolve(drawing_ref)
         identifier = _text(getattr(getattr(drawing, "bl_rna", None), "identifier", ""), 256)
-        if root != "grease_pencils_v3" or identifier != "GreasePencilDrawing":
+        if root not in GREASE_ROOTS or identifier != "GreasePencilDrawing":
             raise SemanticError("InvalidArgument", "Operation requires a modern GreasePencilDrawing ref")
         return root, name, path, drawing
 
@@ -3258,6 +3283,7 @@ ID_TYPE_ROOTS = {
     "POINTCLOUD": "pointclouds", "SCENE": "scenes", "KEY": "shape_keys", "SOUND": "sounds",
     "SPEAKER": "speakers", "TEXTURE": "textures", "VOLUME": "volumes", "WORLD": "worlds",
 }
+ROOT_BY_TYPE = {identifier: root for root, identifier in ROOTS.items()}
 
 # Derived from other authored state: matrices from location/rotation/scale and parenting,
 # dimensions from the evaluated bounds of the object's data. Setting them as independent values
@@ -3301,7 +3327,10 @@ def _id_target(value):
     """Return a portable identity for a persistent ID, "embedded" or "external"."""
     if bool(getattr(value, "is_embedded_data", False)):
         return "embedded"
-    root = ID_TYPE_ROOTS.get(str(getattr(value, "id_type", "")))
+    # The RNA type decides first: Blender 5 reuses id_type GREASEPENCIL for Annotation data and
+    # GREASEPENCIL_V3 for the renamed grease_pencils root. id_type covers subclasses (lights, nodes).
+    identifier = str(getattr(getattr(value, "bl_rna", None), "identifier", ""))
+    root = ROOT_BY_TYPE.get(identifier) or ID_TYPE_ROOTS.get(str(getattr(value, "id_type", "")))
     if root is None or getattr(value, "library", None) is not None:
         return "external"
     return {"root": root, "name": _text(getattr(value, "name", ""), MAX_NAME)}
@@ -3696,3 +3725,425 @@ def _store_state(self, detail=None):
 
 
 SemanticStore.state = _store_state
+
+
+# ---------------------------------------------------------------------------------------------
+# Adoption scan: a read-only coverage map of an existing .blend file.
+#
+# semantic  data edited with typed operations (every datablock in ROOTS)
+# partial   datablocks that also carry content Semwright cannot verify: add-on registered
+#           properties, scripted driver expressions or OSL script nodes. The typed part stays
+#           editable; the datablock itself is protected from deletion.
+# code      Python text datablocks; they change only through governed effect review
+# opaque    linked library data and the libraries themselves; preserved, never written
+#
+# ADOPTION-OPS-BEGIN (every literal below must be a registered capability)
+ADOPTION_GENERIC_OPS = (
+    "driver.blender.semantic.property.set",
+    "driver.blender.semantic.relation.set",
+    "driver.blender.semantic.custom.set",
+    "driver.blender.semantic.rename",
+)
+ADOPTION_ROOT_OPS = {
+    "objects": ("driver.blender.modifier.add", "driver.blender.constraint.add", "driver.blender.vertex_group.add"),
+    "meshes": ("driver.blender.mesh.summary", "driver.blender.mesh.geometry.replace", "driver.blender.mesh.attribute.add", "driver.blender.mesh.uv_layer.add"),
+    "materials": ("driver.blender.node.add", "driver.blender.node.link", "driver.blender.node.remove"),
+    "worlds": ("driver.blender.node.add", "driver.blender.node.link", "driver.blender.node.remove"),
+    "node_groups": ("driver.blender.node.add", "driver.blender.node.link", "driver.blender.node.remove", "driver.blender.node.interface.socket.add"),
+    "actions": ("driver.blender.action.fcurve.ensure", "driver.blender.fcurve.keyframe.add"),
+    "armatures": ("driver.blender.armature.bone.add", "driver.blender.bone_collection.add"),
+    "curves": ("driver.blender.curve.spline.add",),
+    "scenes": ("driver.blender.render.settings", "driver.blender.scene.marker.add", "driver.blender.scene.view_layer.add"),
+    "grease_pencils_v3": ("driver.blender.grease.layer.add", "driver.blender.grease.strokes.add"),
+    "hair_curves": ("driver.blender.hair_curves.add",),
+    "masks": ("driver.blender.mask.layer.add",),
+    "metaballs": ("driver.blender.metaball.element.add",),
+    "shape_keys": ("driver.blender.shape_key.add",),
+    "movieclips": ("driver.blender.tracking.track.add",),
+}
+ADOPTION_CODE_OPS = ("governed.blender.propose", "governed.blender.apply")
+# ADOPTION-OPS-END
+ADOPTION_SCHEMA = "semwright-adoption-map/v1"
+ADOPTION_DEFAULT_ENTRIES = 512
+ADOPTION_MAX_ENTRIES = 4096
+ADOPTION_MAX_CONTROLS = 128
+ADOPTION_MAX_LIST = 64
+ADOPTION_MAX_IDS = 50_000
+ADOPTION_RANK = {"opaque": 0, "partial": 1, "code": 2, "semantic": 3}
+
+
+def _adoption_text(value):
+    return _text(value, MAX_NAME)
+
+
+def _adoption_value(value):
+    """Short JSON-safe rendering of a default/min/max for a control."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value if -(2**53) <= value <= 2**53 else None
+    if isinstance(value, float):
+        return round(value, 6) if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _text(value, MAX_NAME)
+    try:
+        items = list(value)
+    except Exception:
+        return None
+    if len(items) > 16:
+        return None
+    out = [_adoption_value(item) for item in items]
+    return out if all(item is not None for item in out) else None
+
+
+def _adoption_control(name, source, value_type, default=None, minimum=None, maximum=None, group=None):
+    control = {"name": _adoption_text(name), "source": source, "type": _adoption_text(value_type)}
+    for key, value in (("default", default), ("min", minimum), ("max", maximum)):
+        value = _adoption_value(value)
+        if value is not None:
+            control[key] = value
+    if group:
+        control["group"] = _adoption_text(group)
+    return control
+
+
+def _bundled_module(module_name):
+    """True when a Python module ships with Blender (Cycles and other core add-ons)."""
+    import sys  # noqa: PLC0415
+
+    module = sys.modules.get(str(module_name).split(".")[0])
+    origin = str(getattr(module, "__file__", "") or "")
+    if not origin:
+        return False
+    try:
+        import bpy  # noqa: PLC0415 - only inside Blender
+
+        system = Path(bpy.utils.system_resource("SCRIPTS")).resolve()
+        return Path(origin).resolve().is_relative_to(system)
+    except Exception:
+        return False
+
+
+def _group_has_data(group, depth=0):
+    rna = getattr(group, "bl_rna", None)
+    for prop in getattr(rna, "properties", ()) or ():
+        identifier = str(getattr(prop, "identifier", ""))
+        if identifier in {"rna_type", "name"}:
+            continue
+        try:
+            if group.is_property_set(identifier):
+                if str(getattr(prop, "type", "")) == "POINTER" and depth < 4:
+                    if _group_has_data(getattr(group, identifier, None), depth + 1):
+                        return True
+                    continue
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _addon_properties(item):
+    """Properties registered by third-party add-ons that hold data on this datablock.
+
+    Add-ons register RNA properties from Python (`is_runtime`). Those that ship with Blender,
+    such as Cycles, are part of the supported application and are not counted.
+    """
+    names = []
+    rna = getattr(item, "bl_rna", None)
+    for prop in getattr(rna, "properties", ()) or ():
+        identifier = str(getattr(prop, "identifier", ""))
+        if not getattr(prop, "is_runtime", False) or identifier == "rna_type":
+            continue
+        try:
+            value = getattr(item, identifier)
+            if str(getattr(prop, "type", "")) == "POINTER":
+                owner = type(value) if value is not None else None
+                if owner is not None and _bundled_module(getattr(owner, "__module__", "")):
+                    continue
+                stored = value is not None and _group_has_data(value)
+            else:
+                stored = item.is_property_set(identifier)
+        except Exception:
+            stored = False
+        if stored and len(names) < ADOPTION_MAX_LIST:
+            names.append(_adoption_text(identifier))
+    return names
+
+
+def _custom_controls(item, registered):
+    controls = []
+    try:
+        keys = [str(key) for key in item.keys() if str(key) != "_RNA_UI" and str(key) not in registered]
+    except Exception:
+        return controls
+    for key in sorted(keys)[:ADOPTION_MAX_CONTROLS]:
+        try:
+            value = item[key]
+        except Exception:
+            continue
+        data = {}
+        try:
+            data = item.id_properties_ui(key).as_dict()
+        except Exception:
+            data = {}
+        value_type = type(value).__name__
+        if hasattr(value, "to_list"):
+            value_type = "array"
+        elif hasattr(value, "to_dict"):
+            value_type = "group"
+        controls.append(_adoption_control(key, "custom_property", data.get("subtype") and f"{value_type}:{data['subtype']}" or value_type, data.get("default"), data.get("min"), data.get("max")))
+    return controls
+
+
+def _interface_controls(tree, source):
+    controls = []
+    interface = getattr(tree, "interface", None)
+    if interface is None:
+        return controls
+    for socket in getattr(interface, "items_tree", ()):
+        if len(controls) >= ADOPTION_MAX_CONTROLS:
+            break
+        if getattr(socket, "item_type", "") != "SOCKET" or getattr(socket, "in_out", "") != "INPUT":
+            continue
+        parent = getattr(socket, "parent", None)
+        group = getattr(parent, "name", "") if parent is not None and getattr(parent, "parent", None) is not None else ""
+        controls.append(_adoption_control(
+            socket.name,
+            source,
+            getattr(socket, "socket_type", "NodeSocket"),
+            getattr(socket, "default_value", None),
+            getattr(socket, "min_value", None),
+            getattr(socket, "max_value", None),
+            group,
+        ))
+    return controls
+
+
+def _scripted_drivers(item):
+    animation = getattr(item, "animation_data", None)
+    count = 0
+    for fcurve in getattr(animation, "drivers", ()) or ():
+        driver = getattr(fcurve, "driver", None)
+        if getattr(driver, "type", "") == "SCRIPTED":
+            count += 1
+    return count
+
+
+def _script_nodes(tree):
+    return sum(1 for node in getattr(tree, "nodes", ()) or () if getattr(node, "bl_idname", "") == "ShaderNodeScript")
+
+
+def _adoption_ops_root(root, item):
+    # Blender 4.x keeps the modern data in grease_pencils_v3; Blender 5 renamed that root to
+    # grease_pencils. Either way the typed layer/stroke operations apply only to modern data.
+    if root in GREASE_ROOTS:
+        return "grease_pencils_v3" if _modern_grease(item) else None
+    return root
+
+
+def _adoption_entry(root, item):
+    name = _adoption_text(getattr(item, "name", ""))
+    entry = {
+        "path": f"{root}/{name}",
+        "kind": root,
+        "coverage": "semantic",
+        "protected": False,
+        "reason": "Datablock edited with typed operations",
+        "ops": list(ADOPTION_GENERIC_OPS) + list(ADOPTION_ROOT_OPS.get(_adoption_ops_root(root, item), ())),
+        "controls": [],
+        "details": {"rna_type": _adoption_text(getattr(getattr(item, "bl_rna", None), "identifier", ""))},
+    }
+    library = getattr(item, "library", None)
+    if library is not None:
+        entry.update({
+            "coverage": "opaque",
+            "protected": True,
+            "reason": "Linked from another .blend file; edit it in its source file",
+            "ops": [],
+        })
+        entry["details"]["library"] = _adoption_text(getattr(library, "name", ""))
+        return entry
+    addon = _addon_properties(item)
+    registered = set(addon)
+    controls = _custom_controls(item, registered)
+    tree = item if root == "node_groups" else getattr(item, "node_tree", None)
+    if root == "node_groups":
+        controls = _interface_controls(item, "group_input") + controls
+    if root == "objects":
+        for modifier in getattr(item, "modifiers", ()) or ():
+            if getattr(modifier, "type", "") != "NODES" or getattr(modifier, "node_group", None) is None:
+                continue
+            for control in _interface_controls(modifier.node_group, "modifier_input"):
+                control["group"] = _adoption_text(modifier.name)
+                controls.append(control)
+    entry["controls"] = controls[:ADOPTION_MAX_CONTROLS]
+    reasons = []
+    if addon:
+        entry["details"]["addon_properties"] = addon
+        reasons.append("add-on data Semwright cannot verify")
+    drivers = _scripted_drivers(item)
+    if drivers:
+        entry["details"]["scripted_drivers"] = drivers
+        reasons.append("scripted driver expressions")
+    scripts = _script_nodes(tree) if tree is not None else 0
+    if scripts:
+        entry["details"]["script_nodes"] = scripts
+        reasons.append("OSL script nodes")
+    if reasons:
+        entry["coverage"] = "partial"
+        entry["protected"] = True
+        entry["reason"] = "Typed data plus " + ", ".join(reasons) + "; that part is preserved and the datablock is never deleted"
+    elif controls:
+        entry["reason"] = "Datablock edited with typed operations; its inputs and custom properties are typed controls"
+    return entry
+
+
+def adoption_blocker(item):
+    """Why a datablock must never be deleted by Semwright, or None."""
+    if getattr(item, "library", None) is not None:
+        return "it is linked from another .blend file"
+    if _addon_properties(item):
+        return "it carries add-on data Semwright cannot verify"
+    return None
+
+
+def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= ADOPTION_MAX_ENTRIES:
+        raise SemanticError("InvalidArgument", "Adoption max_entries is invalid")
+    data = self.bpy.data
+    entries, complete, seen = [], True, 0
+    for root in sorted(ROOTS):
+        source = getattr(data, root, None)
+        if source is None:
+            continue
+        for item in sorted(list(source), key=lambda value: str(getattr(value, "name", ""))):
+            if _runtime_only(root, item):
+                continue
+            seen += 1
+            if seen > ADOPTION_MAX_IDS:
+                complete = False
+                break
+            entries.append(_adoption_entry(root, item))
+    for text in sorted(list(getattr(data, "texts", ())), key=lambda value: str(value.name)):
+        name = _adoption_text(text.name)
+        linked = getattr(text, "library", None) is not None
+        module = bool(getattr(text, "use_module", False))
+        entries.append({
+            "path": f"texts/{name}",
+            "kind": "texts",
+            "coverage": "opaque" if linked else "code",
+            "protected": linked or module,
+            "reason": (
+                "Linked from another .blend file; edit it in its source file" if linked
+                else "Registered script that runs when the file loads; Semwright reads it but never changes it" if module
+                else "Text or Python source; it changes only through governed effect review"
+            ),
+            "ops": [] if linked or module else list(ADOPTION_CODE_OPS),
+            "controls": [],
+            "details": {"lines": len(getattr(text, "lines", ())), "registered": module},
+        })
+    for library in sorted(list(getattr(data, "libraries", ())), key=lambda value: str(value.name)):
+        entries.append({
+            "path": f"libraries/{_adoption_text(library.name)}",
+            "kind": "libraries",
+            "coverage": "opaque",
+            "protected": True,
+            "reason": "Linked .blend library; its datablocks are owned by that file",
+            "ops": [],
+            "controls": [],
+            "details": {"file": _adoption_text(Path(str(getattr(library, "filepath", "")).replace("\\", "/")).name)},
+        })
+    summary = {"semantic": 0, "partial": 0, "code": 0, "opaque": 0}
+    protected = 0
+    for entry in entries:
+        summary[entry["coverage"]] += 1
+        protected += int(entry["protected"])
+    entries.sort(key=lambda entry: (ADOPTION_RANK[entry["coverage"]], entry["path"]))
+    addons = []
+    try:
+        import addon_utils  # noqa: PLC0415 - only available inside Blender
+        addons = sorted(str(module.__name__) for module in addon_utils.modules() if addon_utils.check(module.__name__)[1])
+    except Exception:
+        addons = []
+    return {
+        "schema": ADOPTION_SCHEMA,
+        "app": "blender",
+        "blender_version": list(self.bpy.app.version[:3]),
+        "file": _adoption_text(Path(str(getattr(data, "filepath", "") or "")).name),
+        "complete": complete,
+        "enabled_addons": [_adoption_text(name) for name in addons[:ADOPTION_MAX_LIST]],
+        "summary": dict(summary, entries=len(entries), protected=protected),
+        "omitted": max(0, len(entries) - max_entries),
+        "entries": entries[:max_entries],
+        "rules": [
+            "The scan only reads the open file; it changed nothing.",
+            "Protected datablocks are never deleted by Semwright, and linked data is never written.",
+            "Code changes go through governed.blender.propose on a shadow copy and are reviewed by their effect before they are applied.",
+            "Opaque content is preserved as is; it can become typed later without rewriting the file.",
+        ],
+    }
+
+
+SemanticStore.adoption = _store_adoption
+
+# Methods that change the datablock named by their first argument (a ref). Linked library data is
+# owned by another file: Blender lets Python change it in memory, but Semwright never does,
+# because the change cannot be saved where it belongs. semantic_security.py checks this list
+# against every SemanticStore method that changes state.
+WRITE_TARGET_METHODS = (
+    "rename", "custom_set", "custom_remove", "datablock_remove", "relation_link",
+    "relation_unlink", "relation_set", "armature_bone_add", "armature_bone_remove",
+    "armature_bone_parent_set", "pose_constraint_add", "pose_constraint_remove",
+    "bone_collection_add", "bone_collection_remove", "bone_collection_assign",
+    "node_interface_socket_add", "node_interface_panel_add", "node_interface_item_remove",
+    "node_interface_item_move", "node_interface_item_move_to_parent", "action_slot_add",
+    "action_slot_remove", "action_layer_add", "action_layer_remove", "action_strip_add",
+    "action_strip_remove", "action_channelbag_ensure", "action_fcurve_ensure",
+    "action_fcurve_remove", "nla_track_add", "nla_track_remove", "nla_strip_add",
+    "nla_strip_remove", "fcurve_keyframe_add", "fcurve_keyframe_remove", "fcurve_modifier_add",
+    "fcurve_modifier_remove", "view_layer_add", "view_layer_remove", "view_layer_move",
+    "timeline_marker_add", "timeline_marker_remove", "sequence_editor_ensure",
+    "sequence_media_add", "sequence_datablock_add", "sequence_meta_add", "sequence_effect_add",
+    "sequence_strip_remove", "sequence_modifier_add", "sequence_modifier_remove", "mask_layer_add",
+    "mask_layer_remove", "mask_spline_add", "mask_spline_remove", "mask_points_add",
+    "mask_point_remove", "tracking_object_add", "tracking_object_remove", "tracking_track_add",
+    "tracking_marker_add", "tracking_marker_remove", "grease_layer_add", "grease_layer_remove",
+    "grease_frame_add", "grease_frame_remove", "grease_strokes_add", "grease_strokes_remove",
+    "grease_strokes_resize", "hair_curves_add", "hair_curves_remove", "hair_curves_resize",
+    "hair_curves_reorder", "hair_curves_set_types", "metaball_element_add",
+    "metaball_element_remove", "mesh_geometry_initialize", "mesh_geometry_replace",
+    "mesh_attribute_add", "mesh_attribute_remove", "mesh_uv_layer_add", "mesh_uv_layer_remove",
+    "vertex_group_add", "vertex_group_remove", "vertex_group_weights_set",
+    "vertex_group_weights_remove", "shape_key_add", "shape_key_remove", "spline_add",
+    "spline_remove", "modifier_add", "modifier_remove", "constraint_add", "constraint_remove",
+    "keyframe_insert", "keyframe_delete", "node_add", "node_remove", "node_link", "node_unlink",
+    "property_set", "property_reset",
+)
+
+
+def _require_local(store, reference):
+    root, name, _path, item = store._resolve(reference)
+    owner = getattr(item, "id_data", None) or item
+    datablock = store._root(root).get(name)
+    for candidate in (owner, datablock):
+        if getattr(candidate, "library", None) is not None:
+            raise SemanticError("PolicyDenied", "Semwright does not change data linked from another .blend file")
+
+
+def _guard_write_target(method):
+    first = method.__code__.co_varnames[1]
+
+    def guarded(self, *args, **kwargs):
+        reference = args[0] if args else kwargs.get(first)
+        if isinstance(reference, str):
+            _require_local(self, reference)
+        return method(self, *args, **kwargs)
+
+    guarded.__name__ = method.__name__
+    guarded.__doc__ = method.__doc__
+    guarded.__wrapped__ = method
+    return guarded
+
+
+for _name in WRITE_TARGET_METHODS:
+    setattr(SemanticStore, _name, _guard_write_target(getattr(SemanticStore, _name)))

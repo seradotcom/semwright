@@ -6,9 +6,10 @@ use semwright_policy::FilesystemGrant;
 use semwright_types::{ErrorCode, NativeTarget};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -21,6 +22,20 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Canonical grant root in the spelling the platform accepts: Windows confinement refuses the
+/// `\\?\` form that `canonicalize` returns there, so strip it for ordinary drive paths.
+fn canonical_directory(path: &Path) -> TestResult<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(text) = canonical.to_str()
+        && let Some(stripped) = text.strip_prefix(r"\\?\")
+        && stripped.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(canonical)
+}
 
 fn executable_sha256(path: &Path) -> TestResult<String> {
     let mut file = std::fs::File::open(path)?;
@@ -819,7 +834,7 @@ async fn real_chromium_upload_is_grant_scoped_and_privately_staged() -> TestResu
     std::fs::write(&source, payload)?;
     let grant = FilesystemGrant {
         name: "uploads".into(),
-        path: std::fs::canonicalize(upload_root.path())?,
+        path: canonical_directory(upload_root.path())?,
         read: true,
         write: false,
     };
@@ -924,6 +939,7 @@ async fn real_chromium_upload_is_grant_scoped_and_privately_staged() -> TestResu
     Ok(())
 }
 
+#[cfg(unix)]
 fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
     let marker = storage.to_string_lossy();
     let uid = std::fs::metadata("/proc/self")?.uid();
@@ -966,6 +982,35 @@ fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
         return Err(format!("failed to kill still-live owned Chromium process {pid}").into());
     }
     Ok(killed_or_already_gone)
+}
+
+/// Simulate a crash: force-kill every process whose command line names the owned profile.
+#[cfg(windows)]
+fn kill_owned_browser_processes(storage: &Path) -> TestResult<usize> {
+    // The marker travels in the environment so no path quoting reaches PowerShell.
+    let script = "$m = $env:SEMWRIGHT_KILL_MARKER; if (-not $m) { exit 2 }; \
+        $p = @(Get-CimInstance -ClassName Win32_Process | \
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($m) }); \
+        foreach ($x in $p) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }; \
+        Write-Output $p.Count";
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("SEMWRIGHT_KILL_MARKER", storage)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to enumerate owned Chromium processes: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let killed = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()?;
+    if killed == 0 {
+        return Err("owned Chromium process was not found".into());
+    }
+    Ok(killed)
 }
 
 async fn wait_until_not_running(browser: &Chromium, ctx: &Context) -> TestResult {
@@ -1040,13 +1085,30 @@ async fn real_chromium_quota_multiframe_crash_recovery_and_artifact_lifecycle() 
         .await?;
 
     let frames_tab = target(&frames["ref"])?;
-    let frame_list = browser
-        .execute(&ctx, "browser.frame.list", &json!({"_target":frames_tab}))
-        .await?;
+    // The iframe may still be committing its first document when the tab opens.
+    let frame_list = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let list = browser
+                .execute(&ctx, "browser.frame.list", &json!({"_target":frames_tab}))
+                .await?;
+            let committed = list["frames"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| !row["parent_frame_id"].is_null() && row["allowed_origin"] == true)
+            });
+            if committed {
+                return Ok::<Value, semwright_types::Error>(list);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
     assert!(frame_list["count"].as_u64().is_some_and(|count| count >= 2));
     let child = frame_list["frames"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|row| !row["parent_frame_id"].is_null()))
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| !row["parent_frame_id"].is_null() && row["allowed_origin"] == true)
+        })
         .ok_or("child frame missing")?;
     let child_frame = target(&child["ref"])?;
     let child_semantic = browser

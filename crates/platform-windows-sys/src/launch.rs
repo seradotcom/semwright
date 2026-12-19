@@ -573,16 +573,25 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verify path, identity, ACL, link count and size without reading the contents, so
+/// the size bound may exceed the in-memory read budget (for example a database).
 pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
-    read_verified_private_data_file(path, max_bytes, false).map(|_| ())
+    read_verified_private_data_file(path, max_bytes, false, false).map(|_| ())
+}
+
+/// Verifies a private data file and returns its bytes, read through the same handle whose
+/// owner, DACL, link count, size and identity were checked, so the path is opened only once.
+pub fn read_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    read_verified_private_data_file(path, max_bytes, false, true)
 }
 
 fn read_verified_private_data_file(
     path: &Path,
     max_bytes: u64,
     allow_empty: bool,
+    read_contents: bool,
 ) -> Result<Vec<u8>> {
-    if (max_bytes == 0 && !allow_empty) || max_bytes > 16 * 1024 * 1024 {
+    if (max_bytes == 0 && !allow_empty) || (read_contents && max_bytes > 16 * 1024 * 1024) {
         return Err(Error::invalid(
             "Windows private-file verification budget is invalid",
         ));
@@ -644,6 +653,9 @@ fn read_verified_private_data_file(
             "Unsafe Windows private data file type, link count or size",
         ));
     }
+    if !read_contents {
+        return Ok(Vec::new());
+    }
 
     let mut bytes = Vec::with_capacity(size as usize);
     file.by_ref().take(max_bytes + 1).read_to_end(&mut bytes)?;
@@ -679,7 +691,7 @@ pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u
         .parent()
         .ok_or_else(|| Error::invalid("Owner data file requires a parent directory"))?;
     let _guard = retain_private_setup_directory(parent)?;
-    read_verified_private_data_file(&path, max_bytes, true)
+    read_verified_private_data_file(&path, max_bytes, true, true)
 }
 
 /// Retain the selected setup directory and its ancestors while setup writes.
@@ -3022,6 +3034,22 @@ mod verifier_tests {
         assert_eq!(
             user_local_app_data(r"D:\Packages\x\Other"),
             r"D:\Packages\x\Other"
+        );
+    }
+
+    #[test]
+    fn read_and_execute_grants_are_not_restricted_rights() {
+        // The mask Windows writes for "RX" on Program Files (BUILTIN\Users, app packages).
+        let read_execute = 0x0012_00a9;
+        assert_eq!(
+            read_execute & untrusted_acl_restricted_mask(false, false),
+            0
+        );
+        // Read access to private data is still confidential.
+        assert_ne!(read_execute & untrusted_acl_restricted_mask(true, false), 0);
+        assert_ne!(
+            FILE_GENERIC_WRITE.0 & untrusted_acl_restricted_mask(false, false),
+            0
         );
     }
 

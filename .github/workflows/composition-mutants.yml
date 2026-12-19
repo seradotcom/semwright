@@ -90,7 +90,9 @@ jobs:
       matrix:
         id: ${{ fromJSON(needs.scope.outputs.mutant_ids) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # The motion lane tests about 250 critical mutants; at two jobs that takes
+    # 20 to 25 minutes on hosted runners, so 25 left no margin.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
