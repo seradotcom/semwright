@@ -9,7 +9,7 @@ sys.path.insert(0, str(EVALS))
 
 from harness import agent, evidence  # noqa: E402
 from harness.schema import SchemaError, validate  # noqa: E402
-from blender import toolsets  # noqa: E402
+from blender import runtime, toolsets  # noqa: E402
 
 MAIN_RS = EVALS.parent / "crates/driver-blender/src/main.rs"
 
@@ -109,6 +109,32 @@ class LoopTests(unittest.TestCase):
 
         transcript = agent.run_loop(agent.provider_for("scripted", "reference", plan), "s", "p", toolsets.plain_tools(), lambda *_: None)
         self.assertEqual(transcript.events[0]["status"], "error")
+
+
+class ChildEnvironmentTests(unittest.TestCase):
+    """The plain arm runs model-written Python, so Blender must never see the provider keys."""
+
+    PARENT = {"PATH": "/usr/bin", "HOME": "/home/user", "ANTHROPIC_API_KEY": "secret", "OPENAI_API_KEY": "secret",
+              "GITHUB_TOKEN": "secret", "AWS_SECRET_ACCESS_KEY": "secret", "PYTHONPATH": "/somewhere"}
+
+    def test_allow_list_drops_secrets(self):
+        env = runtime.child_environment(self.PARENT)
+        self.assertEqual(env, {"PATH": "/usr/bin", "HOME": "/home/user", "PYTHONNOUSERSITE": "1"})
+        self.assertFalse([key for key in env if key.endswith("_API_KEY") or "TOKEN" in key or "SECRET" in key])
+
+    def test_blender_is_started_with_the_reduced_environment(self):
+        from unittest import mock
+
+        with mock.patch.dict(runtime.os.environ, self.PARENT, clear=True), mock.patch.object(runtime.subprocess, "run") as run:
+            runtime.BlenderCommand(bpy_python="/usr/bin/python3").run(Path("fixture.py"), [])
+        env = run.call_args.kwargs["env"]
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+
+    def test_arm_process_passes_the_reduced_environment(self):
+        source = (EVALS / "blender/runtime.py").read_text()
+        self.assertEqual(source.count("env=child_environment()"), 2)
 
 
 def record(**overrides):

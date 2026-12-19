@@ -33,6 +33,17 @@ RUNTIME_FILES = {
     "authoring_native.py": DRIVER_SRC / "authoring_native.py",
 }
 MAX_FRAME = 1_048_576
+# Blender gets an allow-listed environment. The plain arm runs model-written Python with the
+# caller's privileges, so provider keys and other secrets in the harness's environment must not
+# reach it.
+CHILD_ENVIRONMENT = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "LD_LIBRARY_PATH")
+
+
+def child_environment(source: dict | None = None) -> dict:
+    source = os.environ if source is None else source
+    env = {key: source[key] for key in CHILD_ENVIRONMENT if key in source}
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
 
 
 @dataclass(frozen=True)
@@ -51,7 +62,7 @@ class BlenderCommand:
         raise ValueError("pass --blender or --bpy-python")
 
     def run(self, script: Path, args: list[str], timeout: float = 600) -> subprocess.CompletedProcess:
-        return subprocess.run(self.script(script, args), capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(self.script(script, args), capture_output=True, text=True, timeout=timeout, env=child_environment())
 
 
 def stage_runtime(session: Path) -> Path:
@@ -79,7 +90,7 @@ class ArmProcess:
         self.log = log.open("w")
         self.process = subprocess.Popen(
             command.script(HERE / "launcher.py", [arm, str(self.workspace / "start.blend"), str(self.socket), str(self.workspace), str(runtime)]),
-            stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+            stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True, env=child_environment(),
         )
         deadline = time.monotonic() + 180
         while not self.socket.exists():
