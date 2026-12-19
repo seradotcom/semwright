@@ -41,6 +41,20 @@ fn deterministic_source_and_inventory() {
     assert_eq!(a.fingerprint().unwrap(), b.fingerprint().unwrap());
     assert!(a.files.contains_key("src/scenes/main.tsx"));
     assert!(a.files.contains_key("package-lock.json"));
+    let provenance: serde_json::Value =
+        serde_json::from_slice(&a.files["vendor/motion-canvas-vite-plugin.provenance.json"])
+            .unwrap();
+    let archive = provenance["archive"]["path"].as_str().unwrap();
+    assert_eq!(
+        security::sha256(&a.files[archive]),
+        provenance["archive"]["sha256"].as_str().unwrap()
+    );
+    let lock: serde_json::Value = serde_json::from_slice(&a.files["package-lock.json"]).unwrap();
+    assert_eq!(
+        lock["packages"]["node_modules/@semwright/motion-canvas-vite-plugin"]["integrity"],
+        provenance["archive"]["integrity"]
+    );
+    assert!(a.files.contains_key("plugin-integrity.mjs"));
 }
 
 #[test]
@@ -64,7 +78,7 @@ fn hello_text_source_codegen_and_render_plan_match_goldens() {
         ),
         (
             "vite.config.ts",
-            "8e36f1608d7f12243652e60be366787d3545430352bfdc7231f5159b0420066a",
+            "46b74b8b9dee272ed8401d1bfdc78069e400eb8f0d34ffae9d857fab1fe67367",
         ),
         (
             "semwright-compiler.json",
@@ -85,6 +99,7 @@ fn hello_text_source_codegen_and_render_plan_match_goldens() {
             end_frame_exclusive: 30,
             scale: RenderScale::Full,
             transparent: false,
+            text_pixel_observation_frames: Vec::new(),
             timeout_ms: 10_000,
         },
     )
@@ -362,6 +377,7 @@ fn render_range_is_half_open() {
             end_frame_exclusive: 6,
             scale: RenderScale::Full,
             transparent: true,
+            text_pixel_observation_frames: Vec::new(),
             timeout_ms: 10000,
         },
     )
@@ -406,6 +422,7 @@ fn render_profile_is_bounded() {
                     end_frame_exclusive: end,
                     scale: RenderScale::Full,
                     transparent: false,
+                    text_pixel_observation_frames: Vec::new(),
                     timeout_ms: 10000
                 }
             )
@@ -656,6 +673,7 @@ fn authoring_render_range_requires_replay_from_frame_zero() {
         end_frame_exclusive: 2,
         scale: RenderScale::Full,
         transparent: false,
+        text_pixel_observation_frames: Vec::new(),
         timeout_ms: 10_000,
     };
     let error = validate::render_plan(&authoring, &partial).unwrap_err();
@@ -667,7 +685,7 @@ fn authoring_render_range_requires_replay_from_frame_zero() {
         &RenderProfile {
             first_frame: 0,
             end_frame_exclusive: 2,
-            ..partial
+            ..partial.clone()
         },
     )
     .unwrap();
@@ -677,4 +695,73 @@ fn authoring_render_range_requires_replay_from_frame_zero() {
     let legacy = fixture();
     let legacy_partial = validate::render_plan(&legacy, &partial).unwrap();
     assert_eq!(legacy_partial.first_frame, 1);
+}
+
+// Pure profile/plan regressions. These fixtures are not Native evidence.
+#[test]
+fn text_pixel_profile_absence_preserves_legacy_wire_bytes() {
+    let original = br#"{"first_frame":0,"end_frame_exclusive":30,"scale":"full","transparent":false,"timeout_ms":10000}"#;
+    let profile: RenderProfile = serde_json::from_slice(original).unwrap();
+    assert!(profile.text_pixel_observation_frames.is_empty());
+    assert_eq!(serde_json::to_vec(&profile).unwrap(), original);
+    let plan = validate::render_plan(&fixture(), &profile).unwrap();
+    assert!(
+        serde_json::to_value(plan)
+            .unwrap()
+            .get("text_pixel_observation_frames")
+            .is_none()
+    );
+}
+
+#[test]
+fn text_pixel_profile_binds_ordered_authoring_samples_and_area() {
+    use semwright_motion_authoring::{AspectFamily, Film};
+    let mut film: Film = semwright_semantic_composition::strict_decode(include_bytes!(
+        "../../../fixtures/composition/motion/technical.json"
+    ))
+    .unwrap();
+    let mut profile = RenderProfile {
+        first_frame: 0,
+        end_frame_exclusive: 30,
+        scale: RenderScale::Full,
+        transparent: false,
+        timeout_ms: 10_000,
+        text_pixel_observation_frames: vec![0, 10, 29],
+    };
+    for (width, height, aspect) in [
+        (1920, 1080, AspectFamily::Landscape),
+        (1080, 1920, AspectFamily::Portrait),
+        (1080, 1080, AspectFamily::Square),
+    ] {
+        film.output.width = width;
+        film.output.height = height;
+        film.output.aspect = aspect;
+        let (project, _) = crate::authoring::project(&film, None).unwrap();
+        let plan = validate::render_plan(&project, &profile).unwrap();
+        assert_eq!(plan.text_pixel_observation_frames, [0, 10, 29]);
+        assert_eq!((plan.width, plan.height), (width, height));
+        let before = semwright_semantic_composition::canonical_digest(&plan).unwrap();
+        profile.text_pixel_observation_frames = vec![0, 11, 29];
+        let changed = validate::render_plan(&project, &profile).unwrap();
+        assert_ne!(
+            before,
+            semwright_semantic_composition::canonical_digest(&changed).unwrap()
+        );
+        profile.text_pixel_observation_frames = vec![0, 10, 29];
+    }
+    let (project, _) = crate::authoring::project(&film, None).unwrap();
+    for roster in [
+        vec![10, 0],
+        vec![0, 0],
+        vec![30],
+        vec![u64::MAX],
+        (0..8).collect(),
+    ] {
+        profile.text_pixel_observation_frames = roster;
+        assert!(validate::render_plan(&project, &profile).is_err());
+    }
+    profile.text_pixel_observation_frames = vec![0];
+    assert!(validate::render_plan(&fixture(), &profile).is_err());
+    profile.scale = RenderScale::Double;
+    assert!(validate::render_plan(&project, &profile).is_err());
 }

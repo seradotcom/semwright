@@ -52,7 +52,11 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Prepare a safe local observe-only configuration and MCP client snippet.
-    Setup,
+    Setup {
+        /// Existing owner-private configuration directory; defaults to the platform location.
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
     /// Register Semwright in MCP clients. Explicit owner action: edits only the `semwright`
     /// entry, keeps a backup, never grants policy. Without arguments, lists clients.
     Connect {
@@ -1436,7 +1440,7 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
         Command::Audit {
             command: Audit::Tail { limit },
         } => ("audit.tail".into(), json!({"limit":limit})),
-        Command::Setup
+        Command::Setup { .. }
         | Command::Connect { .. }
         | Command::Blender { .. }
         | Command::Watch { .. }
@@ -1708,7 +1712,7 @@ mod tests {
     fn setup_is_local_and_requires_no_broker() {
         let parsed = Cli::try_parse_from(["semwright", "setup"]).unwrap();
         assert!(request(&parsed).unwrap().is_none());
-        assert!(matches!(parsed.command, Command::Setup));
+        assert!(matches!(parsed.command, Command::Setup { .. }));
 
         let dry = Cli::try_parse_from(["semwright", "--dry-run", "--json", "setup"]).unwrap();
         assert!(dry.dry_run);

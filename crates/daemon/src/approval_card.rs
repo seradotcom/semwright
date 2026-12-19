@@ -186,7 +186,7 @@ impl Approver for CardApprover {
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let offered = approval.grant_offer.is_some();
-        let labels = buttons(offered);
+        let labels = buttons(&approval);
         let (heading, body) = card_question(&approval);
         let pressed = self.presses.expect(id);
         if let Ok(mut shown) = self.shown.lock() {
@@ -360,6 +360,7 @@ mod tests {
                 window_capture: false,
             }),
             escalation: None,
+            pairing: None,
             shown: Default::default(),
         }
     }
