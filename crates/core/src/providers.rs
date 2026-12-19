@@ -34,6 +34,9 @@ pub(super) struct ProviderLease {
     pub native_read_scope_required: bool,
     pub workspace_mounts: Result<MountBindings>,
     pub profile_observation: Option<Arc<semwright_driver_host::HostProfileObservation>>,
+    /// Set once removal starts. Removal waits for shutdown and drain with the entry still
+    /// registered; recovery must not relaunch a driver the owner is removing.
+    pub removing: std::sync::atomic::AtomicBool,
 }
 impl Deref for ProviderLease {
     type Target = dyn Provider;
@@ -42,6 +45,9 @@ impl Deref for ProviderLease {
     }
 }
 impl ProviderLease {
+    pub fn removing(&self) -> bool {
+        self.removing.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn active(&self) -> bool {
         !self.lifetime.is_cancelled()
             && !self.epoch.is_cancelled()
@@ -111,6 +117,7 @@ impl ProviderCatalog {
                     native_read_scope_required: false,
                     epoch,
                     profile_observation: None,
+                    removing: Default::default(),
                     workspace_mounts: Err(Error::new(
                         ErrorCode::Unsupported,
                         "This provider was not registered by DriverHost",
@@ -334,6 +341,7 @@ impl Broker {
             lifetime,
             workspace_mounts,
             profile_observation,
+            removing: Default::default(),
         });
         if !lease.active() {
             return Err(Error::unavailable(
@@ -375,7 +383,11 @@ impl Broker {
                 catalog
                     .providers
                     .get(&previous.identity().id)
-                    .is_some_and(|lease| Arc::ptr_eq(&lease.provider, previous) && !lease.active())
+                    .is_some_and(|lease| {
+                        Arc::ptr_eq(&lease.provider, previous)
+                            && !lease.active()
+                            && !lease.removing()
+                    })
             })
     }
 
@@ -467,7 +479,9 @@ impl Broker {
             .providers
             .get(&identity.id)
             .cloned()
-            .filter(|lease| Arc::ptr_eq(&lease.provider, previous) && !lease.active())
+            .filter(|lease| {
+                Arc::ptr_eq(&lease.provider, previous) && !lease.active() && !lease.removing()
+            })
             .ok_or_else(|| Error::new(ErrorCode::Conflict, "Recovery ownership changed"))?;
         let expected = candidate.revision();
         candidate.replace_provider_catalog(&identity, rows, expected, true)?;
@@ -488,6 +502,7 @@ impl Broker {
             lifetime,
             workspace_mounts,
             profile_observation,
+            removing: Default::default(),
         });
         if !lease.active() {
             return Err(Error::unavailable(
@@ -510,10 +525,9 @@ impl Broker {
                 .map_err(|_| Error::new(ErrorCode::Internal, "Catalog lock poisoned"))?;
             if self.runtime_stop.is_cancelled()
                 || catalog.revision() != expected
-                || !catalog
-                    .providers
-                    .get(&identity.id)
-                    .is_some_and(|existing| Arc::ptr_eq(existing, &old) && !existing.active())
+                || !catalog.providers.get(&identity.id).is_some_and(|existing| {
+                    Arc::ptr_eq(existing, &old) && !existing.active() && !existing.removing()
+                })
                 || !lease.active()
             {
                 return Err(Error::new(
@@ -702,6 +716,7 @@ impl Broker {
             epoch,
             workspace_mounts: lease.workspace_mounts.clone(),
             profile_observation: lease.profile_observation.clone(),
+            removing: std::sync::atomic::AtomicBool::new(lease.removing()),
         });
         if !updated.active() {
             return Err(Error::unavailable("Provider is no longer connected"));
@@ -768,6 +783,11 @@ impl Broker {
                     "Provider release refers to a replaced generation",
                 ));
             }
+            // Marked under the catalog write lock that recovery also takes to install a
+            // replacement, so no recovery can commit after this point.
+            lease
+                .removing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             lease.operation_gate.close()?;
             if !drain_first {
                 lease.lifetime.cancel();
@@ -922,6 +942,7 @@ impl Broker {
                 epoch,
                 workspace_mounts: previous.workspace_mounts.clone(),
                 profile_observation: previous.profile_observation.clone(),
+                removing: std::sync::atomic::AtomicBool::new(previous.removing()),
             });
             if !updated.active() {
                 return Err(Error::unavailable("Provider is no longer connected"));
