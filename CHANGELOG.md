@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Blender generic writes no longer change shared data silently. `semantic.property.set/reset`,
+  `semantic.relation.set/link/unlink` and `node.add/remove/link/unlink` refuse with `Conflict` when
+  the datablock they change is used by two or more Objects, for example a color inside a Material
+  that several Objects use, or a Mesh shared by several Objects. The message names up to eight of
+  those Objects and says how to proceed; pass `allow_shared: true` to change all of them. Writes to
+  an Object's own state are not affected, and effect replays pass `allow_shared`. The new
+  `driver.blender.semantic.datablock.copy` copies a datablock under a new exact name, so one Object
+  can get its own copy of a shared Material. See
+  [Shared data guard](docs/blender/CAPABILITIES.md#shared-data-guard).
 - The Blender add-on closes a connection that has not authenticated within two seconds, and
   unauthenticated connections no longer take the slots that run commands. On Windows the broker
   reads `bridge.json` through the handle it verified, and the add-on warns when

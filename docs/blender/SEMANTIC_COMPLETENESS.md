@@ -16,6 +16,7 @@ The substrate provides, on every certified runtime:
 - safe pointer set and collection link/unlink where Blender exposes those semantics;
 - semantic rename and bounded JSON-compatible custom properties;
 - bounded datablock lifecycle for roots with direct Blender APIs;
+- a shared data guard: generic content writes refuse a datablock used by two or more Objects unless `allow_shared` is set, and `semantic.datablock.copy` gives one Object its own copy;
 - stale-reference rejection after every semantic mutation.
 
 Deep relation traversal means one persistent root can reach subobjects such as mesh vertices, modifiers, constraints, Action/F-Curve data, node sockets, pose bones, Mask points, Sequence strips, tracking markers and other nested RNA state.
