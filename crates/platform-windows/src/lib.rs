@@ -1042,10 +1042,10 @@ mod contract_tests {
     #[test]
     fn password_managers_and_semwright_windows_are_protected() {
         for image in [
-            r"C:\Users\a\AppData\Local\1Password\app\8\1Password.exe",
+            r"C:\Users\user\AppData\Local\1Password\app\8\1Password.exe",
             r"C:\Program Files\KeePassXC\KeePassXC.exe",
             r"C:\Windows\System32\CredentialUIBroker.exe",
-            r"C:\Users\a\AppData\Local\Semwright\bin\semwrightd.exe",
+            r"C:\Users\user\AppData\Local\Semwright\bin\semwrightd.exe",
         ] {
             assert!(protected_image(Some(Path::new(image))), "{image}");
         }
