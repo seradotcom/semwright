@@ -3332,7 +3332,7 @@ impl Runtime {
         }
         let size = usize::try_from(u64::from(width) * u64::from(height) * 3)
             .map_err(|_| Error::limit("Decoded RGB size overflow"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let frame_ref = self.input_path(inputs, video);
         let target = self.work_path(work.path(), "caption.rgb");
         let args = vec![
