@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Project permissions can have a row for an application without an integration. On Windows
+  the broker names such an application by its program (package, or executable path) read from
+  the process behind a window or UI element reference, so the owner can allow looking at one
+  program, keep asking, or keep a project away from it. Changes to such applications still ask
+  every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
+  that cannot name it keep the earlier behavior.
 - Project permissions place every file target of an operation, not only the first, before a
   project removes a question, and a driver that can write outside the project must also be
   given a target inside its own folders. Rule uses are written to the policy file at most once

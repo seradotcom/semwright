@@ -188,6 +188,40 @@ struct State {
     /// The program each application is running as now, by application, as
     /// [`AppIdentity::app_key`]. Only what a platform backend observed is recorded here.
     programs: BTreeMap<String, String>,
+    /// Programs without a driver that a session working in a project touched, by the name
+    /// their row in a project policy has. Kept in memory so the owner can be shown them.
+    seen: BTreeMap<String, SeenApp>,
+}
+
+/// A program without a driver that an operation in a project was about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeenApp {
+    /// The name of its row in a project policy: [`AppIdentity::app_key`].
+    pub app: String,
+    /// A short name to show next to it, taken from the executable or package name.
+    pub label: String,
+    /// When an operation was last about it, in seconds since the Unix epoch.
+    pub last_seen: u64,
+}
+
+/// Most programs remembered for the owner at once; the least recently seen leaves first.
+const MAX_SEEN_APPS: usize = 256;
+/// Longest application name a project policy accepts.
+const MAX_APP_NAME: usize = 256;
+
+/// A short name for a program-based application name: the file name of `exe:<path>` or the
+/// package name of `package:<family>`. Any other name is returned as it is.
+pub fn app_label(app: &str) -> String {
+    if let Some(path) = app.strip_prefix("exe:") {
+        path.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(path)
+            .to_string()
+    } else if let Some(family) = app.strip_prefix("package:") {
+        family.split('_').next().unwrap_or(family).to_string()
+    } else {
+        app.to_string()
+    }
 }
 
 /// Project policies known to the broker.
@@ -401,6 +435,51 @@ impl ProjectPolicies {
                 false
             }
         }
+    }
+
+    /// The name a project policy uses for a program that has no driver: its package or its
+    /// executable path, as [`AppIdentity::app_key`]. The program is remembered so the owner
+    /// can be shown what a project touched. `None` when the name is longer than a policy
+    /// accepts; such a program stays under the row for applications that are not listed.
+    /// Only a platform backend's own observation belongs here, never a client's claim.
+    pub fn program_app(&self, identity: &AppIdentity) -> Option<String> {
+        let app = identity.app_key();
+        if app.len() > MAX_APP_NAME || app.chars().any(char::is_control) {
+            return None;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if !state.seen.contains_key(&app) && state.seen.len() >= MAX_SEEN_APPS {
+                let oldest = state
+                    .seen
+                    .values()
+                    .min_by_key(|seen| seen.last_seen)
+                    .map(|seen| seen.app.clone());
+                if let Some(oldest) = oldest {
+                    state.seen.remove(&oldest);
+                }
+            }
+            state.seen.insert(
+                app.clone(),
+                SeenApp {
+                    label: app_label(&app),
+                    app: app.clone(),
+                    last_seen: now_seconds(),
+                },
+            );
+        }
+        Some(app)
+    }
+
+    /// Programs without a driver that operations in a project were about since the broker
+    /// started, most recent first.
+    pub fn seen_apps(&self) -> Vec<SeenApp> {
+        let mut seen: Vec<SeenApp> = self
+            .state
+            .lock()
+            .map(|state| state.seen.values().cloned().collect())
+            .unwrap_or_default();
+        seen.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(a.app.cmp(&b.app)));
+        seen
     }
 
     /// The program each application was last seen running as.
@@ -1009,6 +1088,39 @@ mod tests {
     use super::*;
     use semwright_types::Idempotency;
     use serde_json::json;
+
+    #[test]
+    fn programs_without_a_driver_get_a_bounded_name_and_a_short_label() {
+        assert_eq!(
+            app_label(r"exe:c:\windows\system32\notepad.exe"),
+            "notepad.exe"
+        );
+        assert_eq!(app_label("exe:/usr/bin/gedit"), "gedit");
+        assert_eq!(
+            app_label("package:microsoft.windowsnotepad_8wekyb3d8bbwe"),
+            "microsoft.windowsnotepad"
+        );
+        assert_eq!(app_label("org.blender.Blender"), "org.blender.Blender");
+
+        let directory = tempfile::tempdir().unwrap();
+        let projects = ProjectPolicies::new(directory.path());
+        let program = |executable: String| AppIdentity {
+            executable,
+            package: None,
+            pid: 1,
+            started: 1,
+        };
+        let notepad = program("/opt/notepad".into());
+        assert_eq!(projects.program_app(&notepad), Some(notepad.app_key()));
+        // A name a policy could not hold is not used, so the program stays unlisted.
+        assert_eq!(projects.program_app(&program("x".repeat(300))), None);
+        assert_eq!(projects.program_app(&program("/opt/a\nb".into())), None);
+        // The list shown to the owner stays bounded and keeps the most recent programs.
+        for index in 0..MAX_SEEN_APPS + 10 {
+            projects.program_app(&program(format!("/opt/app-{index}")));
+        }
+        assert_eq!(projects.seen_apps().len(), MAX_SEEN_APPS);
+    }
 
     fn descriptor(name: &str, risk: Risk, requires: &[&str]) -> CommandDescriptor {
         CommandDescriptor {

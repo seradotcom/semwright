@@ -24,6 +24,7 @@ struct State {
     candidate_queries: u64,
     fail_next: bool,
     consent: bool,
+    program: Option<AppIdentity>,
 }
 pub struct FakeDesktop {
     state: Mutex<State>,
@@ -54,6 +55,7 @@ impl FakeDesktop {
                 candidate_queries: 0,
                 fail_next: false,
                 consent: false,
+                program: None,
                 nodes: vec![
                     node("root", "frame", "Fixture Editor", vec![], None),
                     node("filename", "entry", "Filename", vec![], Some("root")),
@@ -75,6 +77,12 @@ impl FakeDesktop {
         if let Ok(mut s) = self.state.lock() {
             s.nodes.retain(|n| n.id != id);
             s.revision += 1;
+        }
+    }
+    /// The program the fixture reports its window and elements as running in.
+    pub fn set_program(&self, program: Option<AppIdentity>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.program = program;
         }
     }
     pub fn set_focus(&self, value: bool) {
@@ -522,6 +530,10 @@ impl Backend for FakeDesktop {
             ));
         }
         Ok(())
+    }
+    async fn app_identity(&self, target: &NativeTarget) -> Result<Option<AppIdentity>> {
+        self.validate(target).await?;
+        Ok(self.state.lock().ok().and_then(|s| s.program.clone()))
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         Ok(target.identity == "window"
