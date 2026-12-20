@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- On Windows, approval questions appear as a card in the corner of the screen that never takes
+  focus. Questions wait in a queue (the card shows how many) instead of opening several windows,
+  and only a real mouse click can answer: synthetic input, posted messages and accessibility
+  Invoke cannot. A notification area icon shows whether the agent is working, waiting or paused,
+  with **Pause agent** and **Stop all agent work**; **Ctrl+Alt+Shift+S** also stops. Stop
+  declines every question, cancels every request and revokes every session permission. While
+  the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
+  changes) wait until three seconds after the last input. See
+  [the approval card](docs/permissions.md#the-approval-card-windows).
 - Project permissions: an owner policy per project folder that says which applications and
   kinds of effect are allowed, asked about or denied, with approvals that can be remembered for
   the project or kept for one task. The first time an agent works in a folder the owner chooses
