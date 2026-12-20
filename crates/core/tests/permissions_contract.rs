@@ -131,10 +131,13 @@ impl Fixture {
             let project = tempfile::tempdir().unwrap();
             broker.configure_project_policies(store.path()).unwrap();
             let projects = broker.projects().unwrap();
+            // The broker compares the stored folder with its canonical path, as first run
+            // records it (`\\?\` on Windows, `/private/var` on macOS).
+            let root = std::fs::canonicalize(project.path()).unwrap();
             let policy = ProjectPolicy::start_working(
                 "robotgame",
                 "RobotGame",
-                project.path().to_str().unwrap(),
+                root.to_str().unwrap(),
                 ["org.blender.Blender".to_string()],
             )
             .unwrap();
@@ -439,4 +442,27 @@ async fn project_use_binds_and_a_task_limit_cannot_be_escaped() {
         )
         .await;
     assert_eq!(check.data.unwrap()["forbidden"], json!([0]));
+}
+
+#[tokio::test]
+async fn a_moved_project_reports_its_hold() {
+    let f = Fixture::new(true);
+    let root = f
+        .broker
+        .projects()
+        .unwrap()
+        .active(&f.session)
+        .unwrap()
+        .policy
+        .root
+        .clone();
+    std::fs::remove_dir_all(&root).unwrap();
+    let bound = f
+        .call("permissions.project.use", json!({"project":"robotgame"}))
+        .await;
+    assert!(bound.ok, "{bound:?}");
+    let bound = bound.data.unwrap();
+    assert!(bound["policy"]["held"].is_string(), "{bound}");
+    let listed = f.call("permissions.list", json!({})).await;
+    assert!(listed.ok, "{listed:?}");
 }
