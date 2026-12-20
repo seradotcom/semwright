@@ -173,9 +173,20 @@ a restarted app, or a new process that reuses the id, asks again. It has the ord
 It never covers `ui.set_text` (free text), keyboard or pointer input, window actions, or any
 other app. Controls whose accessible name suggests deleting, overwriting, sending, paying,
 running code or changing an account (for example *Delete*, *Don't Save*, *Send*, *Pay*, *Run*,
-*Sign out*, in English or Spanish) ask every time, with an `Asked because:` line, and the
-permission stays for the app's other controls. The name comes from the app, so it can only add
-a question: a control whose name hides what it does still runs under the permission.
+*Sign out*) ask every time, with an `Asked because:` line, and the permission stays for the
+app's other controls. Names are checked in English and Spanish only, so an app in another
+language gets no caution from its names. A control with no name, such as an icon button, also
+asks. The name comes from the app, so it can only add a question: a control whose name hides
+what it does still runs under the permission.
+
+No app permission is offered for web content or for web browsers. A page in Chrome, Edge,
+Firefox, an Electron app or a WebView2 control runs in the same process as every other page and
+tab, and its labels are chosen by the page, so one approval there would cover anything any page
+shows. Those controls keep one approval per operation until a permission can be pinned to one
+site.
+
+The confirmation buttons of a dialog (*OK*, *Yes*) run under the permission. The action that
+opened the dialog is the one to look at: if it was risky, it was asked about.
 
 On macOS and Linux these commands keep one prompt per operation.
 

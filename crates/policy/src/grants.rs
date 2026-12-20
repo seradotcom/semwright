@@ -54,7 +54,9 @@ pub fn is_ui_action(command: &str) -> bool {
 /// The name comes from the app, so it can only add a question, never remove one: a control
 /// that hides what it does still runs under the permission the person gave for that app, and
 /// one whose name sounds risky is asked about even under that permission. Matching is by
-/// whole word, ignoring case, in English and Spanish.
+/// whole word, ignoring case, in English and Spanish only: an app in another language gets no
+/// caution from its names. A control with no name (an icon button, for example) always asks,
+/// because nothing says what it does.
 pub fn control_caution(name: &str) -> Option<&'static str> {
     const GROUPS: [(&str, &[&str]); 6] = [
         (
@@ -152,6 +154,9 @@ pub fn control_caution(name: &str) -> Option<&'static str> {
             ],
         ),
     ];
+    if !name.chars().any(char::is_alphanumeric) {
+        return Some("the control has no name, so what it does is unknown");
+    }
     let words: Vec<String> = name
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|word| !word.is_empty())
@@ -1318,9 +1323,15 @@ mod tests {
             "Running total",
             "Ordered list",
             "Reposting rules",
-            "",
+            // A dialog's confirmation buttons run under the permission: the action that opened
+            // the dialog was the one to ask about.
+            "Yes",
+            "OK",
         ] {
             assert_eq!(control_caution(name), None, "{name}");
+        }
+        for unnamed in ["", "   ", "…", "\u{e713}"] {
+            assert!(control_caution(unnamed).is_some(), "{unnamed:?}");
         }
     }
 }

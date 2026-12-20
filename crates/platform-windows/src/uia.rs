@@ -530,9 +530,11 @@ impl State {
         if stamp.process_start == PROTECTED_PROCESS_GENERATION {
             return Ok(json!({}));
         }
+        let image = window::process_image(stamp.pid);
         Ok(json!({
             "process": process_run(stamp.pid, stamp.process_start),
             "name": bounded(element.get_name().unwrap_or_default()),
+            "web_content": crate::protection::web_content(&stamp.framework, image.as_deref()),
         }))
     }
 
@@ -1611,6 +1613,8 @@ impl UiaActor {
         Ok(value["process"].as_str().map(|process| UiActionTarget {
             process: process.into(),
             name: value["name"].as_str().unwrap_or_default().into(),
+            // Anything but an explicit `false` counts as web content.
+            web_content: value["web_content"].as_bool() != Some(false),
         }))
     }
     pub fn focused(&self, t: NativeTarget) -> Result<bool> {

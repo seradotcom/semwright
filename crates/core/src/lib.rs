@@ -157,7 +157,7 @@ pub fn window_permission_scope(offer: &GrantOffer) -> &'static str {
 pub const APP_PERMISSION_SCOPE: &str =
     "press, toggle, expand, select and set values on the controls of this app until it closes";
 /// Which controls still ask under an app permission.
-pub const APP_PERMISSION_CAUTION: &str = "Typing text, other apps, and controls whose names suggest deleting, overwriting, sending, paying, running code or changing an account still ask.";
+pub const APP_PERMISSION_CAUTION: &str = "Typing text, other apps, web pages, controls without a name, and controls whose English or Spanish names suggest deleting, overwriting, sending, paying, running code or changing an account still ask.";
 /// Operator instructions for one approval request, one entry per console line. Every
 /// interpolated value is broker-owned or escaped here.
 pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec<String> {
@@ -868,7 +868,10 @@ impl Broker {
         let valid = |value: &str, max: usize| {
             !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
         };
-        (valid(&target.process, 128) && target.name.len() <= 4096)
+        // Web pages share their browser's process, so a permission pinned to that process would
+        // cover every page in every tab. Until a permission can be pinned to one origin, web
+        // content asks once per operation.
+        (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
             .then(|| (reference.backend.clone(), target))
     }
     fn application<'a>(

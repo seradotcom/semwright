@@ -162,3 +162,47 @@ async fn typing_text_is_never_covered_by_an_app_permission() {
         assert_eq!(f.asked(), expected);
     }
 }
+
+#[tokio::test]
+async fn web_content_never_gets_an_app_permission() {
+    let f = Fixture::new();
+    f.desktop
+        .add_node("page-button", "document", "Continue", &["click"]);
+    for expected in [1, 2] {
+        let result = f.act("ui.invoke", "Continue").await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.execution.policy_decision, "allow_after_confirmation");
+        assert_eq!(f.asked(), expected);
+        assert!(
+            f.operator.asked.lock().unwrap()[expected - 1]
+                .grant_offer
+                .is_none(),
+            "no session offer for web content"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_control_without_a_name_still_asks() {
+    let f = Fixture::new();
+    assert!(f.act("ui.invoke", "Export").await.ok);
+    f.desktop.add_node("icon", "button", "", &["click"]);
+    let found = f
+        .call("ui.find", json!({"selector":{"role":"button"}}))
+        .await;
+    let nodes = found.data.unwrap()["nodes"].as_array().unwrap().clone();
+    let reference = nodes
+        .iter()
+        .find(|node| node["name"] == "")
+        .expect("the unnamed button is found")["ref"]
+        .clone();
+    let result = f
+        .call("ui.invoke", json!({"ref":reference,"action":"click"}))
+        .await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(f.asked(), 2);
+    assert_eq!(
+        f.operator.asked.lock().unwrap()[1].escalation,
+        Some("the control has no name, so what it does is unknown")
+    );
+}

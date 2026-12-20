@@ -89,6 +89,21 @@ impl FakeDesktop {
             s.revision += 1;
         }
     }
+    /// Add a control to the fixture window.
+    pub fn add_node(&self, id: &str, role: &str, name: &str, actions: &[&str]) {
+        if let Ok(mut s) = self.state.lock() {
+            s.nodes.push(FakeNode {
+                id: id.into(),
+                role: role.into(),
+                name: name.into(),
+                actions: actions.iter().map(|a| (*a).into()).collect(),
+                parent: Some("root".into()),
+                text: String::new(),
+                value: 0.0,
+            });
+            s.revision += 1;
+        }
+    }
     /// Close and reopen the fixture app: same controls, a new process run.
     pub fn restart_app(&self) {
         if let Ok(mut s) = self.state.lock() {
@@ -522,6 +537,8 @@ impl Backend for FakeDesktop {
             .map(|n| UiActionTarget {
                 process: format!("pid:7@{}", s.run),
                 name: n.name.clone(),
+                // The fixture marks its web view as a "document" node.
+                web_content: n.role == "document",
             }))
     }
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
