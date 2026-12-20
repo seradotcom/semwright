@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows: an app whose executable cannot be identified is now treated as protected instead of
+  exposed, and UI Automation events from protected apps are no longer passed on.
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
   human interventions (approval questions a person actually saw, by answer and surface) and
   unneeded authority (session grants issued during the task that it never used).
