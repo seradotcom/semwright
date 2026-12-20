@@ -48,6 +48,11 @@ fn title(hwnd: HWND) -> String {
     }
 }
 
+/// Full path of a process's executable image, if the process can be queried.
+pub fn process_image(pid: u32) -> Option<PathBuf> {
+    image(pid)
+}
+
 fn image(pid: u32) -> Option<PathBuf> {
     // SAFETY: requested access is query-only and no handle inheritance is enabled.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
