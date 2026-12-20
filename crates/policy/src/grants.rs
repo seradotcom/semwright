@@ -50,6 +50,41 @@ fn default_max_consecutive_failures() -> u32 {
 fn default_max_items_per_operation() -> u32 {
     25
 }
+fn default_idle_seconds() -> u64 {
+    600
+}
+
+/// Limits for a window permission. Looking at one window is many small, read-only steps, so it
+/// gets a longer life and a larger budget than a permission to change things, and it ends sooner
+/// when nobody uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowGrantLimits {
+    #[serde(default = "default_window_ttl_seconds")]
+    pub ttl_seconds: u64,
+    #[serde(default = "default_window_max_operations")]
+    pub max_operations: u32,
+    #[serde(default = "default_window_idle_seconds")]
+    pub idle_seconds: u64,
+}
+fn default_window_ttl_seconds() -> u64 {
+    7_200
+}
+fn default_window_max_operations() -> u32 {
+    1_000
+}
+fn default_window_idle_seconds() -> u64 {
+    900
+}
+impl Default for WindowGrantLimits {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: default_window_ttl_seconds(),
+            max_operations: default_window_max_operations(),
+            idle_seconds: default_window_idle_seconds(),
+        }
+    }
+}
 
 /// Owner limits for session grants. `enabled = false` restores one prompt per operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +103,12 @@ pub struct SessionGrantConfig {
     /// Largest collection one covered operation may carry in its arguments.
     #[serde(default = "default_max_items_per_operation")]
     pub max_items_per_operation: u32,
+    /// A permission nobody used for this long ends, whatever its remaining time.
+    #[serde(default = "default_idle_seconds")]
+    pub idle_seconds: u64,
+    /// Limits for window permissions (`screen.capture_window`, `screen.read_elements`).
+    #[serde(default)]
+    pub window: WindowGrantLimits,
 }
 impl Default for SessionGrantConfig {
     fn default() -> Self {
@@ -78,6 +119,8 @@ impl Default for SessionGrantConfig {
             max_operations_per_minute: default_max_operations_per_minute(),
             max_consecutive_failures: default_max_consecutive_failures(),
             max_items_per_operation: default_max_items_per_operation(),
+            idle_seconds: default_idle_seconds(),
+            window: WindowGrantLimits::default(),
         }
     }
 }
@@ -88,6 +131,10 @@ impl SessionGrantConfig {
             || !(1..=600).contains(&self.max_operations_per_minute)
             || !(1..=100).contains(&self.max_consecutive_failures)
             || !(1..=10_000).contains(&self.max_items_per_operation)
+            || !(1..=28_800).contains(&self.idle_seconds)
+            || !(1..=28_800).contains(&self.window.ttl_seconds)
+            || !(1..=10_000).contains(&self.window.max_operations)
+            || !(1..=28_800).contains(&self.window.idle_seconds)
         {
             return Err(Error::invalid(
                 "Session grant limits are outside the supported range",
@@ -133,6 +180,10 @@ pub struct GrantRequest<'a> {
     pub items: usize,
     /// Broker-resolved target the grant is pinned to. Only [`WINDOW_VIEW_COMMANDS`] set it.
     pub target: Option<&'a str>,
+    /// The operation hands the window's image to the agent, instead of only letting Semwright
+    /// look at it (to find controls by their text, for example). Looking and handing over are
+    /// approved separately.
+    pub discloses: bool,
 }
 
 /// Size of the largest array or nested object anywhere in `args`. A typed operation names
@@ -173,6 +224,11 @@ pub struct GrantOffer {
     /// The permission covers looking at the approved window only: capturing it and reading
     /// its text.
     pub window_capture: bool,
+    /// The approved operation sends the window's image to the agent, and so would the ones the
+    /// permission covers.
+    pub discloses_image: bool,
+    /// The permission ends after this long without use.
+    pub idle_seconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,8 +253,11 @@ struct Grant {
     app: Option<String>,
     command: Option<String>,
     target: Option<String>,
+    discloses: bool,
     ceiling: Risk,
     expires: Instant,
+    idle: Duration,
+    last_used: Instant,
     remaining: u32,
     window: VecDeque<Instant>,
     failures: u32,
@@ -215,10 +274,18 @@ impl Grant {
                 .is_none_or(|command| command == request.command)
             && self.target.as_deref() == request.target
             && if self.target.is_some() {
-                is_window_view(request.command) && request.risk == self.ceiling
+                is_window_view(request.command)
+                    && request.risk == self.ceiling
+                    && (self.discloses || !request.discloses)
             } else {
                 rank(request.risk).is_some_and(|risk| Some(risk) <= rank(self.ceiling))
             }
+    }
+}
+impl Grant {
+    /// Neither past its absolute end nor unused for longer than its idle limit.
+    fn live(&self, now: Instant) -> bool {
+        self.expires > now && now.saturating_duration_since(self.last_used) < self.idle
     }
 }
 fn rank(risk: Risk) -> Option<u8> {
@@ -240,16 +307,36 @@ impl GrantStore {
             grants: Vec::new(),
         }
     }
+    /// Time, budget and idle limits for a permission issued on `request`.
+    fn limits(&self, request: &GrantRequest<'_>) -> (u64, u32, u64) {
+        if request.target.is_some() {
+            let window = &self.config.window;
+            (
+                window.ttl_seconds,
+                window.max_operations,
+                window.idle_seconds,
+            )
+        } else {
+            (
+                self.config.ttl_seconds,
+                self.config.max_operations,
+                self.config.idle_seconds,
+            )
+        }
+    }
     pub fn offer(&self, request: &GrantRequest<'_>) -> Option<GrantOffer> {
+        let (ttl_seconds, max_operations, idle_seconds) = self.limits(request);
         self.config.grantable_request(request).then(|| GrantOffer {
             provider: request.provider.into(),
             app: request.app.map(String::from),
             risk: request.risk,
-            ttl_seconds: self.config.ttl_seconds,
-            max_operations: self.config.max_operations,
+            ttl_seconds,
+            max_operations,
             max_operations_per_minute: self.config.max_operations_per_minute,
             max_items_per_operation: self.config.max_items_per_operation,
             window_capture: request.target.is_some(),
+            discloses_image: request.target.is_some() && request.discloses,
+            idle_seconds,
         })
     }
     /// Decide whether an existing grant covers `request`, consuming budget when it does.
@@ -257,7 +344,7 @@ impl GrantStore {
         if !self.config.grantable_request(request) {
             return Authorization::NotCovered;
         }
-        self.grants.retain(|grant| grant.expires > now);
+        self.grants.retain(|grant| grant.live(now));
         let Some(index) = self.grants.iter().position(|grant| grant.covers(request)) else {
             return Authorization::NotCovered;
         };
@@ -296,6 +383,7 @@ impl GrantStore {
         }
         grant.remaining -= 1;
         grant.window.push_back(now);
+        grant.last_used = now;
         Authorization::Covered(grant.id.clone())
     }
     /// Record an operator decision. The approved operation is the grant's first use.
@@ -313,10 +401,11 @@ impl GrantStore {
         let window = request.target.is_some();
         let scope = if window { GrantScope::Command } else { scope };
         self.grants
-            .retain(|grant| grant.expires > now && !grant.covers(request));
+            .retain(|grant| grant.live(now) && !grant.covers(request));
         if self.grants.len() >= MAX_ACTIVE_GRANTS {
             self.grants.remove(0);
         }
+        let (ttl_seconds, max_operations, idle_seconds) = self.limits(request);
         let id = unique_id()[..16].to_owned();
         self.grants.push(Grant {
             id: id.clone(),
@@ -326,9 +415,12 @@ impl GrantStore {
             app: request.app.map(String::from),
             command: (scope == GrantScope::Command && !window).then(|| request.command.into()),
             target: request.target.map(String::from),
+            discloses: request.discloses,
             ceiling: request.risk,
-            expires: now + Duration::from_secs(self.config.ttl_seconds),
-            remaining: self.config.max_operations - 1,
+            expires: now + Duration::from_secs(ttl_seconds),
+            idle: Duration::from_secs(idle_seconds),
+            last_used: now,
+            remaining: max_operations - 1,
             window: VecDeque::from([now]),
             failures: 0,
         });
@@ -388,6 +480,7 @@ mod tests {
             risk,
             items: 1,
             target: None,
+            discloses: false,
         }
     }
     fn store() -> GrantStore {
@@ -532,6 +625,84 @@ mod tests {
             let other = GrantRequest { command, ..read };
             assert!(!covered(&mut store, &other, now), "{command}");
         }
+    }
+
+    #[test]
+    fn looking_at_a_window_does_not_cover_handing_its_image_to_the_agent() {
+        let mut store = store();
+        let now = Instant::now();
+        let look = GrantRequest {
+            command: WINDOW_CAPTURE,
+            risk: Risk::SecretAccess,
+            target: Some("windows:win:aa#1"),
+            ..request(WINDOW_CAPTURE, Risk::SecretAccess)
+        };
+        let hand_over = GrantRequest {
+            discloses: true,
+            ..look
+        };
+        assert!(!store.offer(&look).unwrap().discloses_image);
+        assert!(store.offer(&hand_over).unwrap().discloses_image);
+        store.issue(&look, GrantScope::Command, now).unwrap();
+        assert!(covered(&mut store, &look, now));
+        assert!(!covered(&mut store, &hand_over, now));
+        // Approving the hand-over covers looking too.
+        let mut store = self::store();
+        store.issue(&hand_over, GrantScope::Command, now).unwrap();
+        assert!(covered(&mut store, &hand_over, now));
+        assert!(covered(&mut store, &look, now));
+    }
+
+    #[test]
+    fn unused_permissions_end_after_their_idle_limit() {
+        let mut store = store();
+        let now = Instant::now();
+        let change = request("node.fill.set", Risk::MutatingReversible);
+        store.issue(&change, GrantScope::Command, now).unwrap();
+        let idle = Duration::from_secs(SessionGrantConfig::default().idle_seconds);
+        // Use keeps it alive past one idle period...
+        assert!(covered(&mut store, &change, now + idle / 2));
+        assert!(covered(&mut store, &change, now + idle));
+        // ...but a full idle period without use ends it.
+        assert!(!covered(
+            &mut store,
+            &change,
+            now + idle * 2 + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn window_permissions_use_their_own_limits() {
+        let store = store();
+        let limits = WindowGrantLimits::default();
+        let look = GrantRequest {
+            command: WINDOW_READ_ELEMENTS,
+            risk: Risk::SecretAccess,
+            target: Some("windows:win:aa#1"),
+            ..request(WINDOW_READ_ELEMENTS, Risk::SecretAccess)
+        };
+        let offer = store.offer(&look).unwrap();
+        assert_eq!(offer.ttl_seconds, limits.ttl_seconds);
+        assert_eq!(offer.max_operations, limits.max_operations);
+        assert_eq!(offer.idle_seconds, limits.idle_seconds);
+        let change = store
+            .offer(&request("node.fill.set", Risk::MutatingReversible))
+            .unwrap();
+        assert_eq!(
+            change.ttl_seconds,
+            SessionGrantConfig::default().ttl_seconds
+        );
+        assert!(
+            SessionGrantConfig {
+                window: WindowGrantLimits {
+                    idle_seconds: 0,
+                    ..limits
+                },
+                ..SessionGrantConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
