@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-176 built-in descriptors. A descriptor is not proof of live backend support.
+181 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -113,6 +113,11 @@ for many backends at this stage; strengthening them is a release gate.
 | `capabilities.search` | `desktop.observe` | read_only | 10000 ms | core |
 | `capabilities.describe` | `desktop.observe` | read_only | 10000 ms | core |
 | `route.plan` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.check` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.explain` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.list` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.project.use` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.revoke` | `desktop.observe` | mutating | 10000 ms | core |
 | `jobs.start` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.get` | `desktop.observe` | read_only | 10000 ms | core |
@@ -3204,6 +3209,199 @@ Idempotency: `read_only`. Dry run: `false`.
           }
         }
       }
+    }
+  }
+}
+```
+
+## `permissions.check`
+
+Check, without executing or approving anything, what a task would need under the global and project permission policies. Sorts its steps into needed (required and would ask), optional (an alternative that would ask), forbidden (refused; no approval lets it through), unknown (only decidable when it runs) and allowed, says which steps need a real unlocked desktop, and shows the exact rule the owner could remember for each step that asks. Pass the task's steps, or route.plan arguments. Never widens a policy; execution re-checks.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "required": [
+        "steps"
+      ]
+    },
+    {
+      "required": [
+        "plan"
+      ]
+    }
+  ],
+  "properties": {
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "args": {
+            "type": "object"
+          },
+          "optional": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "description": "Arguments of route.plan. The selected route is required; every other plannable candidate is an optional alternative."
+    }
+  }
+}
+```
+
+## `permissions.explain`
+
+Explain, without executing it, why one command with these arguments would be allowed, asked about or refused: the global decision, the project policy row, rule, task limit or 'never' that decided, the smallest owner change that would resolve it, and whether it needs a real unlocked desktop. Only the owner can apply that change, in a Semwright window.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "command"
+  ],
+  "properties": {
+    "command": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "args": {
+      "type": "object"
+    }
+  }
+}
+```
+
+## `permissions.list`
+
+List the permission policy of the current project: application and effect rows, 'never' rules, and every remembered rule with its exact scope, state, last use, number of uses and whether it has gone unused long enough to review.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `permissions.project.use`
+
+Work in a project under its owner-confirmed permission policy for the rest of this session. Binding only relaxes operations the broker itself places inside the project; a task limit can only narrow, and binding again cannot widen it. When the project has no policy yet and root is given, Semwright asks the owner the first-run question in its own window; otherwise it says the project needs setup by the owner.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "project"
+  ],
+  "properties": {
+    "project": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "task_limit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "apps": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "folders": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "read_only": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
+```
+
+## `permissions.revoke`
+
+Remove (revoke) or stop (suspend) remembered rules of the current project, and end every session permission issued under them. Only ever narrows: nothing here can add, resume or widen a rule; that is the owner's decision in a Semwright window.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "rules"
+  ],
+  "properties": {
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9_-]+$"
+      }
+    },
+    "action": {
+      "enum": [
+        "revoke",
+        "suspend"
+      ]
     }
   }
 }

@@ -10,6 +10,7 @@ mod native_reads;
 mod operation_permits;
 #[cfg(all(test, target_os = "linux"))]
 mod owner_operation_process_tests;
+mod permissions;
 mod provider_mounts;
 mod providers;
 mod remembered_devices;
@@ -2376,6 +2377,14 @@ impl Broker {
             }
             "capabilities.describe" => self.catalog_describe(arg_str(args, "name")?).await,
             "route.plan" => self.route_plan(session, args).await,
+            "permissions.check" => self.permissions_check(session, args).await,
+            "permissions.explain" => self.permissions_explain(session, args).await,
+            "permissions.list" => self.permissions_list(session),
+            "permissions.project.use" => {
+                self.permissions_project_use(session, args, context.cancellation.clone())
+                    .await
+            }
+            "permissions.revoke" => self.permissions_revoke(session, args),
             "commands.search" => {
                 let registry = self
                     .registry
