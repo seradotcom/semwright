@@ -2274,3 +2274,76 @@ async fn request_id_fence_is_per_session_and_never_fills_up() {
     let recent = call_with_id(&f, &f.session, "call-4999").await;
     assert_eq!(recent.error.unwrap().code, ErrorCode::Conflict);
 }
+
+#[tokio::test]
+async fn a_project_row_for_a_program_without_a_driver_applies_to_its_windows() {
+    use semwright_policy::{AppAccess, ProjectPolicy, Setting};
+    use semwright_types::AppIdentity;
+    let f = Fixture::new(Profile::Desktop);
+    let root = f._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    f.broker
+        .configure_project_policies(&f._dir.path().join("permissions"))
+        .unwrap();
+    let projects = f.broker.projects().unwrap();
+    let program = |executable: &str| AppIdentity {
+        executable: executable.into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    };
+    let editor = program("/opt/fixture/editor");
+    let row = |look| AppAccess {
+        look,
+        edit: Setting::Ask,
+        executable: None,
+    };
+    let mut policy = ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        Vec::<String>::new(),
+    )
+    .unwrap();
+    policy.apps.insert(editor.app_key(), row(Setting::Allow));
+    projects.confirm(&policy).unwrap();
+    projects.bind(&f.session, "demo", None).unwrap();
+
+    // Finding elements names no application yet; inspecting one is about its program.
+    let found = f.find("Export").await;
+    let inspect = json!({"ref":found["nodes"][0]["ref"]});
+
+    // A backend that cannot name the program leaves it under the row for other applications.
+    let unnamed = f.call("ui.inspect", inspect.clone()).await;
+    assert_eq!(unnamed.error.unwrap().code, ErrorCode::ConsentRequired);
+    assert!(projects.seen_apps().is_empty());
+
+    // The program the owner listed may be looked at without a question.
+    f.desktop.set_program(Some(editor.clone()));
+    let listed = f.call("ui.inspect", inspect.clone()).await;
+    assert!(listed.ok, "{listed:?}");
+    let seen = projects.seen_apps();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].app, editor.app_key());
+    assert_eq!(seen[0].label, "editor");
+
+    // Changing something in it still asks: it is not a typed operation.
+    let invoke = f.call("ui.invoke", inspect.clone()).await;
+    assert_eq!(invoke.error.unwrap().code, ErrorCode::ConsentRequired);
+    assert_eq!(f.desktop.invocations(), 0);
+
+    // The same window running another program is not the listed application.
+    f.desktop.set_program(Some(program("/tmp/other/editor")));
+    let other = f.call("ui.inspect", inspect.clone()).await;
+    assert_eq!(other.error.unwrap().code, ErrorCode::ConsentRequired);
+    assert_eq!(projects.seen_apps().len(), 2);
+
+    // A row can also keep the project away from a program.
+    f.desktop.set_program(Some(editor.clone()));
+    let mut closed = (*projects.active(&f.session).unwrap().policy).clone();
+    closed.apps.insert(editor.app_key(), row(Setting::Deny));
+    projects.confirm(&closed).unwrap();
+    let denied = f.call("ui.inspect", inspect).await;
+    assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+    f.broker.shutdown().await;
+}

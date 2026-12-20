@@ -68,6 +68,15 @@ pub trait Backend: Send + Sync {
             "Backend does not validate this target type",
         ))
     }
+    /// The running program behind a window or UI reference: its executable or package, process
+    /// id and start time. `None` (the default) when the backend cannot name it. The reference
+    /// is validated first, so the answer is about the process the reference was issued for.
+    async fn app_identity(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
     /// Conservative by default: input is forbidden unless a backend can prove focus.
     async fn is_focused(&self, _target: &NativeTarget) -> Result<bool> {
         Ok(false)
