@@ -112,6 +112,23 @@ exercised on a real desktop (see [compatibility](compatibility.md)). The result 
 virtual desktop), `dpi_scale` and `image_scale`. A click reports `delivery_verified: false`:
 verify the effect with `ui.*`, a driver, or a fresh capture.
 
+## Protected apps (Windows)
+
+Some apps are never exposed to an agent, whatever the profile or permission: password managers
+(1Password, Bitwarden, KeePass, KeePassXC, Dashlane, LastPass, Enpass, NordPass, RoboForm, Keeper,
+Proton Pass), the Windows credential and sign-in prompts (`CredentialUIBroker.exe`, `consent.exe`,
+`LogonUI.exe`) and Semwright's own executables, so its approval window can never be read or
+clicked by an agent. Their windows are left out of `window.list`; capture, text recognition, input
+and window actions on them are refused; and the UI Automation tree leaves their elements out of
+`ui.snapshot` and `ui.find`, refuses an app-scoped `ui.find` for them and refuses any `ui:`
+reference into them, all with `PermissionDenied`.
+
+Protection is by executable file name. A password manager that runs inside a browser (an
+extension or a web vault) is part of the browser process and is not covered.
+
+A process whose executable cannot be identified (Windows refuses to name it, or it exited) is
+treated as protected, except the desktop itself. Events from protected apps are not passed on.
+
 ## Session permissions for ordinary mutations
 
 Typing one challenge per edit does not scale to real work, and an operator who approves the
