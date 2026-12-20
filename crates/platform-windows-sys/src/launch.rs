@@ -12,10 +12,11 @@ use async_trait::async_trait;
 use semwright_platform_api::launch::{
     ExecutableVerifier, MaterializedMount, MaterializedTool, Mount, MountClass,
     SANDBOX_HOST_TOOL_CHILD_ENV, SANDBOX_HOST_TOOL_CWD_ENV, SANDBOX_HOST_TOOL_TYPED_ARGS_ENV,
-    SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV, SandboxChildControl, SandboxCpuAccounting,
-    SandboxLauncher, SandboxProcess, SandboxSpec, SandboxStderrObserver, SandboxStderrTerminal,
-    SealedToolSource, WorkspaceMountBinding, decode_materialized_mounts, decode_materialized_tools,
-    encode_materialized_mounts, encode_materialized_tools, resolve_host_tool_args,
+    SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV, SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV,
+    SandboxChildControl, SandboxCpuAccounting, SandboxLauncher, SandboxProcess, SandboxSpec,
+    SandboxStderrObserver, SandboxStderrTerminal, SealedToolSource, WorkspaceMountBinding,
+    decode_materialized_mounts, decode_materialized_tools, encode_materialized_mounts,
+    encode_materialized_tools, resolve_host_tool_args,
 };
 use semwright_types::{Error, ErrorCode, Result, unique_id};
 use sha2::{Digest, Sha256};
@@ -2236,6 +2237,7 @@ fn environment_block(
             name != SANDBOX_HOST_TOOL_CHILD_ENV
                 && name != SANDBOX_HOST_TOOL_CWD_ENV
                 && name != SANDBOX_HOST_TOOL_TYPED_ARGS_ENV
+                && name != SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -2624,6 +2626,7 @@ fn host_tool_cross_arch(spec: &SandboxSpec) -> Result<bool> {
             SANDBOX_HOST_TOOL_CHILD_ENV
                 | SANDBOX_HOST_TOOL_CWD_ENV
                 | SANDBOX_HOST_TOOL_TYPED_ARGS_ENV
+                | SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV
         )
     });
     if markers.len() != 1
@@ -2722,8 +2725,8 @@ impl SandboxLauncher for WindowsSandbox {
             "filesystem_mounts": "driver_appcontainer_sid_acl_v1",
             "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
             "network": "internetClient_capability_only_when_requested",
-            "registry_read": "lpac_registryRead_for_network_or_typed_host_tools",
-            "com_activation": "lpac_lpacCom_for_typed_host_tools",
+            "registry_read": "lpac_registryRead_for_network_or_declaring_typed_host_tools",
+            "com_activation": "lpac_lpacCom_for_declaring_typed_host_tools",
             "sealed_tools": "host_mediated_driver_protocol_v4_plus",
             "driver_child_process_creation": "denied",
             "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
@@ -2768,18 +2771,29 @@ impl WindowsSandbox {
         // LPAC strips the registry access that ordinary AppContainers inherit. Winsock
         // initialization depends on read-only system networking configuration, so grant the
         // documented LPAC registryRead capability when ambient network was explicitly
-        // owner-authorized, and to typed Host-tool children: runtime tools such as Node
-        // initialize Winsock at startup even when they never open a socket, and abort
-        // without it. This remains process-scoped and does not grant network, change
-        // filesystem mounts, loopback policy, or the AppContainer profile's network
-        // capability declaration.
-        // The typed-args marker counts only together with the Host-tool child marker, which
-        // host_tool_cross_arch has already validated as an isolated, network-free tool child.
+        // owner-authorized, and to a typed Host-tool child whose manifest contract declares
+        // it: runtime tools such as Node initialize Winsock at startup even when they never
+        // open a socket, and abort without it. Tools that do not declare it, such as media
+        // tools parsing untrusted files, do not receive it. This remains process-scoped and
+        // does not grant network, change filesystem mounts, loopback policy, or the
+        // AppContainer profile's network capability declaration.
+        // Declarations count only together with the typed-args and Host-tool child markers,
+        // which host_tool_cross_arch has already validated as an isolated, network-free tool
+        // child; SandboxSpec::validate refuses the declaration marker without them.
         let host_tool_child = spec
             .environment
             .iter()
             .any(|(name, value)| name == SANDBOX_HOST_TOOL_CHILD_ENV && value == "1");
-        let winsock_registry_read = spec.network || (typed_host_tool && host_tool_child);
+        let declared_capabilities = spec
+            .environment
+            .iter()
+            .find(|(name, _)| name == SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV)
+            .map(|(_, value)| value.split(',').collect::<Vec<_>>())
+            .unwrap_or_default();
+        let declared = |capability: &str| {
+            typed_host_tool && host_tool_child && declared_capabilities.contains(&capability)
+        };
+        let winsock_registry_read = spec.network || declared("registryRead");
         let network_registry_sid = winsock_registry_read
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;
@@ -2793,9 +2807,10 @@ impl WindowsSandbox {
         // reach. A browser engine hosted by a typed Host tool (the Motion Canvas renderer)
         // activates them during startup and aborts with a release CHECK without them, in
         // single- and multi-process mode alike. The documented lpacCom capability restores
-        // only that activation: the child stays LPAC, network-denied unless separately
-        // granted, and limited to its Host-selected mounts.
-        let com_activation_sid = (typed_host_tool && host_tool_child)
+        // only that activation, and only for a tool whose contract declares it: the child
+        // stays LPAC, network-denied unless separately granted, and limited to its
+        // Host-selected mounts.
+        let com_activation_sid = declared("lpacCom")
             .then(|| named_capability_sid("lpacCom"))
             .transpose()?;
         if let Some(sid) = com_activation_sid.as_ref() {

@@ -88,6 +88,7 @@ fn manifest(
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             })
             .into_iter()
             .collect(),

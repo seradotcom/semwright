@@ -320,6 +320,7 @@ async fn secure_windows_driver_sealed_tool_is_staged_immutable_and_executable() 
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities: vec![],
     }];
     let roots = vec![FilesystemGrant {
         name: "fixture-tool-root".into(),
@@ -430,6 +431,7 @@ async fn secure_windows_runtime_tool_cwd_is_bound_to_declared_mounts() {
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities: vec![],
     }];
     let roots = vec![
         FilesystemGrant {
@@ -556,6 +558,7 @@ async fn secure_windows_v7_runtime_tool_paths_are_mount_and_dependency_scoped() 
             dependencies: vec!["helper".into()],
             nvidia_gpu: false,
             resources: None,
+            windows_capabilities: vec![],
         },
         DriverToolMount {
             root: "helper-tool-root".into(),
@@ -566,6 +569,7 @@ async fn secure_windows_v7_runtime_tool_paths_are_mount_and_dependency_scoped() 
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_capabilities: vec![],
         },
     ];
     let roots = vec![
@@ -709,6 +713,7 @@ async fn secure_windows_v8_runtime_tool_receives_only_declared_system_config() {
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities: vec![],
     }];
     let roots = vec![
         FilesystemGrant {
@@ -820,6 +825,7 @@ async fn secure_windows_runtime_tool_jobs_are_detached_session_bound_and_cancell
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities: vec![],
     }];
     let roots = vec![
         FilesystemGrant {
@@ -1034,6 +1040,7 @@ async fn secure_windows_v8_runtime_tool_sessions_are_provider_scoped_and_reaped(
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities: vec![],
     }];
     let roots = vec![
         FilesystemGrant {
@@ -1249,6 +1256,7 @@ async fn secure_windows_driver_sealed_tool_rejects_digest_mismatch() {
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities: vec![],
     }];
     let roots = vec![FilesystemGrant {
         name: "fixture-tool-root".into(),

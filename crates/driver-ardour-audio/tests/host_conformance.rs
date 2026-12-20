@@ -245,6 +245,7 @@ async fn broker_host_ardour_create_edit_save_reopen_export_is_native_and_fail_cl
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             },
             DriverToolMount {
                 root: "ardour-lua-tool".into(),
@@ -256,6 +257,7 @@ async fn broker_host_ardour_create_edit_save_reopen_export_is_native_and_fail_cl
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             },
             DriverToolMount {
                 root: "ardour-create-tool".into(),
@@ -267,6 +269,7 @@ async fn broker_host_ardour_create_edit_save_reopen_export_is_native_and_fail_cl
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             },
             DriverToolMount {
                 root: "ardour-export-tool".into(),
@@ -278,6 +281,7 @@ async fn broker_host_ardour_create_edit_save_reopen_export_is_native_and_fail_cl
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             },
         ],
         network: false,

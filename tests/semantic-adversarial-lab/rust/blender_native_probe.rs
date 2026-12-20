@@ -97,6 +97,7 @@ impl NativeFixture {
                 name: "blender".into(),
                 root: "blender-executable".into(),
                 sha256: blender_sha,
+                windows_capabilities: vec![],
             }],
             secrets: vec![],
             network: false,
