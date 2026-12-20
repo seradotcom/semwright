@@ -130,7 +130,7 @@ pub trait Provider: Send + Sync {
             "Provider does not validate native references",
         ))
     }
-    /// See [`Backend::ui_action_target`](crate::Backend::ui_action_target).
+    /// See [`Backend::ui_action_target`].
     async fn ui_action_target(
         &self,
         _target: &NativeTarget,
