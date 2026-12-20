@@ -8,6 +8,9 @@
   Edits apply only on **Save**, and only real mouse clicks count. **Set up permissions** on the
   first-run card opens it on the new project. See
   [the permissions window](docs/permissions.md#the-permissions-window-windows).
+- The permissions window can turn on negative rules ("never delete", "never run code", "never use
+  this application" and others). Nothing overrides them: not a remembered rule, a task or session
+  permission, or an approval. Tests prove it through the broker for each kind of permission.
 - The approval card can keep a decision for a project. For an ordinary typed driver operation it
   shows the exact rule that would be kept, with its guarantee label, and offers **Approve for
   this task** (until the session ends) and **Remember for this project** (saved in the project's
