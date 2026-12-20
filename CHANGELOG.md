@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- On Windows, **Permissions…** in the tray menu opens a window to review and change each
+  project's permissions: policy rows, remembered rules with their last use (unused for 30 days
+  is marked for review), suspend, resume and revoke, and changes that wait for confirmation.
+  Edits apply only on **Save**, and only real mouse clicks count. **Set up permissions** on the
+  first-run card opens it on the new project. See
+  [the permissions window](docs/permissions.md#the-permissions-window-windows).
 - The approval card can keep a decision for a project. For an ordinary typed driver operation it
   shows the exact rule that would be kept, with its guarantee label, and offers **Approve for
   this task** (until the session ends) and **Remember for this project** (saved in the project's
