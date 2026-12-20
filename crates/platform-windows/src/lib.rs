@@ -261,6 +261,16 @@ impl Windows {
         })
     }
 
+    /// The image of a capture taken in this session, while it is still kept.
+    fn capture_image(&self, session: &str, id: &str) -> Result<pixels::CaptureImage> {
+        self.stored_capture(session, id)?.image().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "Capture image is not available any more; take a fresh screen.capture_window",
+            )
+        })
+    }
+
     /// A window capture taken earlier in `session`, by its `cap:` id. Lets other Windows
     /// commands (for example text recognition) work on the exact image the agent saw.
     pub fn stored_capture(&self, session: &str, id: &str) -> Result<pixels::StoredCapture> {
@@ -713,17 +723,9 @@ impl Backend for Windows {
                     ));
                 }
                 let raw = self.resolve_window(&t)?.0 as isize;
-                let mut captured =
-                    pixels::capture_window(&self.captures, &self.artifacts, ctx, &t, raw, args)
-                        .await?;
                 // A capture the agent did not ask to see stays inside Semwright: the agent gets
-                // its id (for text recognition and clicks), not the file.
-                if captured["include_image"] == json!(false)
-                    && let Some(fields) = captured.as_object_mut()
-                {
-                    fields.remove("path");
-                }
-                Ok(captured)
+                // its id (for text recognition and clicks), and no file is written.
+                pixels::capture_window(&self.captures, &self.artifacts, ctx, &t, raw, args).await
             }
             "clipboard.read" => {
                 let max_bytes = args
@@ -838,7 +840,7 @@ impl Windows {
         // Window and image digest of a broker-owned capture, so an unchanged window is not
         // recognized again.
         let mut cache_source: Option<(String, String)> = None;
-        let (path, caller_owned) = if let Some(reference) = args.get("ref") {
+        let (source, caller_owned) = if let Some(reference) = args.get("ref") {
             if args.get("capture").is_some() {
                 return Err(Error::invalid("Pass either ref or capture, not both"));
             }
@@ -868,22 +870,26 @@ impl Windows {
             if let Some(digest) = captured["sha256"].as_str() {
                 cache_source = Some((t.identity.clone(), digest.to_owned()));
             }
-            let path = captured["path"]
-                .as_str()
-                .map(PathBuf::from)
-                .ok_or_else(|| Error::new(ErrorCode::Internal, "Capture path missing"))?;
-            // The capture store owns this image and deletes it on its own schedule.
-            (path, true)
+            let id = capture_id
+                .as_deref()
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "Capture id missing"))?;
+            // The capture store owns this image, in memory only, and forgets it on its own
+            // schedule.
+            (self.capture_image(&ctx.session, id)?, true)
         } else {
             match args.get("capture").and_then(Value::as_str) {
                 Some(id) if id.starts_with("cap:") => {
                     let stored = self.stored_capture(&ctx.session, id)?;
                     capture_id = Some(id.to_owned());
                     cache_source = Some((stored.window.clone(), stored.sha256.clone()));
-                    (stored.path, true)
+                    (self.capture_image(&ctx.session, id)?, true)
                 }
                 Some(given) => (
-                    owned_capture_path(&self.artifacts, given, &["capture-"])?,
+                    pixels::CaptureImage::File(owned_capture_path(
+                        &self.artifacts,
+                        given,
+                        &["capture-"],
+                    )?),
                     true,
                 ),
                 None => {
@@ -903,12 +909,12 @@ impl Windows {
                             "Windows capture worker terminated unexpectedly",
                         )
                     })??;
-                    (artifact.path, false)
+                    (pixels::CaptureImage::File(artifact.path), false)
                 }
             }
         };
         let discard = !caller_owned && !keep_image;
-        let work_path = path.clone();
+        let work_source = source.clone();
         let languages = options.languages.clone();
         let cache_key =
             cache_source.map(
@@ -924,7 +930,10 @@ impl Windows {
             .and_then(|key| self.recognitions.get(key, std::time::Instant::now()));
         let reused = cached.is_some();
         let outcome = tokio::task::spawn_blocking(move || {
-            let raster = Raster::from_png_file(&work_path)?;
+            let raster = match &work_source {
+                pixels::CaptureImage::File(path) => Raster::from_png_file(path)?,
+                pixels::CaptureImage::Memory(png) => Raster::from_png(png)?,
+            };
             let recognition = match cached {
                 Some(recognition) => recognition,
                 None => ocr::recognize(&raster, &languages)?,
@@ -938,9 +947,13 @@ impl Windows {
                 "Text recognition worker stopped unexpectedly",
             )
         });
-        if discard {
-            let _ = tokio::fs::remove_file(&path).await;
-        } else if !caller_owned {
+        if let pixels::CaptureImage::File(path) = &source
+            && discard
+        {
+            let _ = tokio::fs::remove_file(path).await;
+        } else if let pixels::CaptureImage::File(path) = &source
+            && !caller_owned
+        {
             let cleanup = path.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -979,7 +992,9 @@ impl Windows {
                     }
                 }
             }
-        } else if !discard {
+        } else if let pixels::CaptureImage::File(path) = &source
+            && !discard
+        {
             result["capture"] = json!({"artifact": path});
         }
         result["scope"] = json!(if args.get("ref").is_some() {

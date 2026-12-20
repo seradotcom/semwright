@@ -366,6 +366,23 @@ fn install_events(
     event_generation: Arc<AtomicU64>,
 ) -> uiautomation::Result<InstalledEvents> {
     let root = automation.get_root_element()?;
+    // Events from a protected app are not passed on: even its process id would tell an agent
+    // that the app is open. Structural events still invalidate references.
+    let protected = Arc::new(std::sync::Mutex::new(ProtectedProcesses::default()));
+    if let (Ok(pid), Ok(mut known)) = (root.get_process_id(), protected.lock()) {
+        known.allow_unidentified(pid);
+    }
+    let hidden = move |sender: &UIElement| {
+        sender.get_process_id().is_ok_and(|pid| {
+            protected
+                .lock()
+                .map(|mut known| known.is_protected(pid))
+                .unwrap_or(true)
+        })
+    };
+    let generic_hidden = hidden.clone();
+    let focus_hidden = hidden.clone();
+    let structure_hidden = hidden;
 
     let generic_signals = signals.clone();
     let generic_generation = event_generation.clone();
@@ -373,6 +390,9 @@ fn install_events(
         let (kind, structural) = semantic_event(event);
         if structural {
             generic_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        if generic_hidden(sender) {
+            return Ok(());
         }
         let _ = generic_signals.send(ProviderSignal::Event {
             kind: kind.into(),
@@ -388,6 +408,9 @@ fn install_events(
 
     let focus_signals = signals.clone();
     let focus: Box<CustomFocusChangedEventHandlerFn> = Box::new(move |sender| {
+        if focus_hidden(sender) {
+            return Ok(());
+        }
         let _ = focus_signals.send(ProviderSignal::Event {
             kind: semwright_types::semantic_ui_event::FOCUS_CHANGED.into(),
             payload: json!({
@@ -404,6 +427,9 @@ fn install_events(
     let structure: Box<CustomStructureChangedEventHandlerFn> =
         Box::new(move |sender, change_type, runtime_id| {
             structure_generation.fetch_add(1, Ordering::SeqCst);
+            if structure_hidden(sender) {
+                return Ok(());
+            }
             let runtime_id = runtime_id.map(|ids| ids.iter().take(32).copied().collect::<Vec<_>>());
             let _ = structure_signals.send(ProviderSignal::Event {
                 kind: semwright_types::semantic_ui_event::STRUCTURE_CHANGED.into(),
@@ -1485,6 +1511,15 @@ impl UiaActor {
                     chromium_ready: BTreeSet::new(),
                     protected: ProtectedProcesses::default(),
                 };
+                // The desktop root belongs to csrss.exe, which refuses every query. It stays
+                // walkable; each window under it is checked by its own process.
+                if let Ok(pid) = state
+                    .automation
+                    .get_root_element()
+                    .and_then(|root| root.get_process_id())
+                {
+                    state.protected.allow_unidentified(pid);
+                }
                 let _ = ready_tx.send(Ok(events_active));
                 while let Ok(call) = rx.recv() {
                     let stop = matches!(call, Call::Shutdown(_));

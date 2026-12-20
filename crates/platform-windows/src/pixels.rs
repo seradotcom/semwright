@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::Win32::Foundation::HWND;
@@ -31,14 +31,36 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DRAG_STEPS: u64 = 120;
 const DEFAULT_DRAG_STEPS: u32 = 16;
 
+/// Where a capture's PNG lives.
+#[derive(Clone, Debug)]
+pub enum CaptureImage {
+    /// A private file handed to the agent (`include_image` not false).
+    File(PathBuf),
+    /// Kept in broker memory only: the agent asked not to see it, so no file exists that it
+    /// could find and read. Unusable after `IMAGE_TTL`, like a file; its memory is released
+    /// when the next capture is stored, so at most `MAX_CAPTURES` images are ever held.
+    Memory(Arc<Vec<u8>>),
+}
+
 #[derive(Clone, Debug)]
 pub struct StoredCapture {
     pub session: String,
     pub window: String,
     pub mapping: CaptureMapping,
-    pub path: PathBuf,
+    image: Option<CaptureImage>,
     pub sha256: String,
     created: Instant,
+}
+
+impl StoredCapture {
+    /// The image, while it is still kept. A file may already have been deleted; a memory
+    /// image is forgotten once `IMAGE_TTL` has passed.
+    pub fn image(&self) -> Option<CaptureImage> {
+        match &self.image {
+            Some(CaptureImage::Memory(_)) if self.created.elapsed() >= IMAGE_TTL => None,
+            image => image.clone(),
+        }
+    }
 }
 
 /// Session-scoped capture ids (`cap:<32 hex>`) and what they map to.
@@ -53,6 +75,13 @@ impl CaptureStore {
             .lock()
             .map_err(|_| Error::new(ErrorCode::Internal, "Capture store lock poisoned"))?;
         map.retain(|_, c| c.created.elapsed() < MAPPING_TTL);
+        for capture in map.values_mut() {
+            if matches!(capture.image, Some(CaptureImage::Memory(_)))
+                && capture.created.elapsed() >= IMAGE_TTL
+            {
+                capture.image = None;
+            }
+        }
         while map.len() >= MAX_CAPTURES {
             let oldest = map
                 .iter()
@@ -107,7 +136,7 @@ pub async fn capture_window(
         .unwrap_or(true);
     let cancellation = ctx.cancellation.clone();
     let root = artifacts.to_path_buf();
-    let (saved, frame_bounds, dpi_scale) = tokio::task::spawn_blocking(move || {
+    let (encoded, frame_bounds, dpi_scale) = tokio::task::spawn_blocking(move || {
         let _physical = window::PhysicalPixelScope::enter();
         if window::is_minimized(hwnd_of(raw)) {
             return Err(Error::new(
@@ -120,8 +149,8 @@ pub async fn capture_window(
         let frame = capture::capture_window_bgra(hwnd_of(raw), CAPTURE_TIMEOUT, move || {
             cancellation.is_cancelled()
         })?;
-        let saved = capture::save_window_capture(&root, &frame, max_edge)?;
-        Ok::<_, Error>((saved, frame_bounds, dpi_scale))
+        let encoded = capture::encode_window_capture(&frame, max_edge)?;
+        Ok::<_, Error>((encoded, frame_bounds, dpi_scale))
     })
     .await
     .map_err(|_| {
@@ -130,39 +159,59 @@ pub async fn capture_window(
             "Windows capture worker terminated unexpectedly",
         )
     })??;
-    if let Err(error) = ctx.check_cancelled() {
-        let _ = tokio::fs::remove_file(&saved.artifact.path).await;
-        return Err(error);
-    }
-    let cleanup = saved.artifact.path.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(IMAGE_TTL).await;
-        let _ = tokio::fs::remove_file(cleanup).await;
-    });
+    ctx.check_cancelled()?;
+    let bytes = encoded.png.len();
+    // An image the agent did not ask to see never becomes a file.
+    let (image, path) = if include_image {
+        let artifact = tokio::task::spawn_blocking(move || {
+            capture::write_capture_png(&root, encoded.width, encoded.height, &encoded.png)
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::BackendFailed,
+                "Windows capture worker terminated unexpectedly",
+            )
+        })??;
+        if let Err(error) = ctx.check_cancelled() {
+            let _ = tokio::fs::remove_file(&artifact.path).await;
+            return Err(error);
+        }
+        let cleanup = artifact.path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(IMAGE_TTL).await;
+            let _ = tokio::fs::remove_file(cleanup).await;
+        });
+        (
+            CaptureImage::File(artifact.path.clone()),
+            Some(artifact.path),
+        )
+    } else {
+        (CaptureImage::Memory(Arc::new(encoded.png)), None)
+    };
     let mapping = CaptureMapping {
-        window_width: saved.source_width,
-        window_height: saved.source_height,
-        image_width: saved.artifact.width,
-        image_height: saved.artifact.height,
+        window_width: encoded.source_width,
+        window_height: encoded.source_height,
+        image_width: encoded.width,
+        image_height: encoded.height,
     };
     let id = store.insert(StoredCapture {
         session: ctx.session.clone(),
         window: target.identity.clone(),
         mapping,
-        path: saved.artifact.path.clone(),
-        sha256: saved.sha256.clone(),
+        image: Some(image),
+        sha256: encoded.sha256.clone(),
         created: Instant::now(),
     })?;
-    Ok(json!({
+    let mut result = json!({
         "capture": id,
-        "path": saved.artifact.path,
         "mime_type": "image/png",
-        "bytes": saved.artifact.bytes,
-        "sha256": saved.sha256,
-        "width": saved.artifact.width,
-        "height": saved.artifact.height,
-        "window_width": saved.source_width,
-        "window_height": saved.source_height,
+        "bytes": bytes,
+        "sha256": encoded.sha256,
+        "width": encoded.width,
+        "height": encoded.height,
+        "window_width": encoded.source_width,
+        "window_height": encoded.source_height,
         "image_scale": mapping.image_scale(),
         "origin": {"x": frame_bounds.x, "y": frame_bounds.y},
         "dpi_scale": dpi_scale,
@@ -170,7 +219,11 @@ pub async fn capture_window(
         "include_image": include_image,
         "expires_in_seconds": IMAGE_TTL.as_secs(),
         "warning": "The window capture may contain sensitive content; image bytes are never audited, only their hash"
-    }))
+    });
+    if let Some(path) = path {
+        result["path"] = json!(path);
+    }
+    Ok(result)
 }
 
 /// A point named by the agent, resolved to window frame pixels.
@@ -381,4 +434,63 @@ pub async fn drag(
         "coordinate_space": "window_frame_pixels",
         "delivery_verified": false
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(image: CaptureImage, age: Duration) -> StoredCapture {
+        StoredCapture {
+            session: "s".into(),
+            window: "win:1".into(),
+            mapping: CaptureMapping {
+                window_width: 10,
+                window_height: 10,
+                image_width: 10,
+                image_height: 10,
+            },
+            image: Some(image),
+            sha256: String::new(),
+            created: Instant::now().checked_sub(age).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_look_only_capture_stays_in_memory_and_is_forgotten_like_a_file() {
+        let fresh = stored(CaptureImage::Memory(Arc::new(vec![1])), Duration::ZERO);
+        assert!(matches!(fresh.image(), Some(CaptureImage::Memory(_))));
+        let old = stored(
+            CaptureImage::Memory(Arc::new(vec![1])),
+            IMAGE_TTL + Duration::from_secs(1),
+        );
+        assert!(old.image().is_none());
+        // A file's own timer deletes it; the reference stays as it was.
+        let file = stored(
+            CaptureImage::File(PathBuf::from("capture.png")),
+            IMAGE_TTL + Duration::from_secs(1),
+        );
+        assert!(matches!(file.image(), Some(CaptureImage::File(_))));
+    }
+
+    #[test]
+    fn the_store_drops_expired_memory_images_but_keeps_their_mapping() {
+        let store = CaptureStore::default();
+        let id = store
+            .insert(stored(
+                CaptureImage::Memory(Arc::new(vec![1])),
+                IMAGE_TTL + Duration::from_secs(1),
+            ))
+            .unwrap();
+        // The next insert sweeps memory images past their time.
+        store
+            .insert(stored(
+                CaptureImage::Memory(Arc::new(vec![2])),
+                Duration::ZERO,
+            ))
+            .unwrap();
+        let kept = store.get("s", &id).unwrap();
+        assert!(kept.image.is_none());
+        assert_eq!(kept.mapping.image_width, 10);
+    }
 }
