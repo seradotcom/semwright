@@ -14,6 +14,10 @@
   `explain` gives one decision layer by layer. Both use the same decision as execution and run,
   approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
   project more permissions. See [permissions](docs/permissions.md#asking-about-project-permissions).
+- `AppIdentity` names one running app process: executable, package for packaged Windows apps,
+  process id and start time. `app_key` names the app across runs, and `same_process` never
+  matches a reused process id. Windows (`window::app_identity`) and Linux
+  (`process::app_identity`) can produce it; macOS does not yet.
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
 - Semwright Evals report two authority measures per task, read from the broker audit journal:

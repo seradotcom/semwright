@@ -375,8 +375,16 @@ pub struct Text {
 #[derive(Subcommand, Debug)]
 pub enum App {
     List,
-    Launch { application: String },
-    Close { reference: String },
+    Launch {
+        application: String,
+        /// Activate the application's window. By default Windows starts it behind the
+        /// window you are using.
+        #[arg(long)]
+        foreground: bool,
+    },
+    Close {
+        reference: String,
+    },
 }
 #[derive(Subcommand, Debug)]
 pub enum Window {
@@ -1177,8 +1185,15 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
         Command::Execute { command, args } => (command.clone(), args.value()?),
         Command::App { command } => match command {
             App::List => ("app.list".into(), json!({})),
-            App::Launch { application } => {
-                ("app.launch".into(), json!({"application":application}))
+            App::Launch {
+                application,
+                foreground,
+            } => {
+                let mut args = json!({"application":application});
+                if *foreground {
+                    args["foreground"] = json!(true);
+                }
+                ("app.launch".into(), args)
             }
             App::Close { reference } => ("app.close".into(), json!({"ref":reference})),
         },
