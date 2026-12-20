@@ -548,8 +548,14 @@ impl Scope {
         self.record.ok = Some(result.is_ok());
         self.record.error_code = result.as_ref().err().map(|e| e.code);
         self.record.outcome_known = result.as_ref().err().is_none_or(|e| e.outcome_known);
+        let deferred = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.deferred.is_some());
         self.record.decision = match self.record.error_code {
             Some(ErrorCode::PolicyDenied | ErrorCode::PermissionDenied) => "deny",
+            // Set aside by an unattended run: nobody was asked and nothing ran.
+            Some(ErrorCode::ConsentRequired) if deferred => "deferred",
             Some(ErrorCode::ConsentRequired) => "require_confirmation",
             _ => self.record.decision.as_str(),
         }
