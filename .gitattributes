@@ -17,3 +17,5 @@ crates/driver-mlt-video/fixtures/shotcut/*.xml text eol=lf
 
 # Vendored package rosters and tar integrity require byte-exact checkout.
 integrations/motion-canvas/runtime/vendor/** -text
+packaging/windows-node/build.sh text eol=lf
+packaging/windows-node/*.patch -text -whitespace

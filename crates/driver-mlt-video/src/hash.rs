@@ -131,6 +131,39 @@ pub fn valid_digest(value: &str) -> bool {
 }
 pub fn random_id() -> Result<String> {
     let mut b = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    fill_random(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+#[cfg(unix)]
+fn fill_random(buffer: &mut [u8]) -> Result<()> {
+    std::fs::File::open("/dev/urandom")?.read_exact(buffer)?;
+    Ok(())
+}
+
+/// The sandbox has no device namespace; the system RNG is reached through CNG.
+#[cfg(windows)]
+fn fill_random(buffer: &mut [u8]) -> Result<()> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let length = u32::try_from(buffer.len())
+        .map_err(|_| Error::invalid("Random buffer exceeds the system RNG bound"))?;
+    // SAFETY: the buffer is writable for `length` bytes; a null algorithm handle is
+    // valid together with BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            length,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(Error::new(
+            "BackendFailed",
+            "System random generator failed",
+        ));
+    }
+    Ok(())
 }
