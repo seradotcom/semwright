@@ -654,6 +654,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -937,6 +938,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -3809,6 +3811,7 @@ fn sandbox_spec(
         sealed_tools: sealed_tools.iter().map(SealedTool::sandbox_mount).collect(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -3936,6 +3939,7 @@ fn sandbox_spec_windows(
         sealed_tools: Vec::new(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -5961,6 +5965,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(resources),
+            windows_lpac: Vec::new(),
         };
         assert!(apply_linux_gpu_tool_resources(&mut spec, &contract).is_err());
         assert_eq!(
