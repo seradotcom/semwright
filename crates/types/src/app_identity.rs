@@ -97,7 +97,9 @@ mod tests {
             "package:microsoft.windowscalculator_8wekyb3d8bbwe"
         );
         let slack = app("/opt/Slack/slack", None, 1, 1).app_key();
-        if cfg!(any(windows, target_os = "macos")) {
+        if cfg!(windows) {
+            assert_eq!(slack, r"exe:\opt\slack\slack");
+        } else if cfg!(target_os = "macos") {
             assert_eq!(slack, "exe:/opt/slack/slack");
         } else {
             assert_eq!(slack, "exe:/opt/Slack/slack");
