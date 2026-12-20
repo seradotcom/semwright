@@ -37,7 +37,8 @@ pub enum CaptureImage {
     /// A private file handed to the agent (`include_image` not false).
     File(PathBuf),
     /// Kept in broker memory only: the agent asked not to see it, so no file exists that it
-    /// could find and read. Dropped after `IMAGE_TTL`, like a file.
+    /// could find and read. Unusable after `IMAGE_TTL`, like a file; its memory is released
+    /// when the next capture is stored, so at most `MAX_CAPTURES` images are ever held.
     Memory(Arc<Vec<u8>>),
 }
 

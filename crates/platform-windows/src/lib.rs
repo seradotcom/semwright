@@ -309,8 +309,6 @@ impl Windows {
         })
     }
 
-    /// A window capture taken earlier in `session`, by its `cap:` id. Lets other Windows
-    /// commands (for example text recognition) work on the exact image the agent saw.
     /// The image of a capture taken in this session, while it is still kept.
     fn capture_image(&self, session: &str, id: &str) -> Result<pixels::CaptureImage> {
         self.stored_capture(session, id)?.image().ok_or_else(|| {
@@ -321,6 +319,8 @@ impl Windows {
         })
     }
 
+    /// A window capture taken earlier in `session`, by its `cap:` id. Lets other Windows
+    /// commands (for example text recognition) work on the exact image the agent saw.
     pub fn stored_capture(&self, session: &str, id: &str) -> Result<pixels::StoredCapture> {
         self.captures.get(session, id)
     }
