@@ -275,6 +275,15 @@ fn window_point(
     }
 }
 
+/// `restore_cursor`: put the person's cursor back after the click or drag.
+fn restore_requested(args: &Value) -> Result<bool> {
+    match args.get("restore_cursor") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(Error::invalid("restore_cursor must be a boolean")),
+    }
+}
+
 fn button(args: &Value) -> Result<String> {
     let b = args.get("button").and_then(Value::as_str).unwrap_or("left");
     match b {
@@ -312,6 +321,7 @@ pub async fn click_at(
         .get("capture")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let restore = restore_requested(args)?;
     let point = json!({"x": args.get("x"), "y": args.get("y")});
     let resolved = {
         let _physical = window::PhysicalPixelScope::enter();
@@ -324,7 +334,7 @@ pub async fn click_at(
     ctx.check_cancelled()?;
     let ((wx, wy), (sx, sy)) = resolved;
     let b = button.clone();
-    tokio::task::spawn_blocking(move || {
+    let restored = tokio::task::spawn_blocking(move || {
         let _physical = window::PhysicalPixelScope::enter();
         // Re-check right before input: the window may have moved since we resolved the point.
         let frame = window::frame_bounds(hwnd_of(raw))?;
@@ -334,8 +344,12 @@ pub async fn click_at(
                 "The window moved or was covered before the click; capture again",
             ));
         }
+        let saved = restore.then(input::cursor_position).transpose()?;
         input::place_cursor(sx, sy)?;
-        input::click_count(&b, count)
+        input::click_count(&b, count)?;
+        // The input was sent: a failed restore must not turn it into an error the agent
+        // would retry.
+        Ok(saved.is_some_and(|saved| input::restore_cursor(saved, (sx, sy)).unwrap_or(false)))
     })
     .await
     .map_err(|_| Error::new(ErrorCode::BackendFailed, "Pointer worker terminated"))??;
@@ -347,6 +361,7 @@ pub async fn click_at(
         "screen": {"x": sx, "y": sy},
         "capture": capture,
         "coordinate_space": "window_frame_pixels",
+        "cursor_restored": restored,
         "delivery_verified": false
     }))
 }
@@ -370,6 +385,7 @@ pub async fn drag(
         .get("capture")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let restore = restore_requested(args)?;
     let from = args
         .get("from")
         .ok_or_else(|| Error::invalid("from required"))?;
@@ -388,7 +404,7 @@ pub async fn drag(
     };
     ctx.check_cancelled()?;
     let b = button.clone();
-    tokio::task::spawn_blocking(move || {
+    let restored = tokio::task::spawn_blocking(move || {
         let _physical = window::PhysicalPixelScope::enter();
         let frame = window::frame_bounds(hwnd_of(raw))?;
         if (frame.x + local_from.0, frame.y + local_from.1) != screen_from
@@ -399,6 +415,7 @@ pub async fn drag(
                 "The window moved or was covered before the drag; capture again",
             ));
         }
+        let saved = restore.then(input::cursor_position).transpose()?;
         input::place_cursor(screen_from.0, screen_from.1)?;
         let origin = (frame.x, frame.y);
         input::drag_through(
@@ -418,7 +435,10 @@ pub async fn drag(
                 }
                 Ok(())
             },
-        )
+        )?;
+        // The input was sent: a failed restore must not turn it into an error the agent
+        // would retry.
+        Ok(saved.is_some_and(|saved| input::restore_cursor(saved, screen_to).unwrap_or(false)))
     })
     .await
     .map_err(|_| Error::new(ErrorCode::BackendFailed, "Pointer worker terminated"))??;
@@ -432,6 +452,7 @@ pub async fn drag(
         "steps": steps,
         "capture": capture,
         "coordinate_space": "window_frame_pixels",
+        "cursor_restored": restored,
         "delivery_verified": false
     }))
 }
