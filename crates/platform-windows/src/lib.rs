@@ -3,6 +3,7 @@
 #![cfg(target_os = "windows")]
 pub mod events;
 pub mod pixels;
+mod protection;
 pub mod roles;
 pub mod uia;
 
@@ -91,56 +92,7 @@ fn hash_window(pid: u32, start: u64, hwnd: isize) -> String {
     }
     s
 }
-
-/// Executables whose windows Semwright never lists, captures, reads or sends input to:
-/// password managers, Windows credential and sign-in prompts, and Semwright itself (its
-/// approval window must never be clickable by an agent). Compared case-insensitively with the
-/// file name of the window's process image.
-const PROTECTED_EXECUTABLES: &[&str] = &[
-    "1password.exe",
-    "bitwarden.exe",
-    "keepass.exe",
-    "keepassxc.exe",
-    "dashlane.exe",
-    "lastpass.exe",
-    "enpass.exe",
-    "nordpass.exe",
-    "roboform.exe",
-    "keeperpasswordmanager.exe",
-    "proton pass.exe",
-    "protonpass.exe",
-    "credentialuibroker.exe",
-    "consent.exe",
-    "logonui.exe",
-    "semwrightd.exe",
-    "semwright-mcp.exe",
-    "semwright.exe",
-    "semwright-sandbox.exe",
-];
-
-fn protected_image(image: Option<&Path>) -> bool {
-    image
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            let name = name.to_ascii_lowercase();
-            PROTECTED_EXECUTABLES.contains(&name.as_str())
-        })
-}
-
-/// Whether a window belongs to a protected process. The broker's own windows (its approval
-/// window) are covered by its executable name; matching by process id instead would also hide
-/// windows of any program that embeds the backend, such as a test fixture.
-fn protected_window(w: &window::NativeWindow) -> bool {
-    protected_image(w.image.as_deref())
-}
-
-fn protected_error() -> Error {
-    Error::new(
-        ErrorCode::PermissionDenied,
-        "This window belongs to a password manager, a credential prompt or Semwright itself; Semwright never reads or controls it",
-    )
-}
+use protection::{protected_error, protected_window};
 
 fn target(args: &Value) -> Result<NativeTarget> {
     let value = args
@@ -1053,25 +1005,6 @@ impl Windows {
 mod contract_tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn password_managers_and_semwright_windows_are_protected() {
-        for image in [
-            r"C:\Users\user\AppData\Local\1Password\app\8\1Password.exe",
-            r"C:\Program Files\KeePassXC\KeePassXC.exe",
-            r"C:\Windows\System32\CredentialUIBroker.exe",
-            r"C:\Users\user\AppData\Local\Semwright\bin\semwrightd.exe",
-        ] {
-            assert!(protected_image(Some(Path::new(image))), "{image}");
-        }
-        for image in [
-            r"C:\Windows\notepad.exe",
-            r"C:\Program Files\Blender\blender.exe",
-        ] {
-            assert!(!protected_image(Some(Path::new(image))), "{image}");
-        }
-        assert!(!protected_image(None));
-    }
 
     #[test]
     fn numeric_helpers_enforce_portable_contract_bounds() {
