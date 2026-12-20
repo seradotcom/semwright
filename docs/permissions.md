@@ -155,16 +155,49 @@ Only typed driver operations are eligible. Builtin commands such as raw keyboard
 input, generic UI automation, browser control, filesystem writes, recipes and workflow replay
 keep one prompt per operation: their effect depends on free-form arguments or on whatever
 currently holds focus, so one approval says little about the next call. Imported MCP tools
-and plugins are not eligible either. The one exception is looking at a window
+and plugins are not eligible either. There are two exceptions. Looking at a window
 (`screen.capture_window` and `screen.read_elements` with a `ref`), described above: that permission
-is pinned to one window reference and covers no other command.
+is pinned to one window reference and covers no other command. And acting on one app's
+controls, described next.
+
+### App permissions (Windows)
+
+`ui.invoke`, `ui.toggle`, `ui.expand`, `ui.select` and `ui.set_value` on a `ui:` reference act on
+one control through a typed accessibility pattern. On Windows, **Approve for this session** on
+one of them gives an app permission: Semwright may then use any of those five commands on that
+app's controls without asking, up to the approved risk, until the app closes. The permission is
+pinned to one run of the app (its process id and start time, as UI Automation reports them), so
+a restarted app, or a new process that reuses the id, asks again. It has the ordinary limits
+(`ttl_seconds`, `max_operations`, `max_operations_per_minute`, `idle_seconds`, failures).
+
+It never covers `ui.set_text` (free text), keyboard or pointer input, window actions, or any
+other app. Controls whose accessible name suggests deleting, overwriting, sending, paying,
+running code or changing an account (for example *Delete*, *Don't Save*, *Send*, *Pay*, *Run*,
+*Sign out*) ask every time, with an `Asked because:` line, and the permission stays for the
+app's other controls. Names are checked in English and Spanish only, so an app in another
+language gets no caution from its names. A control with no name, such as an icon button, also
+asks. The name comes from the app, so it can only add a question: a control whose name hides
+what it does still runs under the permission.
+
+No app permission is offered for web content or for web browsers. A page in Chrome, Edge,
+Firefox, an Electron app or a WebView2 control runs in the same process as every other page and
+tab, and its labels are chosen by the page, so one approval there would cover anything any page
+shows. Those controls keep one approval per operation until a permission can be pinned to one
+site.
+
+The confirmation buttons of a dialog (*OK*, *Yes*) run under the permission. The action that
+opened the dialog is the one to look at: if it was risky, it was asked about.
+
+On macOS and Linux these commands keep one prompt per operation.
 
 The broker returns to the operator, with a fresh prompt, when any of these happens:
 
 - the command is `destructive`, `secret_access`, `code_execution` or `privilege_sensitive`.
   These classes ask every time and never carry a session offer;
 - the request falls outside the permission: another session, provider, provider generation,
-  application, command (for `session-command`) or a higher risk;
+  application, command (for `session-command`), app run (for an app permission) or a higher
+  risk;
+- under an app permission, the control's name suggests a risky action;
 - the permission reaches `max_operations` or `ttl_seconds`;
 - more than `max_operations_per_minute` operations arrive within one minute;
 - one operation carries a collection larger than `max_items_per_operation` in its
@@ -268,8 +301,11 @@ commands, focus, pointer and keyboard effects come from a fixed table. For every
 they are worked out from the command's risk class, the capabilities it requires, whether it
 has a file target and whether that file exists, and from words in the command's name:
 `delete`, `remove`, `trash` or `purge` for deleting, `render`, `export`, `publish`, `upload`,
-`share` and `install` for those effects. Drivers do not declare an effect class yet, so a
-driver command named differently is classified by its risk class and file targets alone. A
+`share` and `install` for those effects. Drivers do not declare an effect class yet. The broker keeps a short list for the drivers
+that ship with Semwright, for commands whose effect the name does not show (starting a stream
+or a virtual camera in OBS publishes, recording, baking and movie capture render, running a
+Godot project's tests runs code). Any other driver command named differently is classified
+by its risk class and file targets alone. A
 destructive command is then treated as overwriting and always asks; a publishing command
 under another name is not recognised as publishing and follows the application row.
 
