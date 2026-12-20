@@ -268,8 +268,11 @@ commands, focus, pointer and keyboard effects come from a fixed table. For every
 they are worked out from the command's risk class, the capabilities it requires, whether it
 has a file target and whether that file exists, and from words in the command's name:
 `delete`, `remove`, `trash` or `purge` for deleting, `render`, `export`, `publish`, `upload`,
-`share` and `install` for those effects. Drivers do not declare an effect class yet, so a
-driver command named differently is classified by its risk class and file targets alone. A
+`share` and `install` for those effects. Drivers do not declare an effect class yet. The broker keeps a short list for the drivers
+that ship with Semwright, for commands whose effect the name does not show (starting a stream
+or a virtual camera in OBS publishes, recording, baking and movie capture render, running a
+Godot project's tests runs code). Any other driver command named differently is classified
+by its risk class and file targets alone. A
 destructive command is then treated as overwriting and always asks; a publishing command
 under another name is not recognised as publishing and follows the application row.
 
