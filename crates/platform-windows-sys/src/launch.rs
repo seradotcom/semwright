@@ -13,9 +13,9 @@ use semwright_platform_api::launch::{
     ExecutableVerifier, MaterializedMount, MaterializedTool, Mount, MountClass,
     SANDBOX_HOST_TOOL_CHILD_ENV, SANDBOX_HOST_TOOL_CWD_ENV, SANDBOX_HOST_TOOL_TYPED_ARGS_ENV,
     SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV, SandboxChildControl, SandboxCpuAccounting,
-    SandboxLauncher, SandboxProcess, SandboxSpec, SealedToolSource, WorkspaceMountBinding,
-    decode_materialized_mounts, decode_materialized_tools, encode_materialized_mounts,
-    encode_materialized_tools, resolve_host_tool_args,
+    SandboxLauncher, SandboxProcess, SandboxSpec, SandboxStderrObserver, SandboxStderrTerminal,
+    SealedToolSource, WorkspaceMountBinding, decode_materialized_mounts, decode_materialized_tools,
+    encode_materialized_mounts, encode_materialized_tools, resolve_host_tool_args,
 };
 use semwright_types::{Error, ErrorCode, Result, unique_id};
 use sha2::{Digest, Sha256};
@@ -105,6 +105,9 @@ mod workspace_mount_binding;
 use workspace_mount_binding::WindowsWorkspaceMountState;
 
 const MAX_EXECUTABLE: u64 = 64 * 1024 * 1024;
+// Secondary runtime tools (for example a pinned Node.js) are larger than driver
+// executables; keep the same budget as the Linux and macOS Hosts.
+const MAX_SEALED_TOOL_EXECUTABLE: u64 = 256 * 1024 * 1024;
 const MAX_APPLICATION_EXECUTABLE: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,7 +533,7 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.nNumberOfLinks != 1
         || before.nFileSizeHigh != 0
-        || before.nFileSizeLow as u64 > MAX_EXECUTABLE
+        || before.nFileSizeLow as u64 > MAX_SEALED_TOOL_EXECUTABLE
     {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
@@ -539,9 +542,9 @@ fn verify_materialized_sealed_tool(path: &Path, digest: &str) -> Result<()> {
     }
     let mut bytes = Vec::with_capacity(before.nFileSizeLow as usize);
     file.by_ref()
-        .take(MAX_EXECUTABLE + 1)
+        .take(MAX_SEALED_TOOL_EXECUTABLE + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_EXECUTABLE {
+    if bytes.len() as u64 > MAX_SEALED_TOOL_EXECUTABLE {
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
             "Materialized Windows sealed tool exceeds size budget",
@@ -819,7 +822,7 @@ fn verify_windows_executable(
 }
 
 pub fn verify_sealed_tool_executable(path: &Path, digest: &str) -> Result<Vec<u8>> {
-    verify_windows_executable(path, digest, true, MAX_EXECUTABLE)
+    verify_windows_executable(path, digest, true, MAX_SEALED_TOOL_EXECUTABLE)
 }
 
 pub fn verify_application_executable(path: &Path, digest: &str) -> Result<()> {
@@ -977,6 +980,27 @@ fn pwstr_to_string_bounded(value: PWSTR, max_units: usize) -> Result<String> {
         String::from_utf16(std::slice::from_raw_parts(value.0, len))
             .map_err(|_| Error::invalid("Windows AppContainer path is not valid UTF-16"))
     }
+}
+
+/// The user's Local folder above an AppContainer folder `<Local>\Packages\<moniker>\AC`;
+/// any other shape is returned unchanged.
+fn user_local_app_data(container_folder: &str) -> String {
+    let folder = Path::new(container_folder);
+    let local = folder
+        .file_name()
+        .filter(|name| name.eq_ignore_ascii_case("AC"))
+        .and_then(|_| folder.parent())
+        .and_then(Path::parent)
+        .filter(|packages| {
+            packages
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Packages"))
+        })
+        .and_then(Path::parent);
+    local.map_or_else(
+        || container_folder.to_owned(),
+        |local| local.to_string_lossy().into_owned(),
+    )
 }
 
 fn appcontainer_folder(sid: PSID) -> Result<String> {
@@ -2196,6 +2220,9 @@ fn command_line(spec: &SandboxSpec, args: &[String]) -> Result<Vec<u16>> {
     Ok(out)
 }
 
+const DRIVER_SANDBOX_MARKER_ENV: &str = "SEMWRIGHT_DRIVER_SANDBOX";
+const DRIVER_SANDBOX_MARKER: &str = "windows-appcontainer-job-v1";
+
 fn environment_block(
     spec: &SandboxSpec,
     profile: &AppContainerProfile,
@@ -2212,10 +2239,9 @@ fn environment_block(
         })
         .cloned()
         .collect::<Vec<_>>();
-    if entries
-        .iter()
-        .any(|(name, _)| name == SANDBOX_MOUNTS_ENV || name == SANDBOX_TOOLS_ENV)
-    {
+    if entries.iter().any(|(name, _)| {
+        name == SANDBOX_MOUNTS_ENV || name == SANDBOX_TOOLS_ENV || name == DRIVER_SANDBOX_MARKER_ENV
+    }) {
         return Err(Error::invalid(
             "Sandbox mount/tool table environment is reserved to the platform host",
         ));
@@ -2226,6 +2252,12 @@ fn environment_block(
     if let Some(table) = tool_table {
         entries.push((SANDBOX_TOOLS_ENV.into(), table.to_owned()));
     }
+    // Platform-owned marker, set only after AppContainer/Job containment is prepared, so
+    // runtimes that refuse to run unconfined can tell they are inside the Driver Host sandbox.
+    entries.push((
+        DRIVER_SANDBOX_MARKER_ENV.into(),
+        DRIVER_SANDBOX_MARKER.into(),
+    ));
     if let Some(system_root) = std::env::var_os("SystemRoot") {
         entries.push((
             "SystemRoot".into(),
@@ -2239,7 +2271,26 @@ fn environment_block(
             "Windows AppContainer TEMP directory could not be prepared",
         )
     })?;
-    entries.push(("LOCALAPPDATA".into(), profile.local_app_data.clone()));
+    // The AppContainer token has no user profile the child may query, so libuv's
+    // home-directory lookup (GetUserProfileDirectoryW) fails. Give runtimes a private,
+    // container-owned home and roaming folder instead of the user's real ones.
+    let home = std::path::Path::new(&profile.local_app_data).join("Home");
+    let roaming = home.join("AppData").join("Roaming");
+    std::fs::create_dir_all(&roaming).map_err(|_| {
+        Error::new(
+            ErrorCode::SandboxDenied,
+            "Windows AppContainer home directory could not be prepared",
+        )
+    })?;
+    // Windows rewrites TEMP/TMP for an AppContainer child as
+    // %LOCALAPPDATA%\Packages\<moniker>\AC\Temp from this block's LOCALAPPDATA, so
+    // LOCALAPPDATA must name the user's Local folder, not the container folder itself.
+    entries.push((
+        "LOCALAPPDATA".into(),
+        user_local_app_data(&profile.local_app_data),
+    ));
+    entries.push(("USERPROFILE".into(), home.to_string_lossy().into_owned()));
+    entries.push(("APPDATA".into(), roaming.to_string_lossy().into_owned()));
     entries.push(("TEMP".into(), temp.to_string_lossy().into_owned()));
     entries.push(("TMP".into(), temp.to_string_lossy().into_owned()));
     entries.sort_by_key(|(name, _)| name.to_ascii_uppercase());
@@ -2324,6 +2375,48 @@ fn duplicate_owned_handle(handle: HANDLE) -> Result<NativeHandle> {
         )
     })?;
     Ok(NativeHandle(duplicate))
+}
+
+/// Drain one child's private stderr pipe on a dedicated thread, reporting bytes and
+/// the terminal state to the selected observer. Nothing is logged or persisted here.
+fn drain_stderr(file: std::fs::File, observer: Arc<dyn SandboxStderrObserver>) -> Result<()> {
+    std::thread::Builder::new()
+        .name("semwright-windows-stderr".into())
+        .spawn(move || {
+            use std::io::Read;
+            let mut file = file;
+            observer.started();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => {
+                        observer.terminal(SandboxStderrTerminal::Eof);
+                        break;
+                    }
+                    Ok(read) => observer.bytes(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    // A closed write end surfaces as a broken pipe on Windows: that is EOF.
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                        observer.terminal(SandboxStderrTerminal::Eof);
+                        break;
+                    }
+                    Err(error) => {
+                        observer.terminal(SandboxStderrTerminal::ReadFailed {
+                            kind: error.kind(),
+                            raw_os_error: error.raw_os_error(),
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Windows private stderr drain unavailable",
+            )
+        })
 }
 
 fn inherited_null() -> Result<NativeHandle> {
@@ -2602,6 +2695,49 @@ impl SandboxLauncher for WindowsSandbox {
     }
 
     fn spawn(&self, spec: &SandboxSpec) -> Result<SandboxProcess> {
+        self.spawn_observed(spec, None)
+    }
+
+    fn spawn_with_stderr_observer(
+        &self,
+        spec: &SandboxSpec,
+        observer: Option<Arc<dyn SandboxStderrObserver>>,
+    ) -> Result<SandboxProcess> {
+        self.spawn_observed(spec, observer)
+    }
+
+    fn available(&self, _helper: &Path) -> bool {
+        true
+    }
+
+    fn mechanism(&self) -> &'static str {
+        "windows-appcontainer-job-handle-list-v1"
+    }
+
+    fn diagnostics(&self, _helper: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "available": true,
+            "mechanism": self.mechanism(),
+            "pre_first_instruction_containment": true,
+            "filesystem_mounts": "driver_appcontainer_sid_acl_v1",
+            "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
+            "network": "internetClient_capability_only_when_requested",
+            "registry_read": "lpac_registryRead_for_network_or_typed_host_tools",
+            "com_activation": "lpac_lpacCom_for_typed_host_tools",
+            "sealed_tools": "host_mediated_driver_protocol_v4_plus",
+            "driver_child_process_creation": "denied",
+            "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
+            "resource_limits": ["processes", "cpu_seconds", "process_memory"],
+        })
+    }
+}
+
+impl WindowsSandbox {
+    fn spawn_observed(
+        &self,
+        spec: &SandboxSpec,
+        observer: Option<Arc<dyn SandboxStderrObserver>>,
+    ) -> Result<SandboxProcess> {
         spec.validate()?;
         let cross_arch_host_tool = host_tool_cross_arch(spec)?;
         let typed_host_tool = spec
@@ -2618,7 +2754,7 @@ impl SandboxLauncher for WindowsSandbox {
             .network
             .then(|| well_known_sid(WinCapabilityInternetClientSid))
             .transpose()?;
-        let mut capability_entries = Vec::with_capacity(2);
+        let mut capability_entries = Vec::with_capacity(4);
         if let Some(sid) = network_sid.as_ref() {
             capability_entries.push(SID_AND_ATTRIBUTES {
                 Sid: PSID(sid.as_ptr().cast_mut().cast()),
@@ -2631,14 +2767,38 @@ impl SandboxLauncher for WindowsSandbox {
         let profile = AppContainerProfile::create(&capability_entries)?;
         // LPAC strips the registry access that ordinary AppContainers inherit. Winsock
         // initialization depends on read-only system networking configuration, so grant the
-        // documented LPAC registryRead capability only when ambient network was explicitly
-        // owner-authorized. This remains process-scoped and does not change filesystem mounts,
-        // loopback policy, or the AppContainer profile's network capability declaration.
-        let network_registry_sid = spec
-            .network
+        // documented LPAC registryRead capability when ambient network was explicitly
+        // owner-authorized, and to typed Host-tool children: runtime tools such as Node
+        // initialize Winsock at startup even when they never open a socket, and abort
+        // without it. This remains process-scoped and does not grant network, change
+        // filesystem mounts, loopback policy, or the AppContainer profile's network
+        // capability declaration.
+        // The typed-args marker counts only together with the Host-tool child marker, which
+        // host_tool_cross_arch has already validated as an isolated, network-free tool child.
+        let host_tool_child = spec
+            .environment
+            .iter()
+            .any(|(name, value)| name == SANDBOX_HOST_TOOL_CHILD_ENV && value == "1");
+        let winsock_registry_read = spec.network || (typed_host_tool && host_tool_child);
+        let network_registry_sid = winsock_registry_read
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;
         if let Some(sid) = network_registry_sid.as_ref() {
+            capability_entries.push(SID_AND_ATTRIBUTES {
+                Sid: PSID(sid.as_ptr().cast_mut().cast()),
+                Attributes: SE_GROUP_ENABLED as u32,
+            });
+        }
+        // LPAC also denies activation of the system COM servers that ordinary AppContainers
+        // reach. A browser engine hosted by a typed Host tool (the Motion Canvas renderer)
+        // activates them during startup and aborts with a release CHECK without them, in
+        // single- and multi-process mode alike. The documented lpacCom capability restores
+        // only that activation: the child stays LPAC, network-denied unless separately
+        // granted, and limited to its Host-selected mounts.
+        let com_activation_sid = (typed_host_tool && host_tool_child)
+            .then(|| named_capability_sid("lpacCom"))
+            .transpose()?;
+        if let Some(sid) = com_activation_sid.as_ref() {
             capability_entries.push(SID_AND_ATTRIBUTES {
                 Sid: PSID(sid.as_ptr().cast_mut().cast()),
                 Attributes: SE_GROUP_ENABLED as u32,
@@ -2667,7 +2827,14 @@ impl SandboxLauncher for WindowsSandbox {
         let (parent_stdout, child_stdout) = inheritable_pipe()?;
         clear_inheritance(parent_stdin.raw())?;
         clear_inheritance(parent_stdout.raw())?;
-        let child_stderr = inherited_null()?;
+        // Selected stderr observation gets a private pipe; otherwise stderr stays NUL.
+        let (parent_stderr, child_stderr) = if observer.is_some() {
+            let (read, write) = inheritable_pipe()?;
+            clear_inheritance(read.raw())?;
+            (Some(read), write)
+        } else {
+            (None, inherited_null()?)
+        };
 
         let handles = [child_stdin.raw(), child_stdout.raw(), child_stderr.raw()];
         let mut attributes = ProcAttributes::new(3)?;
@@ -2680,10 +2847,10 @@ impl SandboxLauncher for WindowsSandbox {
 
         // Windows-on-ARM x64 emulation performs compatibility initialization that needs
         // read-only registry access. Keep this capability scoped to the cross-architecture
-        // Host-tool case; native drivers/tools and network-disabled children do not gain it.
+        // Host-tool case; it is added here only when the Winsock grant above did not apply.
         // It intentionally remains process-scoped rather than being registered on the profile;
         // this PR changes only ambient network authority.
-        let emulation_registry_sid = cross_arch_host_tool
+        let emulation_registry_sid = (cross_arch_host_tool && !winsock_registry_read)
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;
         if let Some(sid) = emulation_registry_sid.as_ref() {
@@ -2834,6 +3001,9 @@ impl SandboxLauncher for WindowsSandbox {
 
         let stdin = Box::new(TokioFile::from_std(parent_stdin.into_file()));
         let stdout = Box::new(TokioFile::from_std(parent_stdout.into_file()));
+        if let (Some(read), Some(observer)) = (parent_stderr, observer) {
+            drain_stderr(read.into_file(), observer)?;
+        }
         let profile_name = profile.transfer_name();
         let cpu_accounting: Arc<dyn SandboxCpuAccounting> = job.clone();
         Ok(SandboxProcess::from_parts_with_cpu_accounting(
@@ -2851,33 +3021,24 @@ impl SandboxLauncher for WindowsSandbox {
             cpu_accounting,
         ))
     }
-
-    fn available(&self, _helper: &Path) -> bool {
-        true
-    }
-
-    fn mechanism(&self) -> &'static str {
-        "windows-appcontainer-job-handle-list-v1"
-    }
-
-    fn diagnostics(&self, _helper: &Path) -> serde_json::Value {
-        serde_json::json!({
-            "available": true,
-            "mechanism": self.mechanism(),
-            "pre_first_instruction_containment": true,
-            "filesystem_mounts": "driver_appcontainer_sid_acl_v1",
-            "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
-            "network": "internetClient_capability_only_when_requested",
-            "sealed_tools": "host_mediated_driver_protocol_v4_plus",
-            "driver_child_process_creation": "denied",
-            "resource_limits": ["processes", "cpu_seconds", "process_memory"],
-        })
-    }
 }
 
 #[cfg(test)]
 mod verifier_tests {
     use super::*;
+
+    #[test]
+    fn container_local_app_data_names_the_user_local_folder() {
+        assert_eq!(
+            user_local_app_data(r"C:\Profiles\AppData\Local\Packages\semwright.sandbox.x\AC"),
+            r"C:\Profiles\AppData\Local"
+        );
+        assert_eq!(user_local_app_data(r"D:\data\AC"), r"D:\data\AC");
+        assert_eq!(
+            user_local_app_data(r"D:\Packages\x\Other"),
+            r"D:\Packages\x\Other"
+        );
+    }
 
     #[test]
     fn read_and_execute_grants_are_not_restricted_rights() {
