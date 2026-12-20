@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `AppIdentity` names one running app process: executable, package for packaged Windows apps,
+  process id and start time. `app_key` names the app across runs, and `same_process` never
+  matches a reused process id. Windows (`window::app_identity`) and Linux
+  (`process::app_identity`) can produce it; macOS does not yet.
 - Unattended runs: the owner can let an agent keep working while nobody is at the computer.
   `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
   and a failure limit) makes every operation that would ask a person return at once with
