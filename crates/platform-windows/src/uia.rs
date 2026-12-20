@@ -3,7 +3,7 @@ use crate::{
     protection::{ProtectedProcesses, protected_error},
     roles::semantic_role,
 };
-use semwright_backend_api::ProviderSignal;
+use semwright_backend_api::{ProviderSignal, UiActionTarget};
 use semwright_platform_windows_sys::{
     chromium,
     window::{self, process_creation_time},
@@ -160,6 +160,7 @@ enum Call {
     Inspect(NativeTarget, mpsc::Sender<Result<Value>>),
     HitTest(i32, i32, mpsc::Sender<Result<Value>>),
     Validate(NativeTarget, mpsc::Sender<Result<Value>>),
+    ActionTarget(NativeTarget, mpsc::Sender<Result<Value>>),
     Focused(NativeTarget, mpsc::Sender<Result<Value>>),
     Shutdown(mpsc::Sender<Result<Value>>),
 }
@@ -324,6 +325,12 @@ fn uia_error(_: uiautomation::Error, message: &'static str) -> Error {
 
 /// Process generation recorded for elements whose owning process refuses a query handle.
 const PROTECTED_PROCESS_GENERATION: u64 = 0;
+
+/// One run of a process: its id and creation time, so a new process that reuses the id is
+/// told apart.
+fn process_run(pid: u32, start: u64) -> String {
+    format!("pid:{pid}@{start}")
+}
 
 fn stamp(element: &UIElement) -> Result<Stamp> {
     let pid = element
@@ -515,6 +522,20 @@ impl State {
             fingerprint: digest_stamp(&stamp),
             app: format!("pid:{}", stamp.pid),
         })
+    }
+
+    fn action_target(&mut self, target: &NativeTarget) -> Result<Value> {
+        let element = self.resolve(target)?;
+        let stamp = stamp(&element)?;
+        if stamp.process_start == PROTECTED_PROCESS_GENERATION {
+            return Ok(json!({}));
+        }
+        let image = window::process_image(stamp.pid);
+        Ok(json!({
+            "process": process_run(stamp.pid, stamp.process_start),
+            "name": bounded(element.get_name().unwrap_or_default()),
+            "web_content": crate::protection::web_content(&stamp.framework, image.as_deref()),
+        }))
     }
 
     fn resolve(&mut self, target: &NativeTarget) -> Result<UIElement> {
@@ -1585,6 +1606,17 @@ impl UiaActor {
     pub fn validate(&self, t: NativeTarget) -> Result<()> {
         self.request(|r| Call::Validate(t, r)).map(|_| ())
     }
+    /// The process run (`pid:N@start`) and accessible name of the control behind `t`, or
+    /// `None` when the run cannot be told apart from a later process with the same id.
+    pub fn action_target(&self, t: NativeTarget) -> Result<Option<UiActionTarget>> {
+        let value = self.request(|r| Call::ActionTarget(t, r))?;
+        Ok(value["process"].as_str().map(|process| UiActionTarget {
+            process: process.into(),
+            name: value["name"].as_str().unwrap_or_default().into(),
+            // Anything but an explicit `false` counts as web content.
+            web_content: value["web_content"].as_bool() != Some(false),
+        }))
+    }
     pub fn focused(&self, t: NativeTarget) -> Result<bool> {
         self.request(|r| Call::Focused(t, r))
             .map(|v| v["focused"].as_bool() == Some(true))
@@ -1637,6 +1669,9 @@ fn dispatch(state: &mut State, call: Call) {
         }
         Call::Validate(t, r) => {
             let _ = r.send(state.resolve(&t).map(|_| json!({"valid":true})));
+        }
+        Call::ActionTarget(t, r) => {
+            let _ = r.send(state.action_target(&t));
         }
         Call::Focused(t, r) => {
             let _ = r.send(

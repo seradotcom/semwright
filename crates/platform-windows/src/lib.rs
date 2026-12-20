@@ -8,7 +8,7 @@ pub mod roles;
 pub mod uia;
 
 use async_trait::async_trait;
-use semwright_backend_api::{Backend, Context, ProviderSignal, feature};
+use semwright_backend_api::{Backend, Context, ProviderSignal, UiActionTarget, feature};
 use semwright_platform_common::keys::{self, Key, Modifier};
 use semwright_platform_windows_sys::{capture, clipboard, geometry, input, ocr, window};
 use semwright_types::{
@@ -796,6 +796,13 @@ impl Backend for Windows {
 
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
         self.validate_sync(target)
+    }
+    async fn ui_action_target(&self, target: &NativeTarget) -> Result<Option<UiActionTarget>> {
+        if target.kind == "ui" && target.identity.starts_with("uia:") {
+            self.uia.action_target(target.clone())
+        } else {
+            Ok(None)
+        }
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         if target.identity.starts_with("uia:") {
