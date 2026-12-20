@@ -30,8 +30,11 @@
   agent's client still shows its own form for that question. No late answer is sent for it.
 - On Windows, windows of password managers, credential prompts and Semwright's own executables are
   left out of `window.list`, and every command that takes a window reference (capture, text
-  recognition, window actions) refuses them. Protection goes by executable name. The UI Automation
-  tree (`ui.*`) is not filtered yet, so those apps can still be reached through `ui.*`.
+  recognition, window actions) refuses them. The UI Automation tree (`ui.*`) is filtered the same
+  way: `ui.snapshot` and `ui.find` leave those apps' elements out, an app-scoped `ui.find` for one
+  of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
+  goes by executable name, so a password manager running inside a browser (an extension or a web
+  vault) is not covered.
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
