@@ -30,6 +30,10 @@
   between starting with the usual policy and reviewing it first. Rules are checked on every
   operation, can be suspended or revoked at any time, and are recorded with each decision. An
   agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
+- `AppIdentity` names one running app process: executable, package for packaged Windows apps,
+  process id and start time. `app_key` names the app across runs, and `same_process` never
+  matches a reused process id. Windows (`window::app_identity`) and Linux
+  (`process::app_identity`) can produce it; macOS does not yet.
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
