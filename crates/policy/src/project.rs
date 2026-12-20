@@ -573,7 +573,9 @@ impl Outcome {
     }
 }
 
-/// Current facts a stored policy is checked against before it authorizes anything.
+/// Current facts a stored policy is checked against before it authorizes anything. An
+/// application or provider that is absent from the maps is not running or not installed now:
+/// nothing can be done through it, so its rules are left as they are until it is seen again.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Conditions {
     /// Real project folder, after resolving links.
@@ -914,12 +916,17 @@ impl ProjectPolicy {
                 self.apps
                     .get(app)
                     .and_then(|access| access.executable.as_ref())
-                    .is_some_and(|pinned| now.executables.get(app) != Some(pinned))
+                    .is_some_and(|pinned| {
+                        now.executables
+                            .get(app)
+                            .is_some_and(|running| running != pinned)
+                    })
             });
-            let version_changed = rule
-                .provider_version
-                .as_ref()
-                .is_some_and(|saved| now.provider_versions.get(&rule.provider) != Some(saved));
+            let version_changed = rule.provider_version.as_ref().is_some_and(|saved| {
+                now.provider_versions
+                    .get(&rule.provider)
+                    .is_some_and(|installed| installed != saved)
+            });
             let (state, reason) = if root_moved {
                 (RuleState::Suspended, "The project folder changed")
             } else if executable_changed {
@@ -1688,6 +1695,32 @@ mod tests {
         assert!(
             Rule::from_request(&request("a.b", Risk::Destructive, &none), "r1", "card", 0).is_err()
         );
+    }
+
+    #[test]
+    fn rules_of_an_integration_that_is_not_present_are_left_alone() {
+        let mut policy = policy();
+        let modify = effects(&[Effect::ModifyFile]);
+        let rule = Rule::from_request(
+            &request("material.set", Risk::MutatingReversible, &modify),
+            "r1",
+            "approval",
+            0,
+        )
+        .unwrap();
+        policy.remember(rule).unwrap();
+        policy
+            .apps
+            .get_mut("org.blender.Blender")
+            .unwrap()
+            .executable = Some("blender-5".into());
+        let absent = Conditions {
+            root: policy.root.clone(),
+            executables: BTreeMap::new(),
+            provider_versions: BTreeMap::new(),
+        };
+        assert!(policy.revalidate(&absent).is_empty());
+        assert_eq!(policy.rules[0].state, RuleState::Active);
     }
 
     #[test]
