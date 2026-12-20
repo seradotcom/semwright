@@ -5,6 +5,8 @@ on:
     paths:
       - "evals/**"
       - "crates/driver-blender/src/**"
+      - "crates/core/src/audit.rs"
+      - "crates/core/src/lib.rs"
       - "adapters/blender/**"
       - "scripts/ci/fetch-blender.sh"
       - ".github/workflows/evals.yml"

@@ -483,6 +483,63 @@ impl Broker {
             },
         }
     }
+    /// Check a project's confirmed policy against the folder and the integrations present now,
+    /// before a session starts working under it. A moved folder puts the policy on hold and
+    /// an updated integration sends its rules to review; both only remove authority.
+    fn revalidate_project(&self, projects: &project_policy::ProjectPolicies, project: &str) {
+        let policy = match projects.store().load(project) {
+            Ok(semwright_policy::Loaded::Confirmed(policy))
+            | Ok(semwright_policy::Loaded::Pending {
+                active: Some(policy),
+                ..
+            }) => policy,
+            _ => return,
+        };
+        let root = std::fs::canonicalize(&policy.root)
+            .ok()
+            .filter(|path| path.is_dir())
+            .and_then(|path| path.to_str().map(str::to_string))
+            .unwrap_or_default();
+        let conditions = semwright_policy::Conditions {
+            root,
+            // No platform names the running program of an application yet.
+            executables: BTreeMap::new(),
+            provider_versions: self
+                .providers()
+                .into_iter()
+                .map(|lease| (lease.identity.id.clone(), lease.identity.version.clone()))
+                .collect(),
+        };
+        let was_held = policy.held.is_some();
+        match projects.revalidate(project, &conditions) {
+            Ok(stopped) => {
+                let now_held = !was_held && conditions.root != policy.root;
+                if now_held || !stopped.is_empty() {
+                    self.event(
+                        self.core_event("project_policy_revalidated")
+                            .with_attribute("project", json!(project))
+                            .with_attribute("on_hold", json!(now_held))
+                            .with_attribute(
+                                "stopped_rules",
+                                json!(
+                                    stopped
+                                        .iter()
+                                        .map(
+                                            |rule| json!({"rule": rule.rule, "reason": rule.reason})
+                                        )
+                                        .collect::<Vec<_>>()
+                                ),
+                            ),
+                    );
+                }
+            }
+            Err(error) => self.event(
+                self.core_event("project_policy_revalidation_failed")
+                    .with_attribute("project", json!(project))
+                    .with_attribute("error", json!(error.message)),
+            ),
+        }
+    }
     /// Trusted host initialization: the surface that asks the owner how a new project starts.
     pub fn configure_project_setup(&self, setup: Arc<dyn project_policy::ProjectSetup>) {
         if let Ok(mut current) = self.project_setup.write() {
@@ -506,6 +563,7 @@ impl Broker {
         let projects = self
             .projects()
             .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?;
+        self.revalidate_project(&projects, project);
         let bound = projects.bind(session, project, task_limit.clone())?;
         let setup = self
             .project_setup
