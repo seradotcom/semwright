@@ -5,6 +5,141 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+/// Canonicalize a path and keep the ordinary Win32 spelling on Windows.
+///
+/// `std::fs::canonicalize` returns a `\\?\C:\...` verbatim path on Windows, while
+/// Host-materialized grant roots use the plain absolute spelling. Equality and
+/// containment checks must compare like with like, so disk paths are returned
+/// as `C:\...`; UNC and device paths keep their verbatim prefix and therefore
+/// never match a plain root.
+///
+/// Inside the Windows AppContainer the DOS-volume form of the final path is not
+/// available, because resolving it asks the mount manager, which the sandbox
+/// does not grant. The Windows branch therefore resolves the volume-relative
+/// final path from an open handle, joins it to the drive the caller named, and
+/// accepts the result only when it opens the very same file (volume serial
+/// number and file index). A link that leaves the named drive fails closed.
+pub fn canonical_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_paths::canonical_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(path)
+    }
+}
+
+#[cfg(windows)]
+mod windows_paths {
+    use std::{
+        fs::{File, OpenOptions},
+        io,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        path::{Path, PathBuf},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    };
+
+    const MAX_FINAL_PATH: usize = 32_768;
+
+    pub(super) fn canonical_path(path: &Path) -> io::Result<PathBuf> {
+        let absolute = std::path::absolute(path)?;
+        let Some(text) = absolute.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows path is not valid Unicode",
+            ));
+        };
+        let plain = text.strip_prefix(r"\\?\").unwrap_or(text);
+        let bytes = plain.as_bytes();
+        let drive_path = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        if !drive_path {
+            // UNC and device paths keep the standard verbatim spelling.
+            return std::fs::canonicalize(path);
+        }
+        let file = open_for_identity(&absolute)?;
+        let tail = final_path_without_volume(&file)?;
+        let drive = plain[..2].to_ascii_uppercase();
+        let candidate = PathBuf::from(format!("{drive}{tail}"));
+        let reopened = open_for_identity(&candidate)?;
+        if identity(&file)? != identity(&reopened)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Windows path resolves outside the named drive",
+            ));
+        }
+        Ok(candidate)
+    }
+
+    fn open_for_identity(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    fn final_path_without_volume(file: &File) -> io::Result<String> {
+        let mut buffer = vec![0u16; MAX_FINAL_PATH];
+        // SAFETY: `file` owns a live handle for the whole call and `buffer` is a
+        // writable allocation of exactly the length passed.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_NONE,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length >= buffer.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows final path is oversized",
+            ));
+        }
+        let tail = String::from_utf16(&buffer[..length]).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows final path is not valid UTF-16",
+            )
+        })?;
+        if !tail.starts_with('\\') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows final path is not volume-relative",
+            ));
+        }
+        Ok(tail)
+    }
+
+    fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of this
+        // plain-data structure.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` owns a live handle and `info` is a writable structure of
+        // the exact type the call fills.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+}
+
 pub fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
