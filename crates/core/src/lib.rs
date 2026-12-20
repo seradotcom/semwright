@@ -16,6 +16,7 @@ mod providers;
 mod remembered_devices;
 mod route_intents;
 mod routes;
+mod unattended;
 use provider_mounts::BoundProvider;
 mod workflows;
 use async_trait::async_trait;
@@ -38,6 +39,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
+    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
     time::{Duration, Instant},
@@ -302,6 +304,10 @@ impl Drop for ActiveCall {
     }
 }
 
+/// Answers whether the interactive input desktop is locked right now; `None` when the host
+/// cannot tell.
+pub type DesktopProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+
 pub struct Broker {
     registry: StdRwLock<ProviderCatalog>,
     policy: Policy,
@@ -331,6 +337,9 @@ pub struct Broker {
     /// the owner about new projects.
     first_run_questions: StdMutex<BTreeMap<String, usize>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
+    unattended: StdMutex<unattended::Unattended>,
+    /// Reports whether the interactive input desktop is locked; `None` where unknown.
+    desktop_locked: StdRwLock<Option<DesktopProbe>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
     environment: Value,
@@ -398,6 +407,8 @@ impl Broker {
             project_setup: StdRwLock::new(None),
             first_run_questions: StdMutex::new(BTreeMap::new()),
             governed_blender: StdRwLock::new(None),
+            unattended: StdMutex::new(unattended::Unattended::default()),
+            desktop_locked: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
                 history: VecDeque::new(),
@@ -731,6 +742,67 @@ impl Broker {
         Ok(())
     }
     /// Trusted host initialization from owner configuration; never reachable from a command.
+    /// Keep unattended run reports under `directory`, a private broker state directory.
+    pub fn configure_unattended_reports(&self, directory: PathBuf) -> Result<()> {
+        self.unattended
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Unattended run lock poisoned"))?
+            .configure_reports(directory);
+        Ok(())
+    }
+    /// Tell the broker how to learn whether the input desktop is locked. Without a probe an
+    /// unattended run treats the desktop as available.
+    pub fn configure_desktop_probe(&self, probe: DesktopProbe) -> Result<()> {
+        *self
+            .desktop_locked
+            .write()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Desktop probe lock poisoned"))? =
+            Some(probe);
+        Ok(())
+    }
+    fn desktop_is_locked(&self) -> bool {
+        self.desktop_locked
+            .read()
+            .ok()
+            .and_then(|probe| probe.as_ref().and_then(|probe| probe()))
+            .unwrap_or(false)
+    }
+    /// Session grants skip their idle limit exactly while an unattended run is active.
+    fn sync_idle_hold(&self) {
+        let active = self.runs().is_ok_and(|runs| runs.active());
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.hold_idle(active, Instant::now());
+        }
+    }
+    fn runs(&self) -> Result<std::sync::MutexGuard<'_, unattended::Unattended>> {
+        self.unattended
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Unattended run lock poisoned"))
+    }
+    /// Start, inspect, stop or close the owner's unattended run.
+    fn run_command(&self, command: &str, args: &Value) -> Result<Value> {
+        let (now, wall) = (Instant::now(), std::time::SystemTime::now());
+        let mut runs = self.runs()?;
+        let output = match command {
+            "run.start" => runs.start(unattended::RunLimits::from_args(args)?, now, wall)?,
+            "run.status" => runs.status(now, wall),
+            "run.report" => runs.report(now, wall),
+            "run.stop" => runs.stop(now, wall)?,
+            "run.close" => runs.close(now, wall)?,
+            _ => return Err(Error::new(ErrorCode::NotFound, "Unknown run command")),
+        };
+        drop(runs);
+        self.sync_idle_hold();
+        if matches!(command, "run.start" | "run.stop" | "run.close") {
+            self.event(
+                self.core_event("unattended_run")
+                    .with_attribute("action", json!(command))
+                    .with_attribute("run", output["run"].clone())
+                    .with_attribute("state", output["state"].clone()),
+            );
+        }
+        Ok(output)
+    }
     pub fn configure_governed_blender(
         &self,
         config: governed::GovernedBlenderConfig,
@@ -1462,6 +1534,30 @@ impl Broker {
                     .with_attribute("reason", json!(reason)),
             );
         }
+        // Only the broker issues deferrals; one that arrives from a provider is dropped.
+        let result = result.map_err(|mut error| {
+            if let Some(deferral) = error.deferred.as_deref()
+                && !self.runs().is_ok_and(|runs| runs.owns(deferral))
+            {
+                error.deferred = None;
+            }
+            error
+        });
+        if !request.dry_run
+            && !unattended::is_run_command(&request.command)
+            && trace_context
+                .as_ref()
+                .is_some_and(|(descriptor, _)| descriptor.risk != Risk::ReadOnly)
+            && let Ok(mut runs) = self.runs()
+        {
+            runs.record(
+                &request.command,
+                result.as_ref().map(|_| ()),
+                std::time::SystemTime::now(),
+            );
+            drop(runs);
+            self.sync_idle_hold();
+        }
         let result = match audit.finish_dispatch(&request, &result) {
             Ok(()) => result,
             Err(_) => Err(Error::new(
@@ -1627,6 +1723,9 @@ impl Broker {
                     semwright_policy::Source::Effect(_) | semwright_policy::Source::Held
                 )
             });
+        // Stopping an unattended run only removes what the run allowed, so it never waits for
+        // a person, even under `confirm_mutations`.
+        let needs_confirmation = needs_confirmation && request.command != "run.stop";
         audit.decision(if needs_confirmation {
             "require_confirmation"
         } else if relaxed_by_project && decision.under_task {
@@ -1642,6 +1741,41 @@ impl Broker {
             && let Some(rule) = &trace.rule
         {
             projects.record_use(&trace.project, rule, event_time() / 1000);
+        }
+        // An unattended run bounds every change by its budget and deadline, and sets aside
+        // changes to the interactive desktop while it is locked. It never lets anything run
+        // that would not run without it.
+        if !request.dry_run {
+            let wall = std::time::SystemTime::now();
+            let admission =
+                self.runs()?
+                    .admit(&request.command, descriptor.risk, Instant::now(), wall);
+            self.sync_idle_hold();
+            match admission {
+                unattended::Admission::Refused(error) => {
+                    audit.decision("deny");
+                    return Err(error);
+                }
+                unattended::Admission::Counted
+                    if unattended::needs_interactive_desktop(&request.command)
+                        && self.desktop_is_locked() =>
+                {
+                    let summary = confirmation_summary(&request.command, &request.args);
+                    if let unattended::Question::Deferred(error) = self.runs()?.question(
+                        session,
+                        request_id,
+                        &request.command,
+                        descriptor.risk,
+                        "desktop_locked",
+                        &summary,
+                        wall,
+                    ) {
+                        audit.decision("deferred");
+                        return Err(error);
+                    }
+                }
+                _ => {}
+            }
         }
         if self
             .governed()
@@ -1683,6 +1817,18 @@ impl Broker {
                 "governed.blender.adopt" => {
                     if needs_confirmation {
                         let summary = governed.adoption_summary(session, &request.args)?;
+                        if let unattended::Question::Deferred(error) = self.runs()?.question(
+                            session,
+                            request_id,
+                            &request.command,
+                            descriptor.risk,
+                            "approval_required",
+                            &summary,
+                            std::time::SystemTime::now(),
+                        ) {
+                            audit.decision("deferred");
+                            return Err(error);
+                        }
                         // Same rule as every prompt: broker I/O waits while the operator decides.
                         let prompt_gate = tokio::select! {biased; _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")), guard=self.execution_gate.write()=>guard};
                         let shown = ApprovalShown::default();
@@ -1980,6 +2126,22 @@ impl Broker {
                         ErrorCode::PolicyDenied,
                         "Request is too large for the operator to review in full; approval was not requested",
                     ));
+                }
+                // Nobody is at the computer during an unattended run: set the question aside
+                // for the owner instead of opening a window that would only expire.
+                if !request.dry_run
+                    && let unattended::Question::Deferred(error) = self.runs()?.question(
+                        session,
+                        request_id,
+                        &request.command,
+                        descriptor.risk,
+                        "approval_required",
+                        &summary,
+                        std::time::SystemTime::now(),
+                    )
+                {
+                    audit.decision("deferred");
+                    return Err(error);
                 }
                 let grant_offer = match &grant_request {
                     Some(grant_request) => grant_lock()?.offer(grant_request),
@@ -2472,6 +2634,9 @@ impl Broker {
                     .await
             }
             "permissions.revoke" => self.permissions_revoke(session, args),
+            "run.start" | "run.status" | "run.report" | "run.stop" | "run.close" => {
+                self.run_command(command, args)
+            }
             "commands.search" => {
                 let registry = self
                     .registry

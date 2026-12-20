@@ -1164,6 +1164,56 @@
     ],
     "untrusted_metadata": false
   },
+  "run.close": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "close"],
+    "untrusted_metadata": false
+  },
+  "run.report": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "report"],
+    "untrusted_metadata": false
+  },
+  "run.start": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "start"],
+    "untrusted_metadata": false
+  },
+  "run.status": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "status"],
+    "untrusted_metadata": false
+  },
+  "run.stop": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "stop"],
+    "untrusted_metadata": false
+  },
   "screen.capture": {
     "aliases": [],
     "app": null,
