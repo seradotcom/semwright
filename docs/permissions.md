@@ -126,6 +126,9 @@ reference into them, all with `PermissionDenied`.
 Protection is by executable file name. A password manager that runs inside a browser (an
 extension or a web vault) is part of the browser process and is not covered.
 
+A process whose executable cannot be identified (Windows refuses to name it, or it exited) is
+treated as protected, except the desktop itself. Events from protected apps are not passed on.
+
 ## Session permissions for ordinary mutations
 
 Typing one challenge per edit does not scale to real work, and an operator who approves the
