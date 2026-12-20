@@ -2321,6 +2321,51 @@ async fn a_project_whose_folder_is_gone_stops_allowing_until_confirmed_again() {
 }
 
 #[tokio::test]
+async fn a_remembered_rule_stops_when_the_application_is_another_program() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    let program = |executable: &str, pid| semwright_types::AppIdentity {
+        executable: executable.into(),
+        package: None,
+        pid,
+        started: 7,
+    };
+    let approved = program("/opt/editor/editor", 10);
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&approved));
+
+    // Remembering ties the application to the program the owner was looking at.
+    assert!(fixture.call(&session, "count").await.ok);
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.apps["org.example.Editor"].executable,
+        Some(approved.app_key())
+    );
+
+    // The same program started again keeps the rule.
+    fixture.broker.note_running_program(
+        "org.example.Editor",
+        Some(&program("/opt/editor/editor", 11)),
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    // Another program under the same application name does not inherit it.
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&program("/tmp/editor", 12)));
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.rules[0].state,
+        semwright_policy::RuleState::Suspended
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_task_permission_is_not_saved_and_ends_with_its_session() {
     let (fixture, session) = project_fixture(ApprovalAnswer::Task).await;
     let projects = fixture.broker.projects().unwrap();
