@@ -24,6 +24,11 @@
   the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
   changes) wait until three seconds after the last input. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- Project permissions place every file target of an operation, not only the first, before a
+  project removes a question, and a driver that can write outside the project must also be
+  given a target inside its own folders. Rule uses are written to the policy file at most once
+  a minute. Remembering a rule ties the application to the program it was running as, where
+  the platform can name it.
 - Project permissions: an owner policy per project folder that says which applications and
   kinds of effect are allowed, asked about or denied, with approvals that can be remembered for
   the project or kept for one task. The first time an agent works in a folder the owner chooses
