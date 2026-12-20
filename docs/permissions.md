@@ -411,6 +411,13 @@ applications. A negative rule wins over every row, remembered rule, task permiss
 permission and approval: the operation is refused without asking. Like every limit here, it
 covers only what goes through Semwright.
 
+**Programs without a driver** have their own section. A program that operations in a project
+reached through its windows or UI elements since Semwright started is listed under the rows for
+other applications, with **Add rows**; its rows start at Ask. Looking at it can be allowed, asked
+about or denied. Changing something in it is free-form input, so that row offers only Ask and
+Deny. These rows carry the visual interaction label, and **Remove rows** puts the program back
+under the rows for other applications.
+
 Like the approval card, the window takes only real mouse clicks: a click another program sends or
 injects does nothing. macOS and Linux have no permissions window yet.
 

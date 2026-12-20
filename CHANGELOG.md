@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The permissions window lists programs without a driver that a project's operations reached
+  and can give each one its own rows: looking can be allowed, asked about or denied; changes can
+  only ask or be denied. See [the permissions window](docs/permissions.md#the-permissions-window-windows).
 - On Windows, **Permissions…** in the tray menu opens a window to review and change each
   project's permissions: policy rows, remembered rules with their last use (unused for 30 days
   is marked for review), suspend, resume and revoke, and changes that wait for confirmation.
