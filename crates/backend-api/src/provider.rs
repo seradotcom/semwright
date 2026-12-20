@@ -137,6 +137,13 @@ pub trait Provider: Send + Sync {
     ) -> Result<Option<semwright_types::AppIdentity>> {
         Ok(None)
     }
+    /// See [`Backend::ui_action_target`].
+    async fn ui_action_target(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<crate::UiActionTarget>> {
+        Ok(None)
+    }
     async fn is_focused(&self, _target: &NativeTarget) -> Result<bool> {
         Ok(false)
     }
@@ -236,6 +243,12 @@ impl Provider for NativeProvider {
         target: &NativeTarget,
     ) -> Result<Option<semwright_types::AppIdentity>> {
         self.backend.app_identity(target).await
+    }
+    async fn ui_action_target(
+        &self,
+        target: &NativeTarget,
+    ) -> Result<Option<crate::UiActionTarget>> {
+        self.backend.ui_action_target(target).await
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         self.backend.is_focused(target).await
