@@ -736,12 +736,28 @@ fn place_card() {
         }
         let fonts = ui.fonts.as_ref()?;
         let card = ui.card.as_mut()?;
-        let width = scale(CARD_WIDTH, dpi);
         let padding = scale(PADDING, dpi);
         let gap = scale(GAP, dpi);
-        let inner = width - 2 * padding;
         // SAFETY: a screen DC released below; GetDC does not send messages.
         let dc = unsafe { GetDC(window) };
+        let mut widths = Vec::new();
+        for label in &card.buttons {
+            let mut size = SIZE::default();
+            // SAFETY: NUL-terminated label; the length excludes the terminator.
+            unsafe {
+                let previous = SelectObject(dc, fonts.normal as HGDIOBJ);
+                GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut size);
+                SelectObject(dc, previous);
+            }
+            widths.push(size.cx + 2 * scale(BUTTON_PADDING, dpi));
+        }
+        // Wide enough for every button in one row, within the work area.
+        let buttons_width =
+            widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1).max(0) + 2 * padding;
+        let width = scale(CARD_WIDTH, dpi)
+            .max(buttons_width)
+            .min((work.right - work.left) - 2 * scale(MARGIN, dpi));
+        let inner = width - 2 * padding;
         let caption = text_rect(
             dc,
             fonts.normal,
@@ -763,17 +779,6 @@ fn place_card() {
             inner,
             DT_WORDBREAK | DT_NOPREFIX,
         );
-        let mut widths = Vec::new();
-        for label in &card.buttons {
-            let mut size = SIZE::default();
-            // SAFETY: NUL-terminated label; the length excludes the terminator.
-            unsafe {
-                let previous = SelectObject(dc, fonts.normal as HGDIOBJ);
-                GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut size);
-                SelectObject(dc, previous);
-            }
-            widths.push(size.cx + 2 * scale(BUTTON_PADDING, dpi));
-        }
         // SAFETY: the DC obtained above.
         unsafe { ReleaseDC(window, dc) };
         let button_height = scale(BUTTON_HEIGHT, dpi);
