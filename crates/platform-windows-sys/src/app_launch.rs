@@ -246,13 +246,13 @@ mod tests {
     fn environment_block_is_sorted_and_double_terminated() {
         let block = environment_block(&[
             (units("windir"), units(r"C:\Windows")),
-            (units("APPDATA"), units(r"C:\Users\a\AppData\Roaming")),
+            (units("APPDATA"), units(r"C:\Users\user\AppData\Roaming")),
             (units("Path"), units(r"C:\Windows\system32")),
         ])
         .unwrap();
         assert_eq!(
             text(&block),
-            "APPDATA=C:\\Users\\a\\AppData\\Roaming\0Path=C:\\Windows\\system32\0windir=C:\\Windows\0\0"
+            "APPDATA=C:\\Users\\user\\AppData\\Roaming\0Path=C:\\Windows\\system32\0windir=C:\\Windows\0\0"
         );
         assert_eq!(text(&environment_block(&[]).unwrap()), "\0\0");
         assert!(environment_block(&[(units("A=B"), units("c"))]).is_err());
