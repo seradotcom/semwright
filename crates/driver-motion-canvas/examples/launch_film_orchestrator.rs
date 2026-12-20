@@ -191,6 +191,7 @@ mod linux {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             }]
         } else {
             vec![]

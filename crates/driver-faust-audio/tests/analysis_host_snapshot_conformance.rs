@@ -157,6 +157,7 @@ async fn replacement_profile_uses_host_owned_meter_snapshots() {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             },
             DriverToolMount {
                 root: "audio-meter-snapshot-tool".into(),
@@ -167,6 +168,7 @@ async fn replacement_profile_uses_host_owned_meter_snapshots() {
                 dependencies: vec!["audio-meter".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_capabilities: vec![],
             },
         ],
         network: false,
