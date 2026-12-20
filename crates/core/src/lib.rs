@@ -2637,6 +2637,9 @@ impl Broker {
 
     pub async fn shutdown(&self) {
         self.runtime_stop.cancel();
+        if let Some(projects) = self.projects() {
+            projects.save_all_uses();
+        }
         let outstanding = {
             let mut active = self
                 .active_calls
