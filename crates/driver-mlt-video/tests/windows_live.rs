@@ -7,7 +7,7 @@ use semwright_backend_api::{Context, ProvidedCapability, Provider};
 use semwright_driver_host::{DriverProvider, DriverStartupStderrCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
-    Transport,
+    Transport, WindowsLpacCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -122,13 +122,20 @@ fn manifest(executable: PathBuf, tools: &Tools) -> Manifest {
         system_config: vec![],
         secrets: vec![],
         tools: vec![
-            tool(
-                "mlt-runner-root",
-                "mlt-runner",
-                digest(&tools.runner),
-                &["mlt-runtime", "scratch", "project", "media", "output"],
-                &["melt", "ffprobe", "ffmpeg"],
-            ),
+            {
+                // Without registryRead the runner fails at startup with PermissionDenied. The
+                // MLT tools it starts run under its token, so they need no declaration of
+                // their own.
+                let mut runner = tool(
+                    "mlt-runner-root",
+                    "mlt-runner",
+                    digest(&tools.runner),
+                    &["mlt-runtime", "scratch", "project", "media", "output"],
+                    &["melt", "ffprobe", "ffmpeg"],
+                );
+                runner.windows_lpac = vec![WindowsLpacCapability::RegistryRead];
+                runner
+            },
             tool("melt-root", "melt", digest(&tools.melt), &[], &[]),
             tool("ffprobe-root", "ffprobe", digest(&tools.ffprobe), &[], &[]),
             tool("ffmpeg-root", "ffmpeg", digest(&tools.ffmpeg), &[], &[]),
