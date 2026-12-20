@@ -34,6 +34,37 @@ pub(crate) const PROTECTED_EXECUTABLES: &[&str] = &[
     "semwright-sandbox.exe",
 ];
 
+/// Web browsers. Their windows and controls host pages from any origin in one process, so an
+/// app permission is never offered for them. Compared like [`PROTECTED_EXECUTABLES`].
+pub(crate) const BROWSER_EXECUTABLES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+    "chromium.exe",
+    "iexplore.exe",
+    "waterfox.exe",
+    "librewolf.exe",
+    "zen.exe",
+];
+
+/// UI Automation framework ids of web content: Chromium (browsers, Electron, WebView2) and
+/// Gecko (Firefox).
+const WEB_FRAMEWORKS: &[&str] = &["chrome", "gecko"];
+
+/// Whether a control is web content or belongs to a web browser.
+pub(crate) fn web_content(framework: &str, image: Option<&Path>) -> bool {
+    WEB_FRAMEWORKS.contains(&framework.to_ascii_lowercase().as_str())
+        || image
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| BROWSER_EXECUTABLES.contains(&name.to_ascii_lowercase().as_str()))
+}
+
 pub(crate) fn protected_image(image: Option<&Path>) -> bool {
     image
         .and_then(Path::file_name)
@@ -115,6 +146,28 @@ impl ProtectedProcesses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_content_and_browsers_never_get_an_app_permission() {
+        let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+        let code = Path::new(r"C:\Users\user\AppData\Local\Programs\Microsoft VS Code\Code.exe");
+        // Pages in Chromium (browsers, Electron, WebView2) and Firefox, whatever the process.
+        assert!(web_content("Chrome", Some(code)));
+        assert!(web_content("chrome", Some(notepad)));
+        assert!(web_content("Gecko", None));
+        // Every control of a browser, including its own toolbar.
+        for image in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        ] {
+            assert!(web_content("Win32", Some(Path::new(image))), "{image}");
+        }
+        // Native controls of other apps.
+        assert!(!web_content("Win32", Some(notepad)));
+        assert!(!web_content("WinUI", Some(code)));
+        assert!(!web_content("", None));
+    }
 
     #[test]
     fn password_managers_and_semwright_windows_are_protected() {
