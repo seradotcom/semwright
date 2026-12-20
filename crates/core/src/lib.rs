@@ -45,6 +45,9 @@ use std::{
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 
+/// The most first-run questions about new projects one session can raise.
+pub const MAX_FIRST_RUN_QUESTIONS: usize = 3;
+
 /// Where an approval question was actually put in front of someone. Each approver marks the
 /// surface right before it shows the question, so the audit can tell a real prompt from a
 /// decision that never reached a person.
@@ -324,6 +327,9 @@ pub struct Broker {
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
     project_policies: StdRwLock<Option<Arc<project_policy::ProjectPolicies>>>,
     project_setup: StdRwLock<Option<Arc<dyn project_policy::ProjectSetup>>>,
+    /// How many first-run questions each session has caused, so a client cannot keep asking
+    /// the owner about new projects.
+    first_run_questions: StdMutex<BTreeMap<String, usize>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
@@ -390,6 +396,7 @@ impl Broker {
             project_graphs: StdMutex::new(None),
             project_policies: StdRwLock::new(None),
             project_setup: StdRwLock::new(None),
+            first_run_questions: StdMutex::new(BTreeMap::new()),
             governed_blender: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
@@ -588,6 +595,24 @@ impl Broker {
         let root = resolved
             .to_str()
             .ok_or_else(|| Error::invalid("The project folder name is not valid text"))?;
+        // A client chooses project ids freely, so each session may raise only a few
+        // questions; past that a new project waits until the owner sets it up.
+        let asked = {
+            let mut questions = self
+                .first_run_questions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = questions.entry(session.to_string()).or_default();
+            *count += 1;
+            *count
+        };
+        if asked > MAX_FIRST_RUN_QUESTIONS {
+            self.event(
+                self.core_event("project_first_run_limited")
+                    .with_attribute("project", json!(project)),
+            );
+            return Ok(bound);
+        }
         let driver_apps = projects.driver_apps_inside(&resolved);
         let name = name.unwrap_or(project);
         let policy = semwright_policy::ProjectPolicy::start_working(
@@ -654,6 +679,10 @@ impl Broker {
             active.request_ids.remove(session);
             active.calls.remove(session).unwrap_or_default()
         };
+        self.first_run_questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session);
         for cancellation in pending.into_values() {
             cancellation.cancel();
         }
