@@ -10,7 +10,7 @@ use semwright_policy::{
     ProjectRequest, ProjectStore, Rule, Source, Stopped, TaskLimit, Verdict, combine,
 };
 use semwright_registry::Metadata;
-use semwright_types::{CommandDescriptor, Error, ErrorCode, Result, Risk, SourceKind};
+use semwright_types::{AppIdentity, CommandDescriptor, Error, ErrorCode, Result, Risk, SourceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -589,7 +589,71 @@ fn now_seconds() -> u64 {
 }
 
 /// Argument names that carry a file target.
-const PATH_ARGUMENTS: [&str; 5] = ["path", "output", "destination", "file", "target_path"];
+const PATH_ARGUMENTS: [&str; 13] = [
+    "path",
+    "paths",
+    "output",
+    "outputs",
+    "destination",
+    "file",
+    "files",
+    "filepath",
+    "filename",
+    "directory",
+    "folder",
+    "save_as",
+    "export_to",
+];
+const PATH_SUFFIXES: [&str; 5] = ["_path", "_file", "_dir", "_directory", "_folder"];
+/// How deep and how many file targets are read from the arguments. An operation with more
+/// is not placed at all.
+const MAX_PATH_DEPTH: usize = 4;
+const MAX_PATH_ARGUMENTS: usize = 64;
+
+fn names_a_path(key: &str) -> bool {
+    PATH_ARGUMENTS.contains(&key) || PATH_SUFFIXES.iter().any(|suffix| key.ends_with(suffix))
+}
+
+/// A value that can only be a location on this computer, whatever its argument is called.
+fn looks_absolute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    Path::new(text).is_absolute()
+        || text.starts_with("\\\\")
+        || text.starts_with("~/")
+        || text.starts_with("file:")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+/// Every file target the arguments carry: strings under an argument named like a path, at
+/// any level, and any string that is an absolute location. `false` when there are more than
+/// can be placed, so the caller treats the operation as not placed.
+fn path_arguments<'a>(
+    value: &'a Value,
+    named: bool,
+    depth: usize,
+    found: &mut Vec<&'a str>,
+) -> bool {
+    match value {
+        Value::String(text) if named || looks_absolute(text) => {
+            if found.len() == MAX_PATH_ARGUMENTS {
+                return false;
+            }
+            found.push(text);
+            true
+        }
+        Value::Array(items) if depth < MAX_PATH_DEPTH => items
+            .iter()
+            .all(|item| path_arguments(item, named, depth + 1, found)),
+        Value::Object(fields) if depth < MAX_PATH_DEPTH => fields
+            .iter()
+            .all(|(key, item)| path_arguments(item, named || names_a_path(key), depth + 1, found)),
+        // Deeper structure is not read; a path hidden there is placed by the driver's folders.
+        _ => true,
+    }
+}
 
 /// `path` without `.` and `..` steps, or nothing when it would climb above its start.
 fn lexical(path: &Path) -> Option<PathBuf> {
@@ -663,28 +727,38 @@ pub fn resolve_operation(
     let root = real(Path::new(&project.root));
     let mut effects = BTreeSet::new();
 
-    // Where the operation writes or reads, from its arguments.
-    let named = PATH_ARGUMENTS
-        .iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str));
+    // Where the operation writes or reads: every file target its arguments carry.
+    let mut named = Vec::new();
+    let countable = path_arguments(args, false, 0, &mut named);
     let granted_root = args
         .get("root")
         .and_then(Value::as_str)
         .and_then(|name| grants.iter().find(|grant| grant.name == name))
         .map(|grant| grant.path.clone());
+    let folders: Vec<PathBuf> = workspace.iter().filter_map(|folder| real(folder)).collect();
+    let workspace_inside = !workspace.is_empty()
+        && folders.len() == workspace.len()
+        && folders
+            .iter()
+            .all(|folder| root.as_ref().is_some_and(|root| folder.starts_with(root)));
     // A relative target of a driver with several folders could land in any of them, so it
     // is placed only when every candidate is inside the project.
-    let candidates: Vec<Option<PathBuf>> = match named.map(Path::new) {
-        None => Vec::new(),
-        Some(path) if path.is_absolute() => vec![real(path)],
-        Some(path) => match &granted_root {
-            Some(base) => vec![real(&base.join(path))],
-            None => workspace
-                .iter()
-                .map(|base| real(&base.join(path)))
-                .collect(),
-        },
-    };
+    let mut candidates: Vec<Option<PathBuf>> = Vec::new();
+    for text in &named {
+        let path = Path::new(text);
+        if path.is_absolute() {
+            candidates.push(real(path));
+        } else if looks_absolute(text) {
+            // A location this system cannot resolve (another form of absolute path).
+            candidates.push(None);
+        } else if let Some(base) = &granted_root {
+            candidates.push(real(&base.join(path)));
+        } else if workspace.is_empty() {
+            candidates.push(None);
+        } else {
+            candidates.extend(workspace.iter().map(|base| real(&base.join(path))));
+        }
+    }
     let placed: Vec<Option<String>> = candidates
         .iter()
         .map(|target| match (&root, target) {
@@ -692,23 +766,28 @@ pub fn resolve_operation(
             _ => None,
         })
         .collect();
-    let all_inside = !placed.is_empty() && placed.iter().all(Option::is_some);
-    let target = (candidates.len() == 1)
-        .then(|| candidates[0].clone())
-        .flatten();
-    let relative = (all_inside && placed.len() == 1)
-        .then(|| placed[0].clone())
-        .flatten();
-    let workspace_inside = !workspace.is_empty()
-        && workspace.iter().all(|folder| match (&root, real(folder)) {
-            (Some(root), Some(folder)) => folder.starts_with(root),
-            _ => false,
-        });
-    let inside_project = match named {
-        Some(_) => all_inside,
-        None => typed && workspace_inside,
+    let all_inside = countable && !placed.is_empty() && placed.iter().all(Option::is_some);
+    // A driver may write anywhere in its folders, whatever target it was given. Naming a
+    // target inside the project only places the operation there when the driver could not
+    // have written elsewhere: its folders are all inside the project, or the target is in
+    // one of them and that is where a typed operation writes.
+    let within_driver = !typed
+        || workspace_inside
+        || (!folders.is_empty()
+            && candidates.iter().all(|target| {
+                target
+                    .as_ref()
+                    .is_some_and(|target| folders.iter().any(|folder| target.starts_with(folder)))
+            }));
+    let single = named.len() == 1 && candidates.len() == 1;
+    let relative = (all_inside && single).then(|| placed[0].clone()).flatten();
+    let has_target = !named.is_empty() || !countable;
+    let inside_project = if has_target {
+        all_inside && within_driver
+    } else {
+        typed && workspace_inside
     };
-    if named.is_some() && !all_inside {
+    if has_target && !inside_project {
         effects.insert(Effect::OutsideProject);
     }
 
@@ -775,9 +854,12 @@ pub fn resolve_operation(
             effects.insert(Effect::KeyboardInput);
         }
     }
-    if mutates && named.is_some() && descriptor.risk != Risk::Destructive {
-        // Without a single known target the file may exist, which is the stricter reading.
-        let exists = target.as_deref().is_none_or(Path::exists);
+    if mutates && has_target && descriptor.risk != Risk::Destructive {
+        // A target that cannot be resolved may exist, which is the stricter reading.
+        let exists = !countable
+            || candidates
+                .iter()
+                .any(|target| target.as_deref().is_none_or(Path::exists));
         effects.insert(if name.contains("render") {
             Effect::Render
         } else if name.contains("export") {
@@ -1037,6 +1119,66 @@ mod tests {
             json!({"path": "robot.glb"}),
         );
         assert_eq!(over.combined, Decision::RequireConfirmation);
+    }
+
+    #[test]
+    fn every_file_target_of_an_operation_is_placed() {
+        let fixture = fixture();
+        let workspace = fixture.project.path().join("assets");
+        let elsewhere = tempfile::tempdir().unwrap();
+        // The driver can also write outside the project.
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![workspace.clone(), elsewhere.path().into()],
+        );
+        fixture.policies.bind("s1", "robotgame", None).unwrap();
+        let export = descriptor("blender.export.glb", Risk::Mutating, &[]);
+        let inside = workspace.join("robot.glb");
+        let outside = elsewhere.path().join("robot.glb");
+        let placed = |args: Value| {
+            let decision = decide(&fixture, "s1", Decision::RequireConfirmation, &export, args);
+            let resolved = decision.resolved.clone().unwrap();
+            (decision.combined, resolved.inside_project)
+        };
+
+        // One target inside the project and inside the driver's folders is placed there.
+        let (combined, in_project) = placed(json!({"path": inside}));
+        assert!(in_project);
+        assert_eq!(combined, Decision::Allow);
+
+        // A second target outside is not hidden by the first, under any argument name or
+        // nesting, and neither is one whose argument has no telling name.
+        for args in [
+            json!({"path": inside, "output": outside}),
+            json!({"output": outside, "path": inside}),
+            json!({"path": inside, "texture_dir": outside}),
+            json!({"path": inside, "options": {"files": [outside]}}),
+            json!({"path": inside, "sidecar": outside}),
+            json!({"path": inside, "sidecar": "C:\\Users\\user\\robot.glb"}),
+        ] {
+            let (combined, in_project) = placed(args.clone());
+            assert!(!in_project, "{args}");
+            assert_ne!(combined, Decision::Allow, "{args}");
+        }
+
+        // A relative target could land in either folder.
+        let (combined, in_project) = placed(json!({"path": "robot.glb"}));
+        assert!(!in_project);
+        assert_ne!(combined, Decision::Allow);
+
+        // A target inside the project but outside what the driver may write says nothing
+        // about where a driver with folders elsewhere works.
+        let (combined, in_project) =
+            placed(json!({"path": fixture.project.path().join("notes.txt")}));
+        assert!(!in_project);
+        assert_ne!(combined, Decision::Allow);
+
+        // More targets than can be placed is not placed at all.
+        let many: Vec<_> = (0..=MAX_PATH_ARGUMENTS).map(|_| inside.clone()).collect();
+        let (combined, in_project) = placed(json!({"paths": many}));
+        assert!(!in_project);
+        assert_ne!(combined, Decision::Allow);
     }
 
     #[test]
