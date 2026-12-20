@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-181 built-in descriptors. A descriptor is not proof of live backend support.
+186 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -118,6 +118,11 @@ for many backends at this stage; strengthening them is a release gate.
 | `permissions.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `permissions.project.use` | `desktop.observe` | read_only | 10000 ms | core |
 | `permissions.revoke` | `desktop.observe` | mutating | 10000 ms | core |
+| `run.start` | `desktop.observe` | privilege_sensitive | 10000 ms | core |
+| `run.status` | `desktop.observe` | read_only | 10000 ms | core |
+| `run.report` | `desktop.observe` | read_only | 10000 ms | core |
+| `run.stop` | `desktop.observe` | mutating_reversible | 10000 ms | core |
+| `run.close` | `desktop.observe` | privilege_sensitive | 10000 ms | core |
 | `jobs.start` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.get` | `desktop.observe` | read_only | 10000 ms | core |
@@ -3413,6 +3418,101 @@ Idempotency: `idempotent`. Dry run: `false`.
       ]
     }
   }
+}
+```
+
+## `run.start`
+
+Ask the owner to start an unattended run: for up to max_minutes (at most 12 hours), operations that would ask a person are set aside as pending instead of waiting, and every change counts against max_operations and max_consecutive_failures. A run never adds authority: what needed approval still does not run until the owner approves it in Semwright. Only the owner can start a run, in Semwright's own approval surface; a client can only decline. All limits are required.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "max_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 720
+    },
+    "max_operations": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "max_consecutive_failures": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    }
+  },
+  "required": [
+    "max_minutes",
+    "max_operations",
+    "max_consecutive_failures"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `run.status`
+
+Return the unattended run's state, limits, counters and remaining time, without its pending items.
+
+Idempotency: `read_only`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `run.report`
+
+Return the unattended run's full report: what was done, what is pending for the owner and why, what failed, and what stays outside Semwright. Also refreshes the report files in the broker's state directory. Never an approval.
+
+Idempotency: `read_only`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `run.stop`
+
+End the active unattended run. Needs no approval because it only removes what the run allowed; changes are then refused until the owner closes the run.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `run.close`
+
+Ask the owner to close an unattended run after reviewing its report. Afterwards operations ask a person again as usual. The report stays on disk.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
 }
 ```
 
