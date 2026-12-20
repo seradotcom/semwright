@@ -713,8 +713,20 @@ const PATH_SUFFIXES: [&str; 5] = ["_path", "_file", "_dir", "_directory", "_fold
 const MAX_PATH_DEPTH: usize = 4;
 const MAX_PATH_ARGUMENTS: usize = 64;
 
+/// Arguments that end like a path but name something inside a document: a Blender data path
+/// or a Godot node. An absolute location under one of them still counts as a file target.
+const NOT_FILE_PATHS: [&str; 5] = [
+    "data_path",
+    "node_path",
+    "parent_path",
+    "owner_path",
+    "spawn_path",
+];
+
 fn names_a_path(key: &str) -> bool {
-    PATH_ARGUMENTS.contains(&key) || PATH_SUFFIXES.iter().any(|suffix| key.ends_with(suffix))
+    !NOT_FILE_PATHS.contains(&key)
+        && (PATH_ARGUMENTS.contains(&key)
+            || PATH_SUFFIXES.iter().any(|suffix| key.ends_with(suffix)))
 }
 
 /// A value that can only be a location on this computer, whatever its argument is called.
@@ -1264,6 +1276,13 @@ mod tests {
             assert!(!in_project, "{args}");
             assert_ne!(combined, Decision::Allow, "{args}");
         }
+
+        // A path inside a document is not a file target, unless it is an absolute location.
+        let (combined, in_project) = placed(json!({"path": inside, "node_path": "Main/Player"}));
+        assert!(in_project);
+        assert_eq!(combined, Decision::Allow);
+        let (_, in_project) = placed(json!({"path": inside, "node_path": outside}));
+        assert!(!in_project);
 
         // A relative target could land in either folder.
         let (combined, in_project) = placed(json!({"path": "robot.glb"}));
