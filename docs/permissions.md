@@ -282,13 +282,26 @@ The first time a session asks to work in a folder without a policy, the owner is
 
 Until a policy is confirmed, every operation asks exactly as it does without a project.
 
+On Windows the question is a card that names the project and its folder, with **Start
+working**, **Set up permissions** and **Decline**. On macOS and Linux there is no first-run
+question yet, so a project without a policy keeps asking about each operation.
+
 ### Remembering an approval
 
 When an ordinary typed operation inside the project asks, the approval shows the exact rule
 that can be kept: the command, the application, the folder and the effects it may have. The
 owner can approve once, keep the rule for the rest of the session, or remember it for the
-project. The answer carries only that choice. The broker keeps the rule it showed, so no
-surface can save a different one, and an agent can never create, widen or renew a rule.
+project, with **Approve once**, **Approve for this task** and **Remember for this project**.
+The rule is shown word for word with its guarantee label, for example:
+
+```text
+driver.blender.export.gltf (driver:blender) in blender, only inside outputs/, may create files, export and nothing else
+```
+
+The answer carries only that choice. The broker keeps the rule it showed, so no surface can save
+a different one, and an agent can never create, widen or renew a rule. Deleting, running code,
+publishing and installing are never offered for remembering. The macOS dialog has room for three
+buttons, so there the task and session choices give way to **Remember for this project**.
 
 Rules are checked on every operation and are never turned into stored permissions. Suspending
 or revoking one takes effect on the next operation in every session. A rule saved for one
@@ -321,6 +334,22 @@ tools can still use them, and a process running as the same user can rewrite the
 the confirmed copy detects an edited working file, it does not stop that. Keeping an agent to
 Semwright alone, or running it under another account, closes that gap; Semwright does not do
 it for you.
+
+### What Semwright can guarantee
+
+A driver is not the same as a safe operation, and Semwright governs only what passes through its
+broker. Every rule, card and policy row carries one of four labels that says how much Semwright
+knows about the operation:
+
+| Label | What Semwright guarantees | Where it applies |
+| -- | -- | -- |
+| Verified effect | Checks concrete properties of the result. | Bounded Blender and Godot workflows with effect checks. |
+| Typed operation | Knows and restricts the command and its parameters, but does not check the result. | Driver operations: Blender, Godot, Figma, LibreOffice, MLT, Motion. |
+| Visual interaction | Restricts the window and the interaction, but knows little about the consequences. | Accessibility, text recognition, keys and clicks by position. |
+| Outside Semwright | Nothing. The agent client or the operating system decides. | The agent's own terminal and file tools. |
+
+Semwright offers a rule only at a precision its route can enforce. When a route cannot enforce a
+narrow rule, the rule is not offered; it never turns silently into a wider one.
 
 ## Cross-root artifact transfer
 
