@@ -29,7 +29,7 @@ test('local error details are UTF-8 bounded and classified by finite values', ()
 });
 
 test('receipt publication is exclusive, private and bound to the selected output child', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-receipt-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-receipt-')));
   try {
     const relative = 'render-' + 'b'.repeat(32), target = path.join(root, relative);
     await fs.mkdir(target);
@@ -37,7 +37,7 @@ test('receipt publication is exclusive, private and bound to the selected output
     assert.equal(await writeFailureReceipt(new Error('local detail'), 'arguments', selected, 'vite'), true);
     const output = path.join(target, 'native-failure-receipt.json');
     const before = await fs.readFile(output);
-    assert.equal((await fs.stat(output)).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') assert.equal((await fs.stat(output)).mode & 0o777, 0o600);
     await assert.rejects(writeFailureReceipt(new Error('replacement'), 'arguments', selected));
     assert.deepEqual(await fs.readFile(output), before);
     await assert.rejects(writeFailureReceipt(new Error(), 'arguments', {...selected, binding: 'invalid'}));
@@ -47,7 +47,7 @@ test('receipt publication is exclusive, private and bound to the selected output
 });
 
 test('output aliases cannot redirect private diagnostics to another directory', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-receipt-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-receipt-')));
   try {
     const relative = 'render-' + 'c'.repeat(32), target = path.join(root, relative);
     const other = path.join(root, 'other');
@@ -91,7 +91,7 @@ function mainFailureBoundary(first, cleanup, publishFailureOnce) {
 }
 
 test('first-error custody publishes before a pending browser cleanup', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-first-error-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-first-error-')));
   let finishCleanup;
   let cleanupStarted;
   const cleanup = new Promise(resolve => { finishCleanup = resolve; });
@@ -133,7 +133,7 @@ function publicationHarness(fsImplementation = fs) {
 }
 
 test('first-error custody does not retry failed publication in the outer handler', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-first-error-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-first-error-')));
   try {
     const relative = 'render-' + 'e'.repeat(32), target = path.join(root, relative);
     await fs.mkdir(target);
@@ -156,7 +156,7 @@ test('first-error custody does not retry failed publication in the outer handler
 });
 
 test('first-error custody publishes the original setup failure once', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-first-error-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-first-error-')));
   try {
     const relative = 'render-' + 'f'.repeat(32), target = path.join(root, relative);
     await fs.mkdir(target);

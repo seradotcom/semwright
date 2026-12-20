@@ -27,9 +27,12 @@ test('runtime dependencies use exact versions', () => {
   assert.equal(pkg.dependencies.playwright, '1.61.1');
 });
 
-test('render harness is bound to Driver Host, runtime-bundle Firefox, and local origin', () => {
+test('render harness is bound to Driver Host, runtime-bundle browser, and local origin', () => {
   assert.ok(render.includes('SEMWRIGHT_DRIVER_SANDBOX'));
   assert.ok(render.includes('landlock-bwrap-v1'));
+  assert.ok(render.includes('windows-appcontainer-job-v1'));
+  assert.ok(render.includes("if (process.platform !== 'win32') await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), 'dir');"));
+  assert.ok(render.includes('runtimeModulesPlugin(runtimeRoot)'));
   assert.ok(render.includes('buildForEditor:true'));
   assert.ok(render.includes('project:normalizePath(projectEntry)'));
   assert.ok(render.includes("await import(motionPluginEntry)"));
@@ -37,9 +40,16 @@ test('render harness is bound to Driver Host, runtime-bundle Firefox, and local 
   assert.ok(render.includes('context.pages()[0]'));
   assert.ok(!render.includes('context.newPage()'));
   assert.ok(render.includes('const runtimeRoot = await fs.realpath(process.cwd())'));
+  assert.ok(render.includes("const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;"));
   assert.ok(render.includes("process.env.PLAYWRIGHT_BROWSERS_PATH = '0'"));
   assert.ok(render.includes("await import('playwright')"));
-  assert.ok(render.includes("containedFile(runtimeRoot, firefox.executablePath(), 'Firefox executable')"));
+  assert.ok(render.includes("containedFile(runtimeRoot, browserPath, `${engine} executable`)"));
+  assert.ok(render.includes('chromiumHeadlessShellPath(chromium.executablePath())'));
+  // Only Windows selects the Chromium engine.
+  assert.ok(render.includes("const engine = process.platform === 'win32' ? 'chromium' : 'firefox';"));
+  assert.ok(render.includes('chromium.launchPersistentContext'));
+  assert.ok(render.includes("'--disable-gpu','--enable-features=NetworkServiceInProcess2'"));
+  assert.ok(render.includes('chromiumSandbox:false'));
   assert.ok(render.includes('executablePath:browser'));
   assert.ok(!render.includes('a.browser'));
   assert.ok(render.includes("'project-root'"));
@@ -49,6 +59,7 @@ test('render harness is bound to Driver Host, runtime-bundle Firefox, and local 
   assert.ok(render.includes('escapes runtime bundle'));
   assert.ok(render.includes("MOZ_DISABLE_CONTENT_SANDBOX:'1'"));
   assert.ok(render.includes("'dom.ipc.forkserver.enable':false"));
+  // Firefox stays the Linux engine; Chromium is the Windows engine.
   assert.ok(!render.includes('MOZ_FORCE_DISABLE_E10S'));
   assert.ok(!render.includes('MOZ_WEBRENDER'));
   assert.ok(!render.includes('connectOverCDP'));
