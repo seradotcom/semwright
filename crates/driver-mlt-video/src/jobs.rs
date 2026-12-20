@@ -791,8 +791,8 @@ fn render_impl<F: FnOnce(&Path)>(
         output_root.create_original_workspaces(output)?
     } else {
         (
-            PrivateDir::new(Path::new("/tmp"))?,
-            PrivateDir::new(Path::new("/tmp"))?,
+            PrivateDir::new(&crate::fs::scratch_base())?,
+            PrivateDir::new(&crate::fs::scratch_base())?,
         )
     };
     let work_root = work.owned_root(true, true)?;
