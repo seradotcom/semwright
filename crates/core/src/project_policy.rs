@@ -1439,6 +1439,37 @@ mod tests {
         assert_ne!(combined, Decision::Allow);
     }
 
+    /// The effects list is matched by command name, so a driver renaming a command would
+    /// silently drop its entry. Each listed name must still be one its driver declares.
+    #[test]
+    fn every_listed_driver_command_is_declared_by_its_driver() {
+        let sources = [
+            (
+                "driver.obs.",
+                include_str!("../../driver-obs/src/capabilities.json"),
+            ),
+            (
+                "driver.godot.",
+                include_str!("../../driver-godot/src/catalog.rs"),
+            ),
+            (
+                "driver.blender.",
+                include_str!("../../driver-blender/src/main.rs"),
+            ),
+        ];
+        for (name, _) in DRIVER_EFFECTS {
+            let (prefix, source) = sources
+                .iter()
+                .find(|(prefix, _)| name.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{name} belongs to no driver this test knows"));
+            let local = name.strip_prefix(prefix).unwrap();
+            assert!(
+                source.contains(&format!("\"{name}\"")) || source.contains(&format!("\"{local}\"")),
+                "{name} is no longer declared by its driver"
+            );
+        }
+    }
+
     #[test]
     fn listed_driver_commands_carry_effects_their_names_do_not_show() {
         let fixture = fixture();
