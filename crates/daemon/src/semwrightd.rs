@@ -334,6 +334,12 @@ async fn run(args: Args) -> Result<()> {
         broker.configure_remembered_devices(
             &state.join("pairing").join("remembered-devices.json"),
         )?;
+        let unattended_reports = state.join("unattended");
+        semwright_platform_services::private_data_directory(&unattended_reports)?;
+        broker.configure_unattended_reports(unattended_reports)?;
+        broker.configure_desktop_probe(Arc::new(
+            semwright_platform_services::input_desktop_locked,
+        ))?;
         broker.configure_project_graphs(
             &state.join("projects"),
             semwright_platform_services::current_user_principal()?,
