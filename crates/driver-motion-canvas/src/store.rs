@@ -37,7 +37,7 @@ impl ProjectStore {
                 "Project grant root must be an existing absolute directory",
             ));
         }
-        let root = fs::canonicalize(project_root)?;
+        let root = crate::security::canonical_path(project_root)?;
         if root != project_root {
             return Err(Error::new(
                 ErrorCode::PermissionDenied,
@@ -66,7 +66,7 @@ impl ProjectStore {
                 }
                 Err(error) => return Err(error.into()),
             }
-            let canonical = fs::canonicalize(&current)?;
+            let canonical = crate::security::canonical_path(&current)?;
             if canonical != current || !canonical.starts_with(&root) {
                 return Err(Error::new(
                     ErrorCode::PermissionDenied,
@@ -85,7 +85,7 @@ impl ProjectStore {
                 "Managed project root must be an existing absolute directory",
             ));
         }
-        let canonical = fs::canonicalize(&root)?;
+        let canonical = crate::security::canonical_path(&root)?;
         if canonical != root {
             return Err(Error::new(
                 ErrorCode::PermissionDenied,
@@ -477,7 +477,7 @@ pub(crate) fn read_pinned_font_file(root: &Path, relative: &str, limit: usize) -
 }
 
 fn read_granted_regular_file(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>> {
-    let root = fs::canonicalize(root).map_err(|error| {
+    let root = crate::security::canonical_path(root).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Error::new(ErrorCode::NotFound, "Granted filesystem root is missing")
         } else {
@@ -491,7 +491,7 @@ fn read_granted_regular_file(root: &Path, relative: &str, limit: usize) -> Resul
         ));
     }
     let path = root.join(relative);
-    let canonical = fs::canonicalize(&path).map_err(|error| {
+    let canonical = crate::security::canonical_path(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Error::new(ErrorCode::NotFound, "Granted file is missing")
         } else {
@@ -573,7 +573,7 @@ fn read_owned(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>> {
     for part in parts {
         path.push(part);
     }
-    let canonical = fs::canonicalize(&path)?;
+    let canonical = crate::security::canonical_path(&path)?;
     if !canonical.starts_with(root) {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
