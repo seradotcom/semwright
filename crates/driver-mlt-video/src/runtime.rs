@@ -11,12 +11,8 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Write},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        process::{CommandExt, ExitStatusExt},
-    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -25,6 +21,14 @@ use std::{
     },
     thread,
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        process::{CommandExt, ExitStatusExt},
+    },
 };
 const RETAIN_LOG: usize = 16_384;
 const TOTAL_LOG: usize = 262_144;
@@ -298,15 +302,38 @@ fn ffv1_spec_original(spec: &ProcessSpec) -> Result<serde_json::Value> {
     process_spec_original(spec, "FFV1")
 }
 
+/// Exact native bytes of an argument for the retained original record: the
+/// raw OS bytes on Unix, UTF-8 on Windows (non-Unicode arguments are refused).
+fn os_bytes(value: &std::ffi::OsStr) -> Result<std::borrow::Cow<'_, [u8]>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::borrow::Cow::Borrowed(value.as_bytes()))
+    }
+    #[cfg(windows)]
+    {
+        value
+            .to_str()
+            .map(|text| std::borrow::Cow::Borrowed(text.as_bytes()))
+            .ok_or_else(|| Error::invalid("Process argument is not valid Unicode"))
+    }
+}
+
+const ORIGINAL_ARGV_ENCODING: &str = if cfg!(windows) {
+    "windows-utf8-hex"
+} else {
+    "unix-os-bytes-hex"
+};
+
 fn process_spec_original(spec: &ProcessSpec, scope: &str) -> Result<serde_json::Value> {
-    use std::os::unix::ffi::OsStrExt;
     if spec.args.len() > 128 {
         return Err(Error::limit(format!("{scope} original argv count")));
     }
     let mut total = 0usize;
     let mut argv = Vec::with_capacity(spec.args.len());
     for arg in &spec.args {
-        let bytes = arg.as_os_str().as_bytes();
+        let bytes = os_bytes(arg.as_os_str())?;
+        let bytes = bytes.as_ref();
         total = total
             .checked_add(bytes.len())
             .ok_or_else(|| Error::limit(format!("{scope} argv overflow")))?;
@@ -315,15 +342,17 @@ fn process_spec_original(spec: &ProcessSpec, scope: &str) -> Result<serde_json::
         }
         argv.push(ffv1_hex(bytes));
     }
-    let executable = spec.executable.as_os_str().as_bytes();
-    let cwd = spec.cwd.as_os_str().as_bytes();
+    let executable = os_bytes(spec.executable.as_os_str())?;
+    let executable = executable.as_ref();
+    let cwd = os_bytes(spec.cwd.as_os_str())?;
+    let cwd = cwd.as_ref();
     if executable.len() > 4096 || cwd.len() > 4096 {
         return Err(Error::limit(format!(
             "{scope} original process path budget"
         )));
     }
     Ok(serde_json::json!({
-        "encoding":"unix-os-bytes-hex", "executable":ffv1_hex(executable),
+        "encoding":ORIGINAL_ARGV_ENCODING, "executable":ffv1_hex(executable),
         "argv":argv, "cwd":ffv1_hex(cwd), "timeout_millis":spec.timeout.as_millis(),
         "cpu_seconds":spec.cpu_seconds, "address_space_bytes":spec.address_space_bytes,
         "environment_included":false, "native_execution_retried":false
@@ -1274,11 +1303,13 @@ pub(crate) fn validate_audio_derivative_result(value: &Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct Limit {
     current: u64,
     maximum: u64,
 }
+#[cfg(unix)]
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
     fn getppid() -> i32;
@@ -1457,6 +1488,14 @@ impl ProcessObservation {
     }
 }
 
+/// Windows anonymous pipes have no nonblocking mode. There the readers stop at
+/// EOF, which the supervisor guarantees by terminating the child's whole Job.
+#[cfg(windows)]
+fn capture_nonblocking<T>(_pipe: &T) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn capture_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<()> {
     let fd = pipe.as_raw_fd();
     // SAFETY: fd is borrowed from the still-owned read pipe. These calls only
@@ -1566,7 +1605,7 @@ fn drain_observed_capture(
 /// Owns the child on every error path, including pipe setup and wait failures.
 struct ChildGuard {
     child: std::process::Child,
-    group: i32,
+    group: ProcessGroup,
     armed: bool,
 }
 impl std::ops::Deref for ChildGuard {
@@ -1583,8 +1622,7 @@ impl std::ops::DerefMut for ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if self.armed {
-            // SAFETY: group belongs to the child created by this supervisor, not a caller-supplied PID.
-            unsafe { kill(-self.group, 9) };
+            self.group.terminate(true);
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -1680,60 +1718,27 @@ fn run_with_output_limits_inner(
         .current_dir(&spec.cwd)
         .env_clear()
         .envs(&spec.environment)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let parent = std::process::id() as i32;
-    let cpu = spec.cpu_seconds.clamp(1, 300);
-    let address_space = spec.address_space_bytes;
-    // SAFETY: the closure only uses async-signal-safe Linux syscalls and stack values after fork.
-    unsafe {
-        command.pre_exec(move || {
-            if prctl(1, 9, 0, 0, 0) != 0 || getppid() != parent {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Reduce, never raise, inherited hard limits. Limits are per process, not a cgroup.
-            for (resource, budget) in [
-                (4u32, 0u64),
-                (0, cpu),
-                (1, file_size_limit),
-                (7, 128),
-                (9, address_space),
-                // RLIMIT_NPROC is intentionally owned by the outer DriverProvider sandbox.
-                // Linux accounts it against the real UID, so imposing a second fixed limit here
-                // can reject legitimate child workers when the host UID already has many tasks.
-            ] {
-                let mut current = Limit {
-                    current: 0,
-                    maximum: 0,
-                };
-                if getrlimit(resource, &mut current) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let maximum = current.maximum.min(budget);
-                let limit = Limit {
-                    current: current.current.min(maximum),
-                    maximum,
-                };
-                if setrlimit(resource, &limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+        .stderr(Stdio::piped());
+    ProcessGroup::prepare(&mut command, spec, file_size_limit);
     if let Some(observation) = observation.as_deref_mut() {
         observation.spawn_attempted = true;
     }
-    let child = command.spawn()?;
-    let pgid = child.id() as i32;
+    let mut child = command.spawn()?;
     if let Some(observation) = observation.as_deref_mut() {
         observation.pid = Some(child.id());
     }
+    let group = match ProcessGroup::attach(&mut child, spec) {
+        Ok(group) => group,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     let mut child = ChildGuard {
         child,
-        group: pgid,
+        group,
         armed: true,
     };
     let stdout = child
@@ -1795,8 +1800,7 @@ fn run_with_output_limits_inner(
             cancelled = cancel.load(Ordering::Acquire);
             timed_out = start.elapsed() >= spec.timeout;
             if cancelled || timed_out || overflow.load(Ordering::Acquire) {
-                // SAFETY: the negative PID is the still-owned child group.
-                unsafe { kill(-pgid, 15) };
+                child.group.terminate(false);
                 let until = Instant::now() + Duration::from_millis(300);
                 while Instant::now() < until {
                     if let Some(observed) = child.try_wait()? {
@@ -1805,8 +1809,7 @@ fn run_with_output_limits_inner(
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
-                // SAFETY: same owned group; this is the existing termination policy.
-                unsafe { kill(-pgid, 9) };
+                child.group.terminate(true);
                 status = Some(child.wait()?);
                 break;
             }
@@ -1819,12 +1822,12 @@ fn run_with_output_limits_inner(
         // custody error does not turn a known nonzero exit into a spawn failure.
         observation.terminal_observed = status.is_some();
         observation.exit_code = status.as_ref().and_then(std::process::ExitStatus::code);
-        observation.term_signal = status.as_ref().and_then(ExitStatusExt::signal);
+        observation.term_signal = status.as_ref().and_then(exit_signal);
         observation.cancelled = Some(cancelled);
         observation.timed_out = Some(timed_out);
     }
-    // SAFETY: preserve the executor's cleanup of residual same-group descendants.
-    unsafe { kill(-pgid, 9) };
+    // Preserve the executor's cleanup of residual same-group descendants.
+    child.group.terminate(true);
     if waited.is_ok() {
         child.armed = false;
     }
@@ -1861,7 +1864,7 @@ fn run_with_output_limits_inner(
     let status = status.ok_or_else(|| Error::new("Internal", "Process terminal missing"))?;
     Ok(ProcessResult {
         exit_code: status.code(),
-        term_signal: status.signal(),
+        term_signal: exit_signal(&status),
         stdout: stdout.retained,
         stderr: stderr.retained,
         cancelled,
@@ -1870,6 +1873,158 @@ fn run_with_output_limits_inner(
     })
 }
 
+#[cfg(unix)]
+fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    status.signal()
+}
+
+#[cfg(windows)]
+fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// The supervised child and every descendant it starts.
+#[cfg(unix)]
+struct ProcessGroup(i32);
+
+#[cfg(unix)]
+impl ProcessGroup {
+    fn prepare(command: &mut Command, spec: &ProcessSpec, file_size_limit: u64) {
+        command.stdin(Stdio::null()).process_group(0);
+        let parent = std::process::id() as i32;
+        let cpu = spec.cpu_seconds.clamp(1, 300);
+        let address_space = spec.address_space_bytes;
+        // SAFETY: the closure only uses async-signal-safe Linux syscalls and stack values after fork.
+        unsafe {
+            command.pre_exec(move || {
+                if prctl(1, 9, 0, 0, 0) != 0 || getppid() != parent {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Reduce, never raise, inherited hard limits. Limits are per process, not a cgroup.
+                for (resource, budget) in [
+                    (4u32, 0u64),
+                    (0, cpu),
+                    (1, file_size_limit),
+                    (7, 128),
+                    (9, address_space),
+                    // RLIMIT_NPROC is intentionally owned by the outer DriverProvider sandbox.
+                    // Linux accounts it against the real UID, so imposing a second fixed limit here
+                    // can reject legitimate child workers when the host UID already has many tasks.
+                ] {
+                    let mut current = Limit {
+                        current: 0,
+                        maximum: 0,
+                    };
+                    if getrlimit(resource, &mut current) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let maximum = current.maximum.min(budget);
+                    let limit = Limit {
+                        current: current.current.min(maximum),
+                        maximum,
+                    };
+                    if setrlimit(resource, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn attach(child: &mut std::process::Child, _spec: &ProcessSpec) -> Result<Self> {
+        Ok(Self(child.id() as i32))
+    }
+
+    fn terminate(&self, force: bool) {
+        // SAFETY: the negative PID is the still-owned child group created by this supervisor.
+        unsafe { kill(-self.0, if force { 9 } else { 15 }) };
+    }
+}
+
+/// Windows: the child runs in its own nested Job Object with kill-on-close,
+/// a process-count limit and the same per-process memory and CPU budgets.
+/// There is no RLIMIT_FSIZE equivalent; output sizes stay bounded by the
+/// callers' post-run budget checks and the Host's own grant quotas.
+#[cfg(windows)]
+struct ProcessGroup(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: the Job HANDLE is an owned kernel object reference; Windows HANDLEs
+// may be used and closed from any thread, and this type never aliases it.
+#[cfg(windows)]
+unsafe impl Send for ProcessGroup {}
+
+#[cfg(windows)]
+impl ProcessGroup {
+    fn prepare(command: &mut Command, _spec: &ProcessSpec, _file_size_limit: u64) {
+        use std::os::windows::process::CommandExt;
+        // LPAC cannot open \Device\Null, so stdin is an empty pipe closed at
+        // spawn instead of Stdio::null(). CREATE_NO_WINDOW keeps consoles away.
+        command.stdin(Stdio::piped()).creation_flags(0x0800_0000);
+    }
+
+    fn attach(child: &mut std::process::Child, spec: &ProcessSpec) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_TIME,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // Close our end of stdin at once: the tool reads EOF, never a console.
+        drop(child.stdin.take());
+        // SAFETY: both arguments are optional and null; a fresh Job HANDLE is returned.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let group = Self(job);
+        // SAFETY: zeroed is a valid initial value for this plain C struct.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_JOB_TIME
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        limits.BasicLimitInformation.ActiveProcessLimit = 128;
+        limits.BasicLimitInformation.PerJobUserTimeLimit =
+            i64::try_from(spec.cpu_seconds.clamp(1, 300) * 10_000_000).unwrap_or(i64::MAX);
+        limits.ProcessMemoryLimit = usize::try_from(spec.address_space_bytes).unwrap_or(usize::MAX);
+        // SAFETY: job is live and limits is a correctly sized input buffer.
+        let configured = unsafe {
+            SetInformationJobObject(
+                group.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: job and the child's process HANDLE are both live here.
+        if unsafe { AssignProcessToJobObject(group.0, child.as_raw_handle() as _) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(group)
+    }
+
+    fn terminate(&self, _force: bool) {
+        // SAFETY: the Job HANDLE is owned by this supervisor and still open.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 137) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // SAFETY: closing our only Job HANDLE; KILL_ON_JOB_CLOSE ends any survivor.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+#[cfg(unix)]
 fn overflow_uid() -> Option<u32> {
     std::fs::read_to_string("/proc/sys/kernel/overflowuid")
         .ok()?
@@ -1878,6 +2033,7 @@ fn overflow_uid() -> Option<u32> {
         .ok()
 }
 
+#[cfg(unix)]
 fn trusted_tool_owner(path: &Path, owner: u32, current: u32, overflow: Option<u32>) -> bool {
     owner == 0
         || owner == current
@@ -1899,6 +2055,11 @@ impl Tool {
         tool.verify()?;
         Ok(tool)
     }
+    #[cfg(windows)]
+    pub fn verify(&self) -> Result<File> {
+        crate::fs::verify_windows_tool(&self.path, &self.sha256)
+    }
+    #[cfg(unix)]
     pub fn verify(&self) -> Result<File> {
         if !self.path.is_absolute()
             || !valid_digest(&self.sha256)
@@ -2000,6 +2161,61 @@ impl ServiceCatalog {
         Ok(values)
     }
 }
+static MEDIA_RUNTIME_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Bind the Host-delegated read-only media runtime for this helper process.
+/// Windows tools locate their DLLs and MLT modules only from this root.
+pub fn bind_media_runtime_root(root: &Path) -> Result<()> {
+    let bound = MEDIA_RUNTIME_ROOT.get_or_init(|| root.to_path_buf());
+    if bound != root {
+        return Err(Error::invalid("Media runtime root is already bound"));
+    }
+    Ok(())
+}
+
+/// Windows: the runtime bundle keeps executables and their DLLs in `bin`.
+/// A relocatable Windows MLT loads modules from `lib\mlt` and data from
+/// `share\mlt` next to `melt.exe`, so both live under `bin`. PATH is only
+/// that `bin` plus System32; TEMP is the sandbox's private temporary directory.
+#[cfg(windows)]
+pub fn constrained_environment() -> BTreeMap<String, String> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let temp = crate::fs::scratch_base().to_string_lossy().into_owned();
+    let mut environment = BTreeMap::from([
+        ("LC_ALL".into(), "C".into()),
+        ("SystemRoot".into(), system_root.clone()),
+        ("TEMP".into(), temp.clone()),
+        ("TMP".into(), temp),
+        ("QT_QPA_PLATFORM".into(), "offscreen".into()),
+        ("PATH".into(), format!(r"{system_root}\System32")),
+    ]);
+    if let Some(root) = MEDIA_RUNTIME_ROOT.get() {
+        let bin = root.join("bin");
+        environment.insert(
+            "PATH".into(),
+            format!(r"{};{system_root}\System32", bin.display()),
+        );
+        environment.insert(
+            "MLT_REPOSITORY".into(),
+            bin.join("lib").join("mlt").display().to_string(),
+        );
+        environment.insert(
+            "MLT_DATA".into(),
+            bin.join("share").join("mlt").display().to_string(),
+        );
+        environment.insert(
+            "MLT_PROFILES_PATH".into(),
+            bin.join("share")
+                .join("mlt")
+                .join("profiles")
+                .display()
+                .to_string(),
+        );
+    }
+    environment
+}
+
+#[cfg(unix)]
 pub fn constrained_environment() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("LC_ALL".into(), "C".into()),
@@ -2103,7 +2319,7 @@ impl Runtime {
             // two-thread 1080p master under the 300-CPU-second Host ceiling.
             timeout: Duration::from_secs(180),
             catalog: ServiceCatalog::default(),
-            tools: PrivateDir::new(Path::new("/tmp"))?,
+            tools: PrivateDir::new(&crate::fs::scratch_base())?,
             host_sandboxed: true,
         };
         runtime.discover()?;
@@ -2130,6 +2346,13 @@ impl Runtime {
         )?;
         if v.uint("schema")? != 1 {
             return Err(Error::unsupported("Runtime configuration schema"));
+        }
+        if cfg!(windows) {
+            // The standalone runtime nests Bubblewrap. On Windows the media tools
+            // run only as Host-sealed tools inside the Driver Host sandbox.
+            return Err(Error::unsupported(
+                "Windows runs media tools only through the Driver Host",
+            ));
         }
         let melt = Tool::parse(v.get("melt")?)?;
         let ffprobe = Tool::parse(v.get("ffprobe")?)?;
@@ -2169,6 +2392,7 @@ impl Runtime {
                 ));
             }
             destination.sync_all()?;
+            #[cfg(unix)]
             std::fs::set_permissions(
                 tools.path().join(name),
                 std::fs::Permissions::from_mode(0o500),
@@ -3109,7 +3333,7 @@ impl Runtime {
         }
         let size = usize::try_from(u64::from(width) * u64::from(height) * 3)
             .map_err(|_| Error::limit("Decoded RGB size overflow"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let frame_ref = self.input_path(inputs, video);
         let target = self.work_path(work.path(), "caption.rgb");
         let args = vec![

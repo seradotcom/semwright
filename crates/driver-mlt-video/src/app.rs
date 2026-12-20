@@ -16,8 +16,6 @@ use semwright_video_domain::support::VideoOperation;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
-    path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
 pub const VERSION: &str = "0.1.0";
@@ -224,8 +222,7 @@ impl App {
             let attempt = (|| -> Result<bool> {
                 let root = self.roots.get(&pin.root).ok_or_else(Error::stale)?;
                 let file = root.read_file(&pin.path, crate::xml::MAX_XML as u64)?;
-                let m = file.metadata()?;
-                if m.ino() != pin.inode || m.dev() != pin.device {
+                if crate::fs::identity(&file)? != (pin.device, pin.inode) {
                     return Ok(false);
                 }
                 let (hash, _) = reader_hash(file, crate::xml::MAX_XML as u64)?;
@@ -306,7 +303,7 @@ impl App {
                     .get(root_name)
                     .ok_or_else(|| Error::new("Unavailable", "Project mount is absent"))?;
                 let mut file = root.read_file(path, crate::xml::MAX_XML as u64)?;
-                let m = file.metadata()?;
+                let (device, inode) = crate::fs::identity(&file)?;
                 let mut bytes = vec![];
                 (&mut file)
                     .take(crate::xml::MAX_XML as u64 + 1)
@@ -322,8 +319,8 @@ impl App {
                         root: root_name.into(),
                         path: path.into(),
                         sha256: sha256(&bytes),
-                        device: m.dev(),
-                        inode: m.ino(),
+                        device,
+                        inode,
                     }),
                 );
             }
@@ -1410,7 +1407,7 @@ impl App {
                 "Native caption owner output root is unavailable",
             )
         })?;
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
+        let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
         for (path, expected_hash, expected_bytes, staged_name) in [
             (source_path, source_sha, source_bytes, "original.mkv"),
             (master_path, master_sha, master_bytes, "master.mp4"),
@@ -1457,7 +1454,7 @@ impl App {
             )
         })?;
         let cancel = AtomicBool::new(false);
-        let metadata_work = PrivateDir::new(Path::new("/tmp"))?;
+        let metadata_work = PrivateDir::new(&crate::fs::scratch_base())?;
         let original =
             runtime.probe(inputs.path(), metadata_work.path(), "original.mkv", &cancel)?;
         let final_media =
@@ -1645,8 +1642,8 @@ impl App {
         let mut output_absence_observed = false;
         let mut output_capture_error = None;
         let original = (|| -> Result<Value> {
-            let inputs = PrivateDir::new(Path::new("/tmp"))?;
-            let work = PrivateDir::new(Path::new("/tmp"))?;
+            let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
+            let work = PrivateDir::new(&crate::fs::scratch_base())?;
             let mut staged = inputs.create("source.wav")?;
             staged.write_all(&bytes)?;
             staged.flush()?;
@@ -2671,8 +2668,8 @@ impl App {
             .get(root_name)
             .ok_or_else(|| Error::new("PermissionDenied", "Sync media mount absent"))?;
         let mut source = mount.read_file(path, jobs::MAX_MEDIA_BYTES)?;
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
+        let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let mut destination = inputs.create("sync-media.bin")?;
         let mut hasher = Sha256::new();
         let mut copied = 0u64;
@@ -2852,8 +2849,8 @@ impl App {
             .get(root)
             .ok_or_else(|| Error::new("PermissionDenied", "Media mount absent"))?;
         let mut file = mount.read_file(path, jobs::MAX_MEDIA_BYTES)?;
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
+        let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let mut dest = inputs.create("probe.bin")?;
         let copied = std::io::copy(&mut (&mut file).take(jobs::MAX_MEDIA_BYTES + 1), &mut dest)?;
         if copied > jobs::MAX_MEDIA_BYTES {
