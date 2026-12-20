@@ -3,6 +3,7 @@
 mod filesystem;
 mod grants;
 mod guarantee;
+pub mod permissions;
 mod project;
 mod project_store;
 pub use filesystem::{Root, validate_relative_path};

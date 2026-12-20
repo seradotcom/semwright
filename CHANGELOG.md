@@ -8,6 +8,12 @@
   between starting with the usual policy and reviewing it first. Rules are checked on every
   operation, can be suspended or revoked at any time, and are recorded with each decision. An
   agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
+- `semwright permissions check / explain / list / use / revoke`. Before a task runs, `check` sorts
+  its steps into needed, optional, forbidden, unknown and allowed, says which steps need a real
+  unlocked desktop, and shows the exact rule the owner could remember for each step that asks.
+  `explain` gives one decision layer by layer. Both use the same decision as execution and run,
+  approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
+  project more permissions. See [permissions](docs/permissions.md#asking-about-project-permissions).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
