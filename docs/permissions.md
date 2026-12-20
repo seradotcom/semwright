@@ -251,9 +251,23 @@ Every operation is decided on its own, in this order:
 
 A session asks to work in a project by name. Naming a project gives nothing by itself: the
 policy removes a question only for an operation the broker places inside the project from its
-own facts, which are a file target under the project folder or a driver whose writable folders
-are all under it. A change the broker cannot place asks. A target outside the folder counts as
-leaving the project.
+own facts. An operation without a file target is placed there when all the writable folders of
+its driver are under the project folder. An operation with file targets is placed there when
+every one of them resolves under the project folder and, for a driver that can also write
+elsewhere, inside the driver's folders. File targets are the arguments named like a path
+(`path`, `output`, `files`, anything ending in `_path`, `_file` or `_dir`, at any level) and
+any argument that is an absolute location. A change the broker cannot place asks. A target
+outside the folder counts as leaving the project.
+
+How the effects of an operation are known depends on where it comes from. For built-in
+commands, focus, pointer and keyboard effects come from a fixed table. For everything else
+they are worked out from the command's risk class, the capabilities it requires, whether it
+has a file target and whether that file exists, and from words in the command's name:
+`delete`, `remove`, `trash` or `purge` for deleting, `render`, `export`, `publish`, `upload`,
+`share` and `install` for those effects. Drivers do not declare an effect class yet, so a
+driver command named differently is classified by its risk class and file targets alone. A
+destructive command is then treated as overwriting and always asks; a publishing command
+under another name is not recognised as publishing and follows the application row.
 
 ### Starting a project
 
