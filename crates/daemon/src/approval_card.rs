@@ -614,7 +614,7 @@ mod tests {
         presses.pressed(2, 0);
         assert_eq!(setup_card.await.unwrap().unwrap(), FirstRun::StartWorking);
         assert!(surface.lines().contains(&format!(
-            "show 2 Start working in RobotGame? [{}|{}|{DECLINE}] +0",
+            "show 2 Let agents work in this folder? [{}|{}|{DECLINE}] +0",
             crate::project_card::START_WORKING,
             crate::project_card::SET_UP,
         )));

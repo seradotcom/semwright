@@ -51,16 +51,21 @@ pub fn offer_note(offer: &RememberOffer) -> String {
 }
 
 /// The first-run card text.
+///
+/// The agent's client chose the folder and the project name, and confirming is what relaxes
+/// the rules inside that folder. So the card leads with the folder as the broker resolved it,
+/// and shows the name only as the client's label for it.
 pub fn first_run_question(intro: &ProjectIntro) -> (String, String) {
-    let heading = format!("Start working in {}?", intro.name);
+    let heading = "Let agents work in this folder?".to_string();
     let apps = if intro.driver_apps.is_empty() {
         "none yet".to_string()
     } else {
         intro.driver_apps.join(", ")
     };
     let body = format!(
-        "Folder: {}\nApplications with a driver: {apps}\n\n\"{START_WORKING}\" lets agents look at and edit those applications and create files inside this folder. Changing existing files, handing an image to the agent, and using the mouse or keyboard ask first. Deleting, leaving the folder, running code, publishing and installing are denied.\n\n\"{SET_UP}\" saves the same starting rules as a proposal and opens the permissions window: nothing applies until you review and confirm it there, and until then every operation asks.\n\nYou can change either choice later. {INTEGRATED_NOTICE}",
-        intro.root,
+        "{root}\n\nCheck this folder before you choose: the rules below apply to everything inside it. The agent asked for it and named it \"{name}\".\nApplications with a driver: {apps}\n\n\"{START_WORKING}\" lets agents look at and edit those applications and create files inside this folder. Changing existing files, handing an image to the agent, and using the mouse or keyboard ask first. Deleting, leaving the folder, running code, publishing and installing are denied.\n\n\"{SET_UP}\" saves the same starting rules as a proposal and opens the permissions window: nothing applies until you review and confirm it there, and until then every operation asks.\n\nYou can change either choice later. {INTEGRATED_NOTICE}",
+        root = intro.root,
+        name = intro.name,
     );
     (heading, body)
 }
@@ -137,8 +142,9 @@ mod tests {
     #[test]
     fn first_run_names_the_folder_and_both_choices() {
         let (heading, body) = first_run_question(&intro());
-        assert!(heading.contains("RobotGame"));
-        assert!(body.contains("/home/owner/RobotGame"));
+        assert!(heading.contains("folder"));
+        assert!(body.starts_with("/home/owner/RobotGame\n"));
+        assert!(body.contains("named it \"RobotGame\""));
         assert!(body.contains(START_WORKING) && body.contains(SET_UP));
         assert!(body.contains("can still"));
         assert_eq!(first_run_choice(START_WORKING), FirstRun::StartWorking);
