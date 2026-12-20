@@ -340,6 +340,13 @@ by editing the working file or by choosing **Set up permissions** on the first-r
 as a list of changes with **Confirm changes**; until then the project keeps its current policy.
 Choosing **Set up permissions** opens this window on the new project without taking focus.
 
+The **Never** section lists the negative rules Semwright can enforce: never delete, never
+overwrite existing files, never leave the project folder, never publish or send outside, never
+run code, never install extensions, never use the clipboard, and never use one of the project's
+applications. A negative rule wins over every row, remembered rule, task permission, session
+permission and approval: the operation is refused without asking. Like every limit here, it
+covers only what goes through Semwright.
+
 Like the approval card, the window takes only real mouse clicks: a click another program sends or
 injects does nothing. macOS and Linux have no permissions window yet.
 
