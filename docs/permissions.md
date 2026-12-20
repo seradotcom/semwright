@@ -295,6 +295,13 @@ or revoking one takes effect on the next operation in every session. A rule save
 integration version is sent back for review when the integration is updated, and an update
 never widens it.
 
+Where a platform backend can name the program an application is running as (its package, or
+the path of its executable), remembering a rule ties the application to that program. If the
+application later turns out to be another program, its rules are suspended until the owner
+looks at them. An app whose installer puts every version in its own folder counts as another
+program after an update. Nothing reports the running program to the broker for driver
+applications yet, so their rules rely on the integration version.
+
 ### Task limits
 
 A session may work under a limit that narrows the project policy for one task: only some
