@@ -182,6 +182,9 @@ struct State {
     workspaces: BTreeMap<String, (Option<String>, Vec<PathBuf>)>,
     /// Rules the owner allowed for one session only. Never saved.
     task_rules: BTreeMap<String, Vec<Rule>>,
+    /// Projects whose counted rule uses are newer than their file, with the time the file
+    /// was last written for that.
+    unsaved_uses: BTreeMap<String, u64>,
 }
 
 /// Project policies known to the broker.
@@ -220,8 +223,22 @@ impl ProjectPolicies {
         };
         let mut state = self.state.lock().map_err(poisoned)?;
         match active {
-            Some(policy) => {
+            Some(mut policy) => {
                 let digest = policy.digest()?;
+                // Uses counted since the file was last written are kept across a reload.
+                if let Some(earlier) = state.loaded.get(project) {
+                    for rule in &mut policy.rules {
+                        if let Some(counted) = earlier
+                            .policy
+                            .rules
+                            .iter()
+                            .find(|entry| entry.id == rule.id && entry.uses > rule.uses)
+                        {
+                            rule.uses = counted.uses;
+                            rule.last_used = counted.last_used;
+                        }
+                    }
+                }
                 state.loaded.insert(
                     project.to_string(),
                     Entry {
@@ -431,19 +448,56 @@ impl ProjectPolicies {
         Ok(stopped)
     }
 
-    /// Record that `rule` let an operation through. Failing to record never blocks work.
+    /// Record that `rule` let an operation through. Uses are counted in memory and written to
+    /// the policy file at most once per [`USE_RECORD_INTERVAL_SECONDS`] for a project, so a
+    /// run of allowed operations does not rewrite the file each time. Failing to record never
+    /// blocks work.
     pub fn record_use(&self, project: &str, rule: &str, now: u64) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        let Some(entry) = state.loaded.get_mut(project) else {
-            return;
-        };
-        let mut policy = (*entry.policy).clone();
-        policy.record_use(rule, now);
-        let saved = self.store.save_narrowing(&policy);
-        if saved.is_ok() {
+        let due = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Some(entry) = state.loaded.get_mut(project) else {
+                return;
+            };
+            let mut policy = (*entry.policy).clone();
+            policy.record_use(rule, now);
             entry.policy = Arc::new(policy);
+            let saved_at = *state.unsaved_uses.entry(project.to_string()).or_insert(now);
+            now.saturating_sub(saved_at) >= USE_RECORD_INTERVAL_SECONDS
+        };
+        if due {
+            self.save_uses(project);
+        }
+    }
+
+    /// Write the rule uses counted for `project` since its file was last written. Called when
+    /// the interval has passed and when the broker stops.
+    pub fn save_uses(&self, project: &str) {
+        let policy = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.unsaved_uses.remove(project).is_none() {
+                return;
+            }
+            state.loaded.get(project).map(|entry| entry.policy.clone())
+        };
+        // The file is written without holding the lock that every decision takes.
+        if let Some(policy) = policy {
+            let _ = self.store.save_narrowing(&policy);
+        }
+    }
+
+    /// Write every project's counted rule uses.
+    pub fn save_all_uses(&self) {
+        let projects: Vec<String> = self
+            .state
+            .lock()
+            .map(|state| state.unsaved_uses.keys().cloned().collect())
+            .unwrap_or_default();
+        for project in projects {
+            self.save_uses(&project);
         }
     }
 
@@ -587,6 +641,9 @@ fn now_seconds() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
 }
+
+/// How often, at most, the uses of a project's remembered rules are written to its file.
+pub const USE_RECORD_INTERVAL_SECONDS: u64 = 60;
 
 /// Argument names that carry a file target.
 const PATH_ARGUMENTS: [&str; 13] = [
@@ -1244,6 +1301,28 @@ mod tests {
         let active = fixture.policies.active("s1").unwrap();
         assert_eq!(active.policy.rules[0].uses, 1);
         assert_eq!(active.digest, trace.digest);
+
+        // Uses are counted at once and survive a reload, but the file is written at most
+        // once per interval, and when asked to.
+        let on_disk = || match fixture.policies.store().load("robotgame").unwrap() {
+            Loaded::Confirmed(policy) => policy.rules[0].uses,
+            other => panic!("{other:?}"),
+        };
+        fixture.policies.record_use("robotgame", "r1", 43);
+        fixture.policies.reload("robotgame").unwrap();
+        assert_eq!(
+            fixture.policies.active("s1").unwrap().policy.rules[0].uses,
+            2
+        );
+        assert_eq!(on_disk(), 0);
+        fixture
+            .policies
+            .record_use("robotgame", "r1", 42 + USE_RECORD_INTERVAL_SECONDS);
+        assert_eq!(on_disk(), 3);
+        fixture.policies.record_use("robotgame", "r1", 200);
+        assert_eq!(on_disk(), 3);
+        fixture.policies.save_all_uses();
+        assert_eq!(on_disk(), 4);
 
         fixture
             .policies

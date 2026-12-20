@@ -854,9 +854,14 @@ impl ProjectPolicy {
 
     /// Record that `rule` authorized an operation at `now` (Unix seconds).
     pub fn record_use(&mut self, rule: &str, now: u64) {
+        self.record_uses(rule, 1, now);
+    }
+
+    /// Record `count` uses of `rule`, the latest at `now`.
+    pub fn record_uses(&mut self, rule: &str, count: u64, now: u64) {
         if let Some(rule) = self.rules.iter_mut().find(|entry| entry.id == rule) {
-            rule.last_used = Some(now);
-            rule.uses = rule.uses.saturating_add(1);
+            rule.last_used = Some(rule.last_used.map_or(now, |earlier| earlier.max(now)));
+            rule.uses = rule.uses.saturating_add(count);
         }
     }
 
