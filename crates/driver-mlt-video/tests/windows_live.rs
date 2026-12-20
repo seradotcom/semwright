@@ -85,6 +85,7 @@ fn tool(
         dependencies: dependencies.iter().map(|value| (*value).into()).collect(),
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }
 }
 
