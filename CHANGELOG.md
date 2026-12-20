@@ -8,6 +8,24 @@
   commands, and an independent checker reads the saved file to confirm nothing else changed. CI
   runs reference plans on Blender 5.3.1 and 4.5.17; model runs are manual. See
   [Semwright Evals](evals/README.md).
+- Approvals happen only in the Semwright window, which now opens at once for every question. An
+  MCP client is told about the question at the same time and can only decline (which closes the
+  window); its answers can no longer approve. Mark Semwright's tools as always allowed in the
+  client so a person approves once.
+- Looking at a window is no longer handing it over. A window permission granted while the image
+  stayed inside Semwright (`include_image: false`, or text recognition) does not cover a capture
+  that sends the image to the agent; that asks on its own. A capture with `include_image: false`
+  no longer returns the file path.
+- Session permissions end after a period without use (`idle_seconds`, default 10 minutes).
+  Window permissions have their own limits under `[policy.session_grants.window]`: 2 hours,
+  1,000 uses and 15 minutes without use by default. The approval text says that a window
+  permission covers whatever that window shows next.
+- A command whose approval is answered in the Semwright window returns at once, even while the
+  agent's client still shows its own form for that question. No late answer is sent for it.
+- On Windows, windows of password managers, credential prompts and Semwright's own executables are
+  left out of `window.list`, and every command that takes a window reference (capture, text
+  recognition, window actions) refuses them. Protection goes by executable name. The UI Automation
+  tree (`ui.*`) is not filtered yet, so those apps can still be reached through `ui.*`.
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass

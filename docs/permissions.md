@@ -49,25 +49,23 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
   graphical session. Closing the window, Escape, or no answer within two minutes declines.
   **Approve for this session** issues the narrowest permission, `session-command`. A broker
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
-  (no graphical session, no `zenity`), the broker still starts; ordinary changes can then be
-  approved only in a client form (below) and every other approval is refused.
+  (no graphical session, no `zenity`), the broker still starts, and every approval is refused.
 - `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
   its terminal. This mode also offers `session-provider`.
 
-In `--approval-dialog` mode, an MCP client that supports form elicitation is asked first about
-ordinary changes (`mutating_reversible` and `mutating`) to its own requests. It shows **Approve
-once**, **Decline** and **Open the Semwright window**. A client's answer cannot be attributed to a
-person (a client can answer forms with a hook or an automatic mode), so it can approve only that
-single operation, and the operation is recorded as `allow_after_client_confirmation` rather than
-`allow_after_confirmation`. Session permissions, and every `destructive`, `secret_access`,
-`code_execution` or `privilege_sensitive` action, are asked only in the broker's window. A client
-that cannot show the form, or fails to, falls back to the window; a dismissed form declines.
+In `--approval-dialog` mode, the broker's window opens for every question. An MCP client that
+supports form elicitation is told about its own request at the same time, with **Answer in the
+Semwright window** and **Decline**. Declining there closes the window and declines. Nothing a
+client sends can approve: a client's answer cannot be attributed to a person (a client can answer
+forms with a hook or an automatic mode), so approving happens only in the window. A client that
+cannot show the form, fails, or closes it leaves the question to the window. Mark Semwright's
+tools as always allowed in the agent client, so the person approves once, in Semwright, instead
+of twice.
 
-Apart from those single ordinary approvals, the question and the answer stay inside the broker process. Other broker I/O,
+The approval itself stays inside the broker process. Other broker I/O,
 including Semwright's own desktop input, is blocked while the question is open, so an agent
 cannot use Semwright to answer it. No `confirmed:true`, `--yes` or recipe input substitutes for
-this decision, and an MCP elicitation response counts only as the single ordinary approval
-described above. A tool outside Semwright that controls the same
+this decision, and an MCP elicitation response can only decline. A tool outside Semwright that controls the same
 desktop could still press the window's buttons; use the console mode when that matters. A
 systemd user service has no approval console and returns `ConsentRequired`.
 
@@ -169,6 +167,12 @@ max_operations = 200            # 1..=10000
 max_operations_per_minute = 60  # 1..=600
 max_consecutive_failures = 3    # 1..=100
 max_items_per_operation = 25    # 1..=10000
+idle_seconds = 600              # 1..=28800; a permission unused this long ends
+
+[policy.session_grants.window]  # looking at one window (capture, text recognition)
+ttl_seconds = 7200              # 1..=28800
+max_operations = 1000           # 1..=10000
+idle_seconds = 900              # 1..=28800
 ```
 
 When a prompt appears for an operation that a permission would otherwise cover, the console
