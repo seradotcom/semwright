@@ -3,7 +3,10 @@
 //! window reference, and the UI Automation tree (`ui.*`).
 use semwright_platform_windows_sys::window;
 use semwright_types::{Error, ErrorCode};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// Executables whose windows Semwright never lists, captures, reads or sends input to:
 /// password managers, Windows credential and sign-in prompts, and Semwright itself (its
@@ -55,29 +58,56 @@ pub(crate) fn protected_error() -> Error {
     )
 }
 
+/// Whether a process is protected, from its executable image if it could be read.
+fn classify(image: Option<&Path>, unidentified_allowed: bool) -> bool {
+    match image {
+        Some(image) => protected_image(Some(image)),
+        None => !unidentified_allowed,
+    }
+}
+
 /// Remembers which processes are protected, keyed by process id and start time so a reused
 /// process id is looked up again.
+///
+/// A process whose executable cannot be read counts as protected: the check fails closed.
+/// The one exception is a process named with `allow_unidentified`, which the UI Automation
+/// actor uses for the owner of the desktop root (`csrss.exe`, which refuses every query) so the
+/// desktop itself stays walkable; its children are checked on their own.
 #[derive(Default)]
-pub(crate) struct ProtectedProcesses(BTreeMap<u32, (u64, bool)>);
+pub(crate) struct ProtectedProcesses {
+    known: BTreeMap<u32, (u64, bool)>,
+    unidentified_allowed: BTreeSet<u32>,
+}
 
 /// Processes remembered at once; the cache is cleared when it grows past this.
 const MAX_REMEMBERED: usize = 4096;
 
 impl ProtectedProcesses {
+    /// Let one process that cannot be identified through (see the type's documentation).
+    pub(crate) fn allow_unidentified(&mut self, pid: u32) {
+        self.unidentified_allowed.insert(pid);
+    }
+
     pub(crate) fn is_protected(&mut self, pid: u32) -> bool {
-        // A process that refuses even a query handle (csrss.exe and other system processes)
-        // reports generation 0; its image is looked up the same way.
-        let start = window::process_creation_time(pid).unwrap_or(0);
-        if let Some((known, protected)) = self.0.get(&pid)
+        // A process that refuses even a query handle has no readable start time. Its answer is
+        // never cached, so a later process that reuses the id is looked up again.
+        let start = window::process_creation_time(pid).ok();
+        if let Some(start) = start
+            && let Some((known, protected)) = self.known.get(&pid)
             && *known == start
         {
             return *protected;
         }
-        let protected = protected_image(window::process_image(pid).as_deref());
-        if self.0.len() >= MAX_REMEMBERED {
-            self.0.clear();
+        let protected = classify(
+            window::process_image(pid).as_deref(),
+            self.unidentified_allowed.contains(&pid),
+        );
+        if let Some(start) = start {
+            if self.known.len() >= MAX_REMEMBERED {
+                self.known.clear();
+            }
+            self.known.insert(pid, (start, protected));
         }
-        self.0.insert(pid, (start, protected));
         protected
     }
 }
@@ -112,6 +142,25 @@ mod tests {
         // A test binary is not protected, and asking again answers from the cache.
         assert!(!known.is_protected(pid));
         assert!(!known.is_protected(pid));
-        assert_eq!(known.0.len(), 1);
+        assert_eq!(known.known.len(), 1);
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_identified_is_protected_unless_allowed() {
+        assert!(classify(None, false));
+        assert!(!classify(None, true));
+        // An allowed process is still judged by its image when the image can be read.
+        assert!(classify(
+            Some(Path::new(r"C:\Program Files\KeePassXC\KeePassXC.exe")),
+            true
+        ));
+        assert!(!classify(Some(Path::new(r"C:\Windows\notepad.exe")), false));
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_fails_closed_and_is_not_remembered() {
+        let mut known = ProtectedProcesses::default();
+        assert!(known.is_protected(u32::MAX - 2));
+        assert!(known.known.is_empty());
     }
 }
