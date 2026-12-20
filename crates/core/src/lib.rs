@@ -532,8 +532,7 @@ impl Broker {
             .unwrap_or_default();
         let conditions = semwright_policy::Conditions {
             root,
-            // No platform names the running program of an application yet.
-            executables: BTreeMap::new(),
+            executables: projects.running_programs(),
             provider_versions: self
                 .providers()
                 .into_iter()
@@ -568,6 +567,23 @@ impl Broker {
                     .with_attribute("project", json!(project))
                     .with_attribute("error", json!(error.message)),
             ),
+        }
+    }
+    /// A platform backend saw which program `application` is running as. When that is a
+    /// different program than before, every project in use is checked again, so rules tied to
+    /// the earlier program stop applying. Never call this with what a client claims.
+    pub fn note_running_program(
+        &self,
+        application: &str,
+        identity: Option<&semwright_types::AppIdentity>,
+    ) {
+        let Some(projects) = self.projects() else {
+            return;
+        };
+        if projects.set_running_program(application, identity) {
+            for project in projects.loaded() {
+                self.revalidate_project(&projects, &project);
+            }
         }
     }
     /// Trusted host initialization: the surface that asks the owner how a new project starts.
@@ -2864,6 +2880,9 @@ impl Broker {
 
     pub async fn shutdown(&self) {
         self.runtime_stop.cancel();
+        if let Some(projects) = self.projects() {
+            projects.save_all_uses();
+        }
         let outstanding = {
             let mut active = self
                 .active_calls
