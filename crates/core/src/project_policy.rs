@@ -73,6 +73,57 @@ impl ResolvedOperation {
     }
 }
 
+/// What an approval may offer beyond this one operation, built by the broker from the
+/// operation it resolved. The surface shows `rule.describe()` as written and answers with a
+/// choice only; it cannot change the rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RememberOffer {
+    pub project: String,
+    pub project_name: String,
+    pub rule: Rule,
+    pub guarantee: Guarantee,
+    /// The same rule can be kept for this session only, without saving it.
+    pub task_available: bool,
+}
+
+/// A project a session asked to work in that has no permission policy yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectIntro {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    /// Applications with a running driver that works inside the project folder.
+    pub driver_apps: Vec<String>,
+}
+
+/// The owner's first choice for a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRun {
+    /// Apply the usual starting policy now.
+    StartWorking,
+    /// Prepare the starting policy for review; nothing applies until it is confirmed.
+    SetUp,
+    Declined,
+}
+
+/// The Semwright surface that asks the owner how a new project starts. It only returns the
+/// choice; the broker writes the policy.
+#[async_trait::async_trait]
+pub trait ProjectSetup: Send + Sync {
+    async fn first_run(
+        &self,
+        intro: ProjectIntro,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<FirstRun>;
+}
+
+/// Broker commands that only remove authority from a project policy. The project layer has
+/// no opinion on them; the global policy still decides.
+const NARROWING_COMMANDS: [&str; 2] = ["permissions.revoke", "permissions.suspend"];
+
+/// Most rules one session keeps for its own duration.
+const MAX_TASK_RULES: usize = 64;
+
 /// The global decision, the project verdict and what they combine to.
 #[derive(Debug, Clone)]
 pub struct ProjectDecision {
@@ -83,6 +134,10 @@ pub struct ProjectDecision {
     /// Absent together with `project`.
     pub resolved: Option<ResolvedOperation>,
     pub active: Option<ActiveProject>,
+    /// The question was removed by a rule the owner allowed for this session only.
+    pub under_task: bool,
+    /// Present when the operation asks and the owner could stop the question for good.
+    pub remember: Option<RememberOffer>,
 }
 
 impl ProjectDecision {
@@ -122,8 +177,11 @@ struct Binding {
 struct State {
     loaded: BTreeMap<String, Entry>,
     sessions: BTreeMap<String, Binding>,
-    /// Owner-granted folders each running driver can write to, by provider identity.
-    workspaces: BTreeMap<String, Vec<PathBuf>>,
+    /// Application and owner-granted writable folders of each running driver, by provider
+    /// identity.
+    workspaces: BTreeMap<String, (Option<String>, Vec<PathBuf>)>,
+    /// Rules the owner allowed for one session only. Never saved.
+    task_rules: BTreeMap<String, Vec<Rule>>,
 }
 
 /// Project policies known to the broker.
@@ -190,10 +248,11 @@ impl ProjectPolicies {
         self.reload(project)?;
         let mut state = self.state.lock().map_err(poisoned)?;
         if !state.loaded.contains_key(project) {
-            state.sessions.remove(session);
+            // Asking for a project without a policy changes nothing for the session.
             return Ok(Bound::NeedsSetup);
         }
-        // A session that already works under a limit can only narrow it.
+        // A session that already works under a limit can only narrow it, and cannot leave it
+        // by moving to another project and back.
         let task_limit = match state.sessions.get(session) {
             Some(binding) if binding.project == project => {
                 match (&binding.task_limit, task_limit) {
@@ -201,6 +260,12 @@ impl ProjectPolicies {
                     (Some(current), None) => Some(current.clone()),
                     (None, new) => new,
                 }
+            }
+            Some(binding) if binding.task_limit.is_some() => {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "This session works under a task limit and cannot change project",
+                ));
             }
             _ => task_limit,
         };
@@ -220,7 +285,49 @@ impl ProjectPolicies {
     pub fn revoke_session(&self, session: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.sessions.remove(session);
+            state.task_rules.remove(session);
         }
+    }
+
+    /// Keep `rule` for `session` only, after the owner chose that on a Semwright surface.
+    pub fn allow_for_task(&self, session: &str, rule: Rule) -> Result<()> {
+        let mut state = self.state.lock().map_err(poisoned)?;
+        let rules = state.task_rules.entry(session.to_string()).or_default();
+        if rules.len() >= MAX_TASK_RULES {
+            return Err(Error::new(
+                ErrorCode::ResourceExhausted,
+                "This session holds too many task permissions",
+            ));
+        }
+        rules.push(rule);
+        Ok(())
+    }
+
+    /// Applications whose running driver can write only inside `root`.
+    pub fn driver_apps_inside(&self, root: &Path) -> Vec<String> {
+        let Some(root) = real(root) else {
+            return Vec::new();
+        };
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let apps: BTreeSet<String> = state
+            .workspaces
+            .values()
+            .filter(|(_, folders)| {
+                !folders.is_empty()
+                    && folders
+                        .iter()
+                        .all(|folder| real(folder).is_some_and(|folder| folder.starts_with(&root)))
+            })
+            .filter_map(|(app, _)| app.clone())
+            .collect();
+        apps.into_iter().collect()
+    }
+
+    /// Write a first policy as a proposal for the owner to review.
+    pub fn propose(&self, policy: &ProjectPolicy) -> Result<()> {
+        self.store.propose(policy)
     }
 
     /// The policy `session` works under. A poisoned lock reports none, which leaves every
@@ -239,12 +346,19 @@ impl ProjectPolicies {
 
     /// Record the owner-granted folders a running driver can write to; none forgets the
     /// driver. Only the host that launched the driver calls this.
-    pub fn set_provider_workspace(&self, provider: &str, folders: Vec<PathBuf>) {
+    pub fn set_provider_workspace(
+        &self,
+        provider: &str,
+        application: Option<String>,
+        folders: Vec<PathBuf>,
+    ) {
         if let Ok(mut state) = self.state.lock() {
             if folders.is_empty() {
                 state.workspaces.remove(provider);
             } else {
-                state.workspaces.insert(provider.to_string(), folders);
+                state
+                    .workspaces
+                    .insert(provider.to_string(), (application, folders));
             }
         }
     }
@@ -253,7 +367,7 @@ impl ProjectPolicies {
         self.state
             .lock()
             .ok()
-            .and_then(|state| state.workspaces.get(provider).cloned())
+            .and_then(|state| state.workspaces.get(provider).map(|entry| entry.1.clone()))
             .unwrap_or_default()
     }
 
@@ -333,11 +447,12 @@ impl ProjectPolicies {
         }
     }
 
-    /// Decide one operation for `active`, given the global decision already taken.
+    /// Decide one operation of `session`, given the global decision already taken.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide(
         &self,
         global: Decision,
-        active: Option<ActiveProject>,
+        session: &str,
         descriptor: &CommandDescriptor,
         metadata: &Metadata,
         args: &Value,
@@ -345,13 +460,22 @@ impl ProjectPolicies {
         provider: Option<&str>,
         grants: &[semwright_policy::FilesystemGrant],
     ) -> ProjectDecision {
-        let Some(active) = active else {
+        // A typed operation belongs to the application its driver was installed for; an
+        // application named in the arguments counts only for commands that take a target.
+        let application = if metadata.source == SourceKind::Driver {
+            metadata.app.as_deref()
+        } else {
+            application
+        };
+        let Some(active) = self.active(session) else {
             return ProjectDecision {
                 combined: global.clone(),
                 global,
                 project: None,
                 resolved: None,
                 active: None,
+                under_task: false,
+                remember: None,
             };
         };
         let workspace = provider
@@ -380,14 +504,87 @@ impl ProjectPolicies {
                 resolve: None,
             };
         }
+        // Looking that touches no application (the broker's own catalog, plans, status and
+        // permission reports) is not what the row for unlisted applications is about.
+        // The same holds for the broker's own commands that can only remove authority: asking
+        // before a rule is stopped adds a question and protects nothing.
+        let only_narrows = metadata.source == SourceKind::Builtin
+            && NARROWING_COMMANDS.contains(&descriptor.name.as_str());
+        if outcome.verdict == Verdict::Ask
+            && application.is_none()
+            && ((outcome.source == Source::OtherApps && descriptor.risk == Risk::ReadOnly)
+                || only_narrows)
+        {
+            outcome = Outcome {
+                verdict: Verdict::Allow,
+                source: Source::Rows,
+                reason: "Looking that touches no application is not limited by the project".into(),
+                resolve: None,
+            };
+        }
+        // A question can be answered for longer than once only when it is the ordinary one:
+        // a typed, delegable operation inside the project that a row asks about. A policy on
+        // hold, a sensitive class, free-form input and anything outside the project always ask.
+        let mut under_task = false;
+        let mut remember = None;
+        if outcome.verdict == Verdict::Ask
+            && resolved.inside_project
+            && matches!(
+                outcome.source,
+                Source::App(_) | Source::OtherApps | Source::Effect(_)
+            )
+            && let Ok(rule) = Rule::from_request(
+                &resolved.request(),
+                uuid::Uuid::new_v4().simple().to_string(),
+                "approval",
+                now_seconds(),
+            )
+        {
+            let kept = self.state.lock().ok().and_then(|state| {
+                state
+                    .task_rules
+                    .get(session)?
+                    .iter()
+                    .find(|kept| kept.covers(&resolved.request()))
+                    .map(|kept| kept.id.clone())
+            });
+            match kept {
+                Some(id) => {
+                    under_task = true;
+                    outcome = Outcome {
+                        verdict: Verdict::Allow,
+                        source: Source::Rule(id),
+                        reason: "Allowed by the owner for this task".into(),
+                        resolve: None,
+                    };
+                }
+                None => {
+                    remember = Some(RememberOffer {
+                        project: active.id.clone(),
+                        project_name: active.policy.name.clone(),
+                        rule,
+                        guarantee: resolved.guarantee,
+                        task_available: true,
+                    });
+                }
+            }
+        }
         ProjectDecision {
             combined: combine(&global, &outcome, descriptor.risk),
             global,
             project: Some(outcome),
             resolved: Some(resolved),
             active: Some(active),
+            under_task,
+            remember,
         }
     }
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// Argument names that carry a file target.
@@ -458,7 +655,8 @@ pub fn resolve_operation(
     workspace: &[PathBuf],
     grants: &[semwright_policy::FilesystemGrant],
 ) -> ResolvedOperation {
-    let typed = metadata.source == SourceKind::Driver && !metadata.untrusted_metadata;
+    // The same line session permissions draw: typed operations of an installed driver.
+    let typed = metadata.source == SourceKind::Driver;
     let name = descriptor.name.as_str();
     let mutates = descriptor.risk.mutates();
     let root = real(Path::new(&project.root));
@@ -626,7 +824,7 @@ mod tests {
             aliases: Vec::new(),
             tags: Vec::new(),
             object_types: Vec::new(),
-            untrusted_metadata: false,
+            untrusted_metadata: true,
             descriptor_sha256: String::new(),
         }
     }
@@ -671,7 +869,7 @@ mod tests {
     ) -> ProjectDecision {
         fixture.policies.decide(
             global,
-            fixture.policies.active(session),
+            session,
             descriptor,
             &driver(),
             &args,
@@ -717,9 +915,11 @@ mod tests {
         assert_eq!(unplaced.combined, Decision::RequireConfirmation);
 
         let elsewhere = tempfile::tempdir().unwrap();
-        fixture
-            .policies
-            .set_provider_workspace("driver:blender", vec![elsewhere.path().into()]);
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![elsewhere.path().into()],
+        );
         let outside = decide(
             &fixture,
             "s1",
@@ -731,6 +931,7 @@ mod tests {
 
         fixture.policies.set_provider_workspace(
             "driver:blender",
+            Some("org.blender.Blender".into()),
             vec![fixture.project.path().join("assets")],
         );
         let inside = decide(
@@ -758,9 +959,11 @@ mod tests {
     fn file_targets_are_placed_by_their_real_location() {
         let fixture = fixture();
         let workspace = fixture.project.path().join("assets");
-        fixture
-            .policies
-            .set_provider_workspace("driver:blender", vec![workspace.clone()]);
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![workspace.clone()],
+        );
         fixture.policies.bind("s1", "robotgame", None).unwrap();
         let export = descriptor("blender.export.glb", Risk::Mutating, &[]);
 
@@ -826,6 +1029,7 @@ mod tests {
         let fixture = fixture();
         fixture.policies.set_provider_workspace(
             "driver:blender",
+            Some("org.blender.Blender".into()),
             vec![fixture.project.path().join("assets")],
         );
         fixture.policies.bind("s1", "robotgame", None).unwrap();
@@ -842,9 +1046,11 @@ mod tests {
         let fixture = fixture();
         let workspace = fixture.project.path().join("assets");
         std::fs::write(workspace.join("robot.glb"), b"old").unwrap();
-        fixture
-            .policies
-            .set_provider_workspace("driver:blender", vec![workspace]);
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![workspace],
+        );
         fixture.policies.bind("s1", "robotgame", None).unwrap();
         let export = descriptor("blender.export.glb", Risk::Mutating, &[]);
         let args = json!({"path": "robot.glb"});
@@ -911,6 +1117,7 @@ mod tests {
         let fixture = fixture();
         fixture.policies.set_provider_workspace(
             "driver:blender",
+            Some("org.blender.Blender".into()),
             vec![fixture.project.path().join("assets")],
         );
         let looking = TaskLimit {
@@ -951,6 +1158,7 @@ mod tests {
         let fixture = fixture();
         fixture.policies.set_provider_workspace(
             "driver:blender",
+            Some("org.blender.Blender".into()),
             vec![fixture.project.path().join("assets")],
         );
         fixture.policies.bind("s1", "robotgame", None).unwrap();
@@ -975,5 +1183,184 @@ mod tests {
         );
         assert_eq!(decision.combined, Decision::RequireConfirmation);
         assert_eq!(decision.project.unwrap().source, Source::Held);
+    }
+
+    #[test]
+    fn an_ordinary_question_offers_a_rule_and_a_task_permission() {
+        let fixture = fixture();
+        let workspace = fixture.project.path().join("assets");
+        std::fs::write(workspace.join("robot.glb"), b"old").unwrap();
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![workspace],
+        );
+        assert_eq!(
+            fixture.policies.driver_apps_inside(fixture.project.path()),
+            ["org.blender.Blender"]
+        );
+        fixture.policies.bind("s1", "robotgame", None).unwrap();
+        fixture.policies.bind("s2", "robotgame", None).unwrap();
+        let export = descriptor("blender.export.glb", Risk::Mutating, &[]);
+        let args = json!({"path": "robot.glb"});
+        let asked = decide(
+            &fixture,
+            "s1",
+            Decision::RequireConfirmation,
+            &export,
+            args.clone(),
+        );
+        let offer = asked.remember.clone().unwrap();
+        assert_eq!(offer.project_name, "RobotGame");
+        assert_eq!(offer.guarantee, Guarantee::TypedOperation);
+        assert!(offer.rule.describe().contains("blender.export.glb"));
+
+        fixture.policies.allow_for_task("s1", offer.rule).unwrap();
+        let kept = decide(
+            &fixture,
+            "s1",
+            Decision::RequireConfirmation,
+            &export,
+            args.clone(),
+        );
+        assert!(kept.under_task && kept.remember.is_none());
+        assert_eq!(kept.combined, Decision::Allow);
+        // It is this session's only, saves nothing and ends with the session.
+        let other = decide(
+            &fixture,
+            "s2",
+            Decision::RequireConfirmation,
+            &export,
+            args.clone(),
+        );
+        assert_eq!(other.combined, Decision::RequireConfirmation);
+        assert!(
+            fixture
+                .policies
+                .active("s1")
+                .unwrap()
+                .policy
+                .rules
+                .is_empty()
+        );
+        fixture.policies.revoke_session("s1");
+        fixture.policies.bind("s1", "robotgame", None).unwrap();
+        let again = decide(&fixture, "s1", Decision::RequireConfirmation, &export, args);
+        assert_eq!(again.combined, Decision::RequireConfirmation);
+
+        // Nothing longer than once is offered for what always asks or is denied.
+        let delete = descriptor("blender.file.save", Risk::Destructive, &[]);
+        let sensitive = decide(
+            &fixture,
+            "s1",
+            Decision::RequireConfirmation,
+            &delete,
+            json!({"path": "robot.glb"}),
+        );
+        assert!(sensitive.remember.is_none());
+        let outside = decide(
+            &fixture,
+            "s1",
+            Decision::RequireConfirmation,
+            &export,
+            json!({"path": "/tmp/robot.glb"}),
+        );
+        assert!(outside.remember.is_none());
+    }
+
+    #[test]
+    fn looking_without_an_application_is_left_to_the_global_policy() {
+        let fixture = fixture();
+        fixture.policies.bind("s1", "robotgame", None).unwrap();
+        let plan = descriptor("route.plan", Risk::ReadOnly, &[]);
+        let core = Metadata {
+            source: SourceKind::Builtin,
+            provider: "semwright-core".into(),
+            app: None,
+            ..driver()
+        };
+        let decision = fixture.policies.decide(
+            Decision::Allow,
+            "s1",
+            &plan,
+            &core,
+            &json!({}),
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(decision.combined, Decision::Allow);
+        let revoke = fixture.policies.decide(
+            Decision::Allow,
+            "s1",
+            &descriptor("permissions.revoke", Risk::Mutating, &[]),
+            &core,
+            &json!({}),
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(revoke.combined, Decision::Allow);
+        // A driver cannot borrow that name.
+        let borrowed = fixture.policies.decide(
+            Decision::Allow,
+            "s1",
+            &descriptor("permissions.revoke", Risk::Mutating, &[]),
+            &Metadata {
+                app: None,
+                ..driver()
+            },
+            &json!({}),
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(borrowed.combined, Decision::RequireConfirmation);
+        // Looking at an application that is not listed still asks.
+        let listed = fixture.policies.decide(
+            Decision::Allow,
+            "s1",
+            &descriptor("ui.tree", Risk::ReadOnly, &[]),
+            &core,
+            &json!({}),
+            Some("org.example.Mail"),
+            None,
+            &[],
+        );
+        assert_eq!(listed.combined, Decision::RequireConfirmation);
+    }
+
+    #[test]
+    fn a_task_limit_cannot_be_left_by_changing_project() {
+        let fixture = fixture();
+        let other = ProjectPolicy::start_working(
+            "other",
+            "Other",
+            fixture.project.path().to_str().unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        fixture.policies.confirm(&other).unwrap();
+        let looking = TaskLimit {
+            apps: None,
+            folders: None,
+            read_only: true,
+        };
+        fixture
+            .policies
+            .bind("s1", "robotgame", Some(looking))
+            .unwrap();
+        assert!(fixture.policies.bind("s1", "other", None).is_err());
+        assert!(matches!(
+            fixture.policies.bind("s1", "unknown", None).unwrap(),
+            Bound::NeedsSetup
+        ));
+        let active = fixture.policies.active("s1").unwrap();
+        assert_eq!(active.id, "robotgame");
+        assert!(active.task_limit.unwrap().read_only);
+        // Without a limit a session may move between projects.
+        fixture.policies.bind("s2", "robotgame", None).unwrap();
+        fixture.policies.bind("s2", "other", None).unwrap();
+        assert_eq!(fixture.policies.active("s2").unwrap().id, "other");
     }
 }

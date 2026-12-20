@@ -463,6 +463,12 @@ impl Scope {
     pub fn project(&mut self, trace: crate::project_policy::ProjectTrace) {
         self.record.project = Some(trace);
     }
+    /// The rule the owner kept while answering this operation's question.
+    pub fn project_rule(&mut self, rule: &str) {
+        if let Some(trace) = self.record.project.as_mut() {
+            trace.rule = Some(rule.into());
+        }
+    }
     pub fn grant(&mut self, grant: &str) {
         self.record.grant = Some(grant.into());
     }
