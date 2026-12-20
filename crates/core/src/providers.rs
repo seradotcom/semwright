@@ -1295,6 +1295,7 @@ impl Broker {
                             grant_offer: None,
                             escalation: None,
                             pairing: Some(prompt.clone()),
+                            remember: None,
                             shown: shown.clone(),
                         },
                         cancellation.clone(),

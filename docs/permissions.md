@@ -246,9 +246,9 @@ client in `execution.policy_decision`.
 An operation that put a question to someone also carries `approval`: `shown` lists where the
 question actually went (`client` when it was delivered to the requesting client, `window` for the
 broker's approval window, `console` for the terminal), and `answer` is one of `approved_once`,
-`approved_for_session`, `declined`, `expired`, `cancelled`, `failed` or `not_shown`
-(no surface could show it). Counting records with a non-empty `shown` gives the number of
-prompts a person saw, rather than the number of decisions.
+`approved_for_session`, `approved_for_task`, `approved_and_remembered`, `declined`, `expired`,
+`cancelled`, `failed` or `not_shown` (no surface could show it). Counting records with a
+non-empty `shown` gives the number of prompts a person saw, rather than the number of decisions.
 
 Application scope, capability grants, filesystem roots and `policy.deny` are evaluated for
 every operation before a session permission is consulted. A session permission can only
@@ -258,6 +258,88 @@ Portal permission is an additional boundary. Approving a broker action does not 
 a compositor's chooser; approving a chooser does not grant every command in the broker.
 Do not give a model direct access to the operator terminal or a separate unrestricted
 shell and then expect this boundary to contain it.
+
+## Project permissions
+
+A project policy is the owner's standing answer for one project folder: which applications an
+agent may look at or change there, which kinds of effect are allowed, asked about or denied,
+and which approvals were remembered. It sits below the global policy and can only narrow it,
+with one exception that mirrors session permissions: it can remove a repeated question for an
+ordinary typed operation.
+
+The principle is maximum autonomy with the minimum authority needed.
+
+### What decides an operation
+
+Every operation is decided on its own, in this order:
+
+1. The global policy. A global denial is final.
+2. The project's "never" entries, then the task limit of the session.
+3. The strictest of the application row and the row of each effect the operation has
+   (create, modify, overwrite or delete a file, leave the project, render, export, hand over
+   an image, run code, publish, install, clipboard, take focus, pointer or keyboard input).
+4. Sensitive classes, effects that cannot be delegated (delete, run code, publish, install)
+   and free-form input always ask, whatever the rows say.
+5. Rows that allow, and then remembered rules.
+
+A session asks to work in a project by name. Naming a project gives nothing by itself: the
+policy removes a question only for an operation the broker places inside the project from its
+own facts, which are a file target under the project folder or a driver whose writable folders
+are all under it. A change the broker cannot place asks. A target outside the folder counts as
+leaving the project.
+
+### Starting a project
+
+The first time a session asks to work in a folder without a policy, the owner is asked once:
+
+- **Start working** applies the starting policy. Usual work inside the project is allowed,
+  modifying or overwriting files, handing over images and pointer or keyboard input ask, and
+  deleting, leaving the project, running code, publishing, installing, the clipboard and taking
+  focus are denied.
+- **Set up permissions** writes the same policy as a proposal. Nothing applies until the owner
+  confirms it.
+
+Until a policy is confirmed, every operation asks exactly as it does without a project.
+
+### Remembering an approval
+
+When an ordinary typed operation inside the project asks, the approval shows the exact rule
+that can be kept: the command, the application, the folder and the effects it may have. The
+owner can approve once, keep the rule for the rest of the session, or remember it for the
+project. The answer carries only that choice. The broker keeps the rule it showed, so no
+surface can save a different one, and an agent can never create, widen or renew a rule.
+
+Rules are checked on every operation and are never turned into stored permissions. Suspending
+or revoking one takes effect on the next operation in every session. A rule saved for one
+integration version is sent back for review when the integration is updated, and an update
+never widens it.
+
+### Task limits
+
+A session may work under a limit that narrows the project policy for one task: only some
+applications, only some folders, or looking only. A limit can be narrowed again but not
+widened, and a session under a limit cannot move to another project to leave it. With a folder
+limit, a change whose target is unknown or outside those folders is refused.
+
+### Where policies live and who can change them
+
+Each project has two files in Semwright's private state directory, under `permissions/`: a
+working file and the copy the owner last confirmed. Only the confirmed copy has authority. An
+edit that removes authority applies at once; an edit that adds any waits until the owner
+confirms the listed changes in Semwright. If the project folder is moved, the whole policy is
+put on hold and every operation asks until the owner confirms it again.
+
+The audit log records, for each operation of a session that works in a project, the project,
+the digest of the policy in force, its verdict and the rule that applied. Decisions read
+`allow_under_project_policy` or `allow_under_task_permission` when a question was removed.
+
+### What this does not cover
+
+Semwright governs only what goes through it. An agent that also has its own terminal or file
+tools can still use them, and a process running as the same user can rewrite the policy files:
+the confirmed copy detects an edited working file, it does not stop that. Keeping an agent to
+Semwright alone, or running it under another account, closes that gap; Semwright does not do
+it for you.
 
 ## Cross-root artifact transfer
 

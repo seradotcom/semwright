@@ -429,6 +429,7 @@ mod tests {
             grant_offer: offer,
             escalation: None,
             pairing: None,
+            remember: None,
             shown: Default::default(),
         }
     }
