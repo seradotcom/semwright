@@ -348,7 +348,15 @@ and installing). A global denial is never resolvable from a project.
 
 `permissions.project.use` only relaxes operations the broker itself places inside the project.
 A task limit passed with it can only narrow, binding the same project again keeps the limit,
-and a session under a task limit cannot switch to another project.
+and a session under a task limit cannot switch to another project. Naming a new project with a
+`--root` folder asks the owner how it starts, at most three times per session; after that a new
+project waits until the owner sets it up. The name a client gives is only its label for the
+project, not an identity: a setup surface shows it as the client's label next to the folder
+the broker resolved, and the folder is what the policy covers.
+
+`permissions.list` shows an agent which operations skip a question in the current project.
+That is the purpose of the report, so give a project only the rules you are comfortable with an
+agent knowing about and using.
 
 None of these commands can give a project more permissions. `revoke` only removes or stops
 rules and ends every session permission issued under them; adding, resuming or widening a rule
