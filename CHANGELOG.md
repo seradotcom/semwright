@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
+  `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
+  app's controls until it closes (pinned to that process run). Typing text, input, other apps
+  and controls named like Delete, Send, Pay or Run still ask. See
+  [App permissions](docs/permissions.md#app-permissions-windows).
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
   human interventions (approval questions a person actually saw, by answer and surface) and
   unneeded authority (session grants issued during the task that it never used).
