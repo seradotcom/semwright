@@ -27,6 +27,12 @@
   the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
   changes) wait until three seconds after the last input. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
+  `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
+  app's controls until it closes (pinned to that process run). Typing text, input, other apps,
+  web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
+  or Run still ask. See
+  [App permissions](docs/permissions.md#app-permissions-windows).
 - Project permissions place every file target of an operation, not only the first, before a
   project removes a question, and a driver that can write outside the project must also be
   given a target inside its own folders. Rule uses are written to the policy file at most once
