@@ -191,6 +191,28 @@ impl ProjectStore {
         }
     }
 
+    /// Identifiers of every project with a policy file, confirmed or proposed, sorted. Files
+    /// whose names are not project identifiers are skipped.
+    pub fn ids(&self) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let id = name
+                .strip_suffix(".confirmed.json")
+                .or_else(|| name.strip_suffix(".json"));
+            if let Some(id) = id.filter(|id| valid_id(id)) {
+                ids.insert(id.to_string());
+            }
+        }
+        Ok(ids.into_iter().collect())
+    }
+
     /// Why the working file of `id` is being ignored, when it is. The confirmed policy stays
     /// in force meanwhile, so surfaces that list permissions show this to the owner.
     pub fn working_problem(&self, id: &str) -> Option<String> {
@@ -528,5 +550,18 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, dir.path().join("robotgame.confirmed.json"))
             .unwrap();
         assert!(store.load("robotgame").is_err());
+    }
+
+    #[test]
+    fn ids_lists_each_project_once() {
+        let dir = private_dir();
+        let store = ProjectStore::new(dir.path());
+        assert!(store.ids().unwrap().is_empty());
+        let policy = ProjectPolicy::start_working("robot", "Robot", "/robot", Vec::new()).unwrap();
+        store.confirm(&policy).unwrap();
+        let other = ProjectPolicy::start_working("film", "Film", "/film", Vec::new()).unwrap();
+        store.propose(&other).unwrap();
+        fs::write(dir.path().join("not a project.json"), b"{}").unwrap();
+        assert_eq!(store.ids().unwrap(), vec!["film", "robot"]);
     }
 }
