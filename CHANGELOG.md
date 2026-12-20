@@ -12,6 +12,14 @@
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux
   (`process::app_identity`) can produce it; macOS does not yet.
+- Unattended runs: the owner can let an agent keep working while nobody is at the computer.
+  `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
+  and a failure limit) makes every operation that would ask a person return at once with
+  `ConsentRequired` and a `deferred` object instead of waiting, and records it as pending for the
+  owner. A run never adds authority. It ends on any of its limits and then refuses changes until
+  the owner closes it. On Windows, changes to the desktop are deferred while the screen is locked.
+  `run.report` and the report files list what was done, pending and failed. See
+  [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
