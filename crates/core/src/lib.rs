@@ -4,6 +4,7 @@ mod catalog;
 pub mod governed;
 mod jobs;
 mod project_graph;
+pub mod project_policy;
 pub use project_graph::RebuildCatalogSnapshot;
 mod native_reads;
 mod operation_permits;
@@ -22,9 +23,9 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE,
-    argument_items, confirmation_summary, control_caution, displayed_summary_len, is_ui_action,
-    is_window_view, reject_reserved_arguments,
+    Authorization, Decision, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
+    WINDOW_CAPTURE, argument_items, confirmation_summary, control_caution, displayed_summary_len,
+    is_ui_action, is_window_view, reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
@@ -67,6 +68,8 @@ impl ApprovalShown {
         let answer = match answer {
             Ok(ApprovalAnswer::Once) => "approved_once",
             Ok(ApprovalAnswer::Session(_)) => "approved_for_session",
+            Ok(ApprovalAnswer::Task) => "approved_for_task",
+            Ok(ApprovalAnswer::Remember) => "approved_and_remembered",
             Ok(ApprovalAnswer::Declined) => "declined",
             Err(_) if shown.is_empty() => "not_shown",
             Err(error) if error.code == ErrorCode::ConsentRequired => "expired",
@@ -95,6 +98,9 @@ pub struct Approval {
     /// Present when a plugin asks to connect rather than an agent asking to run a command.
     /// Such a question goes only to the person at the desktop.
     pub pairing: Option<PairingPrompt>,
+    /// Present when the owner may keep this answer for the task or remember it for the
+    /// project. The rule shown is the rule that would be kept.
+    pub remember: Option<project_policy::RememberOffer>,
     /// Filled by the approver with the surfaces it showed the question on.
     pub shown: ApprovalShown,
 }
@@ -112,6 +118,13 @@ pub enum ApprovalAnswer {
     /// This operation, plus a bounded session grant of the given scope. Ignored unless
     /// the request carried a grant offer.
     Session(GrantScope),
+    /// This operation, plus the offered project rule for the rest of this session, unsaved.
+    /// Counts as once unless the request carried a remember offer that allows it.
+    Task,
+    /// This operation, plus the offered rule saved in the project's policy. Only a Semwright
+    /// surface the owner acts on may answer this. Counts as once unless the request carried
+    /// a remember offer.
+    Remember,
 }
 impl From<bool> for ApprovalAnswer {
     fn from(approved: bool) -> Self {
@@ -328,6 +341,8 @@ pub struct Broker {
     jobs: StdMutex<jobs::JobStore>,
     workflows: StdMutex<semwright_workflow::WorkflowManager>,
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
+    project_policies: StdRwLock<Option<Arc<project_policy::ProjectPolicies>>>,
+    project_setup: StdRwLock<Option<Arc<dyn project_policy::ProjectSetup>>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
@@ -392,6 +407,8 @@ impl Broker {
             jobs: StdMutex::new(jobs::JobStore::default()),
             workflows: StdMutex::new(semwright_workflow::WorkflowManager::default()),
             project_graphs: StdMutex::new(None),
+            project_policies: StdRwLock::new(None),
+            project_setup: StdRwLock::new(None),
             governed_blender: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
@@ -420,6 +437,231 @@ impl Broker {
             Ok(jobs) => jobs.has_live(session),
             Err(_) => true,
         }
+    }
+    /// Trusted host initialization: keep project permission policies in `directory`, which
+    /// must be outside every folder granted to applications.
+    pub fn configure_project_policies(&self, directory: &std::path::Path) -> Result<()> {
+        for grant in &self.policy.config().filesystem {
+            let overlaps = |left: &std::path::Path, right: &std::path::Path| {
+                left.starts_with(right) || right.starts_with(left)
+            };
+            let resolved = std::fs::canonicalize(&grant.path).ok();
+            let resolved_directory = std::fs::canonicalize(directory).ok();
+            if overlaps(directory, &grant.path)
+                || matches!((&resolved, &resolved_directory), (Some(grant), Some(directory)) if overlaps(directory, grant))
+            {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "Project permission policies overlap an application filesystem grant",
+                ));
+            }
+        }
+        let mut projects = self
+            .project_policies
+            .write()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Project policy lock poisoned"))?;
+        *projects = Some(Arc::new(project_policy::ProjectPolicies::new(directory)));
+        Ok(())
+    }
+    /// Project permission policies, when the host configured them.
+    pub fn projects(&self) -> Option<Arc<project_policy::ProjectPolicies>> {
+        self.project_policies.read().ok()?.clone()
+    }
+    /// Decide one operation under the global policy and the project the session works in.
+    /// It records nothing and changes nothing, so asking what would happen and executing
+    /// take the same path.
+    pub fn decide(
+        &self,
+        session: &str,
+        descriptor: &CommandDescriptor,
+        metadata: &semwright_registry::Metadata,
+        args: &Value,
+        application: Option<&str>,
+        provider: Option<&str>,
+    ) -> project_policy::ProjectDecision {
+        let global = self.policy.check(descriptor, args, application);
+        match self.projects() {
+            Some(projects) => projects.decide(
+                global,
+                session,
+                descriptor,
+                metadata,
+                args,
+                application,
+                provider.or(Some(metadata.provider.as_str())),
+                &self.policy.config().filesystem,
+            ),
+            None => project_policy::ProjectDecision {
+                combined: global.clone(),
+                global,
+                project: None,
+                resolved: None,
+                active: None,
+                under_task: false,
+                remember: None,
+            },
+        }
+    }
+    /// Check a project's confirmed policy against the folder and the integrations present now,
+    /// before a session starts working under it. A moved folder puts the policy on hold and
+    /// an updated integration sends its rules to review; both only remove authority.
+    fn revalidate_project(&self, projects: &project_policy::ProjectPolicies, project: &str) {
+        let policy = match projects.store().load(project) {
+            Ok(semwright_policy::Loaded::Confirmed(policy))
+            | Ok(semwright_policy::Loaded::Pending {
+                active: Some(policy),
+                ..
+            }) => policy,
+            _ => return,
+        };
+        let root = std::fs::canonicalize(&policy.root)
+            .ok()
+            .filter(|path| path.is_dir())
+            .and_then(|path| path.to_str().map(str::to_string))
+            .unwrap_or_default();
+        let conditions = semwright_policy::Conditions {
+            root,
+            // No platform names the running program of an application yet.
+            executables: BTreeMap::new(),
+            provider_versions: self
+                .providers()
+                .into_iter()
+                .map(|lease| (lease.identity.id.clone(), lease.identity.version.clone()))
+                .collect(),
+        };
+        let was_held = policy.held.is_some();
+        match projects.revalidate(project, &conditions) {
+            Ok(stopped) => {
+                let now_held = !was_held && conditions.root != policy.root;
+                if now_held || !stopped.is_empty() {
+                    self.event(
+                        self.core_event("project_policy_revalidated")
+                            .with_attribute("project", json!(project))
+                            .with_attribute("on_hold", json!(now_held))
+                            .with_attribute(
+                                "stopped_rules",
+                                json!(
+                                    stopped
+                                        .iter()
+                                        .map(
+                                            |rule| json!({"rule": rule.rule, "reason": rule.reason})
+                                        )
+                                        .collect::<Vec<_>>()
+                                ),
+                            ),
+                    );
+                }
+            }
+            Err(error) => self.event(
+                self.core_event("project_policy_revalidation_failed")
+                    .with_attribute("project", json!(project))
+                    .with_attribute("error", json!(error.message)),
+            ),
+        }
+    }
+    /// Trusted host initialization: the surface that asks the owner how a new project starts.
+    pub fn configure_project_setup(&self, setup: Arc<dyn project_policy::ProjectSetup>) {
+        if let Ok(mut current) = self.project_setup.write() {
+            *current = Some(setup);
+        }
+    }
+    /// Put `session` to work in a project. A client may ask for this: a project policy only
+    /// relaxes operations the broker itself places inside the project folder, and a task limit
+    /// only narrows. For a project without a policy the owner is asked once how to start;
+    /// `name` and `root` are shown to the owner and used only if they start the project.
+    pub async fn use_project(
+        &self,
+        session: &str,
+        project: &str,
+        name: Option<&str>,
+        root: Option<&str>,
+        task_limit: Option<semwright_policy::TaskLimit>,
+        cancellation: CancellationToken,
+    ) -> Result<project_policy::Bound> {
+        use project_policy::{Bound, FirstRun, ProjectIntro};
+        let projects = self
+            .projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?;
+        self.revalidate_project(&projects, project);
+        let bound = projects.bind(session, project, task_limit.clone())?;
+        let setup = self
+            .project_setup
+            .read()
+            .ok()
+            .and_then(|setup| setup.clone());
+        let (Bound::NeedsSetup, Some(setup), Some(root)) = (&bound, setup, root) else {
+            return Ok(bound);
+        };
+        // Only a project nobody wrote a policy for is introduced; a proposal that is already
+        // waiting stays with the permissions screen.
+        if !matches!(
+            projects.store().load(project)?,
+            semwright_policy::Loaded::Missing
+        ) {
+            return Ok(bound);
+        }
+        let resolved = std::fs::canonicalize(root)
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| Error::invalid("The project folder does not exist"))?;
+        let root = resolved
+            .to_str()
+            .ok_or_else(|| Error::invalid("The project folder name is not valid text"))?;
+        let driver_apps = projects.driver_apps_inside(&resolved);
+        let name = name.unwrap_or(project);
+        let policy = semwright_policy::ProjectPolicy::start_working(
+            project,
+            name,
+            root,
+            driver_apps.clone(),
+        )?;
+        let choice = setup
+            .first_run(
+                ProjectIntro {
+                    id: project.into(),
+                    name: name.into(),
+                    root: root.into(),
+                    driver_apps,
+                },
+                cancellation,
+            )
+            .await?;
+        self.event(
+            self.core_event("project_first_run")
+                .with_attribute("project", json!(project))
+                .with_attribute(
+                    "choice",
+                    json!(match choice {
+                        FirstRun::StartWorking => "start_working",
+                        FirstRun::SetUp => "set_up",
+                        FirstRun::Declined => "declined",
+                    }),
+                ),
+        );
+        match choice {
+            FirstRun::StartWorking => {
+                projects.confirm(&policy)?;
+                projects.bind(session, project, task_limit)
+            }
+            FirstRun::SetUp => {
+                projects.propose(&policy)?;
+                Ok(Bound::NeedsSetup)
+            }
+            FirstRun::Declined => Ok(Bound::NeedsSetup),
+        }
+    }
+    /// Remove a remembered rule of a project for good.
+    pub fn revoke_project_rule(&self, project: &str, rule: &str) -> Result<()> {
+        self.projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?
+            .revoke_rule(project, rule)
+            .map(|_| ())
+    }
+    /// Stop a remembered rule of a project without removing it.
+    pub fn suspend_project_rule(&self, project: &str, rule: &str, reason: &str) -> Result<()> {
+        self.projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?
+            .suspend_rule(project, rule, reason)
     }
     pub fn revoke_session(&self, session: &str) {
         let pending = {
@@ -456,6 +698,9 @@ impl Broker {
             && let Some(project_graphs) = project_graphs.as_mut()
         {
             project_graphs.revoke_session(session);
+        }
+        if let Some(projects) = self.projects() {
+            projects.revoke_session(session);
         }
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
@@ -1358,22 +1603,60 @@ impl Broker {
                 .map_err(Error::uncertain)?;
             return Ok(output);
         }
-        let needs_confirmation = match self.policy.enforce(
+        let decision = self.decide(
+            session,
             descriptor,
+            &capability.metadata,
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
-        ) {
-            Ok(value) => value,
-            Err(error) => {
+            dynamic_provider
+                .as_ref()
+                .map(|provider| provider.identity.id.as_str()),
+        );
+        if let Some(trace) = decision.trace() {
+            audit.project(trace);
+        }
+        let needs_confirmation = match &decision.combined {
+            Decision::Allow => false,
+            Decision::RequireConfirmation => true,
+            Decision::Deny(reason) => {
                 audit.decision("deny");
-                return Err(error);
+                // A project denial explains itself; a global one keeps its own reason.
+                let message = match (&decision.global, &decision.project) {
+                    (Decision::Deny(_), _) | (_, None) => (*reason).to_string(),
+                    (_, Some(outcome)) => outcome.reason.clone(),
+                };
+                return Err(Error::new(ErrorCode::PolicyDenied, message));
             }
         };
+        // The project policy removed a question the global policy would have asked.
+        let relaxed_by_project =
+            !needs_confirmation && decision.global == Decision::RequireConfirmation;
+        // An effect the owner told this project to ask about, or a policy on hold, is not
+        // covered by a session permission given for the command or the provider.
+        let project_question = needs_confirmation
+            && decision.project.as_ref().is_some_and(|outcome| {
+                matches!(
+                    outcome.source,
+                    semwright_policy::Source::Effect(_) | semwright_policy::Source::Held
+                )
+            });
         audit.decision(if needs_confirmation {
             "require_confirmation"
+        } else if relaxed_by_project && decision.under_task {
+            "allow_under_task_permission"
+        } else if relaxed_by_project {
+            "allow_under_project_policy"
         } else {
             "allow"
         });
+        if relaxed_by_project
+            && !decision.under_task
+            && let (Some(projects), Some(trace)) = (self.projects(), decision.trace())
+            && let Some(rule) = &trace.rule
+        {
+            projects.record_use(&trace.project, rule, event_time() / 1000);
+        }
         if self
             .governed()
             .is_some_and(|governed| governed.denies(&request.command))
@@ -1432,6 +1715,7 @@ impl Broker {
                                     grant_offer: None,
                                     escalation: None,
                                     pairing: None,
+                                    remember: None,
                                     shown: shown.clone(),
                                 },
                                 cancellation.clone(),
@@ -1661,8 +1945,8 @@ impl Broker {
             let pinned_target = window_capture_target
                 .as_deref()
                 .or(ui_action_target.as_deref());
-            let grant_eligible =
-                capability.metadata.source == SourceKind::Driver || pinned_target.is_some();
+            let grant_eligible = !project_question
+                && (capability.metadata.source == SourceKind::Driver || pinned_target.is_some());
             let grant_request = grant_eligible.then(|| GrantRequest {
                 session,
                 provider: selected_provider
@@ -1748,6 +2032,7 @@ impl Broker {
                             grant_offer,
                             escalation,
                             pairing: None,
+                            remember: decision.remember.clone(),
                             shown: shown.clone(),
                         },
                         cancellation.clone(),
@@ -1756,6 +2041,35 @@ impl Broker {
                 audit.approval(shown.trace(&answer));
                 let answer = answer?;
                 match answer {
+                    ApprovalAnswer::Task | ApprovalAnswer::Remember => {
+                        // The rule kept is the one the broker offered, never one that came
+                        // back with the answer. Failing to keep it leaves this approval once.
+                        if let (Some(offer), Some(projects)) = (&decision.remember, self.projects())
+                        {
+                            let saved = answer == ApprovalAnswer::Remember;
+                            let kept = if saved {
+                                projects.remember(&offer.project, offer.rule.clone())
+                            } else if offer.task_available {
+                                projects.allow_for_task(session, offer.rule.clone())
+                            } else {
+                                Err(Error::invalid("A task permission was not offered"))
+                            };
+                            let kind = match (&kept, saved) {
+                                (Ok(()), true) => "project_rule_remembered",
+                                (Ok(()), false) => "project_task_permission_issued",
+                                (Err(_), _) => "project_rule_not_kept",
+                            };
+                            if kept.is_ok() {
+                                audit.project_rule(&offer.rule.id);
+                            }
+                            self.event(
+                                self.core_event(kind)
+                                    .with_attribute("project", json!(offer.project))
+                                    .with_attribute("rule", json!(offer.rule.id))
+                                    .with_attribute("covers", json!(offer.rule.describe())),
+                            );
+                        }
+                    }
                     ApprovalAnswer::Declined => {
                         return Err(Error::new(
                             ErrorCode::PolicyDenied,

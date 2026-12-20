@@ -283,6 +283,7 @@ mod tests {
             }),
             escalation: None,
             pairing: None,
+            remember: None,
             shown: Default::default(),
         }
     }
