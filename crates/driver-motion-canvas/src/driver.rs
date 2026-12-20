@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -487,7 +486,7 @@ impl MotionDriver {
         if !root.join(crate::store::SEMANTIC_FILE).try_exists()?
             && island.join(crate::store::SEMANTIC_FILE).try_exists()?
         {
-            ProjectStore::open_island(fs::canonicalize(island)?)
+            ProjectStore::open_island(crate::security::canonical_path(&island)?)
         } else {
             ProjectStore::open(root)
         }

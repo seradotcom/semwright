@@ -28,14 +28,26 @@ function settingsPlugin({settingsFile}) {
         if (!root) throw new Error("settings root is not configured");
         const parts = root.slice(path.parse(root).root.length).split(path.sep).filter(Boolean);
         let current = path.parse(root).root;
+        let hidden = false;
         for (const part of parts) {
             current = path.join(current, part);
-            const item = await fs.promises.lstat(current);
+            let item;
+            try {
+                item = await fs.promises.lstat(current);
+            } catch (error) {
+                // A sandboxed Windows process may not inspect folders above its grants. Those
+                // ancestors are outside its control; every folder it can inspect stays checked.
+                if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES")) {
+                    hidden = true;
+                    continue;
+                }
+                throw error;
+            }
             if (item.isSymbolicLink() || !item.isDirectory()) throw new Error("settings root contains a link or non-directory");
         }
         const currentIdentity = await fs.promises.lstat(root);
         if (currentIdentity.dev !== rootIdentity.dev || currentIdentity.ino !== rootIdentity.ino ||
-            !samePath(await fs.promises.realpath(root), root)) {
+            (!hidden && !samePath(await fs.promises.realpath(root), root))) {
             throw new Error("settings root identity changed");
         }
     }
