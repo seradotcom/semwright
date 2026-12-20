@@ -25,6 +25,15 @@ pub struct AppIdentity {
 impl AppIdentity {
     /// The app across runs: its package if it has one, else its executable path. Paths are
     /// compared case-insensitively where the file system is (Windows, macOS).
+    ///
+    /// The key depends on nothing but the package family name or the executable path, so it is
+    /// the same text for the same install across restarts, and other files changing does not
+    /// affect it. Whether an update keeps it depends on how the app installs:
+    /// - Packaged Windows apps (UWP/MSIX) keep it. The family name has no version in it.
+    /// - Apps updated in place keep it, because the executable stays at the same path.
+    /// - Apps whose installer puts each version in its own folder change it. Squirrel-based
+    ///   Electron apps such as `...\app-4.41.0\slack.exe` do this, as do side-by-side installs such
+    ///   as `Blender 5.3\blender.exe` next to `Blender 5.2`. A new version then has a new key.
     pub fn app_key(&self) -> String {
         match &self.package {
             Some(package) => format!("package:{}", package.to_lowercase()),
