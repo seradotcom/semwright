@@ -749,9 +749,6 @@ pub fn resolve_operation(
             "input.pointer" => {
                 effects.insert(Effect::PointerInput);
             }
-            "app.launch" => {
-                effects.insert(Effect::TakeFocus);
-            }
             "screen.capture"
                 if args.get("include_image").and_then(Value::as_bool) != Some(false)
                     && name != "screen.read_elements" =>
@@ -759,6 +756,23 @@ pub fn resolve_operation(
                 effects.insert(Effect::HandOverImage);
             }
             _ => {}
+        }
+    }
+    // What a builtin command does to the person's desktop is known per command and argument.
+    // Drivers work inside their own application and are not in that table.
+    if metadata.source == SourceKind::Builtin {
+        let desktop = semwright_types::desktop_effects(name, args);
+        // Only a command whose purpose is to change the foreground window counts as taking
+        // focus. One that an application may answer by activating itself is free-form input
+        // to that application and asks on that ground.
+        if desktop.focus == semwright_types::FocusEffect::Always {
+            effects.insert(Effect::TakeFocus);
+        }
+        if desktop.moves_pointer {
+            effects.insert(Effect::PointerInput);
+        }
+        if desktop.sends_keys {
+            effects.insert(Effect::KeyboardInput);
         }
     }
     if mutates && named.is_some() && descriptor.risk != Risk::Destructive {
@@ -1321,7 +1335,7 @@ mod tests {
         let listed = fixture.policies.decide(
             Decision::Allow,
             "s1",
-            &descriptor("ui.tree", Risk::ReadOnly, &[]),
+            &descriptor("ui.snapshot", Risk::ReadOnly, &[]),
             &core,
             &json!({}),
             Some("org.example.Mail"),
@@ -1329,6 +1343,81 @@ mod tests {
             &[],
         );
         assert_eq!(listed.combined, Decision::RequireConfirmation);
+    }
+
+    #[test]
+    fn desktop_effects_of_builtin_commands_reach_the_policy_rows() {
+        let fixture = fixture();
+        let core = Metadata {
+            source: SourceKind::Builtin,
+            provider: "semwright-core".into(),
+            app: None,
+            ..driver()
+        };
+        let resolve = |name: &str, risk: Risk, requires: &[&str], args: Value| {
+            resolve_operation(
+                &descriptor(name, risk, requires),
+                &core,
+                &args,
+                Some("org.blender.Blender"),
+                &fixture
+                    .policies
+                    .store()
+                    .load("robotgame")
+                    .map(|loaded| match loaded {
+                        Loaded::Confirmed(policy) => *policy,
+                        other => panic!("unexpected {other:?}"),
+                    })
+                    .unwrap(),
+                &[],
+                &[],
+            )
+            .effects
+        };
+        assert!(
+            resolve(
+                "window.focus",
+                Risk::MutatingReversible,
+                &["window.manage"],
+                json!({})
+            )
+            .contains(&Effect::TakeFocus)
+        );
+        assert!(
+            resolve(
+                "app.launch",
+                Risk::CodeExecution,
+                &["app.launch"],
+                json!({"foreground": true})
+            )
+            .contains(&Effect::TakeFocus)
+        );
+        assert!(
+            resolve(
+                "pointer.click_at",
+                Risk::Mutating,
+                &["input.pointer"],
+                json!({})
+            )
+            .contains(&Effect::PointerInput)
+        );
+        assert!(
+            resolve("input.type", Risk::Mutating, &["input.keyboard"], json!({}))
+                .contains(&Effect::KeyboardInput)
+        );
+        // A control the application may answer by coming forward is not "taking focus".
+        assert!(
+            !resolve("ui.invoke", Risk::Mutating, &["ui.invoke"], json!({}))
+                .contains(&Effect::TakeFocus)
+        );
+        // Looking at a window does none of that.
+        let looking = resolve(
+            "window.list",
+            Risk::ReadOnly,
+            &["window.observe"],
+            json!({}),
+        );
+        assert!(looking.is_empty());
     }
 
     #[test]
