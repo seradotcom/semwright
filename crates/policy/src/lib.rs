@@ -7,8 +7,8 @@ mod project_store;
 pub use filesystem::{Root, validate_relative_path};
 pub use grants::{
     Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
-    WINDOW_CAPTURE, WINDOW_READ_ELEMENTS, WINDOW_VIEW_COMMANDS, WindowGrantLimits, argument_items,
-    is_window_view,
+    UI_ACTION_COMMANDS, WINDOW_CAPTURE, WINDOW_READ_ELEMENTS, WINDOW_VIEW_COMMANDS,
+    WindowGrantLimits, argument_items, control_caution, is_ui_action, is_window_view,
 };
 pub use project::{
     AppAccess, Change, Conditions, Effect, MAX_RULES, Never, Outcome, PROJECT_POLICY_VERSION,
