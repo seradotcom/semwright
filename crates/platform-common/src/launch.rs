@@ -8,7 +8,10 @@ use semwright_types::{
     Error, ErrorCode, Feature, NativeTarget, Result, arg_str, target_marker, unique_id,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, process::Stdio};
+use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+#[cfg(target_os = "macos")]
 use tokio::process::Command;
 
 /// Environment variables a desktop application needs from the user session. Everything
@@ -91,7 +94,7 @@ impl Launcher {
         Ok(Self { applications })
     }
 
-    async fn launch(&self, ctx: &Context, key: &str) -> Result<Value> {
+    async fn launch(&self, ctx: &Context, key: &str, foreground: bool) -> Result<Value> {
         let app = self.applications.get(key).ok_or_else(|| {
             Error::new(
                 ErrorCode::PolicyDenied,
@@ -100,32 +103,8 @@ impl Launcher {
         })?;
         // Re-verify at use: the file may have been replaced since the broker started.
         semwright_platform_services::verify_application_executable(&app.executable, &app.sha256)?;
-        let mut command = Command::new(&app.executable);
-        command.args(app.launch_args()).env_clear();
-        for name in SESSION_ENVIRONMENT {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-        if let Some(cwd) = &app.cwd {
-            command.current_dir(cwd);
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(false);
-        detach(&mut command);
         ctx.check_cancelled()?;
-        let child = command.spawn()?;
-        let pid = child.id().ok_or_else(|| {
-            Error::new(ErrorCode::BackendFailed, "Launched process has no PID").uncertain()
-        })?;
-        // The application outlives this request; dropping the handle neither kills nor
-        // waits for it (Tokio reaps it in the background on macOS).
-        drop(child);
+        let (pid, activation) = spawn(app, foreground)?;
         Ok(json!({
             "launched": true,
             "process_ref": target_marker(NativeTarget {
@@ -135,22 +114,61 @@ impl Launcher {
                 fingerprint: pid.to_string(),
                 app: key.into(),
             }),
-            "pid": pid
+            "pid": pid,
+            "activation": activation
         }))
     }
 }
 
-/// A launched application must not share the broker's console or terminal: in
-/// foreground approval mode that console carries the operator prompt.
-#[cfg(target_os = "windows")]
-fn detach(command: &mut Command) {
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+fn session_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    SESSION_ENVIRONMENT
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| ((*name).into(), value)))
+        .collect()
 }
 
+/// Windows starts the application behind the person's current window unless the agent
+/// asked for the foreground: `std::process::Command` cannot pass a show state.
+#[cfg(target_os = "windows")]
+fn spawn(app: &Application, foreground: bool) -> Result<(u32, &'static str)> {
+    let args = app.launch_args();
+    let pid = semwright_platform_windows_sys::app_launch::spawn(
+        &semwright_platform_windows_sys::app_launch::DesktopLaunch {
+            executable: &app.executable,
+            args: &args,
+            environment: session_environment(),
+            cwd: app.cwd.as_deref(),
+            foreground,
+        },
+    )?;
+    Ok((
+        pid,
+        if foreground {
+            "foreground"
+        } else {
+            "background_requested"
+        },
+    ))
+}
+
+/// macOS applications activate themselves when they start; the launcher cannot ask
+/// otherwise when it executes the binary directly, so it reports that honestly.
 #[cfg(target_os = "macos")]
-fn detach(command: &mut Command) {
+fn spawn(app: &Application, _foreground: bool) -> Result<(u32, &'static str)> {
+    let mut command = Command::new(&app.executable);
+    command.args(app.launch_args()).env_clear();
+    command.envs(session_environment());
+    command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    if let Some(cwd) = &app.cwd {
+        command.current_dir(cwd);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+    // A launched application must not share the broker's terminal: in foreground
+    // approval mode that terminal carries the operator prompt.
     // SAFETY: setsid is async-signal-safe and touches no memory shared with the parent.
     unsafe {
         command.pre_exec(|| {
@@ -160,6 +178,14 @@ fn detach(command: &mut Command) {
             Ok(())
         });
     }
+    let child = command.spawn()?;
+    let pid = child.id().ok_or_else(|| {
+        Error::new(ErrorCode::BackendFailed, "Launched process has no PID").uncertain()
+    })?;
+    // The application outlives this request; dropping the handle neither kills nor
+    // waits for it (Tokio reaps it in the background).
+    drop(child);
+    Ok((pid, "not_controlled"))
 }
 
 #[async_trait]
@@ -185,7 +211,15 @@ impl Backend for Launcher {
     async fn execute(&self, ctx: &Context, command: &str, args: &Value) -> Result<Value> {
         ctx.check_cancelled()?;
         match command {
-            "app.launch" => self.launch(ctx, arg_str(args, "application")?).await,
+            "app.launch" => {
+                let foreground = match args.get("foreground") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(Error::invalid("foreground must be a boolean")),
+                };
+                self.launch(ctx, arg_str(args, "application")?, foreground)
+                    .await
+            }
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "System operation is not implemented on this platform",

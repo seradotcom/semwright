@@ -3657,6 +3657,7 @@ dependencies = [
  "semwright-backend-api",
  "semwright-platform-api",
  "semwright-platform-services",
+ "semwright-platform-windows-sys",
  "semwright-policy",
  "semwright-protocol",
  "semwright-types",
