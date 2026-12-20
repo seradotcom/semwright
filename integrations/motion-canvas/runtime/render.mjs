@@ -639,7 +639,7 @@ async function main() {
   const lockBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'package-lock.json'),'dependency lock'));
   if(createHash('sha256').update(lockBytes).digest('hex')!==config.dependencyLockDigest)fail('dependency lock binding changed');
   const verifierBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'plugin-integrity.mjs'),'plugin verifier'));
-  if(verifierBytes.length>8192||createHash('sha256').update(verifierBytes).digest('hex')!=='2f77b6f4e3ed440f7792dd9b772aa00131ca64895e9f24c49c29ab2c3de32662')fail('motion plugin verifier binding changed');
+  if(verifierBytes.length>8192||createHash('sha256').update(verifierBytes).digest('hex')!=='2a7113d88066b25605dfd4638141c851a8c6b1634e7892c46a04e01a05b8a321')fail('motion plugin verifier binding changed');
   const {verifyMotionCanvasPlugin}=await import('data:text/javascript;base64,'+verifierBytes.toString('base64'));
   const motionPluginEntry=import.meta.resolve('@semwright/motion-canvas-vite-plugin');
   await verifyMotionCanvasPlugin(runtimeRoot,lockBytes,motionPluginEntry);
