@@ -854,9 +854,14 @@ impl ProjectPolicy {
 
     /// Record that `rule` authorized an operation at `now` (Unix seconds).
     pub fn record_use(&mut self, rule: &str, now: u64) {
+        self.record_uses(rule, 1, now);
+    }
+
+    /// Record `count` uses of `rule`, the latest at `now`.
+    pub fn record_uses(&mut self, rule: &str, count: u64, now: u64) {
         if let Some(rule) = self.rules.iter_mut().find(|entry| entry.id == rule) {
-            rule.last_used = Some(now);
-            rule.uses = rule.uses.saturating_add(1);
+            rule.last_used = Some(rule.last_used.map_or(now, |earlier| earlier.max(now)));
+            rule.uses = rule.uses.saturating_add(count);
         }
     }
 
@@ -873,6 +878,24 @@ impl ProjectPolicy {
         }
         self.rules.push(rule);
         Ok(())
+    }
+
+    /// Tie `app` to the program it is running as, when the owner has not tied it to one yet.
+    /// Rules for the application then stop applying if it turns out to be another program.
+    /// The application keeps the access it had; this never widens anything.
+    pub fn tie_to_program(&mut self, app: &str, program: String) {
+        if !bounded(&program, MAX_ROOT) || !bounded(app, MAX_TEXT) {
+            return;
+        }
+        if let Some(access) = self.apps.get_mut(app) {
+            if access.executable.is_none() {
+                access.executable = Some(program);
+            }
+        } else if self.apps.len() < MAX_APPS {
+            let mut access = self.other_apps.clone();
+            access.executable = Some(program);
+            self.apps.insert(app.to_string(), access);
+        }
     }
 
     /// Remove a rule for good. The caller must end every session permission issued under the
@@ -1809,5 +1832,24 @@ mod tests {
         let mut policy = policy();
         policy.other_apps.executable = Some("sha256:abc".into());
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn tying_an_application_to_a_program_keeps_its_access_and_an_earlier_choice() {
+        let mut policy = ProjectPolicy::start_working("demo", "Demo", "/work/demo", []).unwrap();
+        policy.other_apps.look = Setting::Allow;
+        policy.tie_to_program("org.example.Editor", "exe:/opt/editor".into());
+        let access = &policy.apps["org.example.Editor"];
+        assert_eq!(access.look, Setting::Allow);
+        assert_eq!(access.edit, policy.other_apps.edit);
+        assert_eq!(access.executable.as_deref(), Some("exe:/opt/editor"));
+
+        policy.tie_to_program("org.example.Editor", "exe:/tmp/editor".into());
+        assert_eq!(
+            policy.apps["org.example.Editor"].executable.as_deref(),
+            Some("exe:/opt/editor")
+        );
+        assert!(policy.other_apps.executable.is_none());
+        policy.validate().unwrap();
     }
 }
