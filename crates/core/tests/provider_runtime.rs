@@ -103,7 +103,9 @@ impl FixtureProvider {
         Self::with_source(SourceKind::Driver)
     }
     fn with_source(source: SourceKind) -> Arc<Self> {
-        let identity = ProviderIdentity::external(source, "fixture", "1").unwrap();
+        Self::with_identity(ProviderIdentity::external(source, "fixture", "1").unwrap())
+    }
+    fn with_identity(identity: ProviderIdentity) -> Arc<Self> {
         let commands = vec![
             command(&identity, "count"),
             command(&identity, "offline"),
@@ -1714,9 +1716,15 @@ impl GrantFixture {
         answer: semwright_core::ApprovalAnswer,
         session_grants: semwright_policy::SessionGrantConfig,
     ) -> Self {
+        Self::with_provider(FixtureProvider::with_source(source), answer, session_grants).await
+    }
+    async fn with_provider(
+        provider: Arc<FixtureProvider>,
+        answer: semwright_core::ApprovalAnswer,
+        session_grants: semwright_policy::SessionGrantConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
-        let provider = FixtureProvider::with_source(source);
         for descriptor in provider.commands.lock().unwrap().iter_mut() {
             let risk = if descriptor.name.ends_with("count") {
                 Risk::MutatingReversible
@@ -2004,6 +2012,164 @@ async fn uncertain_outcome_ends_the_session_grant() {
     assert_eq!(fixture.approver.prompts(), 1);
     assert!(fixture.call(&session, "count").await.ok);
     assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+/// A driver for one application whose only writable folder is inside a project that asks
+/// about changes in that application.
+async fn project_fixture(answer: semwright_core::ApprovalAnswer) -> (GrantFixture, String) {
+    let mut identity = ProviderIdentity::external(SourceKind::Driver, "fixture", "1").unwrap();
+    identity.application = Some("org.example.Editor".into());
+    let fixture = GrantFixture::with_provider(
+        FixtureProvider::with_identity(identity),
+        answer,
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let state = fixture._dir.path().join("permissions");
+    let root = fixture._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    fixture.broker.configure_project_policies(&state).unwrap();
+    let projects = fixture.broker.projects().unwrap();
+    let mut policy = semwright_policy::ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        ["org.example.Editor".to_string()],
+    )
+    .unwrap();
+    policy.apps.get_mut("org.example.Editor").unwrap().edit = semwright_policy::Setting::Ask;
+    projects.confirm(&policy).unwrap();
+    projects.set_provider_workspace(
+        &fixture.provider.identity.id,
+        fixture.provider.identity.application.clone(),
+        vec![root],
+    );
+    let session = unique_id();
+    assert!(matches!(
+        projects.bind(&session, "demo", None).unwrap(),
+        semwright_core::project_policy::Bound::Active(_)
+    ));
+    (fixture, session)
+}
+
+#[tokio::test]
+async fn a_remembered_project_rule_survives_sessions_until_it_is_revoked() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+
+    // The first change asks, and the owner remembers it for the project.
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+    let record = &fixture.audit.tail(1).unwrap()[0];
+    assert_eq!(record.decision, "allow_after_confirmation");
+    let rule = record.project.as_ref().unwrap().rule.clone().unwrap();
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(policy.rules.len(), 1);
+    assert_eq!(policy.rules[0].id, rule);
+
+    // The same change no longer asks, in this session or in a later one, and each use names
+    // the rule and the policy it ran under.
+    let later = unique_id();
+    projects.bind(&later, "demo", None).unwrap();
+    for session in [&session, &later] {
+        let envelope = fixture.call(session, "count").await;
+        assert_eq!(
+            envelope.execution.policy_decision,
+            "allow_under_project_policy"
+        );
+        let record = &fixture.audit.tail(1).unwrap()[0];
+        let trace = record.project.as_ref().unwrap();
+        assert_eq!(trace.rule.as_deref(), Some(rule.as_str()));
+        assert_eq!(trace.project, "demo");
+        assert!(record.grant.is_none());
+    }
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert_eq!(projects.active(&session).unwrap().policy.rules[0].uses, 2);
+
+    // A rule covers its command only, and never a destructive one.
+    assert!(fixture.call(&session, "native").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    for expected in [3, 4] {
+        assert!(fixture.call(&session, "progress").await.ok);
+        assert_eq!(fixture.approver.prompts(), expected);
+    }
+    assert_eq!(projects.active(&session).unwrap().policy.rules.len(), 2);
+
+    // A session that works in no project is asked as before.
+    assert!(fixture.call(&unique_id(), "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 5);
+
+    // Suspending stops the rule on the next operation; revoking removes it for every session.
+    fixture
+        .broker
+        .suspend_project_rule("demo", &rule, "Stopped by the owner")
+        .unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 6);
+    // The owner answered that question by remembering again, which is a new rule; with both
+    // gone the next change asks.
+    let rules: Vec<String> = projects
+        .active(&later)
+        .unwrap()
+        .policy
+        .rules
+        .iter()
+        .filter(|rule| rule.commands.iter().any(|name| name.ends_with("count")))
+        .map(|rule| rule.id.clone())
+        .collect();
+    assert_eq!(rules.len(), 2);
+    for rule in &rules {
+        fixture.broker.revoke_project_rule("demo", rule).unwrap();
+    }
+    assert!(fixture.call(&later, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 7);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_task_permission_is_not_saved_and_ends_with_its_session() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Task).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    let envelope = fixture.call(&session, "count").await;
+    assert_eq!(
+        envelope.execution.policy_decision,
+        "allow_under_task_permission"
+    );
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert!(projects.active(&session).unwrap().policy.rules.is_empty());
+
+    let other = unique_id();
+    projects.bind(&other, "demo", None).unwrap();
+    assert!(fixture.call(&other, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    fixture.broker.revoke_session(&session);
+    projects.bind(&session, "demo", None).unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 3);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_project_rule_does_not_apply_when_the_driver_works_outside_the_project() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    projects.set_provider_workspace(
+        &fixture.provider.identity.id,
+        fixture.provider.identity.application.clone(),
+        vec![elsewhere.path().to_path_buf()],
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    // Nothing longer than once is offered there, so the answer counted as once.
+    assert_eq!(projects.active(&session).unwrap().policy.rules.len(), 1);
     fixture.broker.shutdown().await;
 }
 

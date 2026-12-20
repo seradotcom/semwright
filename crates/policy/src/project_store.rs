@@ -200,6 +200,13 @@ impl ProjectStore {
             .map(|error| error.to_string())
     }
 
+    /// Write `policy` as the working file only. It carries no authority until the owner
+    /// confirms it; an existing working file is replaced.
+    pub fn propose(&self, policy: &ProjectPolicy) -> Result<()> {
+        let (working_path, _) = self.paths(&policy.id)?;
+        self.write(&working_path, policy)
+    }
+
     /// Record `policy` as confirmed by the owner. Call only after the owner approved the listed
     /// changes on a trusted surface; this function cannot check that.
     pub fn confirm(&self, policy: &ProjectPolicy) -> Result<()> {

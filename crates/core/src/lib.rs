@@ -68,6 +68,8 @@ impl ApprovalShown {
         let answer = match answer {
             Ok(ApprovalAnswer::Once) => "approved_once",
             Ok(ApprovalAnswer::Session(_)) => "approved_for_session",
+            Ok(ApprovalAnswer::Task) => "approved_for_task",
+            Ok(ApprovalAnswer::Remember) => "approved_and_remembered",
             Ok(ApprovalAnswer::Declined) => "declined",
             Err(_) if shown.is_empty() => "not_shown",
             Err(error) if error.code == ErrorCode::ConsentRequired => "expired",
@@ -96,6 +98,9 @@ pub struct Approval {
     /// Present when a plugin asks to connect rather than an agent asking to run a command.
     /// Such a question goes only to the person at the desktop.
     pub pairing: Option<PairingPrompt>,
+    /// Present when the owner may keep this answer for the task or remember it for the
+    /// project. The rule shown is the rule that would be kept.
+    pub remember: Option<project_policy::RememberOffer>,
     /// Filled by the approver with the surfaces it showed the question on.
     pub shown: ApprovalShown,
 }
@@ -113,6 +118,13 @@ pub enum ApprovalAnswer {
     /// This operation, plus a bounded session grant of the given scope. Ignored unless
     /// the request carried a grant offer.
     Session(GrantScope),
+    /// This operation, plus the offered project rule for the rest of this session, unsaved.
+    /// Counts as once unless the request carried a remember offer that allows it.
+    Task,
+    /// This operation, plus the offered rule saved in the project's policy. Only a Semwright
+    /// surface the owner acts on may answer this. Counts as once unless the request carried
+    /// a remember offer.
+    Remember,
 }
 impl From<bool> for ApprovalAnswer {
     fn from(approved: bool) -> Self {
@@ -310,6 +322,7 @@ pub struct Broker {
     workflows: StdMutex<semwright_workflow::WorkflowManager>,
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
     project_policies: StdRwLock<Option<Arc<project_policy::ProjectPolicies>>>,
+    project_setup: StdRwLock<Option<Arc<dyn project_policy::ProjectSetup>>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
@@ -375,6 +388,7 @@ impl Broker {
             workflows: StdMutex::new(semwright_workflow::WorkflowManager::default()),
             project_graphs: StdMutex::new(None),
             project_policies: StdRwLock::new(None),
+            project_setup: StdRwLock::new(None),
             governed_blender: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
@@ -449,7 +463,7 @@ impl Broker {
         match self.projects() {
             Some(projects) => projects.decide(
                 global,
-                projects.active(session),
+                session,
                 descriptor,
                 metadata,
                 args,
@@ -463,7 +477,99 @@ impl Broker {
                 project: None,
                 resolved: None,
                 active: None,
+                under_task: false,
+                remember: None,
             },
+        }
+    }
+    /// Trusted host initialization: the surface that asks the owner how a new project starts.
+    pub fn configure_project_setup(&self, setup: Arc<dyn project_policy::ProjectSetup>) {
+        if let Ok(mut current) = self.project_setup.write() {
+            *current = Some(setup);
+        }
+    }
+    /// Put `session` to work in a project. A client may ask for this: a project policy only
+    /// relaxes operations the broker itself places inside the project folder, and a task limit
+    /// only narrows. For a project without a policy the owner is asked once how to start;
+    /// `name` and `root` are shown to the owner and used only if they start the project.
+    pub async fn use_project(
+        &self,
+        session: &str,
+        project: &str,
+        name: Option<&str>,
+        root: Option<&str>,
+        task_limit: Option<semwright_policy::TaskLimit>,
+        cancellation: CancellationToken,
+    ) -> Result<project_policy::Bound> {
+        use project_policy::{Bound, FirstRun, ProjectIntro};
+        let projects = self
+            .projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?;
+        let bound = projects.bind(session, project, task_limit.clone())?;
+        let setup = self
+            .project_setup
+            .read()
+            .ok()
+            .and_then(|setup| setup.clone());
+        let (Bound::NeedsSetup, Some(setup), Some(root)) = (&bound, setup, root) else {
+            return Ok(bound);
+        };
+        // Only a project nobody wrote a policy for is introduced; a proposal that is already
+        // waiting stays with the permissions screen.
+        if !matches!(
+            projects.store().load(project)?,
+            semwright_policy::Loaded::Missing
+        ) {
+            return Ok(bound);
+        }
+        let resolved = std::fs::canonicalize(root)
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| Error::invalid("The project folder does not exist"))?;
+        let root = resolved
+            .to_str()
+            .ok_or_else(|| Error::invalid("The project folder name is not valid text"))?;
+        let driver_apps = projects.driver_apps_inside(&resolved);
+        let name = name.unwrap_or(project);
+        let policy = semwright_policy::ProjectPolicy::start_working(
+            project,
+            name,
+            root,
+            driver_apps.clone(),
+        )?;
+        let choice = setup
+            .first_run(
+                ProjectIntro {
+                    id: project.into(),
+                    name: name.into(),
+                    root: root.into(),
+                    driver_apps,
+                },
+                cancellation,
+            )
+            .await?;
+        self.event(
+            self.core_event("project_first_run")
+                .with_attribute("project", json!(project))
+                .with_attribute(
+                    "choice",
+                    json!(match choice {
+                        FirstRun::StartWorking => "start_working",
+                        FirstRun::SetUp => "set_up",
+                        FirstRun::Declined => "declined",
+                    }),
+                ),
+        );
+        match choice {
+            FirstRun::StartWorking => {
+                projects.confirm(&policy)?;
+                projects.bind(session, project, task_limit)
+            }
+            FirstRun::SetUp => {
+                projects.propose(&policy)?;
+                Ok(Bound::NeedsSetup)
+            }
+            FirstRun::Declined => Ok(Bound::NeedsSetup),
         }
     }
     /// Remove a remembered rule of a project for good.
@@ -1435,12 +1541,15 @@ impl Broker {
             });
         audit.decision(if needs_confirmation {
             "require_confirmation"
+        } else if relaxed_by_project && decision.under_task {
+            "allow_under_task_permission"
         } else if relaxed_by_project {
             "allow_under_project_policy"
         } else {
             "allow"
         });
         if relaxed_by_project
+            && !decision.under_task
             && let (Some(projects), Some(trace)) = (self.projects(), decision.trace())
             && let Some(rule) = &trace.rule
         {
@@ -1504,6 +1613,7 @@ impl Broker {
                                     grant_offer: None,
                                     escalation: None,
                                     pairing: None,
+                                    remember: None,
                                     shown: shown.clone(),
                                 },
                                 cancellation.clone(),
@@ -1802,6 +1912,7 @@ impl Broker {
                             grant_offer,
                             escalation,
                             pairing: None,
+                            remember: decision.remember.clone(),
                             shown: shown.clone(),
                         },
                         cancellation.clone(),
@@ -1810,6 +1921,35 @@ impl Broker {
                 audit.approval(shown.trace(&answer));
                 let answer = answer?;
                 match answer {
+                    ApprovalAnswer::Task | ApprovalAnswer::Remember => {
+                        // The rule kept is the one the broker offered, never one that came
+                        // back with the answer. Failing to keep it leaves this approval once.
+                        if let (Some(offer), Some(projects)) = (&decision.remember, self.projects())
+                        {
+                            let saved = answer == ApprovalAnswer::Remember;
+                            let kept = if saved {
+                                projects.remember(&offer.project, offer.rule.clone())
+                            } else if offer.task_available {
+                                projects.allow_for_task(session, offer.rule.clone())
+                            } else {
+                                Err(Error::invalid("A task permission was not offered"))
+                            };
+                            let kind = match (&kept, saved) {
+                                (Ok(()), true) => "project_rule_remembered",
+                                (Ok(()), false) => "project_task_permission_issued",
+                                (Err(_), _) => "project_rule_not_kept",
+                            };
+                            if kept.is_ok() {
+                                audit.project_rule(&offer.rule.id);
+                            }
+                            self.event(
+                                self.core_event(kind)
+                                    .with_attribute("project", json!(offer.project))
+                                    .with_attribute("rule", json!(offer.rule.id))
+                                    .with_attribute("covers", json!(offer.rule.describe())),
+                            );
+                        }
+                    }
                     ApprovalAnswer::Declined => {
                         return Err(Error::new(
                             ErrorCode::PolicyDenied,

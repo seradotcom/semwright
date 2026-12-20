@@ -436,7 +436,11 @@ async fn run(args: Args) -> Result<()> {
             broker.mount_driver_provider(provider.clone()).await?;
             if let Some(projects) = broker.projects() {
                 use semwright_backend_api::Provider;
-                projects.set_provider_workspace(&provider.identity().id, writable_folders);
+                projects.set_provider_workspace(
+                    &provider.identity().id,
+                    provider.identity().application.clone(),
+                    writable_folders,
+                );
             }
             if let Some(manifest) = recovery_manifest {
                 let options = recovery::DriverRecovery {
