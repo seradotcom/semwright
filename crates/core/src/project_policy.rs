@@ -767,6 +767,22 @@ fn now_seconds() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Effects of first-party driver commands that neither their risk class nor their name
+/// shows. Entries only add effects, so a command listed here is never treated more leniently
+/// than the general rules would treat it. Drivers do not declare effects themselves yet.
+const DRIVER_EFFECTS: [(&str, Effect); 7] = [
+    // Sends video or audio out of this computer, or into other applications.
+    ("driver.obs.stream.start", Effect::Publish),
+    ("driver.obs.virtual_camera.start", Effect::Publish),
+    // Writes a new media file.
+    ("driver.obs.record.start", Effect::Render),
+    ("driver.obs.replay.save", Effect::Render),
+    ("driver.blender.bake.texture", Effect::Render),
+    ("driver.godot.movie.capture", Effect::Render),
+    // Runs the project's own scripts.
+    ("driver.godot.project.run_test", Effect::RunCode),
+];
+
 /// How often, at most, the uses of a project's remembered rules are written to its file.
 pub const USE_RECORD_INTERVAL_SECONDS: u64 = 60;
 
@@ -1030,6 +1046,14 @@ pub fn resolve_operation(
             }
             _ => {}
         }
+    }
+    if typed {
+        effects.extend(
+            DRIVER_EFFECTS
+                .iter()
+                .filter(|(command, _)| *command == name)
+                .map(|(_, effect)| *effect),
+        );
     }
     // What a builtin command does to the person's desktop is known per command and argument.
     // Drivers work inside their own application and are not in that table.
@@ -1413,6 +1437,48 @@ mod tests {
         let (combined, in_project) = placed(json!({"paths": many}));
         assert!(!in_project);
         assert_ne!(combined, Decision::Allow);
+    }
+
+    #[test]
+    fn listed_driver_commands_carry_effects_their_names_do_not_show() {
+        let fixture = fixture();
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![fixture.project.path().join("assets")],
+        );
+        fixture.policies.bind("s1", "robotgame", None).unwrap();
+        let effects = |name: &str| {
+            decide(
+                &fixture,
+                "s1",
+                Decision::RequireConfirmation,
+                &descriptor(name, Risk::Mutating, &[]),
+                json!({}),
+            )
+        };
+        let stream = effects("driver.obs.stream.start");
+        assert!(
+            stream
+                .resolved
+                .as_ref()
+                .unwrap()
+                .effects
+                .contains(&Effect::Publish)
+        );
+        // Publishing is never allowed by a row, so it does not lose its question.
+        assert_ne!(stream.combined, Decision::Allow);
+        let bake = effects("driver.blender.bake.texture");
+        assert_eq!(
+            bake.resolved.as_ref().unwrap().effects,
+            BTreeSet::from([Effect::Render])
+        );
+        let tests = effects("driver.godot.project.run_test");
+        assert_ne!(tests.combined, Decision::Allow);
+        // A command that is not listed is unchanged.
+        let plain = effects("driver.blender.material.assign");
+        assert!(plain.resolved.as_ref().unwrap().effects.is_empty());
+        assert_eq!(plain.combined, Decision::Allow);
     }
 
     #[test]
