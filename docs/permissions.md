@@ -327,6 +327,22 @@ The audit log records, for each operation of a session that works in a project, 
 the digest of the policy in force, its verdict and the rule that applied. Decisions read
 `allow_under_project_policy` or `allow_under_task_permission` when a question was removed.
 
+### The permissions window (Windows)
+
+**Permissions…** in the tray menu opens a window with one page per project. It shows what the
+policy allows (looking, editing per application, and each kind of effect: files, output, the
+screen, code and publishing, and sharing the desktop), the rules remembered from approvals with
+how often and when each was last used, and any change that waits for the owner. A rule unused
+for 30 days is marked for review. Each rule can be suspended, resumed or revoked.
+
+Edits to the policy rows apply only when you press **Save**. A change that adds authority, made
+by editing the working file or by choosing **Set up permissions** on the first-run card, is shown
+as a list of changes with **Confirm changes**; until then the project keeps its current policy.
+Choosing **Set up permissions** opens this window on the new project without taking focus.
+
+Like the approval card, the window takes only real mouse clicks: a click another program sends or
+injects does nothing. macOS and Linux have no permissions window yet.
+
 ### What this does not cover
 
 Semwright governs only what goes through it. An agent that also has its own terminal or file

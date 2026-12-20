@@ -49,6 +49,43 @@ impl PermissionsBackend for Broker {
     }
 }
 
+/// The broker as a backend, held weakly: the broker owns the approval surface that owns the
+/// permissions window, so a strong reference would keep the broker alive forever.
+pub fn broker_backend(broker: &std::sync::Arc<Broker>) -> std::sync::Arc<dyn PermissionsBackend> {
+    std::sync::Arc::new(WeakBroker(std::sync::Arc::downgrade(broker)))
+}
+
+struct WeakBroker(std::sync::Weak<Broker>);
+
+impl WeakBroker {
+    fn broker(&self) -> Result<std::sync::Arc<Broker>> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| Error::unavailable("The broker is shutting down"))
+    }
+}
+
+impl PermissionsBackend for WeakBroker {
+    fn ids(&self) -> Result<Vec<String>> {
+        self.broker()?.ids()
+    }
+    fn load(&self, project: &str) -> Result<Loaded> {
+        PermissionsBackend::load(self.broker()?.as_ref(), project)
+    }
+    fn working_problem(&self, project: &str) -> Option<String> {
+        self.broker().ok()?.working_problem(project)
+    }
+    fn confirm(&self, policy: &ProjectPolicy) -> Result<()> {
+        PermissionsBackend::confirm(self.broker()?.as_ref(), policy)
+    }
+    fn suspend(&self, project: &str, rule: &str) -> Result<()> {
+        PermissionsBackend::suspend(self.broker()?.as_ref(), project, rule)
+    }
+    fn revoke(&self, project: &str, rule: &str) -> Result<()> {
+        PermissionsBackend::revoke(self.broker()?.as_ref(), project, rule)
+    }
+}
+
 fn projects(
     broker: &Broker,
 ) -> Result<std::sync::Arc<semwright_core::project_policy::ProjectPolicies>> {
@@ -659,7 +696,7 @@ fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use semwright_policy::{ProjectRequest, ProjectStore};
     use semwright_types::Risk;
@@ -667,7 +704,7 @@ mod tests {
     use std::sync::Mutex;
 
     /// A backend over a real store, without a broker.
-    struct StoreBackend {
+    pub(crate) struct StoreBackend {
         store: ProjectStore,
         calls: Mutex<Vec<String>>,
     }
@@ -701,6 +738,33 @@ mod tests {
             };
             policy.revoke(rule)?;
             self.store.save_narrowing(&policy)
+        }
+    }
+
+    impl StoreBackend {
+        /// A store holding one proposal that waits for the owner.
+        pub(crate) fn with_pending(id: &str) -> (std::sync::Arc<Self>, tempfile::TempDir) {
+            let dir = private_dir();
+            let store = ProjectStore::new(dir.path());
+            let proposed = ProjectPolicy::start_working(id, id, "/project", Vec::new()).unwrap();
+            store.propose(&proposed).unwrap();
+            let backend = StoreBackend {
+                store,
+                calls: Mutex::default(),
+            };
+            (std::sync::Arc::new(backend), dir)
+        }
+
+        pub(crate) fn add_confirmed(&self, id: &str) {
+            let policy = ProjectPolicy::start_working(id, id, "/other", Vec::new()).unwrap();
+            self.store.confirm(&policy).unwrap();
+        }
+
+        pub(crate) fn confirmed(&self, id: &str) -> Option<ProjectPolicy> {
+            match self.store.load(id).unwrap() {
+                Loaded::Confirmed(policy) => Some(*policy),
+                _ => None,
+            }
         }
     }
 

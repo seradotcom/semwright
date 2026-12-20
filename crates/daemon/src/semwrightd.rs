@@ -304,6 +304,7 @@ async fn run(args: Args) -> Result<()> {
         let mut questions = None;
         let mut safety = None;
         let mut project_setup = None;
+        let mut permissions_window = None;
         let approver: Arc<dyn Approver> = if args.approval_console {
             Arc::new(Console)
         } else if args.approval_dialog {
@@ -311,6 +312,7 @@ async fn run(args: Args) -> Result<()> {
                 Ok(desktop) => {
                     safety = desktop.safety;
                     project_setup = desktop.project_setup;
+                    permissions_window = desktop.permissions;
                     desktop.approver
                 }
                 Err(error) => {
@@ -344,6 +346,9 @@ async fn run(args: Args) -> Result<()> {
         broker.configure_project_policies(&state.join("permissions"))?;
         if let Some(setup) = project_setup {
             broker.configure_project_setup(setup);
+        }
+        if let Some(window) = &permissions_window {
+            window.attach(semwright_daemon::permissions_view::broker_backend(&broker));
         }
         if let Some(governed) = &config.governed_blender {
             broker.configure_governed_blender(governed.clone())?;
@@ -644,6 +649,9 @@ struct DesktopApprover {
     /// The surface that asks how a new project starts. Only the Windows card has one; elsewhere
     /// a project without a policy keeps asking about each operation.
     project_setup: Option<Arc<dyn ProjectSetup>>,
+    /// The window where the owner reviews and changes project permissions, opened from the
+    /// tray. Windows only.
+    permissions: Option<semwright_daemon::permissions_window::PermissionsWindow>,
 }
 
 fn desktop_approver() -> Result<DesktopApprover> {
@@ -651,12 +659,13 @@ fn desktop_approver() -> Result<DesktopApprover> {
     {
         let safety = Arc::new(Safety::default());
         match semwright_daemon::approval_card::windows::start(safety.clone()) {
-            Ok(card) => {
-                let card = Arc::new(card);
+            Ok(started) => {
+                let card = started.card;
                 return Ok(DesktopApprover {
                     approver: card.clone(),
                     safety: Some(safety),
                     project_setup: Some(card),
+                    permissions: Some(started.permissions),
                 });
             }
             Err(error) => {
@@ -669,6 +678,7 @@ fn desktop_approver() -> Result<DesktopApprover> {
         approver: Arc::new(DesktopDialog),
         safety: None,
         project_setup: None,
+        permissions: None,
     })
 }
 

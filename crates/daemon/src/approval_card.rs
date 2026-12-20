@@ -88,7 +88,12 @@ pub struct CardApprover {
     next_id: AtomicU64,
     shown: Mutex<Option<u64>>,
     timeout: Duration,
+    /// Told the project id when the owner chooses to set a new project up.
+    on_set_up: Mutex<Option<SetUpHook>>,
 }
+
+/// Called with the project id after the owner chose "Set up permissions".
+pub type SetUpHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Decrements the queue length when a question stops waiting for its turn.
 struct Queued<'a>(&'a CardApprover);
@@ -145,7 +150,17 @@ impl CardApprover {
             next_id: AtomicU64::new(1),
             shown: Mutex::new(None),
             timeout,
+            on_set_up: Mutex::new(None),
         }
+    }
+
+    /// Run `hook` after the owner chooses to set a new project up, for example to open the
+    /// permissions window on it.
+    pub fn on_set_up(&self, hook: SetUpHook) {
+        *self
+            .on_set_up
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
     fn refresh_waiting(&self) {
@@ -262,10 +277,21 @@ impl ProjectSetup for CardApprover {
         let ended = self
             .ask(&heading, &body, &FIRST_RUN_BUTTONS, &cancellation, || {})
             .await?;
-        Ok(match ended {
+        let choice = match ended {
             Ended::Pressed(label) => first_run_choice(label),
             Ended::Stopped => FirstRun::Declined,
-        })
+        };
+        if choice == FirstRun::SetUp {
+            let hook = self
+                .on_set_up
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(&intro.id);
+            }
+        }
+        Ok(choice)
     }
 }
 
@@ -273,8 +299,13 @@ impl ProjectSetup for CardApprover {
 #[cfg(target_os = "windows")]
 pub mod windows {
     use super::*;
+    use crate::permissions_view::{LineKind, Screen};
+    use crate::permissions_window::{PanelEvent, PanelSurface, PermissionsWindow};
     use crate::safety::Status;
-    use semwright_platform_services::{DesktopEvent, DesktopSurface, Indicator};
+    use semwright_platform_services::{
+        DesktopEvent, DesktopSurface, Indicator, PanelButton, PanelLine, PanelStyle,
+    };
+    use std::sync::OnceLock;
 
     pub struct WindowsCard(DesktopSurface);
 
@@ -297,6 +328,46 @@ pub mod windows {
         }
     }
 
+    /// The permissions panel, drawn by the same desktop thread as the card.
+    struct WindowsPanel(Arc<WindowsCard>);
+
+    impl PanelSurface for WindowsPanel {
+        fn show(&self, revision: u64, screen: &Screen, activate: bool) {
+            let lines = screen
+                .lines
+                .iter()
+                .map(|line| PanelLine {
+                    style: match line.kind {
+                        LineKind::Heading => PanelStyle::Heading,
+                        LineKind::Text => PanelStyle::Text,
+                        LineKind::Note => PanelStyle::Note,
+                    },
+                    text: line.text.clone(),
+                    buttons: line
+                        .buttons
+                        .iter()
+                        .map(|button| PanelButton {
+                            label: button.label.clone(),
+                            selected: button.selected,
+                        })
+                        .collect(),
+                })
+                .collect();
+            self.0
+                .0
+                .show_panel(revision, &screen.title, lines, activate);
+        }
+        fn close(&self) {
+            self.0.0.close_panel();
+        }
+    }
+
+    /// The card and the permissions window, sharing one desktop surface.
+    pub struct Started {
+        pub card: Arc<CardApprover>,
+        pub permissions: PermissionsWindow,
+    }
+
     fn indicator(status: &Status) -> Indicator {
         if status.approvals_waiting > 0 {
             Indicator::Waiting
@@ -311,19 +382,37 @@ pub mod windows {
 
     /// Start the desktop surface and wire it to the safety controls. Must run inside the
     /// broker's Tokio runtime.
-    pub fn start(safety: Arc<Safety>) -> Result<CardApprover> {
+    pub fn start(safety: Arc<Safety>) -> Result<Started> {
         let presses = Arc::new(Presses::default());
         let runtime = tokio::runtime::Handle::current();
+        let permissions: Arc<OnceLock<PermissionsWindow>> = Arc::new(OnceLock::new());
         let events = {
             let presses = presses.clone();
             let safety = safety.clone();
+            let permissions = permissions.clone();
             move |event| {
                 let _entered = runtime.enter();
+                let panel = |event| {
+                    if let Some(window) = permissions.get() {
+                        window.send(event);
+                    }
+                };
                 match event {
                     DesktopEvent::Pressed { card, button } => presses.pressed(card, button),
                     DesktopEvent::Stop => safety.stop(),
                     DesktopEvent::TogglePause => safety.toggle_paused(),
                     DesktopEvent::PersonInput => safety.person_input(),
+                    DesktopEvent::OpenPermissions => panel(PanelEvent::Open),
+                    DesktopEvent::PanelPressed {
+                        revision,
+                        line,
+                        button,
+                    } => panel(PanelEvent::Pressed {
+                        revision,
+                        line,
+                        button,
+                    }),
+                    DesktopEvent::PanelClosed => panel(PanelEvent::Closed),
                 }
             }
         };
@@ -350,7 +439,17 @@ pub mod windows {
                 }
             }
         });
-        Ok(CardApprover::new(surface, presses, safety))
+        let window = PermissionsWindow::start(Arc::new(WindowsPanel(surface.clone())));
+        let _ = permissions.set(window.clone());
+        let card = Arc::new(CardApprover::new(surface, presses, safety));
+        let focus = window.clone();
+        card.on_set_up(Arc::new(move |project: &str| {
+            focus.send(PanelEvent::Focus(project.to_owned()));
+        }));
+        Ok(Started {
+            card,
+            permissions: window,
+        })
     }
 }
 
@@ -519,6 +618,41 @@ mod tests {
             crate::project_card::START_WORKING,
             crate::project_card::SET_UP,
         )));
+    }
+
+    #[tokio::test]
+    async fn set_up_tells_the_hook_which_project() {
+        let (_, presses, _, approver) = setup(CARD_TIMEOUT);
+        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = told.clone();
+        approver.on_set_up(Arc::new(move |project: &str| {
+            record.lock().unwrap().push(project.to_owned());
+        }));
+        let ask = |id: &'static str| {
+            let approver = approver.clone();
+            tokio::spawn(async move {
+                approver
+                    .first_run(
+                        ProjectIntro {
+                            id: id.into(),
+                            name: id.into(),
+                            root: "C:\\Users\\user\\P".into(),
+                            driver_apps: Vec::new(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        let started = ask("started");
+        settle().await;
+        presses.pressed(1, 0);
+        assert_eq!(started.await.unwrap().unwrap(), FirstRun::StartWorking);
+        let set_up = ask("film");
+        settle().await;
+        presses.pressed(2, 1);
+        assert_eq!(set_up.await.unwrap().unwrap(), FirstRun::SetUp);
+        assert_eq!(*told.lock().unwrap(), vec!["film".to_owned()]);
     }
 
     #[tokio::test]
