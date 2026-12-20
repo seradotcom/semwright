@@ -11,6 +11,12 @@
   the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
   changes) wait until three seconds after the last input. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- Semwright Evals report two authority measures per task, read from the broker audit journal:
+  human interventions (approval questions a person actually saw, by answer and surface) and
+  unneeded authority (session grants issued during the task that it never used).
+  `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
+  or say why they were not measured. See
+  [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
@@ -33,8 +39,11 @@
   agent's client still shows its own form for that question. No late answer is sent for it.
 - On Windows, windows of password managers, credential prompts and Semwright's own executables are
   left out of `window.list`, and every command that takes a window reference (capture, text
-  recognition, window actions) refuses them. Protection goes by executable name. The UI Automation
-  tree (`ui.*`) is not filtered yet, so those apps can still be reached through `ui.*`.
+  recognition, window actions) refuses them. The UI Automation tree (`ui.*`) is filtered the same
+  way: `ui.snapshot` and `ui.find` leave those apps' elements out, an app-scoped `ui.find` for one
+  of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
+  goes by executable name, so a password manager running inside a browser (an extension or a web
+  vault) is not covered.
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
