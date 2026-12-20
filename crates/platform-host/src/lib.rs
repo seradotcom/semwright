@@ -152,7 +152,7 @@ async fn native(
             "identity":principal,"interactive_session":"required_for_desktop_actions",
             "uia":"actor_thread","send_input":"uipi_respected","capture":"wgc_system_picker_bounded_readback",
             "browser_cdp":if browser_configured {"owner_pinned_private_profile"} else {"disabled_until_configured"},
-            "third_party_driver_sandbox":"unavailable_fail_closed"
+            "third_party_driver_sandbox":semwright_platform_services::sandbox_mechanism()
         }),
         keepalive: Box::new(()),
     })

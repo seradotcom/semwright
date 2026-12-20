@@ -1942,30 +1942,6 @@ async fn approving_once_keeps_one_prompt_per_operation() {
 }
 
 #[tokio::test]
-async fn a_client_approval_is_recorded_apart_and_covers_only_ordinary_changes() {
-    let fixture =
-        GrantFixture::new(ApprovalAnswer::ClientOnce, SessionGrantConfig::default()).await;
-    let session = unique_id();
-    for command in ["count", "native"] {
-        let result = fixture.call(&session, command).await;
-        assert!(result.ok, "{command}: {result:?}");
-        assert_eq!(
-            result.execution.policy_decision,
-            "allow_after_client_confirmation"
-        );
-        let record = &fixture.audit.tail(1).unwrap()[0];
-        assert_eq!(record.decision, "allow_after_client_confirmation");
-        assert!(record.grant.is_none());
-    }
-    // A client answer to a destructive action is refused even if an approver passes it on.
-    let destructive = fixture.call(&session, "progress").await;
-    assert!(!destructive.ok);
-    assert_eq!(destructive.error.unwrap().code, ErrorCode::PolicyDenied);
-    assert_eq!(fixture.approver.prompts(), 3);
-    fixture.broker.shutdown().await;
-}
-
-#[tokio::test]
 async fn disabled_session_grants_offer_nothing_and_ignore_a_session_answer() {
     let fixture = GrantFixture::new(
         ApprovalAnswer::Session(GrantScope::Provider),
@@ -2120,6 +2096,8 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: false,
+            discloses_image: false,
+            idle_seconds: 600,
         }),
     );
     let text = lines.join("\n");
@@ -2149,11 +2127,16 @@ fn window_capture_console_offer_is_limited_to_that_window() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: true,
+            discloses_image: false,
+            idle_seconds: 900,
         }),
     );
     let text = lines.join("\n");
     assert!(text.contains("session-command abc123"));
     assert!(text.contains("this same window"));
+    assert!(text.contains("whatever it shows next"));
+    assert!(text.contains("keeping the images inside Semwright"));
+    assert!(text.contains("15 minutes without use"));
     assert!(!text.contains("session-provider"));
 }
 

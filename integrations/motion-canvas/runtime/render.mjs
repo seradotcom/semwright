@@ -1,10 +1,116 @@
-import fs from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import process from 'node:process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-function fail(message) { throw new Error(message); }
+// Inside the Windows AppContainer the native realpath cannot ask the mount manager for
+// the drive-letter form, and ancestors above the granted folders cannot even be lstat'ed.
+// Windows therefore walks the path itself: every component it can inspect is resolved if
+// it is a link or junction; a component the sandbox is denied (EPERM/EACCES) lies above the
+// granted folders, which sandboxed code cannot change, and is kept as spelled.
+async function windowsRealpath(value) {
+  let pending = path.resolve(String(value)).split(path.sep).filter(Boolean);
+  let current = pending.shift() + path.sep;
+  for (let hops = 0; pending.length; ) {
+    const next = path.join(current, pending.shift());
+    let stat = null;
+    try { stat = await fsPromises.lstat(next); }
+    catch (error) { if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error; }
+    if (stat?.isSymbolicLink()) {
+      if (++hops > 32) fail('path link depth exceeded');
+      const link = await fsPromises.readlink(next);
+      pending = [...path.resolve(current, link).split(path.sep).filter(Boolean), ...pending];
+      current = pending.shift() + path.sep;
+    } else current = next;
+  }
+  return current;
+}
+// fs.cp stats every ancestor of the destination, which the sandbox may not inspect. The
+// project is copied entry by entry instead; its node_modules link is replaced afterwards.
+async function windowsCopyTree(source, destination, options, depth = 0) {
+  if (depth > 64) fail('project stage depth exceeded');
+  if (depth) await fsPromises.mkdir(destination);
+  for (const entry of await fsPromises.readdir(source, {withFileTypes: true})) {
+    const from = path.join(source, entry.name), to = path.join(destination, entry.name);
+    if (entry.isDirectory()) await windowsCopyTree(from, to, options, depth + 1);
+    else if (entry.isFile()) await fsPromises.copyFile(from, to);
+    else if (!(depth === 0 && entry.name === 'node_modules')) fail('project stage: links and special files are not supported on Windows');
+  }
+}
+const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;
+// Host-private progress: only the fixed phase name, so a timed-out render shows where it stopped.
+// Inside the Windows AppContainer the NUL device cannot be opened, and libuv opens NUL for
+// every 'ignore' stdio slot. Replace those slots with pipes that are closed (stdin) or drained.
+async function installWindowsNullFreeSpawn() {
+  const {default: childProcess} = await import('node:child_process');
+  if (childProcess.spawn.semwrightNullFree) return;
+  const original = childProcess.spawn;
+  const spawn = function (command, args, options) {
+    let spawnArgs = args; let spawnOptions = options;
+    if (!Array.isArray(spawnArgs)) { spawnOptions = spawnArgs; spawnArgs = []; }
+    const stdio = spawnOptions?.stdio;
+    const slots = stdio === 'ignore' ? ['ignore', 'ignore', 'ignore'] : Array.isArray(stdio) ? stdio : null;
+    if (!slots || !slots.includes('ignore')) return original.call(this, command, spawnArgs, spawnOptions);
+    const replaced = slots.map(slot => slot === 'ignore' ? 'pipe' : slot);
+    const child = original.call(this, command, spawnArgs, {...spawnOptions, stdio: replaced});
+    slots.forEach((slot, index) => {
+      if (slot !== 'ignore') return;
+      const stream = child.stdio[index];
+      if (!stream) return;
+      if (index === 0) stream.end(); else stream.resume();
+      stream.on('error', () => {});
+    });
+    return child;
+  };
+  spawn.semwrightNullFree = true;
+  childProcess.spawn = spawn;
+}
+async function windowsSpawnProbe(browser, launchEnv) {
+  // Host-private stderr: Windows spawn probe codes only, never paths or third-party text.
+  const {spawnSync} = await import('node:child_process');
+  const result = {};
+  const record = (name, run) => {
+    try { const r = run(); result[name] = r.error ? String(r.error.code ?? 'error') : `status:${r.status}`; }
+    catch (error) { result[name] = String(error?.code ?? 'throw'); }
+  };
+  const access = async (name, target) => {
+    try { await fsPromises.access(target); result[name] = 'ok'; }
+    catch (error) { result[name] = String(error?.code ?? 'error'); }
+  };
+  try { const handle = await fsPromises.open(browser, 'r'); await handle.close(); result.open = 'ok'; }
+  catch (error) { result.open = String(error?.code ?? 'error'); }
+  try { const handle = await fsPromises.open('\\\\.\\NUL', 'r'); await handle.close(); result.nul_open = 'ok'; }
+  catch (error) { result.nul_open = String(error?.code ?? 'error'); }
+  await access('cwd_access', process.cwd());
+  await access('tmp_access', os.tmpdir());
+  const system32 = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+  const cmd = path.join(system32, 'cmd.exe');
+  await access('cmd_access', cmd);
+  const quick = {stdio: 'ignore', timeout: 20000};
+  record('node_ignore', () => spawnSync(process.execPath, ['-e', '0'], quick));
+  record('node_hidden', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true}));
+  record('node_detached', () => spawnSync(process.execPath, ['-e', '0'], {...quick, detached: true}));
+  record('node_tmp_cwd', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true, cwd: os.tmpdir()}));
+  record('node_min_env', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true, env: {SystemRoot: process.env.SystemRoot ?? ''}}));
+  record('cmd_hidden', () => spawnSync(cmd, ['/d', '/c', 'exit 3'], {...quick, windowsHide: true}));
+  record('cmd_system32_cwd', () => spawnSync(cmd, ['/d', '/c', 'exit 3'], {...quick, windowsHide: true, cwd: system32}));
+  record('browser_ignore', () => spawnSync(browser, ['--version'], quick));
+  record('browser_hidden', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv}));
+  record('browser_tmp_cwd', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv, cwd: os.tmpdir()}));
+  // Exit status of a minimal single-process headless page load, to tell a browser crash
+  // (NTSTATUS exit code) from a launch-protocol failure.
+  record('browser_single_process_dump', () => spawnSync(browser, ['--headless', '--single-process', '--no-sandbox',
+    '--disable-gpu', '--in-process-gpu', `--user-data-dir=${path.join(os.tmpdir(), 'semwright-probe-profile')}`,
+    '--dump-dom', 'about:blank'], {...quick, windowsHide: true, env: launchEnv}));
+  record('browser_multi_process_dump', () => spawnSync(browser, ['--headless', '--no-sandbox', '--disable-gpu',
+    `--user-data-dir=${path.join(os.tmpdir(), 'semwright-probe-profile-2')}`, '--dump-dom', 'about:blank'],
+    {...quick, windowsHide: true, env: launchEnv}));
+  process.stderr.write(JSON.stringify({phase: 'windows_spawn_probe', ...result}) + '\n');
+}
+function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
+function noteModule() { process.stderr.write(JSON.stringify({phase:failurePhase,module:failureModule})+'\n'); }
+function fail(message) { const error = new Error(message); error.semwrightOwned = true; throw error; }
 function unicodeRanges(css) {
   const ranges=[];
   for(const match of css.matchAll(/unicode-range:\s*([^;]+);/gi)){
@@ -304,6 +410,17 @@ async function loadPinnedFontFaces(fonts, timeoutMs, managedFonts = []) {
 }
 // END PINNED FONT READINESS V04.
 
+// The AppContainer may not create a junction to the read-only runtime, so on Windows bare
+// imports from the staged project and virtual modules resolve from the runtime itself.
+function runtimeModulesPlugin(runtimeRoot) {
+  const anchor = path.join(runtimeRoot, 'package.json');
+  const runtimeModules = path.join(runtimeRoot, 'node_modules') + path.sep;
+  return {name:'semwright-runtime-modules', enforce:'pre', async resolveId(source, importer, options) {
+    if (!/^[@A-Za-z]/.test(source) || source.includes(':')) return null;
+    if (importer && path.normalize(importer).startsWith(runtimeModules)) return null;
+    return this.resolve(source, anchor, {...options, skipSelf:true});
+  }};
+}
 function harnessPlugin(config, entry) {
   const id = '\0semwright-render-entry';
   return {
@@ -538,8 +655,14 @@ function validateTextPixelObservationConfig(config) {
 }
 // END NATIVE TEXT PIXEL CONFIG V1.
 
+function chromiumHeadlessShellPath(chromeExecutable) {
+  const match = /^(.*[\\/])chromium-(\d+)[\\/]chrome-win64[\\/]chrome\.exe$/.exec(chromeExecutable);
+  if (!match) fail('unexpected Chromium executable layout');
+  return path.join(`${match[1]}chromium_headless_shell-${match[2]}`, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
+}
+
 async function main() {
-  failurePhase = 'arguments';
+  failurePhase = 'arguments'; notePhase();
   const a = args();
   const config = globalThis.__SEMWRIGHT_RENDER_INPUT__;
   if(!config||config.renderInputDigest!==a.config||!/^[a-f0-9]{64}$/.test(a.config))fail('render input binding absent or changed');
@@ -553,24 +676,28 @@ async function main() {
   // Driver Host intentionally clears ambient environment. Pin Playwright's
   // browser registry to this owner-granted runtime bundle before importing it.
   process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
-  failurePhase = 'runtime_module_load';
-  failureModule = 'motion_canvas_vite_plugin';
+  failurePhase = 'runtime_module_load'; notePhase();
+  failureModule = 'motion_canvas_vite_plugin'; noteModule();
   const lockBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'package-lock.json'),'dependency lock'));
   if(createHash('sha256').update(lockBytes).digest('hex')!==config.dependencyLockDigest)fail('dependency lock binding changed');
   const verifierBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'plugin-integrity.mjs'),'plugin verifier'));
-  if(verifierBytes.length>8192||createHash('sha256').update(verifierBytes).digest('hex')!=='4768a49131bc2852140cafd74e298cff6c798815ba0d869b5e96df0066077dc1')fail('motion plugin verifier binding changed');
+  if(verifierBytes.length>8192||createHash('sha256').update(verifierBytes).digest('hex')!=='2f77b6f4e3ed440f7792dd9b772aa00131ca64895e9f24c49c29ab2c3de32662')fail('motion plugin verifier binding changed');
   const {verifyMotionCanvasPlugin}=await import('data:text/javascript;base64,'+verifierBytes.toString('base64'));
   const motionPluginEntry=import.meta.resolve('@semwright/motion-canvas-vite-plugin');
   await verifyMotionCanvasPlugin(runtimeRoot,lockBytes,motionPluginEntry);
-  failureModule = 'vite';
+  failureModule = 'vite'; noteModule();
   const {build,normalizePath} = await import('vite');
-  failureModule = 'motion_canvas_vite_plugin';
+  failureModule = 'motion_canvas_vite_plugin'; noteModule();
   const {default:motionCanvasModule} = await import(motionPluginEntry);
   const motionCanvas = typeof motionCanvasModule === 'function' ? motionCanvasModule : motionCanvasModule.default;
-  failureModule = 'playwright';
-  const {firefox} = await import('playwright');
+  failureModule = 'playwright'; noteModule();
+  const {firefox, chromium} = await import('playwright');
+  // Windows renders with the Chromium headless shell, which starts inside the Driver Host LPAC
+  // once the sandbox grants registryRead and lpacCom; Linux keeps the Firefox engine its
+  // goldens were recorded on.
+  const engine = process.platform === 'win32' ? 'chromium' : 'firefox';
   failureModule = null;
-  failurePhase = 'font_evidence';
+  failurePhase = 'font_evidence'; notePhase();
   if(!Array.isArray(config.fontResourcePins)||config.fontResourcePins.length===0||config.fontResourcePins.length>128)fail('font resource pin budget');
   const resourceHash=createHash('sha256');
   for(const pin of config.fontResourcePins){
@@ -591,7 +718,11 @@ async function main() {
   if(config.authoring) config.fontEvidence=[...await pinnedFontEvidence(runtimeRoot),...managedFonts];
   const fontconfigRoot = await fs.realpath(a['fontconfig-root']);
   if (!(await fs.stat(fontconfigRoot)).isDirectory()) fail('fontconfig root is not a directory');
-  const browser = await containedFile(runtimeRoot, firefox.executablePath(), 'Firefox executable');
+  // The full Chrome binary starts Crashpad unconditionally, and Crashpad's global named pipe is
+  // denied inside the AppContainer. The headless shell build of the same revision has no crash
+  // reporter unless asked for one, so Windows renders with it.
+  const browserPath = engine === 'chromium' ? chromiumHeadlessShellPath(chromium.executablePath()) : firefox.executablePath();
+  const browser = await containedFile(runtimeRoot, browserPath, `${engine} executable`);
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-motion-render-'));
   const dist = path.join(work, '.semwright-render-dist');
   let context; let page; let cancelling = false;
@@ -601,29 +732,23 @@ async function main() {
   const cancel = async () => { if (cancelling) return; cancelling = true; try { await page?.evaluate(() => window.__SEMWRIGHT_RENDER__?.abort()); } catch {} await cleanup(); process.exitCode = 130; };
   process.once('SIGTERM', cancel); process.once('SIGINT', cancel);
   try {
-    failurePhase = 'project_stage';
+    failurePhase = 'project_stage'; notePhase();
     await fs.cp(project, work, {recursive:true,dereference:false,errorOnExist:false});
     await verifyManagedFontFiles(work,managedFonts);
     await fs.rm(path.join(work, 'node_modules'), {recursive:true,force:true});
-    await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), 'dir');
+    if (process.platform !== 'win32') await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), 'dir');
     await fs.writeFile(path.join(work, 'semwright-render.html'), '<!doctype html><meta charset="utf-8"><script type="module" src="/semwright-entry.js"></script>');
     await fs.writeFile(path.join(work, 'semwright-entry.js'), "import 'virtual:semwright-render';\n");
     const projectEntry=path.join(work,'src/project.ts');
     const renderEntry=path.join(work,'semwright-render.html');
-    failurePhase = 'vite_build';
-    await build({root:work,configFile:false,logLevel:'error',base:'/',plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry)],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
-    failurePhase = 'frame_export';
+    failurePhase = 'vite_build'; notePhase();
+    await build({root:work,configFile:false,logLevel:'error',base:'/',...(process.platform==='win32'?{resolve:{preserveSymlinks:true}}:{}),plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry),...(process.platform==='win32'?[runtimeModulesPlugin(runtimeRoot)]:[])],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
+    failurePhase = 'frame_export'; notePhase();
     await fs.mkdir(path.join(output, 'frames'), {recursive:true});
-    if (process.env.SEMWRIGHT_DRIVER_SANDBOX !== 'landlock-bwrap-v1') fail('renderer requires the Semwright Driver Host sandbox');
-    const profile = path.join(work, '.semwright-firefox-profile');
-    failurePhase = 'browser_launch';
-    context = await firefox.launchPersistentContext(profile, {
-      headless:true,
-      executablePath:browser,
-      viewport:{width:config.width,height:config.height},
-      serviceWorkers:'block',
-      firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
-      env:{
+    if (!['landlock-bwrap-v1','windows-appcontainer-job-v1'].includes(process.env.SEMWRIGHT_DRIVER_SANDBOX)) fail('renderer requires the Semwright Driver Host sandbox');
+    const profile = path.join(work, `.semwright-${engine}-profile`);
+    failurePhase = 'browser_launch'; notePhase();
+    const launchEnv = {
         ...process.env,
         FONTCONFIG_PATH:fontconfigRoot,
         FONTCONFIG_FILE:path.join(fontconfigRoot,'fonts.conf'),
@@ -634,11 +759,41 @@ async function main() {
         XDG_CONFIG_HOME:path.join(output,'.config'),
         XDG_DATA_HOME:path.join(output,'.data'),
         MOZ_ASSUME_USER_NS:'0',
-        MOZ_DISABLE_CONTENT_SANDBOX:'1'
-      },
-    });
+        MOZ_DISABLE_CONTENT_SANDBOX:'1',
+    };
+    if (process.platform === 'win32') await installWindowsNullFreeSpawn();
+    try {
+      context = engine === 'chromium'
+        ? await chromium.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          // The Driver Host sandbox is the isolation boundary; the browser's own sandbox
+          // would need child processes the AppContainer forbids.
+          chromiumSandbox:false,
+          args:['--disable-gpu','--enable-features=NetworkServiceInProcess2',
+            // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
+            // treats as fatal; crash reporting has no use inside the render sandbox anyway.
+            '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',
+            '--disable-background-networking','--disable-component-update',
+            '--enable-logging=stderr','--log-level=0'],
+          env:{...launchEnv,CHROME_HEADLESS:'1'},
+        })
+        : await firefox.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
+          env:launchEnv,
+        });
+    } catch (error) {
+      if (process.platform === 'win32') await windowsSpawnProbe(browser, launchEnv).catch(() => {});
+      throw error;
+    }
     page = context.pages()[0];
-    if (!page) fail('Firefox persistent context exposed no startup page');
+    if (!page) fail('browser persistent context exposed no startup page');
     page.on('pageerror', error => note('pageerror', error));
     page.on('console', message => { if (['error','warning'].includes(message.type())) note(`console:${message.type()}`, message.text()); });
     const written = new Set();
@@ -686,7 +841,7 @@ async function main() {
       try { const body = await fs.readFile(file); await route.fulfill({status:200,body,contentType:contentType(file)}); }
       catch { await route.fulfill({status:404,body:'not found',contentType:'text/plain'}); }
     });
-    failurePhase = 'page_load';
+    failurePhase = 'page_load'; notePhase();
     await page.goto('http://semwright.invalid/semwright-render.html', {waitUntil:'domcontentloaded',timeout:config.timeoutMs});
     failurePhase = 'render_wait';
     try {
@@ -740,7 +895,7 @@ async function main() {
     finally { await canvasColorsFile.close(); }
     failurePhase = 'finalize';
     const files = (await fs.readdir(path.join(output,'frames'))).sort();
-    process.stdout.write(JSON.stringify({ok:true,renderer:'motion-canvas-core-renderer-v3.17.2-firefox',lastFrame:state.frame,files:files.map(file=>`frames/${file}`)})+'\n');
+    process.stdout.write(JSON.stringify({ok:true,renderer:`motion-canvas-core-renderer-v3.17.2-${engine}`,lastFrame:state.frame,files:files.map(file=>`frames/${file}`)})+'\n');
   } catch (error) {
     // Browser cleanup may never settle; retain the first error before entering it.
     await publishFailureOnce(error);
@@ -750,6 +905,10 @@ async function main() {
 main().catch(async error => {
   const {errorClass,diagnosticPersisted} = await publishFailureOnce(error);
   process.stdout.write(JSON.stringify({ok:false,errorClass,detail:failureDetail,diagnosticPersisted})+'\n');
-  process.stderr.write(JSON.stringify({ok:false,errorClass,diagnosticPersisted})+'\n');
+  // Host-private stderr: the renderer's own fixed check message, or only an allowlisted
+  // system error code, never paths or third-party text.
+  const ownCheck = error?.semwrightOwned === true ? String(error.message).slice(0, 160) : null;
+  const systemCode = ['ENOENT','EACCES','EPERM','EINVAL','ENOTDIR','EISDIR','ELOOP','EBUSY','UNKNOWN'].includes(error?.code) ? error.code : null;
+  process.stderr.write(JSON.stringify({ok:false,errorClass,diagnosticPersisted,ownCheck,systemCode})+'\n');
   process.exitCode = 1;
 });

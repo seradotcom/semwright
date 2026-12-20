@@ -2,12 +2,54 @@
 
 ## Unreleased
 
+- `AppIdentity` names one running app process: executable, package for packaged Windows apps,
+  process id and start time. `app_key` names the app across runs, and `same_process` never
+  matches a reused process id. Windows (`window::app_identity`) and Linux
+  (`process::app_identity`) can produce it; macOS does not yet.
+- Windows: an app whose executable cannot be identified is now treated as protected instead of
+  exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals report two authority measures per task, read from the broker audit journal:
+  human interventions (approval questions a person actually saw, by answer and surface) and
+  unneeded authority (session grants issued during the task that it never used).
+  `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
+  or say why they were not measured. See
+  [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
   commands, and an independent checker reads the saved file to confirm nothing else changed. CI
   runs reference plans on Blender 5.3.1 and 4.5.17; model runs are manual. See
   [Semwright Evals](evals/README.md).
+- Approvals happen only in the Semwright window, which now opens at once for every question. An
+  MCP client is told about the question at the same time and can only decline (which closes the
+  window); its answers can no longer approve. Mark Semwright's tools as always allowed in the
+  client so a person approves once.
+- Looking at a window is no longer handing it over. A window permission granted while the image
+  stayed inside Semwright (`include_image: false`, or text recognition) does not cover a capture
+  that sends the image to the agent; that asks on its own. A capture with `include_image: false`
+  no longer returns the file path.
+- Session permissions end after a period without use (`idle_seconds`, default 10 minutes).
+  Window permissions have their own limits under `[policy.session_grants.window]`: 2 hours,
+  1,000 uses and 15 minutes without use by default. The approval text says that a window
+  permission covers whatever that window shows next.
+- When an approval is answered in the Semwright window first, the agent's client is told to close
+  its own form for that question instead of leaving it open until it times out.
+- On Windows, `screen.capture_window` with `include_image: false` (and the capture behind
+  `screen.read_elements` with a window `ref`) keeps the image in broker memory only and writes no
+  file, so nothing on disk can hand it to the agent. The memory copy is forgotten after 120 seconds,
+  like a file.
+- The broker no longer has an "approved in the client" answer: the `approved_in_client` approval
+  answer and the `allow_after_client_confirmation` decision are gone, since a client can only
+  decline.
+- A command whose approval is answered in the Semwright window returns at once, even while the
+  agent's client still shows its own form for that question. No late answer is sent for it.
+- On Windows, windows of password managers, credential prompts and Semwright's own executables are
+  left out of `window.list`, and every command that takes a window reference (capture, text
+  recognition, window actions) refuses them. The UI Automation tree (`ui.*`) is filtered the same
+  way: `ui.snapshot` and `ui.find` leave those apps' elements out, an app-scoped `ui.find` for one
+  of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
+  goes by executable name, so a password manager running inside a browser (an extension or a web
+  vault) is not covered.
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
