@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Project permissions: an owner policy per project folder that says which applications and
+  kinds of effect are allowed, asked about or denied, with approvals that can be remembered for
+  the project or kept for one task. The first time an agent works in a folder the owner chooses
+  between starting with the usual policy and reviewing it first. Rules are checked on every
+  operation, can be suspended or revoked at any time, and are recorded with each decision. An
+  agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
