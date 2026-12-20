@@ -244,9 +244,9 @@ client in `execution.policy_decision`.
 An operation that put a question to someone also carries `approval`: `shown` lists where the
 question actually went (`client` when it was delivered to the requesting client, `window` for the
 broker's approval window, `console` for the terminal), and `answer` is one of `approved_once`,
-`approved_for_session`, `declined`, `expired`, `cancelled`, `failed` or `not_shown`
-(no surface could show it). Counting records with a non-empty `shown` gives the number of
-prompts a person saw, rather than the number of decisions.
+`approved_for_session`, `approved_for_task`, `approved_and_remembered`, `declined`, `expired`,
+`cancelled`, `failed` or `not_shown` (no surface could show it). Counting records with a
+non-empty `shown` gives the number of prompts a person saw, rather than the number of decisions.
 
 Application scope, capability grants, filesystem roots and `policy.deny` are evaluated for
 every operation before a session permission is consulted. A session permission can only
