@@ -33,6 +33,10 @@ pub struct UiActionTarget {
     pub process: String,
     /// The control's accessible name as the app reports it. Only used to add caution.
     pub name: String,
+    /// The control is web content, or belongs to a web browser. Its process hosts pages from
+    /// any origin, so one approval for the process would cover all of them: such a control
+    /// never gets an app permission.
+    pub web_content: bool,
 }
 
 #[async_trait]

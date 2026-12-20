@@ -4,8 +4,9 @@
 
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
-  app's controls until it closes (pinned to that process run). Typing text, input, other apps
-  and controls named like Delete, Send, Pay or Run still ask. See
+  app's controls until it closes (pinned to that process run). Typing text, input, other apps,
+  web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
+  or Run still ask. See
   [App permissions](docs/permissions.md#app-permissions-windows).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
