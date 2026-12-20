@@ -185,6 +185,9 @@ struct State {
     /// Projects whose counted rule uses are newer than their file, with the time the file
     /// was last written for that.
     unsaved_uses: BTreeMap<String, u64>,
+    /// The program each application is running as now, by application, as
+    /// [`AppIdentity::app_key`]. Only what a platform backend observed is recorded here.
+    programs: BTreeMap<String, String>,
 }
 
 /// Project policies known to the broker.
@@ -380,6 +383,42 @@ impl ProjectPolicies {
         }
     }
 
+    /// Record which program `application` is running as, or that it is no longer known.
+    /// Only a platform backend's own observation belongs here, never a client's claim.
+    /// Returns whether the program differs from the one recorded before, in which case the
+    /// caller checks the projects in use again.
+    pub fn set_running_program(&self, application: &str, identity: Option<&AppIdentity>) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        match identity {
+            Some(identity) => {
+                let key = identity.app_key();
+                state.programs.insert(application.to_string(), key.clone()) != Some(key)
+            }
+            None => {
+                state.programs.remove(application);
+                false
+            }
+        }
+    }
+
+    /// The program each application was last seen running as.
+    pub fn running_programs(&self) -> BTreeMap<String, String> {
+        self.state
+            .lock()
+            .map(|state| state.programs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Projects with a confirmed policy in use.
+    pub fn loaded(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|state| state.loaded.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn provider_workspace(&self, provider: &str) -> Vec<PathBuf> {
         self.state
             .lock()
@@ -413,7 +452,14 @@ impl ProjectPolicies {
     /// Save a rule the owner chose to remember on a Semwright surface.
     pub fn remember(&self, project: &str, rule: Rule) -> Result<()> {
         let mut policy = self.current(project)?;
+        let running = rule
+            .app
+            .as_ref()
+            .and_then(|app| Some((app.clone(), self.running_programs().remove(app)?)));
         policy.remember(rule)?;
+        if let Some((app, program)) = running {
+            policy.tie_to_program(&app, program);
+        }
         self.confirm(&policy)
     }
 
