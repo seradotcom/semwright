@@ -2961,3 +2961,150 @@ async fn executor_lease_capacity_fails_closed_and_releases_on_drop() {
     let replacement = fixture.broker.session_executor(session);
     assert!(replacement.describe("driver.fixture.count").is_ok());
 }
+
+impl GrantFixture {
+    async fn run(&self, session: &str, command: &str, args: Value) -> Envelope {
+        self.broker
+            .clone()
+            .execute(
+                session.to_owned(),
+                unique_id(),
+                ExecuteRequest {
+                    command: command.to_owned(),
+                    args,
+                    dry_run: false,
+                    backend: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+}
+
+fn night(max_operations: u64) -> Value {
+    json!({"max_minutes":600,"max_operations":max_operations,"max_consecutive_failures":3})
+}
+
+#[tokio::test]
+async fn an_unattended_run_defers_questions_and_never_adds_authority() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    // Before leaving: one ordinary change approved for the session, then the run itself.
+    assert!(fixture.call(&session, "count").await.ok);
+    let started = fixture.run(&session, "run.start", night(100)).await;
+    assert!(started.ok, "{started:?}");
+    assert_eq!(
+        started.execution.policy_decision,
+        "allow_after_confirmation"
+    );
+    assert_eq!(fixture.approver.prompts(), 2);
+    let run = started.data.as_ref().unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Covered by what the owner already gave: runs without anyone.
+    let covered = fixture.call(&session, "count").await;
+    assert!(covered.ok, "{covered:?}");
+    // Needs a person: answered at once, nobody asked, nothing ran.
+    let calls = fixture.provider.calls.load(Ordering::SeqCst);
+    let deferred = fixture.call(&session, "progress").await;
+    assert!(!deferred.ok);
+    assert_eq!(deferred.execution.policy_decision, "deferred");
+    assert_eq!(fixture.audit.tail(1).unwrap()[0].decision, "deferred");
+    let error = deferred.error.unwrap();
+    assert_eq!(error.code, ErrorCode::ConsentRequired);
+    let deferral = error.deferred.unwrap();
+    assert_eq!(deferral.execution, "deferred");
+    assert_eq!(deferral.reason, "approval_required");
+    assert_eq!(deferral.run, run);
+    assert_eq!(fixture.approver.prompts(), 2);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), calls);
+    // Starting another run is itself a question, so it is deferred too.
+    let nested = fixture.run(&session, "run.start", night(100)).await;
+    assert!(nested.error.unwrap().deferred.is_some());
+    assert_eq!(fixture.audit.tail(1).unwrap()[0].decision, "deferred");
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    let report = fixture.run(&session, "run.report", json!({})).await;
+    let report = report.data.unwrap();
+    assert_eq!(report["counts"]["deferred"], 2);
+    assert_eq!(report["pending"][0]["id"], deferral.pending_id.as_str());
+    assert!(
+        report["pending"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("progress")
+    );
+
+    // Stopping needs nobody, even with confirm_mutations, and then changes wait.
+    let stopped = fixture.run(&session, "run.stop", json!({})).await;
+    assert!(stopped.ok, "{stopped:?}");
+    assert_eq!(fixture.approver.prompts(), 2);
+    let held = fixture.call(&session, "count").await;
+    assert_eq!(held.error.unwrap().code, ErrorCode::PolicyDenied);
+    // Closing is the owner's: asked, then everything is back to normal.
+    let closed = fixture.run(&session, "run.close", json!({})).await;
+    assert!(closed.ok, "{closed:?}");
+    assert_eq!(fixture.approver.prompts(), 3);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 3);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unattended_run_ends_on_its_budget_and_keeps_holding() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.run(&session, "run.start", night(2)).await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    let over = fixture.call(&session, "count").await;
+    assert_eq!(over.error.unwrap().code, ErrorCode::PolicyDenied);
+    let status = fixture
+        .run(&session, "run.status", json!({}))
+        .await
+        .data
+        .unwrap();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["end_reason"], "operation_budget");
+    assert_eq!(status["counts"]["done"], 2);
+    // Ended runs defer nothing: there is no run left to hold the question for the owner,
+    // and a change is refused before any question.
+    let destructive = fixture.call(&session, "progress").await;
+    assert_eq!(destructive.error.unwrap().code, ErrorCode::PolicyDenied);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unattended_run_requires_every_limit() {
+    let fixture = GrantFixture::new(ApprovalAnswer::Once, SessionGrantConfig::default()).await;
+    let session = unique_id();
+    let missing = fixture
+        .run(
+            &session,
+            "run.start",
+            json!({"max_minutes":60,"max_operations":10}),
+        )
+        .await;
+    assert_eq!(missing.error.unwrap().code, ErrorCode::InvalidArgument);
+    let too_long = fixture
+        .run(
+            &session,
+            "run.start",
+            json!({"max_minutes":721,"max_operations":10,"max_consecutive_failures":3}),
+        )
+        .await;
+    assert_eq!(too_long.error.unwrap().code, ErrorCode::InvalidArgument);
+    assert_eq!(fixture.approver.prompts(), 0);
+    fixture.broker.shutdown().await;
+}
