@@ -136,6 +136,8 @@ bound to a live `win:` reference from `window.list`; none of them can address th
   window now covers that point, it presses Escape to cancel the drag, then releases the button and
   reports a conflict. Capture files left by a broker that stopped early are deleted when the
   broker starts again.
+  Pass `restore_cursor: true` to put the person's cursor back afterwards (see
+  [desktop coexistence](desktop-coexistence.md)).
 
 Coordinates are physical pixels. Image pixel (0, 0) is the top-left corner of the window's visible
 frame, the same rectangle the capture shows. The broker measures the window, the monitors and the
