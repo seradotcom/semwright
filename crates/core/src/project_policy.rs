@@ -528,6 +528,7 @@ impl ProjectPolicies {
         let mut under_task = false;
         let mut remember = None;
         if outcome.verdict == Verdict::Ask
+            && active.policy.held.is_none()
             && resolved.inside_project
             && matches!(
                 outcome.source,
