@@ -132,6 +132,16 @@ fn session_note(offer: &GrantOffer) -> String {
             offer.idle_seconds.div_ceil(60),
         );
     }
+    if offer.app_actions {
+        return format!(
+            "\"{APPROVE_SESSION}\" lets Semwright {} without asking, for up to {} uses, {} minutes or {} minutes without use in this session. {}",
+            semwright_core::APP_PERMISSION_SCOPE,
+            offer.max_operations,
+            offer.ttl_seconds.div_ceil(60),
+            offer.idle_seconds.div_ceil(60),
+            semwright_core::APP_PERMISSION_CAUTION,
+        );
+    }
     format!(
         "\"{APPROVE_SESSION}\" lets this command run again without asking, for up to {} operations or {} minutes. Changes to more than {} items at once, and destructive, secret, code-execution and privilege-sensitive actions, always ask.",
         offer.max_operations,
@@ -449,6 +459,7 @@ mod tests {
             max_operations_per_minute: 20,
             max_items_per_operation: 25,
             window_capture: false,
+            app_actions: false,
             discloses_image: false,
             idle_seconds: 600,
         }
