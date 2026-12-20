@@ -1,4 +1,8 @@
-use crate::{events::semantic_event, roles::semantic_role};
+use crate::{
+    events::semantic_event,
+    protection::{ProtectedProcesses, protected_error},
+    roles::semantic_role,
+};
 use semwright_backend_api::ProviderSignal;
 use semwright_platform_windows_sys::{
     chromium,
@@ -126,6 +130,8 @@ struct State {
     /// Chromium renderer hosts whose web tree was already requested and observed. Later
     /// snapshots repeat the cheap requests but do not wait again.
     chromium_ready: BTreeSet<isize>,
+    /// Processes whose UI is never walked, returned or acted on.
+    protected: ProtectedProcesses,
 }
 
 #[derive(Clone)]
@@ -438,8 +444,18 @@ fn install_events(
 }
 
 impl State {
+    /// Whether `element` belongs to a protected app. Its subtree is skipped by every walk.
+    fn hidden(&mut self, element: &UIElement) -> bool {
+        element
+            .get_process_id()
+            .is_ok_and(|pid| self.protected.is_protected(pid))
+    }
+
     fn remember(&mut self, element: UIElement, kind: &str) -> Result<NativeTarget> {
         let stamp = stamp(&element)?;
+        if self.protected.is_protected(stamp.pid) {
+            return Err(protected_error());
+        }
         let identity = format!("uia:{}", digest_stamp(&stamp));
         let event_generation = self.event_generation.load(Ordering::SeqCst);
         if let Some(entry) = self.entries.get_mut(&identity)
@@ -510,6 +526,10 @@ impl State {
                 ErrorCode::StaleReference,
                 "Windows UIA object identity changed",
             ));
+        }
+        if self.protected.is_protected(fresh.pid) {
+            self.entries.remove(&target.identity);
+            return Err(protected_error());
         }
         Ok(element)
     }
@@ -722,6 +742,16 @@ impl State {
             && let Ok(mut child) = self.walker.get_first_child(&element)
         {
             for _ in 0..MAX_CHILDREN {
+                // A protected app's window is left out entirely, as in window.list.
+                if self.hidden(&child) {
+                    match self.walker.get_next_sibling(&child) {
+                        Ok(next) => {
+                            child = next;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 direct_children += 1;
                 if depth < max_depth && *count < max_nodes && Instant::now() < deadline {
                     match self.node(
@@ -916,6 +946,9 @@ impl State {
             // An app-scoped search starts at that app's top-level windows, so the budget is
             // spent inside the app instead of on every other window of the desktop.
             Some(pid) => {
+                if self.protected.is_protected(pid) {
+                    return Err(protected_error());
+                }
                 let tops: Vec<HWND> = window::enumerate()?
                     .into_iter()
                     .filter(|w| w.pid == pid)
@@ -1001,7 +1034,9 @@ impl State {
             if depth < max_depth {
                 if let Ok(mut child) = self.walker.get_first_child(&element) {
                     for index in 0..MAX_CHILDREN {
-                        queue.push_back((child.clone(), depth + 1));
+                        if !self.hidden(&child) {
+                            queue.push_back((child.clone(), depth + 1));
+                        }
                         match self.walker.get_next_sibling(&child) {
                             Ok(next) if index + 1 == MAX_CHILDREN => {
                                 let _ = next;
@@ -1429,6 +1464,7 @@ impl UiaActor {
                     event_generation: actor_generation,
                     _events: events,
                     chromium_ready: BTreeSet::new(),
+                    protected: ProtectedProcesses::default(),
                 };
                 let _ = ready_tx.send(Ok(events_active));
                 while let Ok(call) = rx.recv() {
