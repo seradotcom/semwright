@@ -25,8 +25,8 @@ use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
     Authorization, Decision, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
-    WINDOW_CAPTURE, argument_items, confirmation_summary, displayed_summary_len, is_window_view,
-    reject_reserved_arguments,
+    WINDOW_CAPTURE, argument_items, confirmation_summary, control_caution, displayed_summary_len,
+    is_ui_action, is_window_view, reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
@@ -167,6 +167,12 @@ pub fn window_permission_scope(offer: &GrantOffer) -> &'static str {
         "look at this same window again (capture it and read its text, whatever it shows next) while keeping the images inside Semwright,"
     }
 }
+/// What an app permission lets Semwright do, in the words every approval surface uses. It
+/// follows one run of the app: closing or restarting the app ends it.
+pub const APP_PERMISSION_SCOPE: &str =
+    "press, toggle, expand, select and set values on the controls of this app until it closes";
+/// Which controls still ask under an app permission.
+pub const APP_PERMISSION_CAUTION: &str = "Typing text, other apps, web pages, controls without a name, and controls whose English or Spanish names suggest deleting, overwriting, sending, paying, running code or changing an account still ask.";
 /// Operator instructions for one approval request, one entry per console line. Every
 /// interpolated value is broker-owned or escaped here.
 pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec<String> {
@@ -193,6 +199,20 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
                 offer.max_operations,
                 offer.ttl_seconds.div_ceil(60),
                 offer.idle_seconds.div_ceil(60),
+            ));
+            return lines;
+        }
+        if offer.app_actions {
+            lines.push(format!(
+                "To let Semwright {APP_PERMISSION_SCOPE} in this session without asking, type instead:"
+            ));
+            lines.push(format!("  session-command {challenge}"));
+            lines.push(format!(
+                "That permission ends after {} uses, {} minutes, {} minutes without use, more than {} uses in a minute, repeated failures or the end of the session. {APP_PERMISSION_CAUTION}",
+                offer.max_operations,
+                offer.ttl_seconds.div_ceil(60),
+                offer.idle_seconds.div_ceil(60),
+                offer.max_operations_per_minute,
             ));
             return lines;
         }
@@ -1163,6 +1183,30 @@ impl Broker {
     fn resolve_reference(&self, session: &str, args: &Value) -> Result<Option<Reference>> {
         self.resolve_reference_field(session, args, "ref")
     }
+    /// The app run and control name behind a UI reference, from the backend that issued it.
+    /// Any failure leaves the operation without a pinned target, so it is asked about on its
+    /// own instead of running under a permission.
+    async fn ui_action_target(
+        &self,
+        reference: &Reference,
+    ) -> Option<(String, semwright_backend_api::UiActionTarget)> {
+        let backend = self.provider(&reference.backend)?;
+        let target = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.ui_action_target(&reference.target),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let valid = |value: &str, max: usize| {
+            !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+        };
+        // Web pages share their browser's process, so a permission pinned to that process would
+        // cover every page in every tab. Until a permission can be pinned to one origin, web
+        // content asks once per operation.
+        (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
+            .then(|| (reference.backend.clone(), target))
+    }
     fn application<'a>(
         &self,
         request: &'a ExecuteRequest,
@@ -2034,9 +2078,11 @@ impl Broker {
             // include raw input, generic UI automation, browser, filesystem and compound
             // recipe/workflow execution, whose effect depends on free-form arguments or on
             // whatever holds focus. Imported MCP tools and plugins are not eligible either.
-            // The one exception is looking at a window the broker resolved itself (capture
-            // or text recognition): the grant is pinned to that window reference and its
-            // generation, which listing windows does not change.
+            // The exceptions are looking at a window the broker resolved itself (capture or
+            // text recognition), pinned to that window reference and its generation, which
+            // listing windows does not change; and typed accessibility actions on one control,
+            // pinned to the run of the app that control belongs to, as its backend reports it.
+            // A control whose name sounds risky is asked about even under that permission.
             let window_capture_target = is_window_view(&request.command)
                 .then_some(reference.as_ref())
                 .flatten()
@@ -2047,9 +2093,22 @@ impl Broker {
                         reference.backend, reference.target.identity, reference.target.revision
                     )
                 });
+            let ui_action = match reference.as_ref() {
+                Some(reference)
+                    if is_ui_action(&request.command) && reference.target.kind == "ui" =>
+                {
+                    self.ui_action_target(reference).await
+                }
+                _ => None,
+            };
+            let ui_action_target = ui_action
+                .as_ref()
+                .map(|(backend, target)| format!("{backend}:proc:{}", target.process));
+            let pinned_target = window_capture_target
+                .as_deref()
+                .or(ui_action_target.as_deref());
             let grant_eligible = !project_question
-                && (capability.metadata.source == SourceKind::Driver
-                    || window_capture_target.is_some());
+                && (capability.metadata.source == SourceKind::Driver || pinned_target.is_some());
             let grant_request = grant_eligible.then(|| GrantRequest {
                 session,
                 provider: selected_provider
@@ -2064,11 +2123,14 @@ impl Broker {
                 command: descriptor.name.as_str(),
                 risk: descriptor.risk,
                 items: argument_items(&request.args),
-                target: window_capture_target.as_deref(),
+                target: pinned_target,
                 // A window capture hands its image to the agent unless the caller opts out;
                 // text recognition never does.
                 discloses: request.command == WINDOW_CAPTURE
                     && request.args.get("include_image").and_then(Value::as_bool) != Some(false),
+                caution: ui_action
+                    .as_ref()
+                    .and_then(|(_, target)| control_caution(&target.name)),
             });
             let grant_lock = || {
                 self.grants
