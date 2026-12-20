@@ -11,6 +11,12 @@
   the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
   changes) wait until three seconds after the last input. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- Project permissions: an owner policy per project folder that says which applications and
+  kinds of effect are allowed, asked about or denied, with approvals that can be remembered for
+  the project or kept for one task. The first time an agent works in a folder the owner chooses
+  between starting with the usual policy and reviewing it first. Rules are checked on every
+  operation, can be suspended or revoked at any time, and are recorded with each decision. An
+  agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux

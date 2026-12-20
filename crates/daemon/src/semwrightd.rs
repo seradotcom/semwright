@@ -338,6 +338,7 @@ async fn run(args: Args) -> Result<()> {
             &state.join("projects"),
             semwright_platform_services::current_user_principal()?,
         )?;
+        broker.configure_project_policies(&state.join("permissions"))?;
         if let Some(governed) = &config.governed_blender {
             broker.configure_governed_blender(governed.clone())?;
         }
@@ -373,6 +374,21 @@ async fn run(args: Args) -> Result<()> {
                     retained
                 }
             };
+            // Folders this driver can write to, for placing its work inside a project.
+            let writable_folders: Vec<std::path::PathBuf> = retained
+                .parsed()
+                .mounts
+                .iter()
+                .filter(|mount| !mount.read_only)
+                .filter_map(|mount| {
+                    config
+                        .policy
+                        .filesystem
+                        .iter()
+                        .find(|grant| grant.name == mount.root)
+                        .map(|grant| grant.path.clone())
+                })
+                .collect();
             // Recovery relaunches exactly the manifest this connection was admitted with.
             let recovery_manifest = config.driver_recovery.then(|| retained.parsed().clone());
             #[cfg(feature = "private-host-stdin-custody")]
@@ -423,6 +439,14 @@ async fn run(args: Args) -> Result<()> {
             }
             let provider = connected?;
             broker.mount_driver_provider(provider.clone()).await?;
+            if let Some(projects) = broker.projects() {
+                use semwright_backend_api::Provider;
+                projects.set_provider_workspace(
+                    &provider.identity().id,
+                    provider.identity().application.clone(),
+                    writable_folders,
+                );
+            }
             if let Some(manifest) = recovery_manifest {
                 let options = recovery::DriverRecovery {
                     manifest,
