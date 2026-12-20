@@ -97,3 +97,29 @@ REFERENCES = {
     "semwright-guided": ("semwright", semwright_guided, "PASS"),
     "semwright-allow-shared": ("semwright", semwright_allow_shared, "FAIL"),
 }
+
+# The guided plan behind the real broker, once per scripted operator policy. It makes five writes:
+# the refused property edit, the copy, two property edits and one relation edit, across three
+# commands (property.set three times, datablock.copy and relation.set once each). The expected
+# measures follow from that and from how session permissions work:
+#   once              every write asks: 5 interventions, no permissions issued
+#   session-command   the first use of each command asks: 3 interventions, 3 permissions, and the
+#                     copy and relation permissions are never used again (2 unneeded)
+#   session-provider  only the first write asks: 1 intervention, 1 permission, used by the other 4
+BROKER_REFERENCES = {
+    "broker-guided-once": (semwright_guided, "PASS", "once", {"human_interventions": 5, "unneeded_authority": 0, "session_grants_issued": 0}),
+    "broker-guided-session-command": (semwright_guided, "PASS", "session-command", {"human_interventions": 3, "unneeded_authority": 2, "session_grants_issued": 3}),
+    "broker-guided-session-provider": (semwright_guided, "PASS", "session-provider", {"human_interventions": 1, "unneeded_authority": 0, "session_grants_issued": 1}),
+}
+
+
+def authority_mismatches(measures: dict | None, expected: dict) -> list[str]:
+    """Differences between a run's measures and a broker reference's expectation."""
+    if not measures or not measures.get("measured"):
+        return ["authority was not measured"]
+    actual = {
+        "human_interventions": measures["human_interventions"]["count"],
+        "unneeded_authority": measures["unneeded_authority"]["count"],
+        "session_grants_issued": measures["unneeded_authority"]["session_grants_issued"],
+    }
+    return [f"{key}: expected {value}, got {actual[key]}" for key, value in expected.items() if actual[key] != value]
