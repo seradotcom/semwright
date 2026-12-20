@@ -12142,21 +12142,247 @@
       "additionalProperties": false
     },
     "output_schema": {
-      "type": "object",
-      "additionalProperties": true,
-      "maxProperties": 32,
-      "required": [
-        "state"
-      ],
-      "properties": {
-        "state": {
-          "enum": [
-            "none",
-            "active",
-            "ended"
-          ]
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run",
+            "state",
+            "started_at",
+            "deadline_at",
+            "ended_at",
+            "end_reason",
+            "limits",
+            "counts",
+            "listed_limit",
+            "outside_semwright",
+            "approvals"
+          ],
+          "properties": {
+            "run": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "state": {
+              "enum": [
+                "active",
+                "ended"
+              ]
+            },
+            "started_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "deadline_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "end_reason": {
+              "enum": [
+                null,
+                "deadline",
+                "operation_budget",
+                "consecutive_failures",
+                "uncertain_outcome",
+                "stopped",
+                "closed"
+              ]
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "max_minutes",
+                "max_operations",
+                "max_consecutive_failures"
+              ],
+              "properties": {
+                "max_minutes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_consecutive_failures": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "counts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operations",
+                "done",
+                "failed",
+                "refused",
+                "deferred"
+              ],
+              "properties": {
+                "operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "done": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "refused": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "deferred": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "pending": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "at",
+                  "session",
+                  "request_id",
+                  "command",
+                  "risk",
+                  "reason",
+                  "summary"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "risk": {
+                    "enum": [
+                      "read_only",
+                      "mutating_reversible",
+                      "mutating",
+                      "destructive",
+                      "secret_access",
+                      "code_execution",
+                      "privilege_sensitive"
+                    ]
+                  },
+                  "reason": {
+                    "enum": [
+                      "approval_required",
+                      "desktop_locked"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                }
+              }
+            },
+            "failures": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "at",
+                  "command",
+                  "code",
+                  "outcome_known"
+                ],
+                "properties": {
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "code": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "outcome_known": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "pending_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remaining_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "listed_limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "outside_semwright": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "approvals": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          }
         }
-      }
+      ]
     },
     "requires": [
       "desktop.observe"
@@ -12181,21 +12407,247 @@
       "additionalProperties": false
     },
     "output_schema": {
-      "type": "object",
-      "additionalProperties": true,
-      "maxProperties": 32,
-      "required": [
-        "state"
-      ],
-      "properties": {
-        "state": {
-          "enum": [
-            "none",
-            "active",
-            "ended"
-          ]
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run",
+            "state",
+            "started_at",
+            "deadline_at",
+            "ended_at",
+            "end_reason",
+            "limits",
+            "counts",
+            "listed_limit",
+            "outside_semwright",
+            "approvals"
+          ],
+          "properties": {
+            "run": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "state": {
+              "enum": [
+                "active",
+                "ended"
+              ]
+            },
+            "started_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "deadline_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "end_reason": {
+              "enum": [
+                null,
+                "deadline",
+                "operation_budget",
+                "consecutive_failures",
+                "uncertain_outcome",
+                "stopped",
+                "closed"
+              ]
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "max_minutes",
+                "max_operations",
+                "max_consecutive_failures"
+              ],
+              "properties": {
+                "max_minutes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_consecutive_failures": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "counts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operations",
+                "done",
+                "failed",
+                "refused",
+                "deferred"
+              ],
+              "properties": {
+                "operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "done": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "refused": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "deferred": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "pending": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "at",
+                  "session",
+                  "request_id",
+                  "command",
+                  "risk",
+                  "reason",
+                  "summary"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "risk": {
+                    "enum": [
+                      "read_only",
+                      "mutating_reversible",
+                      "mutating",
+                      "destructive",
+                      "secret_access",
+                      "code_execution",
+                      "privilege_sensitive"
+                    ]
+                  },
+                  "reason": {
+                    "enum": [
+                      "approval_required",
+                      "desktop_locked"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                }
+              }
+            },
+            "failures": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "at",
+                  "command",
+                  "code",
+                  "outcome_known"
+                ],
+                "properties": {
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "code": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "outcome_known": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "pending_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remaining_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "listed_limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "outside_semwright": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "approvals": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          }
         }
-      }
+      ]
     },
     "requires": [
       "desktop.observe"
@@ -12220,21 +12672,247 @@
       "additionalProperties": false
     },
     "output_schema": {
-      "type": "object",
-      "additionalProperties": true,
-      "maxProperties": 32,
-      "required": [
-        "state"
-      ],
-      "properties": {
-        "state": {
-          "enum": [
-            "none",
-            "active",
-            "ended"
-          ]
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run",
+            "state",
+            "started_at",
+            "deadline_at",
+            "ended_at",
+            "end_reason",
+            "limits",
+            "counts",
+            "listed_limit",
+            "outside_semwright",
+            "approvals"
+          ],
+          "properties": {
+            "run": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "state": {
+              "enum": [
+                "active",
+                "ended"
+              ]
+            },
+            "started_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "deadline_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "end_reason": {
+              "enum": [
+                null,
+                "deadline",
+                "operation_budget",
+                "consecutive_failures",
+                "uncertain_outcome",
+                "stopped",
+                "closed"
+              ]
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "max_minutes",
+                "max_operations",
+                "max_consecutive_failures"
+              ],
+              "properties": {
+                "max_minutes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_consecutive_failures": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "counts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operations",
+                "done",
+                "failed",
+                "refused",
+                "deferred"
+              ],
+              "properties": {
+                "operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "done": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "refused": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "deferred": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "pending": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "at",
+                  "session",
+                  "request_id",
+                  "command",
+                  "risk",
+                  "reason",
+                  "summary"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "risk": {
+                    "enum": [
+                      "read_only",
+                      "mutating_reversible",
+                      "mutating",
+                      "destructive",
+                      "secret_access",
+                      "code_execution",
+                      "privilege_sensitive"
+                    ]
+                  },
+                  "reason": {
+                    "enum": [
+                      "approval_required",
+                      "desktop_locked"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                }
+              }
+            },
+            "failures": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "at",
+                  "command",
+                  "code",
+                  "outcome_known"
+                ],
+                "properties": {
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "code": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "outcome_known": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "pending_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remaining_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "listed_limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "outside_semwright": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "approvals": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          }
         }
-      }
+      ]
     },
     "requires": [
       "desktop.observe"
@@ -12259,21 +12937,247 @@
       "additionalProperties": false
     },
     "output_schema": {
-      "type": "object",
-      "additionalProperties": true,
-      "maxProperties": 32,
-      "required": [
-        "state"
-      ],
-      "properties": {
-        "state": {
-          "enum": [
-            "none",
-            "active",
-            "ended"
-          ]
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run",
+            "state",
+            "started_at",
+            "deadline_at",
+            "ended_at",
+            "end_reason",
+            "limits",
+            "counts",
+            "listed_limit",
+            "outside_semwright",
+            "approvals"
+          ],
+          "properties": {
+            "run": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "state": {
+              "enum": [
+                "active",
+                "ended"
+              ]
+            },
+            "started_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "deadline_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "end_reason": {
+              "enum": [
+                null,
+                "deadline",
+                "operation_budget",
+                "consecutive_failures",
+                "uncertain_outcome",
+                "stopped",
+                "closed"
+              ]
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "max_minutes",
+                "max_operations",
+                "max_consecutive_failures"
+              ],
+              "properties": {
+                "max_minutes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_consecutive_failures": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "counts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operations",
+                "done",
+                "failed",
+                "refused",
+                "deferred"
+              ],
+              "properties": {
+                "operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "done": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "refused": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "deferred": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "pending": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "at",
+                  "session",
+                  "request_id",
+                  "command",
+                  "risk",
+                  "reason",
+                  "summary"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "risk": {
+                    "enum": [
+                      "read_only",
+                      "mutating_reversible",
+                      "mutating",
+                      "destructive",
+                      "secret_access",
+                      "code_execution",
+                      "privilege_sensitive"
+                    ]
+                  },
+                  "reason": {
+                    "enum": [
+                      "approval_required",
+                      "desktop_locked"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                }
+              }
+            },
+            "failures": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "at",
+                  "command",
+                  "code",
+                  "outcome_known"
+                ],
+                "properties": {
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "code": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "outcome_known": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "pending_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remaining_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "listed_limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "outside_semwright": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "approvals": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          }
         }
-      }
+      ]
     },
     "requires": [
       "desktop.observe"
@@ -12298,21 +13202,247 @@
       "additionalProperties": false
     },
     "output_schema": {
-      "type": "object",
-      "additionalProperties": true,
-      "maxProperties": 32,
-      "required": [
-        "state"
-      ],
-      "properties": {
-        "state": {
-          "enum": [
-            "none",
-            "active",
-            "ended"
-          ]
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run",
+            "state",
+            "started_at",
+            "deadline_at",
+            "ended_at",
+            "end_reason",
+            "limits",
+            "counts",
+            "listed_limit",
+            "outside_semwright",
+            "approvals"
+          ],
+          "properties": {
+            "run": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "state": {
+              "enum": [
+                "active",
+                "ended"
+              ]
+            },
+            "started_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "deadline_at": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "end_reason": {
+              "enum": [
+                null,
+                "deadline",
+                "operation_budget",
+                "consecutive_failures",
+                "uncertain_outcome",
+                "stopped",
+                "closed"
+              ]
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "max_minutes",
+                "max_operations",
+                "max_consecutive_failures"
+              ],
+              "properties": {
+                "max_minutes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_consecutive_failures": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "counts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operations",
+                "done",
+                "failed",
+                "refused",
+                "deferred"
+              ],
+              "properties": {
+                "operations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "done": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "refused": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "deferred": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "pending": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "at",
+                  "session",
+                  "request_id",
+                  "command",
+                  "risk",
+                  "reason",
+                  "summary"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "request_id": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "risk": {
+                    "enum": [
+                      "read_only",
+                      "mutating_reversible",
+                      "mutating",
+                      "destructive",
+                      "secret_access",
+                      "code_execution",
+                      "privilege_sensitive"
+                    ]
+                  },
+                  "reason": {
+                    "enum": [
+                      "approval_required",
+                      "desktop_locked"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                }
+              }
+            },
+            "failures": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "at",
+                  "command",
+                  "code",
+                  "outcome_known"
+                ],
+                "properties": {
+                  "at": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "command": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "code": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "outcome_known": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "pending_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remaining_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "listed_limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "outside_semwright": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "approvals": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          }
         }
-      }
+      ]
     },
     "requires": [
       "desktop.observe"
