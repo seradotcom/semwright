@@ -75,7 +75,7 @@ pub struct ApprovalTrace {
     /// Surfaces the question reached, in order (`client`, `window`, `console`). Empty means
     /// no surface could show it, for example when no approver is configured.
     pub shown: Vec<String>,
-    /// `approved_once`, `approved_in_client` (older clients only), `approved_for_session`,
+    /// `approved_once`, `approved_for_session`,
     /// `declined`, `expired`, `cancelled`, `failed`, or `not_shown` when no surface could show
     /// the question.
     pub answer: String,

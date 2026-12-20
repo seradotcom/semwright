@@ -11,6 +11,8 @@
   the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
   changes) wait until three seconds after the last input. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- Windows: an app whose executable cannot be identified is now treated as protected instead of
+  exposed, and UI Automation events from protected apps are no longer passed on.
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
   human interventions (approval questions a person actually saw, by answer and surface) and
   unneeded authority (session grants issued during the task that it never used).
@@ -35,6 +37,15 @@
   Window permissions have their own limits under `[policy.session_grants.window]`: 2 hours,
   1,000 uses and 15 minutes without use by default. The approval text says that a window
   permission covers whatever that window shows next.
+- When an approval is answered in the Semwright window first, the agent's client is told to close
+  its own form for that question instead of leaving it open until it times out.
+- On Windows, `screen.capture_window` with `include_image: false` (and the capture behind
+  `screen.read_elements` with a window `ref`) keeps the image in broker memory only and writes no
+  file, so nothing on disk can hand it to the agent. The memory copy is forgotten after 120 seconds,
+  like a file.
+- The broker no longer has an "approved in the client" answer: the `approved_in_client` approval
+  answer and the `allow_after_client_confirmation` decision are gone, since a client can only
+  decline.
 - A command whose approval is answered in the Semwright window returns at once, even while the
   agent's client still shows its own form for that question. No late answer is sent for it.
 - On Windows, windows of password managers, credential prompts and Semwright's own executables are
