@@ -5,7 +5,6 @@ use crate::{
     fs::{Artifact, PrivateDir, Root},
     hash::{reader_hash, valid_digest},
 };
-use std::os::unix::fs::MetadataExt;
 
 #[derive(Clone, Copy)]
 pub enum VideoOriginalKind {
@@ -949,26 +948,8 @@ impl VideoOriginals {
             Err(error) if error.code == "NotFound" => return Ok(None),
             Err(error) => return Err(error),
         };
-        let before = file.metadata()?;
-        let same = |a: &std::fs::Metadata, b: &std::fs::Metadata| {
-            (
-                a.dev(),
-                a.ino(),
-                a.len(),
-                a.mtime(),
-                a.mtime_nsec(),
-                a.ctime(),
-                a.ctime_nsec(),
-            ) == (
-                b.dev(),
-                b.ino(),
-                b.len(),
-                b.mtime(),
-                b.mtime_nsec(),
-                b.ctime(),
-                b.ctime_nsec(),
-            )
-        };
+        let before = crate::fs::fingerprint(&file)?;
+        let before_len = file.metadata()?.len();
         let artifact =
             if member.reuse_exact_publication && self.output.exists(&member.destination)? {
                 // Only exact content from this already preflighted, closed original
@@ -996,7 +977,7 @@ impl VideoOriginals {
                 self.output
                     .publish("output", &member.destination, &mut file, member.maximum)?
             };
-        if !same(&before, &file.metadata()?) || artifact.bytes != before.len() {
+        if before != crate::fs::fingerprint(&file)? || artifact.bytes != before_len {
             return Err(Error::new(
                 "StaleReference",
                 "Owned original changed during raw retention",
