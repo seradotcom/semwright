@@ -285,6 +285,36 @@ pub fn place_cursor(x: i32, y: i32) -> Result<()> {
     Ok(())
 }
 
+/// The cursor's current physical virtual-desktop point. Call inside a
+/// `window::PhysicalPixelScope`, like [`place_cursor`].
+pub fn cursor_position() -> Result<(i32, i32)> {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut point = POINT::default();
+    // SAFETY: GetCursorPos writes a local POINT.
+    unsafe { GetCursorPos(&mut point) }
+        .map_err(|_| Error::new(ErrorCode::BackendFailed, "Pointer position unavailable"))?;
+    Ok((point.x, point.y))
+}
+
+/// How long a click or drag gets to reach its window before the cursor goes back.
+/// Windows queues injected button events, and moving the cursor before they are
+/// processed would move where they land.
+const RESTORE_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// Put the cursor back where the person left it after Semwright clicked or dragged at
+/// `left_at`. If the cursor is no longer at `left_at`, the person has taken the mouse
+/// back, so it is left alone. Returns whether the cursor was moved back.
+pub fn restore_cursor(saved: (i32, i32), left_at: (i32, i32)) -> Result<bool> {
+    if saved == left_at {
+        return Ok(true);
+    }
+    std::thread::sleep(RESTORE_SETTLE);
+    if cursor_position()? != left_at {
+        return Ok(false);
+    }
+    place_cursor(saved.0, saved.1).map(|()| true)
+}
+
 /// Click `count` times (1 or 2) at the current cursor position in one atomic input batch,
 /// so a double click falls within the system double-click time.
 pub fn click_count(button: &str, count: u8) -> Result<()> {
