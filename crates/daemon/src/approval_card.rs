@@ -1,0 +1,539 @@
+//! Approval questions as a card in the corner of the screen that never takes focus.
+//!
+//! Questions wait in a first-come queue and the card shows one at a time, with how many more
+//! are waiting. Like the approval window, the card belongs to the broker: no client or agent
+//! can see or answer it, and only real mouse clicks press its buttons (the desktop surface
+//! enforces that). The person's stop declines every question at once.
+use crate::{
+    approval_dialog::{answer, buttons, choice_for_label, describe, session_note},
+    safety::Safety,
+};
+use async_trait::async_trait;
+use semwright_core::{Approval, ApprovalAnswer, Approver};
+use semwright_types::{Error, ErrorCode, Result};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Semaphore, oneshot};
+use tokio_util::sync::CancellationToken;
+
+/// How long a shown card waits for an answer. The broker ends any request after five minutes,
+/// so the card must answer, or expire, before that.
+pub const CARD_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Where a card is drawn. The surface reports the pressed button's index through `pressed`.
+pub trait CardSurface: Send + Sync {
+    fn show(&self, id: u64, heading: &str, body: &str, buttons: &[&'static str], waiting: usize);
+    fn set_waiting(&self, id: u64, waiting: usize);
+    fn hide(&self, id: u64);
+}
+
+/// Routes button presses from the surface to the question that is shown.
+#[derive(Default)]
+pub struct Presses {
+    pending: Mutex<Option<(u64, oneshot::Sender<usize>)>>,
+}
+
+impl Presses {
+    fn expect(&self, id: u64) -> oneshot::Receiver<usize> {
+        let (sender, receiver) = oneshot::channel();
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = Some((id, sender));
+        }
+        receiver
+    }
+
+    fn forget(&self, id: u64) {
+        if let Ok(mut pending) = self.pending.lock()
+            && pending.as_ref().is_some_and(|(shown, _)| *shown == id)
+        {
+            *pending = None;
+        }
+    }
+
+    /// A press on card `id`. Ignored unless that card is the one shown.
+    pub fn pressed(&self, id: u64, button: usize) {
+        if let Ok(mut pending) = self.pending.lock()
+            && pending.as_ref().is_some_and(|(shown, _)| *shown == id)
+            && let Some((_, sender)) = pending.take()
+        {
+            let _ = sender.send(button);
+        }
+    }
+}
+
+/// The card text: what is asked, what the session option covers, and when it expires.
+pub fn card_question(approval: &Approval) -> (String, String) {
+    let (heading, mut body) = describe(approval);
+    if let Some(offer) = &approval.grant_offer {
+        body.push_str("\n\n");
+        body.push_str(&session_note(offer));
+    }
+    body.push_str(&format!(
+        "\n\nThe agent waits for your answer and Semwright holds its own desktop control. No answer within {} minutes declines.",
+        CARD_TIMEOUT.as_secs() / 60
+    ));
+    (heading, body)
+}
+
+pub struct CardApprover {
+    surface: Arc<dyn CardSurface>,
+    presses: Arc<Presses>,
+    safety: Arc<Safety>,
+    turn: Semaphore,
+    queued: AtomicUsize,
+    next_id: AtomicU64,
+    shown: Mutex<Option<u64>>,
+    timeout: Duration,
+}
+
+/// Decrements the queue length when a question stops waiting for its turn.
+struct Queued<'a>(&'a CardApprover);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.queued.fetch_sub(1, Ordering::AcqRel);
+        self.0.refresh_waiting();
+    }
+}
+
+/// Hides the card however the question ends.
+struct Shown<'a> {
+    approver: &'a CardApprover,
+    id: u64,
+}
+
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        self.approver.presses.forget(self.id);
+        self.approver.surface.hide(self.id);
+        if let Ok(mut shown) = self.approver.shown.lock()
+            && *shown == Some(self.id)
+        {
+            *shown = None;
+        }
+    }
+}
+
+fn cancelled() -> Error {
+    Error::new(
+        ErrorCode::Cancelled,
+        "Approval request cancelled before dispatch",
+    )
+}
+
+impl CardApprover {
+    pub fn new(surface: Arc<dyn CardSurface>, presses: Arc<Presses>, safety: Arc<Safety>) -> Self {
+        Self::with_timeout(surface, presses, safety, CARD_TIMEOUT)
+    }
+
+    pub fn with_timeout(
+        surface: Arc<dyn CardSurface>,
+        presses: Arc<Presses>,
+        safety: Arc<Safety>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            surface,
+            presses,
+            safety,
+            turn: Semaphore::new(1),
+            queued: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            shown: Mutex::new(None),
+            timeout,
+        }
+    }
+
+    fn refresh_waiting(&self) {
+        let shown = self.shown.lock().ok().and_then(|shown| *shown);
+        if let Some(id) = shown {
+            self.surface
+                .set_waiting(id, self.queued.load(Ordering::Acquire));
+        }
+    }
+}
+
+#[async_trait]
+impl Approver for CardApprover {
+    async fn approve(
+        &self,
+        approval: Approval,
+        cancellation: CancellationToken,
+    ) -> Result<ApprovalAnswer> {
+        if cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        let _counted = self.safety.approval_waiting();
+        let stop = self.safety.stop_token();
+        // Wait for this question's turn. The semaphore is fair, so questions are shown in the
+        // order they arrived.
+        let permit = {
+            self.queued.fetch_add(1, Ordering::AcqRel);
+            self.refresh_waiting();
+            let _queued = Queued(self);
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(cancelled()),
+                _ = stop.cancelled() => return Ok(ApprovalAnswer::Declined),
+                permit = self.turn.acquire() => permit
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Approval queue closed"))?,
+            }
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let offered = approval.grant_offer.is_some();
+        let labels = buttons(&approval);
+        let (heading, body) = card_question(&approval);
+        let pressed = self.presses.expect(id);
+        if let Ok(mut shown) = self.shown.lock() {
+            *shown = Some(id);
+        }
+        let _shown = Shown { approver: self, id };
+        self.surface.show(
+            id,
+            &heading,
+            &body,
+            &labels,
+            self.queued.load(Ordering::Acquire),
+        );
+        // Recorded in the operation's audit record: the card is on screen now, not just queued.
+        approval.shown.mark("window");
+        let outcome = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(cancelled()),
+            _ = stop.cancelled() => Ok(ApprovalAnswer::Declined),
+            _ = tokio::time::sleep(self.timeout) => Err(Error::new(
+                ErrorCode::ConsentRequired,
+                "Approval expired before dispatch",
+            )),
+            index = pressed => Ok(match index.ok().and_then(|index| labels.get(index)) {
+                Some(label) => answer(choice_for_label(label), offered),
+                None => ApprovalAnswer::Declined,
+            }),
+        };
+        drop(permit);
+        outcome
+    }
+}
+
+/// The Windows surface: card, tray indicator, stop shortcut and real-input detection.
+#[cfg(target_os = "windows")]
+pub mod windows {
+    use super::*;
+    use crate::safety::Status;
+    use semwright_platform_services::{DesktopEvent, DesktopSurface, Indicator};
+
+    pub struct WindowsCard(DesktopSurface);
+
+    impl CardSurface for WindowsCard {
+        fn show(
+            &self,
+            id: u64,
+            heading: &str,
+            body: &str,
+            buttons: &[&'static str],
+            waiting: usize,
+        ) {
+            self.0.show_card(id, heading, body, buttons, waiting);
+        }
+        fn set_waiting(&self, id: u64, waiting: usize) {
+            self.0.set_waiting(id, waiting);
+        }
+        fn hide(&self, id: u64) {
+            self.0.hide_card(id);
+        }
+    }
+
+    fn indicator(status: &Status) -> Indicator {
+        if status.approvals_waiting > 0 {
+            Indicator::Waiting
+        } else if status.holding() {
+            Indicator::Paused
+        } else if status.running > 0 {
+            Indicator::Working
+        } else {
+            Indicator::Idle
+        }
+    }
+
+    /// Start the desktop surface and wire it to the safety controls. Must run inside the
+    /// broker's Tokio runtime.
+    pub fn start(safety: Arc<Safety>) -> Result<CardApprover> {
+        let presses = Arc::new(Presses::default());
+        let runtime = tokio::runtime::Handle::current();
+        let events = {
+            let presses = presses.clone();
+            let safety = safety.clone();
+            move |event| {
+                let _entered = runtime.enter();
+                match event {
+                    DesktopEvent::Pressed { card, button } => presses.pressed(card, button),
+                    DesktopEvent::Stop => safety.stop(),
+                    DesktopEvent::TogglePause => safety.toggle_paused(),
+                    DesktopEvent::PersonInput => safety.person_input(),
+                }
+            }
+        };
+        let desktop = DesktopSurface::start(events)?;
+        if !desktop.shortcut_registered() {
+            tracing::warn!(
+                shortcut = semwright_platform_services::STOP_SHORTCUT,
+                "another program owns the stop shortcut; use the tray icon to stop agent work"
+            );
+        }
+        let surface = Arc::new(WindowsCard(desktop));
+        let mut status = safety.watch();
+        let indicator_surface = surface.clone();
+        tokio::spawn(async move {
+            loop {
+                let current = *status.borrow_and_update();
+                indicator_surface.0.set_status(
+                    &current.summary(),
+                    indicator(&current),
+                    current.paused_by_person,
+                );
+                if status.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(CardApprover::new(surface, presses, safety))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approval_dialog::{APPROVE_ONCE, APPROVE_SESSION, DECLINE};
+    use semwright_core::{GrantOffer, GrantScope};
+    use semwright_types::Risk;
+
+    #[derive(Default)]
+    struct Recorder {
+        log: Mutex<Vec<String>>,
+    }
+
+    impl CardSurface for Recorder {
+        fn show(&self, id: u64, heading: &str, _: &str, buttons: &[&'static str], waiting: usize) {
+            self.log.lock().unwrap().push(format!(
+                "show {id} {heading} [{}] +{waiting}",
+                buttons.join("|")
+            ));
+        }
+        fn set_waiting(&self, id: u64, waiting: usize) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("waiting {id} +{waiting}"));
+        }
+        fn hide(&self, id: u64) {
+            self.log.lock().unwrap().push(format!("hide {id}"));
+        }
+    }
+
+    impl Recorder {
+        fn lines(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    fn approval(command: &str, offer: bool) -> Approval {
+        Approval {
+            session: "s".into(),
+            request_id: command.into(),
+            command: command.into(),
+            summary: "{}".into(),
+            backend: "driver:blender".into(),
+            risk: Risk::MutatingReversible,
+            grant_offer: offer.then(|| GrantOffer {
+                provider: "driver:blender".into(),
+                app: None,
+                risk: Risk::MutatingReversible,
+                ttl_seconds: 900,
+                max_operations: 50,
+                max_operations_per_minute: 20,
+                max_items_per_operation: 25,
+                window_capture: false,
+                discloses_image: false,
+                idle_seconds: 600,
+            }),
+            escalation: None,
+            pairing: None,
+            shown: Default::default(),
+        }
+    }
+
+    fn setup(timeout: Duration) -> (Arc<Recorder>, Arc<Presses>, Arc<Safety>, Arc<CardApprover>) {
+        let surface = Arc::new(Recorder::default());
+        let presses = Arc::new(Presses::default());
+        let safety = Arc::new(Safety::default());
+        let approver = Arc::new(CardApprover::with_timeout(
+            surface.clone(),
+            presses.clone(),
+            safety.clone(),
+            timeout,
+        ));
+        (surface, presses, safety, approver)
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn spawn(
+        approver: &Arc<CardApprover>,
+        approval: Approval,
+        token: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<ApprovalAnswer>> {
+        let approver = approver.clone();
+        tokio::spawn(async move { approver.approve(approval, token).await })
+    }
+
+    #[tokio::test]
+    async fn questions_are_shown_one_at_a_time_in_arrival_order() {
+        let (surface, presses, safety, approver) = setup(CARD_TIMEOUT);
+        let first = spawn(
+            &approver,
+            approval("a.first", true),
+            CancellationToken::new(),
+        );
+        settle().await;
+        let second = spawn(
+            &approver,
+            approval("a.second", false),
+            CancellationToken::new(),
+        );
+        settle().await;
+        assert_eq!(safety.status().approvals_waiting, 2);
+        // The session option is the second button when offered.
+        presses.pressed(1, 1);
+        assert_eq!(
+            first.await.unwrap().unwrap(),
+            ApprovalAnswer::Session(GrantScope::Command)
+        );
+        settle().await;
+        presses.pressed(2, 0);
+        assert_eq!(second.await.unwrap().unwrap(), ApprovalAnswer::Once);
+        assert_eq!(safety.status().approvals_waiting, 0);
+        assert_eq!(
+            surface.lines(),
+            vec![
+                format!("show 1 Allow a.first? [{APPROVE_ONCE}|{APPROVE_SESSION}|{DECLINE}] +0"),
+                "waiting 1 +1".to_owned(),
+                "hide 1".to_owned(),
+                format!("show 2 Allow a.second? [{APPROVE_ONCE}|{DECLINE}] +0"),
+                "hide 2".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn presses_for_another_card_and_unknown_buttons_never_approve() {
+        let (_, presses, _, approver) = setup(CARD_TIMEOUT);
+        let question = spawn(
+            &approver,
+            approval("a.one", false),
+            CancellationToken::new(),
+        );
+        settle().await;
+        presses.pressed(7, 0);
+        settle().await;
+        assert!(!question.is_finished());
+        presses.pressed(1, 9);
+        assert_eq!(question.await.unwrap().unwrap(), ApprovalAnswer::Declined);
+    }
+
+    #[tokio::test]
+    async fn stop_declines_the_shown_and_the_queued_questions() {
+        let (surface, _, safety, approver) = setup(CARD_TIMEOUT);
+        let shown = spawn(
+            &approver,
+            approval("a.one", false),
+            CancellationToken::new(),
+        );
+        settle().await;
+        let queued = spawn(
+            &approver,
+            approval("a.two", false),
+            CancellationToken::new(),
+        );
+        settle().await;
+        safety.stop();
+        assert_eq!(shown.await.unwrap().unwrap(), ApprovalAnswer::Declined);
+        assert_eq!(queued.await.unwrap().unwrap(), ApprovalAnswer::Declined);
+        assert!(
+            !surface
+                .lines()
+                .iter()
+                .any(|line| line.starts_with("show 2"))
+        );
+        assert_eq!(safety.status().approvals_waiting, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_queued_question_leaves_the_queue_without_a_card() {
+        let (surface, presses, _, approver) = setup(CARD_TIMEOUT);
+        let shown = spawn(
+            &approver,
+            approval("a.one", false),
+            CancellationToken::new(),
+        );
+        settle().await;
+        let token = CancellationToken::new();
+        let queued = spawn(&approver, approval("a.two", false), token.clone());
+        settle().await;
+        token.cancel();
+        assert_eq!(
+            queued.await.unwrap().unwrap_err().code,
+            ErrorCode::Cancelled
+        );
+        presses.pressed(1, 1);
+        assert_eq!(shown.await.unwrap().unwrap(), ApprovalAnswer::Declined);
+        let lines = surface.lines();
+        assert!(lines.contains(&"waiting 1 +0".to_owned()));
+        assert!(!lines.iter().any(|line| line.starts_with("show 2")));
+    }
+
+    #[tokio::test]
+    async fn only_a_visible_card_is_recorded_as_shown() {
+        let (_, _, safety, approver) = setup(CARD_TIMEOUT);
+        let visible = approval("a.one", false);
+        let visible_record = visible.shown.clone();
+        let first = spawn(&approver, visible, CancellationToken::new());
+        settle().await;
+        assert_eq!(visible_record.surfaces(), vec!["window".to_owned()]);
+        let queued = approval("a.two", false);
+        let record = queued.shown.clone();
+        let second = spawn(&approver, queued, CancellationToken::new());
+        settle().await;
+        assert!(record.surfaces().is_empty());
+        safety.stop();
+        let _ = (first.await, second.await);
+        assert!(record.surfaces().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_card_expires_and_hides() {
+        let (surface, _, _, approver) = setup(Duration::from_millis(30));
+        let error = approver
+            .approve(approval("a.one", false), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConsentRequired);
+        assert_eq!(surface.lines().last().unwrap(), "hide 1");
+    }
+
+    #[test]
+    fn card_text_explains_the_wait_and_the_session_terms() {
+        let (heading, body) = card_question(&approval("driver.blender.light.set", true));
+        assert_eq!(heading, "Allow driver.blender.light.set?");
+        assert!(body.contains("up to 50 operations or 15 minutes"));
+        assert!(body.contains("No answer within 4 minutes declines."));
+    }
+}
