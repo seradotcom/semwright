@@ -855,6 +855,21 @@ fn create_private_artifact_file(root: &Path, name: &str) -> Result<(File, PathBu
     Ok((file, path))
 }
 
+/// Save an already encoded capture PNG as a private, expiring artifact under `root`.
+pub fn write_capture_png(
+    root: &Path,
+    width: u32,
+    height: u32,
+    encoded: &[u8],
+) -> Result<CaptureArtifact> {
+    let frame = CapturedBgra {
+        width,
+        height,
+        bytes: Vec::new(),
+    };
+    write_artifact(root, &frame, encoded)
+}
+
 fn write_artifact(root: &Path, frame: &CapturedBgra, encoded: &[u8]) -> Result<CaptureArtifact> {
     let name = format!("capture-{}.png", uuid::Uuid::new_v4().simple());
     let (mut file, path) = create_private_artifact_file(root, &name)?;
@@ -956,23 +971,20 @@ where
     })?
 }
 
-/// A window capture saved as a private PNG, possibly reduced for a model.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WindowCaptureArtifact {
-    pub artifact: CaptureArtifact,
+/// A reduced window frame encoded as PNG, kept in memory.
+pub struct EncodedWindowCapture {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
     /// Frame size before any reduction (window frame physical pixels).
     pub source_width: u32,
     pub source_height: u32,
     pub sha256: String,
 }
 
-/// Reduce a captured frame so its longest edge is at most `max_edge`, encode it as PNG and save
-/// it as a private, expiring artifact under `root`.
-pub fn save_window_capture(
-    root: &Path,
-    frame: &CapturedBgra,
-    max_edge: u32,
-) -> Result<WindowCaptureArtifact> {
+/// Reduce a captured frame so its longest edge is at most `max_edge` and encode it as PNG,
+/// without writing it anywhere.
+pub fn encode_window_capture(frame: &CapturedBgra, max_edge: u32) -> Result<EncodedWindowCapture> {
     use sha2::{Digest, Sha256};
     let (width, height) = crate::geometry::fit_within(frame.width, frame.height, max_edge);
     let reduced = CapturedBgra {
@@ -986,13 +998,14 @@ pub fn save_window_capture(
             height,
         )?,
     };
-    let encoded = encode_png(&reduced)?;
-    let artifact = write_artifact(root, &reduced, &encoded)?;
-    Ok(WindowCaptureArtifact {
-        artifact,
+    let png = encode_png(&reduced)?;
+    Ok(EncodedWindowCapture {
+        sha256: hex::encode(Sha256::digest(&png)),
+        png,
+        width,
+        height,
         source_width: frame.width,
         source_height: frame.height,
-        sha256: hex::encode(Sha256::digest(&encoded)),
     })
 }
 
