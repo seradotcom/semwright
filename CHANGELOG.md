@@ -2,12 +2,36 @@
 
 ## Unreleased
 
+- Project permissions can have a row for an application without an integration. On Windows
+  the broker names such an application by its program (package, or executable path) read from
+  the process behind a window or UI element reference, so the owner can allow looking at one
+  program, keep asking, or keep a project away from it. Changes to such applications still ask
+  every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
+  that cannot name it keep the earlier behavior.
+- Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
+  `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
+  app's controls until it closes (pinned to that process run). Typing text, input, other apps,
+  web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
+  or Run still ask. See
+  [App permissions](docs/permissions.md#app-permissions-windows).
+- Project permissions place every file target of an operation, not only the first, before a
+  project removes a question, and a driver that can write outside the project must also be
+  given a target inside its own folders. Rule uses are written to the policy file at most once
+  a minute. Remembering a rule ties the application to the program it was running as, where
+  the platform can name it.
 - Project permissions: an owner policy per project folder that says which applications and
   kinds of effect are allowed, asked about or denied, with approvals that can be remembered for
   the project or kept for one task. The first time an agent works in a folder the owner chooses
   between starting with the usual policy and reviewing it first. Rules are checked on every
   operation, can be suspended or revoked at any time, and are recorded with each decision. An
   agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
+- `semwright permissions check / explain / list / use / revoke`. Before a task runs, `check` sorts
+  its steps into needed, optional, forbidden, unknown and allowed, says which steps need a real
+  unlocked desktop, and shows the exact rule the owner could remember for each step that asks.
+  `explain` gives one decision layer by layer. Both use the same decision as execution and run,
+  approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
+  project more permissions. A session can raise at most three first-run questions about new
+  projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux

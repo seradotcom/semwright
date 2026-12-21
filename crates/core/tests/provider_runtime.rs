@@ -2234,6 +2234,65 @@ async fn the_owner_chooses_how_a_new_project_starts() {
 }
 
 #[tokio::test]
+async fn a_session_can_raise_only_a_few_first_run_questions() {
+    use semwright_core::project_policy::{Bound, FirstRun};
+    let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+    let root = fixture._dir.path().join("project");
+    let root = root.to_str().unwrap();
+    let setup = Arc::new(ScriptedSetup {
+        choice: FirstRun::Declined,
+        intros: Mutex::new(Vec::new()),
+    });
+    fixture.broker.configure_project_setup(setup.clone());
+    let use_project = |session: String, project: String| {
+        let broker = fixture.broker.clone();
+        async move {
+            broker
+                .use_project(
+                    &session,
+                    &project,
+                    None,
+                    Some(root),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    // A missing folder is refused before it counts.
+    assert!(
+        fixture
+            .broker
+            .use_project(
+                &session,
+                "gone",
+                None,
+                Some("/no/such/folder"),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+    for index in 0..semwright_core::MAX_FIRST_RUN_QUESTIONS + 2 {
+        let bound = use_project(session.clone(), format!("fresh{index}")).await;
+        assert!(matches!(bound, Bound::NeedsSetup));
+    }
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS
+    );
+    // The limit is per session.
+    use_project(unique_id(), "fresh-other".into()).await;
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS + 1
+    );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_project_whose_folder_is_gone_stops_allowing_until_confirmed_again() {
     let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
     let projects = fixture.broker.projects().unwrap();
@@ -2261,6 +2320,51 @@ async fn a_project_whose_folder_is_gone_stops_allowing_until_confirmed_again() {
     let mut confirmed = (*held).clone();
     confirmed.held = None;
     assert!(projects.store().save_narrowing(&confirmed).is_err());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remembered_rule_stops_when_the_application_is_another_program() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    let program = |executable: &str, pid| semwright_types::AppIdentity {
+        executable: executable.into(),
+        package: None,
+        pid,
+        started: 7,
+    };
+    let approved = program("/opt/editor/editor", 10);
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&approved));
+
+    // Remembering ties the application to the program the owner was looking at.
+    assert!(fixture.call(&session, "count").await.ok);
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.apps["org.example.Editor"].executable,
+        Some(approved.app_key())
+    );
+
+    // The same program started again keeps the rule.
+    fixture.broker.note_running_program(
+        "org.example.Editor",
+        Some(&program("/opt/editor/editor", 11)),
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    // Another program under the same application name does not inherit it.
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&program("/tmp/editor", 12)));
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.rules[0].state,
+        semwright_policy::RuleState::Suspended
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
     fixture.broker.shutdown().await;
 }
 
@@ -2399,6 +2503,7 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: false,
+            app_actions: false,
             discloses_image: false,
             idle_seconds: 600,
         }),
@@ -2430,6 +2535,7 @@ fn window_capture_console_offer_is_limited_to_that_window() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: true,
+            app_actions: false,
             discloses_image: false,
             idle_seconds: 900,
         }),
@@ -2440,6 +2546,32 @@ fn window_capture_console_offer_is_limited_to_that_window() {
     assert!(text.contains("whatever it shows next"));
     assert!(text.contains("keeping the images inside Semwright"));
     assert!(text.contains("15 minutes without use"));
+    assert!(!text.contains("session-provider"));
+}
+
+#[test]
+fn app_permission_console_offer_names_the_app_and_what_still_asks() {
+    let lines = semwright_core::approval_instructions(
+        "abc123",
+        Some(&semwright_core::GrantOffer {
+            provider: "windows".into(),
+            app: Some("pid:42".into()),
+            risk: Risk::Mutating,
+            ttl_seconds: 1_800,
+            max_operations: 200,
+            max_operations_per_minute: 60,
+            max_items_per_operation: 25,
+            window_capture: false,
+            app_actions: true,
+            discloses_image: false,
+            idle_seconds: 600,
+        }),
+    );
+    let text = lines.join("\n");
+    assert!(text.contains("session-command abc123"));
+    assert!(text.contains("controls of this app until it closes"));
+    assert!(text.contains("Typing text"));
+    assert!(text.contains("10 minutes without use"));
     assert!(!text.contains("session-provider"));
 }
 
