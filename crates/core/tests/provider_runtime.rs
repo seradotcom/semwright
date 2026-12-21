@@ -2231,6 +2231,65 @@ async fn the_owner_chooses_how_a_new_project_starts() {
 }
 
 #[tokio::test]
+async fn a_session_can_raise_only_a_few_first_run_questions() {
+    use semwright_core::project_policy::{Bound, FirstRun};
+    let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+    let root = fixture._dir.path().join("project");
+    let root = root.to_str().unwrap();
+    let setup = Arc::new(ScriptedSetup {
+        choice: FirstRun::Declined,
+        intros: Mutex::new(Vec::new()),
+    });
+    fixture.broker.configure_project_setup(setup.clone());
+    let use_project = |session: String, project: String| {
+        let broker = fixture.broker.clone();
+        async move {
+            broker
+                .use_project(
+                    &session,
+                    &project,
+                    None,
+                    Some(root),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    // A missing folder is refused before it counts.
+    assert!(
+        fixture
+            .broker
+            .use_project(
+                &session,
+                "gone",
+                None,
+                Some("/no/such/folder"),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+    for index in 0..semwright_core::MAX_FIRST_RUN_QUESTIONS + 2 {
+        let bound = use_project(session.clone(), format!("fresh{index}")).await;
+        assert!(matches!(bound, Bound::NeedsSetup));
+    }
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS
+    );
+    // The limit is per session.
+    use_project(unique_id(), "fresh-other".into()).await;
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS + 1
+    );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_project_whose_folder_is_gone_stops_allowing_until_confirmed_again() {
     let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
     let projects = fixture.broker.projects().unwrap();

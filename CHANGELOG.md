@@ -44,6 +44,13 @@
   between starting with the usual policy and reviewing it first. Rules are checked on every
   operation, can be suspended or revoked at any time, and are recorded with each decision. An
   agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
+- `semwright permissions check / explain / list / use / revoke`. Before a task runs, `check` sorts
+  its steps into needed, optional, forbidden, unknown and allowed, says which steps need a real
+  unlocked desktop, and shows the exact rule the owner could remember for each step that asks.
+  `explain` gives one decision layer by layer. Both use the same decision as execution and run,
+  approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
+  project more permissions. A session can raise at most three first-run questions about new
+  projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux
