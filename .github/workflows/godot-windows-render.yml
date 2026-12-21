@@ -1,0 +1,75 @@
+name: Godot Windows render
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/driver-godot/**'
+      - 'crates/driver-host/**'
+      - 'crates/platform-windows-sys/**'
+      - 'crates/platform-host/**'
+      - 'crates/platform-api/**'
+      - 'crates/driver-sdk/**'
+      - 'Cargo.lock'
+      - '.github/workflows/godot-windows-render.yml'
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: godot-windows-render-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # The Host hashes the 180 MB godot.exe when it seals the tool.
+  CARGO_PROFILE_DEV_OPT_LEVEL: 1
+  CARGO_PROFILE_TEST_OPT_LEVEL: 1
+  GODOT_VERSION: 4.7.2-stable
+  GODOT_SHA256: 731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953
+
+jobs:
+  windows-render:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: godot-windows-render
+      - name: Fetch and verify the pinned Godot release
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/godot.zip"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors --silent --show-error \
+            --output "$archive" \
+            "https://github.com/godotengine/godot/releases/download/$GODOT_VERSION/Godot_v${GODOT_VERSION}_win64.exe.zip"
+          echo "$GODOT_SHA256  $archive" | sha256sum --check
+          7z x -y -bd -o"$RUNNER_TEMP/godot" "$archive" > /dev/null
+          godot="$RUNNER_TEMP/godot/Godot_v${GODOT_VERSION}_win64.exe"
+          test -f "$godot"
+          mkdir -p verification/godot-windows
+          sha256sum "$godot" | tee verification/godot-windows/godot-exe.sha256
+          echo "SEMWRIGHT_TEST_GODOT_BIN=$(cygpath -w "$godot")" >> "$GITHUB_ENV"
+      - name: Godot driver checks on Windows
+        run: |
+          cargo clippy --locked -p semwright-driver-godot --lib --bins --test windows_live -- -D warnings
+      - name: Real Godot through the Windows Driver Host sandbox
+        env:
+          SEMWRIGHT_TEST_GODOT_EVIDENCE: ${{ github.workspace }}\verification\godot-windows\artifacts
+        run: |
+          cargo test --locked -p semwright-driver-godot --test windows_live -- --ignored --nocapture 2>&1 |
+            tee verification/godot-windows/render.log
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: godot-windows-render-evidence
+          path: verification/godot-windows
+          if-no-files-found: warn

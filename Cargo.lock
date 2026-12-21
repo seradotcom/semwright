@@ -3277,6 +3277,7 @@ dependencies = [
  "semwright-backend-api",
  "semwright-core",
  "semwright-driver-host",
+ "semwright-driver-motion-canvas",
  "semwright-driver-sdk",
  "semwright-effect-conformance",
  "semwright-platform-common",
