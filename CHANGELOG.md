@@ -7,9 +7,10 @@
   and only a real mouse click can answer: synthetic input, posted messages and accessibility
   Invoke cannot. A notification area icon shows whether the agent is working, waiting or paused,
   with **Pause agent** and **Stop all agent work**; **Ctrl+Alt+Shift+S** also stops. Stop
-  declines every question, cancels every request and revokes every session permission. While
-  the person types or clicks, desktop-control requests (`input`, `pointer`, `window`, `ui`
-  changes) wait until three seconds after the last input. See
+  declines every question, cancels every request, ends an unattended run and revokes every
+  session permission. While the person types or clicks, desktop-control requests (`input`,
+  `pointer`, `window`, `ui` changes) wait until three seconds after the last input, also when
+  they were just approved. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same

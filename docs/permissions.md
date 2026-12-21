@@ -81,23 +81,30 @@ interrupted and a keystroke can never answer it. A quiet notification also annou
   request after five minutes). A queued question whose request is cancelled leaves the queue
   without a card. Only a visible card is recorded in `approval.shown`.
 - **Only real clicks answer.** A button counts only when Windows reports a real mouse press and
-  release over it. Synthetic input from any program (`SendInput`, Semwright's own included),
+  release over it, with no other window covering it. The button is taken from where that click
+  happened, never from a window message. Synthetic input from any program (`SendInput`, Semwright's own included),
   posted window messages and accessibility Invoke calls cannot press it: the card has no
-  invokable child controls. This closes the gap the task dialog has with other desktop tools.
+  invokable child controls. Buttons stay disabled for 0.7 seconds each time a card appears or
+  moves, so a double-click never answers the next question. This closes the gap the task dialog has with other desktop tools.
 - **Notification area icon.** It shows whether Semwright is idle, working, waiting for an
   approval or paused, and its menu offers **Pause agent** / **Resume agent** and
   **Stop all agent work**.
 - **Stop shortcut: Ctrl+Alt+Shift+S.** Stop, from the shortcut or the menu, declines every shown
   and queued card, cancels every running request and revokes every session's references, jobs
-  and session permissions. Clients reconnect with fresh references. A pause set from the menu
+  and session permissions. It also ends an active [unattended run](unattended.md): changes stay
+  refused until the owner closes it. Clients reconnect with fresh references. A pause set from the menu
   stays set after a stop. If another program owns the shortcut, the broker logs a warning and
   the menu still works.
 - **Pause while you use the computer.** While you press keys or mouse buttons outside Semwright's
   own windows, and for three seconds after, requests that control the desktop (`input.*`,
   `pointer.*`, `window.*` and `ui.*` commands that change something) wait instead of running, so
   the agent never types or clicks over you. Reads and driver operations (for example Blender or
-  Figma edits through their drivers) keep running. Only real input counts; the broker records
+  Figma edits through their drivers) keep running. A desktop action approved on a card waits
+  again after the answer, so it does not run while you type or after you pause. Only real input counts; the broker records
   that input happened, never which key or where you typed.
+
+The card cannot be answered from the keyboard or with assistive technology, because it accepts
+only real clicks. Use the console mode when that matters.
 
 If the card cannot start (for example Windows refuses the input hook), the broker falls back
 to the modal approval window.
