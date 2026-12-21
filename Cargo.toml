@@ -48,7 +48,7 @@ anyhow = "1"
 hex = "0.4"
 hmac = "0.13"
 rand = "0.10"
-landlock = "=0.4.7"
+landlock = "=0.4.8"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
 clap_mangen = "0.3"
