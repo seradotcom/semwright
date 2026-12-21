@@ -1212,6 +1212,43 @@ mod tests {
         spec.environment.push((NVIDIA_GPU_ENV.into(), "1".into()));
         assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
     }
+
+    #[test]
+    fn windows_lpac_declarations_belong_only_to_a_host_tool_child() {
+        let mut spec = SandboxSpec {
+            kind: SandboxKind::Driver,
+            staged_executable: PathBuf::from(if cfg!(windows) {
+                r"C:\Semwright\tool.exe"
+            } else {
+                "/tmp/tool"
+            }),
+            helper: PathBuf::from(if cfg!(windows) {
+                r"C:\Semwright\helper.exe"
+            } else {
+                "/tmp/helper"
+            }),
+            mounts: vec![],
+            args: vec![],
+            environment: vec![],
+            sealed_tools: vec![],
+            network: false,
+            nvidia_gpu: false,
+            windows_lpac: vec![WindowsLpacCapability::RegistryRead],
+            limits: None,
+        };
+        // A driver process cannot carry a declaration.
+        assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
+        spec.environment
+            .push((SANDBOX_HOST_TOOL_CHILD_ENV.into(), "1".into()));
+        assert!(spec.validate().is_ok());
+        spec.windows_lpac.push(WindowsLpacCapability::ComActivation);
+        assert!(spec.validate().is_ok());
+        spec.windows_lpac.push(WindowsLpacCapability::RegistryRead);
+        assert!(spec.validate().is_err());
+        spec.windows_lpac = vec![WindowsLpacCapability::ComActivation];
+        spec.kind = SandboxKind::Plugin;
+        assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
+    }
 }
 
 #[cfg(test)]
