@@ -76,7 +76,7 @@ impl Effect {
         )
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::CreateFile => "create files",
             Self::ModifyFile => "modify existing files",
@@ -128,7 +128,7 @@ impl Never {
         }
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Delete => "never delete".into(),
             Self::Overwrite => "never overwrite existing files".into(),
