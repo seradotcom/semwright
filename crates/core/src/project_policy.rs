@@ -10,7 +10,9 @@ use semwright_policy::{
     ProjectRequest, ProjectStore, Rule, Source, Stopped, TaskLimit, Verdict, combine,
 };
 use semwright_registry::Metadata;
-use semwright_types::{AppIdentity, CommandDescriptor, Error, ErrorCode, Result, Risk, SourceKind};
+use semwright_types::{
+    AppIdentity, CommandDescriptor, Error, ErrorCode, NativeTarget, Result, Risk, SourceKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -191,6 +193,8 @@ struct State {
     /// Programs without a driver that a session working in a project touched, by the name
     /// their row in a project policy has. Kept in memory so the owner can be shown them.
     seen: BTreeMap<String, SeenApp>,
+    /// The program name already read for a reference, by [`target_key`].
+    named_targets: BTreeMap<String, String>,
 }
 
 /// A program without a driver that an operation in a project was about.
@@ -206,6 +210,15 @@ pub struct SeenApp {
 
 /// Most programs remembered for the owner at once; the least recently seen leaves first.
 const MAX_SEEN_APPS: usize = 256;
+/// Most references whose program is remembered; the list starts over when it is full.
+const MAX_NAMED_TARGETS: usize = 1024;
+
+/// Names one issued reference: the provider generation it came from and every field of its
+/// target. A target that was issued again after a change has another revision or fingerprint.
+fn target_key(provider: &str, generation: u64, target: &NativeTarget) -> String {
+    serde_json::json!([provider, generation, target]).to_string()
+}
+
 /// Longest application name a project policy accepts.
 const MAX_APP_NAME: usize = 256;
 
@@ -468,6 +481,38 @@ impl ProjectPolicies {
             );
         }
         Some(app)
+    }
+
+    /// The program name already read for this exact reference, so a reference used many times
+    /// asks the platform once. The process behind a reference does not change its program: when
+    /// that process ends the reference is stale, and the backend refuses it before any effect.
+    pub fn named_target(
+        &self,
+        provider: &str,
+        generation: u64,
+        target: &NativeTarget,
+    ) -> Option<String> {
+        let mut state = self.state.lock().ok()?;
+        let app = state
+            .named_targets
+            .get(&target_key(provider, generation, target))?
+            .clone();
+        if let Some(seen) = state.seen.get_mut(&app) {
+            seen.last_seen = now_seconds();
+        }
+        Some(app)
+    }
+
+    /// Remember the program name [`Self::program_app`] gave for this reference.
+    pub fn name_target(&self, provider: &str, generation: u64, target: &NativeTarget, app: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.named_targets.len() >= MAX_NAMED_TARGETS {
+                state.named_targets.clear();
+            }
+            state
+                .named_targets
+                .insert(target_key(provider, generation, target), app.to_string());
+        }
     }
 
     /// Programs without a driver that operations in a project were about since the broker
