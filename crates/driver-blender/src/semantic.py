@@ -862,16 +862,29 @@ class SemanticStore:
         path = self.workspace.joinpath(*parts)
         if path.suffix.casefold() not in extensions:
             raise SemanticError("Unsupported", "Asset extension is outside the allowlist for this Blender datablock")
+        # canonical_existing does not follow links inside the Windows sandbox, so every parent
+        # below the workspace is checked here: a directory link would otherwise lead outside it.
+        current = self.workspace
+        for segment in parts[:-1]:
+            current = current / segment
+            try:
+                parent = current.lstat()
+            except FileNotFoundError as error:
+                raise SemanticError("NotFound", "Asset file does not exist") from error
+            if (not stat.S_ISDIR(parent.st_mode)
+                    or getattr(parent, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise SemanticError("PolicyDenied", "Directory links are not allowed in asset paths")
         try:
             metadata = path.lstat()
         except FileNotFoundError as error:
             raise SemanticError("NotFound", "Asset file does not exist") from error
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_ISLNK(metadata.st_mode):
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_ISLNK(metadata.st_mode)
+                or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise SemanticError("PolicyDenied", "Asset must be a single-link regular file")
         if metadata.st_size > 512 * 1024 * 1024:
             raise SemanticError("PolicyDenied", "Asset exceeds the 512 MiB semantic import ceiling")
         try:
-            resolved = path.resolve(strict=True)
+            resolved = canonical_existing(path)
             resolved.relative_to(self.workspace)
         except Exception as error:
             raise SemanticError("PolicyDenied", "Asset escaped the workspace root") from error

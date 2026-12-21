@@ -334,6 +334,17 @@ async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
         still.starts_with(b"\x89PNG\r\n\x1a\n"),
         "render wrote a PNG"
     );
+    // Asset loads check the workspace path without following links, which the sandbox cannot
+    // resolve; load the render back to prove that path works inside it.
+    let image = must(
+        &provider,
+        &caps,
+        "driver.blender.asset.load",
+        json!({"root":"images","path":"windows-preview.png","name":"SemwrightWindowsPreview"}),
+    )
+    .await;
+    assert_eq!(image["root"], "images");
+    assert_eq!(image["bytes"].as_u64(), Some(still.len() as u64));
     must(
         &provider,
         &caps,
