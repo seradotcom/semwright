@@ -75,7 +75,7 @@ whole night, raise `ttl_seconds` (up to 28,800 seconds, 8 hours) in the owner co
 
 ## Locked screen
 
-On Windows, while the input desktop is locked (screen lock, a secure prompt), changes made through
+On Windows, while the session is locked or a secure prompt is showing, changes made through
 `window.*`, `ui.*`, `screen.*`, `input.*`, `pointer.*` and `clipboard.*` are deferred with
 `desktop_locked` instead of running blind: keystrokes would go nowhere and captures would be
 blank. Driver operations (Blender, Godot, MLT, Motion, LibreOffice) do not depend on the desktop
