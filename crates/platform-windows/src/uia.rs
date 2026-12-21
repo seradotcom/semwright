@@ -1,5 +1,9 @@
-use crate::{events::semantic_event, roles::semantic_role};
-use semwright_backend_api::ProviderSignal;
+use crate::{
+    events::semantic_event,
+    protection::{ProtectedProcesses, protected_error},
+    roles::semantic_role,
+};
+use semwright_backend_api::{ProviderSignal, UiActionTarget};
 use semwright_platform_windows_sys::{
     chromium,
     window::{self, process_creation_time},
@@ -126,6 +130,8 @@ struct State {
     /// Chromium renderer hosts whose web tree was already requested and observed. Later
     /// snapshots repeat the cheap requests but do not wait again.
     chromium_ready: BTreeSet<isize>,
+    /// Processes whose UI is never walked, returned or acted on.
+    protected: ProtectedProcesses,
 }
 
 #[derive(Clone)]
@@ -154,6 +160,7 @@ enum Call {
     Inspect(NativeTarget, mpsc::Sender<Result<Value>>),
     HitTest(i32, i32, mpsc::Sender<Result<Value>>),
     Validate(NativeTarget, mpsc::Sender<Result<Value>>),
+    ActionTarget(NativeTarget, mpsc::Sender<Result<Value>>),
     Focused(NativeTarget, mpsc::Sender<Result<Value>>),
     Shutdown(mpsc::Sender<Result<Value>>),
 }
@@ -319,6 +326,12 @@ fn uia_error(_: uiautomation::Error, message: &'static str) -> Error {
 /// Process generation recorded for elements whose owning process refuses a query handle.
 const PROTECTED_PROCESS_GENERATION: u64 = 0;
 
+/// One run of a process: its id and creation time, so a new process that reuses the id is
+/// told apart.
+fn process_run(pid: u32, start: u64) -> String {
+    format!("pid:{pid}@{start}")
+}
+
 fn stamp(element: &UIElement) -> Result<Stamp> {
     let pid = element
         .get_process_id()
@@ -353,6 +366,23 @@ fn install_events(
     event_generation: Arc<AtomicU64>,
 ) -> uiautomation::Result<InstalledEvents> {
     let root = automation.get_root_element()?;
+    // Events from a protected app are not passed on: even its process id would tell an agent
+    // that the app is open. Structural events still invalidate references.
+    let protected = Arc::new(std::sync::Mutex::new(ProtectedProcesses::default()));
+    if let (Ok(pid), Ok(mut known)) = (root.get_process_id(), protected.lock()) {
+        known.allow_unidentified(pid);
+    }
+    let hidden = move |sender: &UIElement| {
+        sender.get_process_id().is_ok_and(|pid| {
+            protected
+                .lock()
+                .map(|mut known| known.is_protected(pid))
+                .unwrap_or(true)
+        })
+    };
+    let generic_hidden = hidden.clone();
+    let focus_hidden = hidden.clone();
+    let structure_hidden = hidden;
 
     let generic_signals = signals.clone();
     let generic_generation = event_generation.clone();
@@ -360,6 +390,9 @@ fn install_events(
         let (kind, structural) = semantic_event(event);
         if structural {
             generic_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        if generic_hidden(sender) {
+            return Ok(());
         }
         let _ = generic_signals.send(ProviderSignal::Event {
             kind: kind.into(),
@@ -375,6 +408,9 @@ fn install_events(
 
     let focus_signals = signals.clone();
     let focus: Box<CustomFocusChangedEventHandlerFn> = Box::new(move |sender| {
+        if focus_hidden(sender) {
+            return Ok(());
+        }
         let _ = focus_signals.send(ProviderSignal::Event {
             kind: semwright_types::semantic_ui_event::FOCUS_CHANGED.into(),
             payload: json!({
@@ -391,6 +427,9 @@ fn install_events(
     let structure: Box<CustomStructureChangedEventHandlerFn> =
         Box::new(move |sender, change_type, runtime_id| {
             structure_generation.fetch_add(1, Ordering::SeqCst);
+            if structure_hidden(sender) {
+                return Ok(());
+            }
             let runtime_id = runtime_id.map(|ids| ids.iter().take(32).copied().collect::<Vec<_>>());
             let _ = structure_signals.send(ProviderSignal::Event {
                 kind: semwright_types::semantic_ui_event::STRUCTURE_CHANGED.into(),
@@ -438,8 +477,18 @@ fn install_events(
 }
 
 impl State {
+    /// Whether `element` belongs to a protected app. Its subtree is skipped by every walk.
+    fn hidden(&mut self, element: &UIElement) -> bool {
+        element
+            .get_process_id()
+            .is_ok_and(|pid| self.protected.is_protected(pid))
+    }
+
     fn remember(&mut self, element: UIElement, kind: &str) -> Result<NativeTarget> {
         let stamp = stamp(&element)?;
+        if self.protected.is_protected(stamp.pid) {
+            return Err(protected_error());
+        }
         let identity = format!("uia:{}", digest_stamp(&stamp));
         let event_generation = self.event_generation.load(Ordering::SeqCst);
         if let Some(entry) = self.entries.get_mut(&identity)
@@ -473,6 +522,20 @@ impl State {
             fingerprint: digest_stamp(&stamp),
             app: format!("pid:{}", stamp.pid),
         })
+    }
+
+    fn action_target(&mut self, target: &NativeTarget) -> Result<Value> {
+        let element = self.resolve(target)?;
+        let stamp = stamp(&element)?;
+        if stamp.process_start == PROTECTED_PROCESS_GENERATION {
+            return Ok(json!({}));
+        }
+        let image = window::process_image(stamp.pid);
+        Ok(json!({
+            "process": process_run(stamp.pid, stamp.process_start),
+            "name": bounded(element.get_name().unwrap_or_default()),
+            "web_content": crate::protection::web_content(&stamp.framework, image.as_deref()),
+        }))
     }
 
     fn resolve(&mut self, target: &NativeTarget) -> Result<UIElement> {
@@ -510,6 +573,10 @@ impl State {
                 ErrorCode::StaleReference,
                 "Windows UIA object identity changed",
             ));
+        }
+        if self.protected.is_protected(fresh.pid) {
+            self.entries.remove(&target.identity);
+            return Err(protected_error());
         }
         Ok(element)
     }
@@ -722,6 +789,16 @@ impl State {
             && let Ok(mut child) = self.walker.get_first_child(&element)
         {
             for _ in 0..MAX_CHILDREN {
+                // A protected app's window is left out entirely, as in window.list.
+                if self.hidden(&child) {
+                    match self.walker.get_next_sibling(&child) {
+                        Ok(next) => {
+                            child = next;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 direct_children += 1;
                 if depth < max_depth && *count < max_nodes && Instant::now() < deadline {
                     match self.node(
@@ -916,6 +993,9 @@ impl State {
             // An app-scoped search starts at that app's top-level windows, so the budget is
             // spent inside the app instead of on every other window of the desktop.
             Some(pid) => {
+                if self.protected.is_protected(pid) {
+                    return Err(protected_error());
+                }
                 let tops: Vec<HWND> = window::enumerate()?
                     .into_iter()
                     .filter(|w| w.pid == pid)
@@ -1001,7 +1081,9 @@ impl State {
             if depth < max_depth {
                 if let Ok(mut child) = self.walker.get_first_child(&element) {
                     for index in 0..MAX_CHILDREN {
-                        queue.push_back((child.clone(), depth + 1));
+                        if !self.hidden(&child) {
+                            queue.push_back((child.clone(), depth + 1));
+                        }
                         match self.walker.get_next_sibling(&child) {
                             Ok(next) if index + 1 == MAX_CHILDREN => {
                                 let _ = next;
@@ -1429,7 +1511,17 @@ impl UiaActor {
                     event_generation: actor_generation,
                     _events: events,
                     chromium_ready: BTreeSet::new(),
+                    protected: ProtectedProcesses::default(),
                 };
+                // The desktop root belongs to csrss.exe, which refuses every query. It stays
+                // walkable; each window under it is checked by its own process.
+                if let Ok(pid) = state
+                    .automation
+                    .get_root_element()
+                    .and_then(|root| root.get_process_id())
+                {
+                    state.protected.allow_unidentified(pid);
+                }
                 let _ = ready_tx.send(Ok(events_active));
                 while let Ok(call) = rx.recv() {
                     let stop = matches!(call, Call::Shutdown(_));
@@ -1514,6 +1606,17 @@ impl UiaActor {
     pub fn validate(&self, t: NativeTarget) -> Result<()> {
         self.request(|r| Call::Validate(t, r)).map(|_| ())
     }
+    /// The process run (`pid:N@start`) and accessible name of the control behind `t`, or
+    /// `None` when the run cannot be told apart from a later process with the same id.
+    pub fn action_target(&self, t: NativeTarget) -> Result<Option<UiActionTarget>> {
+        let value = self.request(|r| Call::ActionTarget(t, r))?;
+        Ok(value["process"].as_str().map(|process| UiActionTarget {
+            process: process.into(),
+            name: value["name"].as_str().unwrap_or_default().into(),
+            // Anything but an explicit `false` counts as web content.
+            web_content: value["web_content"].as_bool() != Some(false),
+        }))
+    }
     pub fn focused(&self, t: NativeTarget) -> Result<bool> {
         self.request(|r| Call::Focused(t, r))
             .map(|v| v["focused"].as_bool() == Some(true))
@@ -1566,6 +1669,9 @@ fn dispatch(state: &mut State, call: Call) {
         }
         Call::Validate(t, r) => {
             let _ = r.send(state.resolve(&t).map(|_| json!({"valid":true})));
+        }
+        Call::ActionTarget(t, r) => {
+            let _ = r.send(state.action_target(&t));
         }
         Call::Focused(t, r) => {
             let _ = r.send(

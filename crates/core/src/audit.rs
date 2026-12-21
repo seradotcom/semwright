@@ -75,7 +75,7 @@ pub struct ApprovalTrace {
     /// Surfaces the question reached, in order (`client`, `window`, `console`). Empty means
     /// no surface could show it, for example when no approver is configured.
     pub shown: Vec<String>,
-    /// `approved_once`, `approved_in_client` (older clients only), `approved_for_session`,
+    /// `approved_once`, `approved_for_session`,
     /// `declined`, `expired`, `cancelled`, `failed`, or `not_shown` when no surface could show
     /// the question.
     pub answer: String,
@@ -104,6 +104,10 @@ pub struct Record {
     /// actually shown and what came back. Lets a reviewer count real prompts, not decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalTrace>,
+    /// Present when the session worked in a project: which policy took part in the decision,
+    /// what it said and which remembered rule applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::project_policy::ProjectTrace>,
     pub ok: Option<bool>,
     pub error_code: Option<ErrorCode>,
     pub outcome_known: bool,
@@ -402,6 +406,7 @@ impl Audit {
             decision: "not_evaluated".into(),
             grant: None,
             approval: None,
+            project: None,
             ok: None,
             error_code: None,
             outcome_known: true,
@@ -454,6 +459,15 @@ impl Scope {
     }
     pub fn approval(&mut self, trace: ApprovalTrace) {
         self.record.approval = Some(trace);
+    }
+    pub fn project(&mut self, trace: crate::project_policy::ProjectTrace) {
+        self.record.project = Some(trace);
+    }
+    /// The rule the owner kept while answering this operation's question.
+    pub fn project_rule(&mut self, rule: &str) {
+        if let Some(trace) = self.record.project.as_mut() {
+            trace.rule = Some(rule.into());
+        }
     }
     pub fn grant(&mut self, grant: &str) {
         self.record.grant = Some(grant.into());
@@ -534,8 +548,14 @@ impl Scope {
         self.record.ok = Some(result.is_ok());
         self.record.error_code = result.as_ref().err().map(|e| e.code);
         self.record.outcome_known = result.as_ref().err().is_none_or(|e| e.outcome_known);
+        let deferred = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.deferred.is_some());
         self.record.decision = match self.record.error_code {
             Some(ErrorCode::PolicyDenied | ErrorCode::PermissionDenied) => "deny",
+            // Set aside by an unattended run: nobody was asked and nothing ran.
+            Some(ErrorCode::ConsentRequired) if deferred => "deferred",
             Some(ErrorCode::ConsentRequired) => "require_confirmation",
             _ => self.record.decision.as_str(),
         }

@@ -33,7 +33,10 @@ from collections import Counter
 from pathlib import Path
 
 FINISHING_PHASES = {"finish", "abandoned"}
-ANSWERS = ("approved_once", "approved_in_client", "approved_for_session", "declined", "expired", "cancelled", "failed", "not_shown")
+ANSWERS = (
+    "approved_once", "approved_for_session", "approved_for_task", "approved_and_remembered",
+    "declined", "expired", "cancelled", "failed", "not_shown",
+)
 SESSION_ANSWER = "approved_for_session"
 UNDER_GRANT = "allow_under_grant"
 MEASURES_VERSION = 1
