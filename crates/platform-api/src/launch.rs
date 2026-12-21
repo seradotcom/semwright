@@ -1234,7 +1234,13 @@ mod tests {
             network: false,
             nvidia_gpu: false,
             windows_lpac: vec![WindowsLpacCapability::RegistryRead],
-            limits: None,
+            limits: Some(ResourceLimits {
+                open_files: 32,
+                processes: 8,
+                cpu_seconds: 5,
+                address_space_bytes: 268_435_456,
+                file_size_bytes: 1_048_576,
+            }),
         };
         // A driver process cannot carry a declaration.
         assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
