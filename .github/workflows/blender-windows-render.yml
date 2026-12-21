@@ -8,6 +8,9 @@ on:
       - 'crates/driver-host/**'
       - 'crates/platform-windows-sys/**'
       - 'crates/platform-host/**'
+      - 'crates/platform-api/**'
+      - 'crates/driver-sdk/**'
+      - 'Cargo.lock'
       - '.github/workflows/blender-windows-render.yml'
 permissions:
   contents: read
