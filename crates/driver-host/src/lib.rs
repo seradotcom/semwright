@@ -4,7 +4,7 @@ mod loopback;
 mod native_mux;
 mod operation_permits;
 mod profile_observation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod runtime_stderr;
 mod startup_stderr;
 mod stdin_custody;
@@ -253,6 +253,13 @@ enum HostToolArgs {
 }
 
 fn redact_host_tool_error(error: Error, message: &'static str) -> Error {
+    // Test builds of live driver suites can opt in to see the original Host class
+    // and fixed message before redaction. Product builds never enable this feature.
+    #[cfg(feature = "tool-failure-diagnostics")]
+    eprintln!(
+        "host tool failure before redaction: code={:?} outcome_known={} message={}",
+        error.code, error.outcome_known, error.message
+    );
     let mut redacted = Error::new(error.code, message);
     redacted.outcome_known = error.outcome_known;
     redacted
@@ -732,16 +739,31 @@ impl HostToolExecutor for HostToolBroker {
             },
         });
 
-        let mut child = semwright_platform_services::sandbox_spawn(&spec)?;
+        let stderr = Arc::new(runtime_stderr::RuntimeToolStderr::default());
+        let mut child = semwright_platform_services::sandbox_spawn_with_stderr_observer(
+            &spec,
+            Some(stderr.clone()),
+        )?;
         let cpu_accounting = child.cpu_accounting();
         let mut child_stdin = child.take_stdin()?;
         let child_stdout = child.take_stdout()?;
 
         let execution = async {
-            if !stdin_bytes.is_empty() {
-                child_stdin.write_all(&stdin_bytes).await?;
+            // A tool may exit, or close its stdin, before it has read the whole
+            // program. That is the tool's own outcome: report its exit code and
+            // stdout rather than an opaque Host pipe failure.
+            let written = async {
+                if !stdin_bytes.is_empty() {
+                    child_stdin.write_all(&stdin_bytes).await?;
+                }
+                child_stdin.shutdown().await
             }
-            child_stdin.shutdown().await?;
+            .await;
+            match written {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(error.into()),
+            }
             drop(child_stdin);
 
             let mut stdout = Vec::new();
@@ -760,10 +782,21 @@ impl HostToolExecutor for HostToolBroker {
                     "Host-mediated sealed tool did not expose an exit code",
                 )
             })?;
+            let captured_stderr = stderr.finish().await?;
+            #[cfg(feature = "tool-failure-diagnostics")]
+            if exit_code != 0 {
+                let tail = &captured_stderr[captured_stderr.len().saturating_sub(4096)..];
+                eprintln!(
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stderr_tail=\n{}",
+                    exit_code as u32,
+                    stdout.len(),
+                    String::from_utf8_lossy(tail)
+                );
+            }
             let output = ToolExecutionOutput {
                 exit_code,
                 stdout,
-                stderr: Vec::new(),
+                stderr: captured_stderr,
             };
             output.validate()?;
             Ok(output)
@@ -777,6 +810,7 @@ impl HostToolExecutor for HostToolBroker {
         let completion = tokio::select! {
             biased;
             _ = cancellation.cancelled() => ToolCompletion::Cancelled,
+            error = stderr.failure() => ToolCompletion::Finished(Err(error)),
             result = execution => ToolCompletion::Finished(result),
             _ = tokio::time::sleep(timeout) => ToolCompletion::TimedOut,
         };
@@ -794,6 +828,15 @@ impl HostToolExecutor for HostToolBroker {
                 ))
             }
             ToolCompletion::TimedOut => {
+                #[cfg(feature = "tool-failure-diagnostics")]
+                {
+                    let captured = stderr.snapshot();
+                    let tail = &captured[captured.len().saturating_sub(4096)..];
+                    eprintln!(
+                        "host tool timed out; stderr so far=\n{}",
+                        String::from_utf8_lossy(tail)
+                    );
+                }
                 let _ = child.kill().await;
                 Err(Error::new(
                     ErrorCode::Timeout,
@@ -2541,7 +2584,7 @@ fn spawn_v2_reader(
                                 ),
                             },
                         };
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
                         let request = match runtime_stderr::bounded_reply(request) {
                             Ok(request) => request,
                             Err(_) => {
@@ -2669,7 +2712,7 @@ fn spawn_v2_reader(
                                 ),
                             },
                         };
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
                         let request = match runtime_stderr::bounded_reply(request) {
                             Ok(request) => request,
                             Err(_) => {
@@ -3110,7 +3153,7 @@ fn spawn_v2_reader(
                                 job: job.clone(),
                                 status,
                             };
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
                             let request = match runtime_stderr::bounded_reply(request) {
                                 Ok(request) => request,
                                 Err(_) => {
@@ -3206,7 +3249,7 @@ fn spawn_v2_reader(
                                 job: job.clone(),
                                 status: observed,
                             };
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
                             let request = match runtime_stderr::bounded_reply(request) {
                                 Ok(request) => request,
                                 Err(_) => {
@@ -5226,6 +5269,13 @@ impl DriverProvider {
                 id: response_id,
                 error,
             } if response_id == id => {
+                // Live driver test suites can opt in to see the driver's own class and
+                // message before redaction. Product builds never enable this feature.
+                #[cfg(feature = "tool-failure-diagnostics")]
+                eprintln!(
+                    "driver failure before redaction: code={:?} message={}",
+                    error.code, error.message
+                );
                 // Retain existing text redaction. Only a fixed typed, bounded
                 // compatibility field crosses this boundary; it grants no authority.
                 let mut public = Error::new(
