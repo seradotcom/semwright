@@ -14,8 +14,16 @@ pub use semwright_platform_linux_sys::filesystem::Root;
 pub use semwright_platform_macos_sys::filesystem::Root;
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::console::ConsoleTerminal;
+/// Whether the interactive input desktop is locked (screen lock, secure prompt). `None` where
+/// the host cannot tell; only Windows answers today.
+#[cfg(target_os = "windows")]
+pub use semwright_platform_windows_sys::desktop_state::input_desktop_locked;
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::dialog::ask as ask_on_desktop;
+#[cfg(not(target_os = "windows"))]
+pub fn input_desktop_locked() -> Option<bool> {
+    None
+}
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::filesystem::Root;
 

@@ -771,6 +771,77 @@
     ],
     "untrusted_metadata": false
   },
+  "permissions.check": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "permissions",
+      "check",
+      "policy"
+    ],
+    "untrusted_metadata": false
+  },
+  "permissions.explain": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "permissions",
+      "explain",
+      "policy"
+    ],
+    "untrusted_metadata": false
+  },
+  "permissions.list": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "permissions",
+      "list",
+      "policy"
+    ],
+    "untrusted_metadata": false
+  },
+  "permissions.project.use": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "permissions",
+      "project",
+      "use",
+      "policy"
+    ],
+    "untrusted_metadata": false
+  },
+  "permissions.revoke": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "permissions",
+      "revoke",
+      "policy"
+    ],
+    "untrusted_metadata": false
+  },
   "plugin.describe": {
     "aliases": [],
     "app": null,
@@ -1091,6 +1162,56 @@
       "plan",
       "fidelity"
     ],
+    "untrusted_metadata": false
+  },
+  "run.close": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "close"],
+    "untrusted_metadata": false
+  },
+  "run.report": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "report"],
+    "untrusted_metadata": false
+  },
+  "run.start": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "start"],
+    "untrusted_metadata": false
+  },
+  "run.status": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "status"],
+    "untrusted_metadata": false
+  },
+  "run.stop": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": ["run", "unattended", "stop"],
     "untrusted_metadata": false
   },
   "screen.capture": {
