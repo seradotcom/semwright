@@ -93,6 +93,13 @@ pub enum Command {
         #[command(subcommand)]
         command: Route,
     },
+    /// Ask what a task needs under the permission policies, why an operation would be allowed,
+    /// asked about or refused, and list or narrow the project's remembered rules. Nothing here
+    /// can give a project more permissions; the owner does that in a Semwright window.
+    Permissions {
+        #[command(subcommand)]
+        command: Permissions,
+    },
     /// Universal gateway for every registered command, including application adapters.
     Execute {
         command: String,
@@ -248,6 +255,90 @@ pub enum Route {
     },
 }
 #[derive(Subcommand, Debug)]
+pub enum Permissions {
+    /// Sort a task's steps into needed, optional, forbidden, unknown and allowed, and say which
+    /// steps need a real unlocked desktop. Executes and approves nothing.
+    Check {
+        /// Required steps, as command names without arguments.
+        #[arg(conflicts_with_all = ["steps_json", "intent"])]
+        commands: Vec<String>,
+        /// JSON array of {"command", "args", "optional"} steps.
+        #[arg(long, conflicts_with = "intent")]
+        steps_json: Option<String>,
+        /// Check the routes Semwright proposes for an intent: the selected route is required and
+        /// every other route is an optional alternative.
+        #[arg(long)]
+        intent: Option<String>,
+        /// JSON object describing what the intent acts on.
+        #[arg(long, requires = "intent")]
+        target_json: Option<String>,
+        /// JSON value the intent applies.
+        #[arg(long, requires = "intent")]
+        value_json: Option<String>,
+    },
+    /// Explain the decision for one command with its arguments, layer by layer.
+    Explain {
+        command: String,
+        #[command(flatten)]
+        args: JsonArgs,
+    },
+    /// List the project's rows, never rules and remembered rules with their use.
+    List,
+    /// Work in a project under its confirmed policy for this session; --read-only narrows it.
+    Use {
+        project: String,
+        /// Display name for a new project, shown in the first-run question.
+        #[arg(long)]
+        name: Option<String>,
+        /// Project folder. For a project without a policy, Semwright asks you how to start.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Refuse every change for the rest of this session.
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Remove remembered rules, or stop them with --suspend. Only ever narrows.
+    Revoke {
+        #[arg(required = true)]
+        rules: Vec<String>,
+        /// Keep the rules listed but stop them instead of removing them.
+        #[arg(long)]
+        suspend: bool,
+    },
+}
+fn permissions_check_args(
+    commands: &[String],
+    steps_json: &Option<String>,
+    intent: &Option<String>,
+    target_json: &Option<String>,
+    value_json: &Option<String>,
+) -> Result<Value> {
+    if intent.is_some() {
+        return Ok(json!({"plan": route_plan_args(&[], &None, intent, target_json, value_json)?}));
+    }
+    let steps = match steps_json {
+        Some(text) => {
+            let value = route_json(text)?;
+            if !value.is_array() {
+                return Err(Error::invalid("Steps must be a JSON array"));
+            }
+            value
+        }
+        None if commands.is_empty() => {
+            return Err(Error::invalid(
+                "Name the task's commands, pass --steps-json or --intent",
+            ));
+        }
+        None => json!(
+            commands
+                .iter()
+                .map(|command| json!({"command":command}))
+                .collect::<Vec<_>>()
+        ),
+    };
+    Ok(json!({"steps":steps}))
+}
+#[derive(Subcommand, Debug)]
 pub enum Discovery {
     Search {
         #[arg(default_value = "")]
@@ -284,8 +375,16 @@ pub struct Text {
 #[derive(Subcommand, Debug)]
 pub enum App {
     List,
-    Launch { application: String },
-    Close { reference: String },
+    Launch {
+        application: String,
+        /// Activate the application's window. By default Windows starts it behind the
+        /// window you are using.
+        #[arg(long)]
+        foreground: bool,
+    },
+    Close {
+        reference: String,
+    },
 }
 #[derive(Subcommand, Debug)]
 pub enum Window {
@@ -1044,11 +1143,57 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
             "route.plan".into(),
             route_plan_args(commands, candidates_json, intent, target_json, value_json)?,
         ),
+        Command::Permissions { command } => match command {
+            Permissions::Check {
+                commands,
+                steps_json,
+                intent,
+                target_json,
+                value_json,
+            } => (
+                "permissions.check".into(),
+                permissions_check_args(commands, steps_json, intent, target_json, value_json)?,
+            ),
+            Permissions::Explain { command, args } => (
+                "permissions.explain".into(),
+                json!({"command":command,"args":args.value()?}),
+            ),
+            Permissions::List => ("permissions.list".into(), json!({})),
+            Permissions::Use {
+                project,
+                name,
+                root,
+                read_only,
+            } => {
+                let mut args = json!({"project":project});
+                put(&mut args, "name", name);
+                if let Some(root) = root {
+                    let root = std::path::absolute(root)
+                        .map_err(|_| Error::invalid("The project folder cannot be resolved"))?;
+                    args["root"] = json!(root.to_string_lossy());
+                }
+                if *read_only {
+                    args["task_limit"] = json!({"read_only":true});
+                }
+                ("permissions.project.use".into(), args)
+            }
+            Permissions::Revoke { rules, suspend } => (
+                "permissions.revoke".into(),
+                json!({"rules":rules,"action":if *suspend {"suspend"} else {"revoke"}}),
+            ),
+        },
         Command::Execute { command, args } => (command.clone(), args.value()?),
         Command::App { command } => match command {
             App::List => ("app.list".into(), json!({})),
-            App::Launch { application } => {
-                ("app.launch".into(), json!({"application":application}))
+            App::Launch {
+                application,
+                foreground,
+            } => {
+                let mut args = json!({"application":application});
+                if *foreground {
+                    args["foreground"] = json!(true);
+                }
+                ("app.launch".into(), args)
             }
             App::Close { reference } => ("app.close".into(), json!({"ref":reference})),
         },
@@ -1788,6 +1933,123 @@ mod tests {
             assert!(request(&parsed).unwrap().is_none());
             assert!(matches!(parsed.command, Command::Skill { .. }));
         }
+    }
+
+    #[test]
+    fn permissions_commands_build_valid_broker_requests() {
+        let registry = semwright_registry::Registry::builtin().unwrap();
+        for (args, command) in [
+            (
+                vec![
+                    "semwright",
+                    "permissions",
+                    "check",
+                    "blender.light.add",
+                    "ui.invoke",
+                ],
+                "permissions.check",
+            ),
+            (
+                vec![
+                    "semwright",
+                    "permissions",
+                    "check",
+                    "--steps-json",
+                    r#"[{"command":"blender.object.list","args":{},"optional":true}]"#,
+                ],
+                "permissions.check",
+            ),
+            (
+                vec![
+                    "semwright",
+                    "permissions",
+                    "check",
+                    "--intent",
+                    "text.set",
+                    "--value-json",
+                    r#""hello""#,
+                ],
+                "permissions.check",
+            ),
+            (
+                vec![
+                    "semwright",
+                    "permissions",
+                    "explain",
+                    "window.focus",
+                    "--args-json",
+                    r#"{"ref":"win:00000000000000000000000000000000"}"#,
+                ],
+                "permissions.explain",
+            ),
+            (vec!["semwright", "permissions", "list"], "permissions.list"),
+            (
+                vec![
+                    "semwright",
+                    "permissions",
+                    "use",
+                    "robotgame",
+                    "--read-only",
+                ],
+                "permissions.project.use",
+            ),
+            (
+                vec![
+                    "semwright",
+                    "permissions",
+                    "revoke",
+                    "r1",
+                    "r2",
+                    "--suspend",
+                ],
+                "permissions.revoke",
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(&args).unwrap();
+            let built = request(&parsed).unwrap().unwrap();
+            assert_eq!(built.command, command, "{args:?}");
+            registry
+                .validate_input(&built.command, &built.args)
+                .unwrap();
+        }
+        let check = request(
+            &Cli::try_parse_from(["semwright", "permissions", "check", "a.b", "c.d"]).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(check.args["steps"][1]["command"], "c.d");
+        let intent = request(
+            &Cli::try_parse_from(["semwright", "permissions", "check", "--intent", "app.open"])
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(intent.args["plan"]["intent"], "app.open");
+        let revoke =
+            request(&Cli::try_parse_from(["semwright", "permissions", "revoke", "r1"]).unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(revoke.args["action"], "revoke");
+        assert!(Cli::try_parse_from(["semwright", "permissions", "revoke"]).is_err());
+        let empty = Cli::try_parse_from(["semwright", "permissions", "check"]).unwrap();
+        assert!(request_is_invalid(&empty));
+    }
+
+    #[test]
+    fn no_permissions_subcommand_can_widen_a_policy() {
+        // The owner widens a policy in a Semwright window only. Guard the CLI surface so an
+        // allow, resume, remember or confirm subcommand cannot slip in unnoticed.
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let permissions = cli
+            .get_subcommands()
+            .find(|command| command.get_name() == "permissions")
+            .unwrap();
+        let names: Vec<&str> = permissions
+            .get_subcommands()
+            .map(|command| command.get_name())
+            .collect();
+        assert_eq!(names, ["check", "explain", "list", "use", "revoke"]);
     }
 
     #[test]
