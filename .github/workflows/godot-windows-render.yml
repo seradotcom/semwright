@@ -58,6 +58,15 @@ jobs:
           mkdir -p verification/godot-windows
           sha256sum "$godot" | tee verification/godot-windows/godot-exe.sha256
           echo "SEMWRIGHT_TEST_GODOT_BIN=$(cygpath -w "$godot")" >> "$GITHUB_ENV"
+      # The official executable does not embed its issuing certificate, and the Host verifies
+      # signatures offline. One normal online verification lets Windows fetch and cache it.
+      - name: Verify the Godot signature online
+        run: |
+          set -euo pipefail
+          status="$(pwsh -NoProfile -NonInteractive -Command \
+            '(Get-AuthenticodeSignature -LiteralPath $env:SEMWRIGHT_TEST_GODOT_BIN).Status.ToString()' | tr -d '\r')"
+          echo "signature=$status" | tee verification/godot-windows/signature.txt
+          test "$status" = Valid
       - name: Godot driver checks on Windows
         run: |
           cargo clippy --locked -p semwright-driver-godot --lib --bins --test windows_live -- -D warnings
