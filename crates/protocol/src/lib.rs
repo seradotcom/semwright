@@ -126,6 +126,11 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     w.flush().await?;
     Ok(())
 }
+/// Read one frame, handing the reader back so the read can be resumed or restarted.
+async fn next_frame<R: AsyncRead + Unpin>(mut reader: R) -> (R, Result<ServerMessage>) {
+    let frame = read_frame(&mut reader).await;
+    (reader, frame)
+}
 #[cfg(unix)]
 pub fn current_uid() -> u32 {
     semwright_platform_services::current_uid()
@@ -301,6 +306,10 @@ impl Client {
     }
 
     /// Execute one request, answering any approval question the broker puts for it.
+    ///
+    /// The broker may settle a question without the client, for example when the person
+    /// answers in the Semwright window first. The result is returned as soon as the broker
+    /// sends it: a client answer still being prepared is dropped, not awaited.
     pub async fn execute_answering<F, Fut>(
         &mut self,
         id: String,
@@ -319,8 +328,32 @@ impl Client {
             },
         )
         .await?;
+        let (reader, mut writer) = tokio::io::split(&mut self.stream);
+        // The read is kept alive across answers so that no frame is ever cut in half.
+        let mut read = Box::pin(next_frame(reader));
+        let mut pending: Option<(String, std::pin::Pin<Box<Fut>>)> = None;
         loop {
-            match read_frame::<_, ServerMessage>(&mut self.stream).await? {
+            let (reader, frame) = match pending.as_mut() {
+                Some((question, decision)) => {
+                    tokio::select! {
+                        biased;
+                        next = &mut read => next,
+                        decision = decision.as_mut() => {
+                            let question = question.clone();
+                            pending = None;
+                            write_frame(
+                                &mut writer,
+                                &ClientMessage::ApprovalAnswer { question, decision },
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                }
+                None => (&mut read).await,
+            };
+            read = Box::pin(next_frame(reader));
+            match frame? {
                 ServerMessage::Result { envelope } if envelope.request_id == id => {
                     return Ok(*envelope);
                 }
@@ -337,13 +370,8 @@ impl Client {
                         request_id,
                         heading,
                         body,
-                    })
-                    .await;
-                    write_frame(
-                        &mut self.stream,
-                        &ClientMessage::ApprovalAnswer { question, decision },
-                    )
-                    .await?;
+                    });
+                    pending = Some((question, Box::pin(decision)));
                 }
                 _ => {
                     return Err(Error::new(
@@ -461,6 +489,70 @@ mod tests {
                 "{decision}"
             );
         }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_result_settled_in_the_window_does_not_wait_for_the_client_answer() {
+        let (client_end, mut broker) = UnixStream::pair().unwrap();
+        let mut client = Client {
+            stream: client_end,
+            session: "s".into(),
+            approval_questions: true,
+        };
+        let broker = tokio::spawn(async move {
+            let ClientMessage::Execute { id, request } =
+                read_frame::<_, ClientMessage>(&mut broker).await.unwrap()
+            else {
+                panic!("expected execute");
+            };
+            let question = ServerMessage::ApprovalQuestion {
+                question: "q".into(),
+                request_id: id.clone(),
+                heading: "h".into(),
+                body: "b".into(),
+            };
+            write_frame(&mut broker, &question).await.unwrap();
+            // The person answers in the window; the broker finishes without the client.
+            let envelope = Envelope::finish(
+                id,
+                request.command,
+                "test".into(),
+                std::time::Duration::ZERO,
+                false,
+                Ok(serde_json::json!({})),
+            );
+            write_frame(
+                &mut broker,
+                &ServerMessage::Result {
+                    envelope: Box::new(envelope),
+                },
+            )
+            .await
+            .unwrap();
+            broker
+        });
+        let request = ExecuteRequest {
+            command: "screen.capture_window".into(),
+            args: serde_json::json!({}),
+            dry_run: false,
+            backend: None,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.execute_answering("r1".into(), request, |_| {
+                std::future::pending::<ClientDecision>()
+            }),
+        )
+        .await
+        .expect("the result must not wait for the client's form")
+        .unwrap();
+        assert_eq!(result.request_id, "r1");
+        let mut broker = broker.await.unwrap();
+        // No late answer is sent for a question the broker already settled.
+        drop(client);
+        let mut rest = Vec::new();
+        broker.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
     }
     #[test]
     fn oversized_rejected_before_allocation() {

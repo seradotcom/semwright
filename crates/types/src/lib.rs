@@ -1,9 +1,13 @@
 //! Stable, transport-independent domain model. No operating-system side effects.
+pub mod app_identity;
+pub mod desktop;
 pub mod event;
 pub mod job;
 pub mod native_diagnostic;
 pub mod pairing;
 pub mod provider;
+pub use app_identity::AppIdentity;
+pub use desktop::{DesktopEffects, FocusEffect, desktop_effects};
 pub use event::{EventEnvelope, provider_event, semantic_ui_event};
 pub use job::{JobArtifact, JobProgress, JobSnapshot, JobState};
 pub use native_diagnostic::{NativeDiagnostic, NativeFailurePhase, NativeFailureReason};
@@ -54,10 +58,31 @@ pub struct Error {
     #[serde(default)]
     pub outcome_known: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub progress: Option<RecipeProgress>,
+    pub progress: Option<Box<RecipeProgress>>,
     /// Optional compatibility extension: untrusted bounded data, no raw log text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_diagnostic: Option<Box<NativeDiagnostic>>,
+    /// Present when an unattended run set this operation aside for the owner instead of
+    /// asking anyone. The operation did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<Box<Deferral>>,
+}
+/// An operation an unattended run set aside: it needed a person, nobody was asked, and it
+/// did not run. The owner reviews it in the run report; the agent may carry on with work
+/// that does not depend on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Deferral {
+    /// Always `deferred`.
+    pub execution: String,
+    /// Identifier of the pending item in the run report.
+    pub pending_id: String,
+    /// The unattended run that set it aside.
+    pub run: String,
+    /// Machine-readable reason: `approval_required` or `desktop_locked`.
+    pub reason: String,
+    /// What the agent can do instead, in plain words. Never authority.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecipeProgress {
@@ -74,6 +99,7 @@ impl Error {
             outcome_known: true,
             progress: None,
             native_diagnostic: None,
+            deferred: None,
         }
     }
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -87,7 +113,7 @@ impl Error {
         self
     }
     pub fn recipe_progress(mut self, completed: usize, step: &str) -> Self {
-        self.progress = Some(RecipeProgress {
+        self.progress = Some(Box::new(RecipeProgress {
             completed_steps: completed,
             failed_step: step.into(),
             state: if completed > 0 || !self.outcome_known {
@@ -96,7 +122,7 @@ impl Error {
                 "failed_before_confirmed_step"
             }
             .into(),
-        });
+        }));
         self
     }
     pub fn exit_code(&self) -> i32 {
@@ -264,8 +290,10 @@ impl Envelope {
             Ok(v) => (true, Some(v), None),
             Err(e) => (false, None, Some(e)),
         };
+        let deferred = error.as_ref().is_some_and(|e| e.deferred.is_some());
         let decision = match error.as_ref().map(|e| e.code) {
             Some(ErrorCode::PolicyDenied | ErrorCode::PermissionDenied) => "deny",
+            Some(ErrorCode::ConsentRequired) if deferred => "deferred",
             Some(ErrorCode::ConsentRequired) => "require_confirmation",
             None if ok => "allow",
             _ => "not_evaluated",

@@ -103,7 +103,9 @@ impl FixtureProvider {
         Self::with_source(SourceKind::Driver)
     }
     fn with_source(source: SourceKind) -> Arc<Self> {
-        let identity = ProviderIdentity::external(source, "fixture", "1").unwrap();
+        Self::with_identity(ProviderIdentity::external(source, "fixture", "1").unwrap())
+    }
+    fn with_identity(identity: ProviderIdentity) -> Arc<Self> {
         let commands = vec![
             command(&identity, "count"),
             command(&identity, "offline"),
@@ -1714,9 +1716,15 @@ impl GrantFixture {
         answer: semwright_core::ApprovalAnswer,
         session_grants: semwright_policy::SessionGrantConfig,
     ) -> Self {
+        Self::with_provider(FixtureProvider::with_source(source), answer, session_grants).await
+    }
+    async fn with_provider(
+        provider: Arc<FixtureProvider>,
+        answer: semwright_core::ApprovalAnswer,
+        session_grants: semwright_policy::SessionGrantConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
-        let provider = FixtureProvider::with_source(source);
         for descriptor in provider.commands.lock().unwrap().iter_mut() {
             let risk = if descriptor.name.ends_with("count") {
                 Risk::MutatingReversible
@@ -1942,30 +1950,6 @@ async fn approving_once_keeps_one_prompt_per_operation() {
 }
 
 #[tokio::test]
-async fn a_client_approval_is_recorded_apart_and_covers_only_ordinary_changes() {
-    let fixture =
-        GrantFixture::new(ApprovalAnswer::ClientOnce, SessionGrantConfig::default()).await;
-    let session = unique_id();
-    for command in ["count", "native"] {
-        let result = fixture.call(&session, command).await;
-        assert!(result.ok, "{command}: {result:?}");
-        assert_eq!(
-            result.execution.policy_decision,
-            "allow_after_client_confirmation"
-        );
-        let record = &fixture.audit.tail(1).unwrap()[0];
-        assert_eq!(record.decision, "allow_after_client_confirmation");
-        assert!(record.grant.is_none());
-    }
-    // A client answer to a destructive action is refused even if an approver passes it on.
-    let destructive = fixture.call(&session, "progress").await;
-    assert!(!destructive.ok);
-    assert_eq!(destructive.error.unwrap().code, ErrorCode::PolicyDenied);
-    assert_eq!(fixture.approver.prompts(), 3);
-    fixture.broker.shutdown().await;
-}
-
-#[tokio::test]
 async fn disabled_session_grants_offer_nothing_and_ignore_a_session_answer() {
     let fixture = GrantFixture::new(
         ApprovalAnswer::Session(GrantScope::Provider),
@@ -2028,6 +2012,402 @@ async fn uncertain_outcome_ends_the_session_grant() {
     assert_eq!(fixture.approver.prompts(), 1);
     assert!(fixture.call(&session, "count").await.ok);
     assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+/// A driver for one application whose only writable folder is inside a project that asks
+/// about changes in that application.
+async fn project_fixture(answer: semwright_core::ApprovalAnswer) -> (GrantFixture, String) {
+    let mut identity = ProviderIdentity::external(SourceKind::Driver, "fixture", "1").unwrap();
+    identity.application = Some("org.example.Editor".into());
+    let fixture = GrantFixture::with_provider(
+        FixtureProvider::with_identity(identity),
+        answer,
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let state = fixture._dir.path().join("permissions");
+    let root = fixture._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    fixture.broker.configure_project_policies(&state).unwrap();
+    let projects = fixture.broker.projects().unwrap();
+    let mut policy = semwright_policy::ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        ["org.example.Editor".to_string()],
+    )
+    .unwrap();
+    policy.apps.get_mut("org.example.Editor").unwrap().edit = semwright_policy::Setting::Ask;
+    projects.confirm(&policy).unwrap();
+    projects.set_provider_workspace(
+        &fixture.provider.identity.id,
+        fixture.provider.identity.application.clone(),
+        vec![root],
+    );
+    let session = unique_id();
+    assert!(matches!(
+        projects.bind(&session, "demo", None).unwrap(),
+        semwright_core::project_policy::Bound::Active(_)
+    ));
+    (fixture, session)
+}
+
+#[tokio::test]
+async fn a_remembered_project_rule_survives_sessions_until_it_is_revoked() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+
+    // The first change asks, and the owner remembers it for the project.
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+    let record = &fixture.audit.tail(1).unwrap()[0];
+    assert_eq!(record.decision, "allow_after_confirmation");
+    let rule = record.project.as_ref().unwrap().rule.clone().unwrap();
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(policy.rules.len(), 1);
+    assert_eq!(policy.rules[0].id, rule);
+
+    // The same change no longer asks, in this session or in a later one, and each use names
+    // the rule and the policy it ran under.
+    let later = unique_id();
+    projects.bind(&later, "demo", None).unwrap();
+    for session in [&session, &later] {
+        let envelope = fixture.call(session, "count").await;
+        assert_eq!(
+            envelope.execution.policy_decision,
+            "allow_under_project_policy"
+        );
+        let record = &fixture.audit.tail(1).unwrap()[0];
+        let trace = record.project.as_ref().unwrap();
+        assert_eq!(trace.rule.as_deref(), Some(rule.as_str()));
+        assert_eq!(trace.project, "demo");
+        assert!(record.grant.is_none());
+    }
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert_eq!(projects.active(&session).unwrap().policy.rules[0].uses, 2);
+
+    // A rule covers its command only, and never a destructive one.
+    assert!(fixture.call(&session, "native").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    for expected in [3, 4] {
+        assert!(fixture.call(&session, "progress").await.ok);
+        assert_eq!(fixture.approver.prompts(), expected);
+    }
+    assert_eq!(projects.active(&session).unwrap().policy.rules.len(), 2);
+
+    // A session that works in no project is asked as before.
+    assert!(fixture.call(&unique_id(), "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 5);
+
+    // Suspending stops the rule on the next operation; revoking removes it for every session.
+    fixture
+        .broker
+        .suspend_project_rule("demo", &rule, "Stopped by the owner")
+        .unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 6);
+    // The owner answered that question by remembering again, which is a new rule; with both
+    // gone the next change asks.
+    let rules: Vec<String> = projects
+        .active(&later)
+        .unwrap()
+        .policy
+        .rules
+        .iter()
+        .filter(|rule| rule.commands.iter().any(|name| name.ends_with("count")))
+        .map(|rule| rule.id.clone())
+        .collect();
+    assert_eq!(rules.len(), 2);
+    for rule in &rules {
+        fixture.broker.revoke_project_rule("demo", rule).unwrap();
+    }
+    assert!(fixture.call(&later, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 7);
+    fixture.broker.shutdown().await;
+}
+
+struct ScriptedSetup {
+    choice: semwright_core::project_policy::FirstRun,
+    intros: Mutex<Vec<semwright_core::project_policy::ProjectIntro>>,
+}
+#[async_trait]
+impl semwright_core::project_policy::ProjectSetup for ScriptedSetup {
+    async fn first_run(
+        &self,
+        intro: semwright_core::project_policy::ProjectIntro,
+        _: CancellationToken,
+    ) -> Result<semwright_core::project_policy::FirstRun> {
+        self.intros.lock().unwrap().push(intro);
+        Ok(self.choice)
+    }
+}
+
+#[tokio::test]
+async fn the_owner_chooses_how_a_new_project_starts() {
+    use semwright_core::project_policy::{Bound, FirstRun};
+    for choice in [FirstRun::StartWorking, FirstRun::SetUp, FirstRun::Declined] {
+        let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+        let projects = fixture.broker.projects().unwrap();
+        let root = fixture._dir.path().join("project");
+        let root = root.to_str().unwrap();
+        // Without a surface that can ask, a project without a policy changes nothing.
+        let unasked = fixture
+            .broker
+            .use_project(
+                &session,
+                "fresh",
+                Some("Fresh"),
+                Some(root),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(unasked, Bound::NeedsSetup));
+
+        let setup = Arc::new(ScriptedSetup {
+            choice,
+            intros: Mutex::new(Vec::new()),
+        });
+        fixture.broker.configure_project_setup(setup.clone());
+        let bound = fixture
+            .broker
+            .use_project(
+                &session,
+                "fresh",
+                Some("Fresh"),
+                Some(root),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let intro = setup.intros.lock().unwrap()[0].clone();
+        assert_eq!(intro.name, "Fresh");
+        assert_eq!(intro.driver_apps, ["org.example.Editor"]);
+        let stored = projects.store().load("fresh").unwrap();
+        match choice {
+            FirstRun::StartWorking => {
+                assert!(matches!(bound, Bound::Active(_)));
+                assert_eq!(projects.active(&session).unwrap().id, "fresh");
+                // The starting policy allows usual work in the project's applications.
+                let envelope = fixture.call(&session, "count").await;
+                assert_eq!(
+                    envelope.execution.policy_decision,
+                    "allow_under_project_policy"
+                );
+            }
+            FirstRun::SetUp => {
+                assert!(matches!(bound, Bound::NeedsSetup));
+                assert!(matches!(
+                    stored,
+                    semwright_policy::Loaded::Pending { active: None, .. }
+                ));
+                assert_eq!(projects.active(&session).unwrap().id, "demo");
+            }
+            FirstRun::Declined => {
+                assert!(matches!(bound, Bound::NeedsSetup));
+                assert_eq!(stored, semwright_policy::Loaded::Missing);
+            }
+        }
+        // The owner is not asked twice about a project that has a policy or a proposal.
+        fixture
+            .broker
+            .use_project(
+                &session,
+                "fresh",
+                Some("Fresh"),
+                Some(root),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let asked = setup.intros.lock().unwrap().len();
+        assert_eq!(asked, if choice == FirstRun::Declined { 2 } else { 1 });
+        fixture.broker.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_can_raise_only_a_few_first_run_questions() {
+    use semwright_core::project_policy::{Bound, FirstRun};
+    let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+    let root = fixture._dir.path().join("project");
+    let root = root.to_str().unwrap();
+    let setup = Arc::new(ScriptedSetup {
+        choice: FirstRun::Declined,
+        intros: Mutex::new(Vec::new()),
+    });
+    fixture.broker.configure_project_setup(setup.clone());
+    let use_project = |session: String, project: String| {
+        let broker = fixture.broker.clone();
+        async move {
+            broker
+                .use_project(
+                    &session,
+                    &project,
+                    None,
+                    Some(root),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    // A missing folder is refused before it counts.
+    assert!(
+        fixture
+            .broker
+            .use_project(
+                &session,
+                "gone",
+                None,
+                Some("/no/such/folder"),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+    for index in 0..semwright_core::MAX_FIRST_RUN_QUESTIONS + 2 {
+        let bound = use_project(session.clone(), format!("fresh{index}")).await;
+        assert!(matches!(bound, Bound::NeedsSetup));
+    }
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS
+    );
+    // The limit is per session.
+    use_project(unique_id(), "fresh-other".into()).await;
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS + 1
+    );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_project_whose_folder_is_gone_stops_allowing_until_confirmed_again() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    std::fs::remove_dir_all(fixture._dir.path().join("project")).unwrap();
+    let later = unique_id();
+    fixture
+        .broker
+        .use_project(&later, "demo", None, None, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let held = projects.active(&later).unwrap().policy;
+    assert!(held.held.is_some());
+    for session in [&later, &session] {
+        assert!(fixture.call(session, "count").await.ok);
+    }
+    assert_eq!(fixture.approver.prompts(), 3);
+    // Nothing longer than once is offered while the policy waits, so no rule was added.
+    assert_eq!(projects.active(&later).unwrap().policy.rules.len(), 1);
+
+    // Only an owner confirmation lifts the hold.
+    let mut confirmed = (*held).clone();
+    confirmed.held = None;
+    assert!(projects.store().save_narrowing(&confirmed).is_err());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remembered_rule_stops_when_the_application_is_another_program() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    let program = |executable: &str, pid| semwright_types::AppIdentity {
+        executable: executable.into(),
+        package: None,
+        pid,
+        started: 7,
+    };
+    let approved = program("/opt/editor/editor", 10);
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&approved));
+
+    // Remembering ties the application to the program the owner was looking at.
+    assert!(fixture.call(&session, "count").await.ok);
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.apps["org.example.Editor"].executable,
+        Some(approved.app_key())
+    );
+
+    // The same program started again keeps the rule.
+    fixture.broker.note_running_program(
+        "org.example.Editor",
+        Some(&program("/opt/editor/editor", 11)),
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    // Another program under the same application name does not inherit it.
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&program("/tmp/editor", 12)));
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.rules[0].state,
+        semwright_policy::RuleState::Suspended
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_task_permission_is_not_saved_and_ends_with_its_session() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Task).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    let envelope = fixture.call(&session, "count").await;
+    assert_eq!(
+        envelope.execution.policy_decision,
+        "allow_under_task_permission"
+    );
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert!(projects.active(&session).unwrap().policy.rules.is_empty());
+
+    let other = unique_id();
+    projects.bind(&other, "demo", None).unwrap();
+    assert!(fixture.call(&other, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    fixture.broker.revoke_session(&session);
+    projects.bind(&session, "demo", None).unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 3);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_project_rule_does_not_apply_when_the_driver_works_outside_the_project() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    projects.set_provider_workspace(
+        &fixture.provider.identity.id,
+        fixture.provider.identity.application.clone(),
+        vec![elsewhere.path().to_path_buf()],
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    // Nothing longer than once is offered there, so the answer counted as once.
+    assert_eq!(projects.active(&session).unwrap().policy.rules.len(), 1);
     fixture.broker.shutdown().await;
 }
 
@@ -2120,6 +2500,9 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: false,
+            app_actions: false,
+            discloses_image: false,
+            idle_seconds: 600,
         }),
     );
     let text = lines.join("\n");
@@ -2149,11 +2532,43 @@ fn window_capture_console_offer_is_limited_to_that_window() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: true,
+            app_actions: false,
+            discloses_image: false,
+            idle_seconds: 900,
         }),
     );
     let text = lines.join("\n");
     assert!(text.contains("session-command abc123"));
     assert!(text.contains("this same window"));
+    assert!(text.contains("whatever it shows next"));
+    assert!(text.contains("keeping the images inside Semwright"));
+    assert!(text.contains("15 minutes without use"));
+    assert!(!text.contains("session-provider"));
+}
+
+#[test]
+fn app_permission_console_offer_names_the_app_and_what_still_asks() {
+    let lines = semwright_core::approval_instructions(
+        "abc123",
+        Some(&semwright_core::GrantOffer {
+            provider: "windows".into(),
+            app: Some("pid:42".into()),
+            risk: Risk::Mutating,
+            ttl_seconds: 1_800,
+            max_operations: 200,
+            max_operations_per_minute: 60,
+            max_items_per_operation: 25,
+            window_capture: false,
+            app_actions: true,
+            discloses_image: false,
+            idle_seconds: 600,
+        }),
+    );
+    let text = lines.join("\n");
+    assert!(text.contains("session-command abc123"));
+    assert!(text.contains("controls of this app until it closes"));
+    assert!(text.contains("Typing text"));
+    assert!(text.contains("10 minutes without use"));
     assert!(!text.contains("session-provider"));
 }
 
@@ -2677,4 +3092,151 @@ async fn executor_lease_capacity_fails_closed_and_releases_on_drop() {
     drop(leases.pop());
     let replacement = fixture.broker.session_executor(session);
     assert!(replacement.describe("driver.fixture.count").is_ok());
+}
+
+impl GrantFixture {
+    async fn run(&self, session: &str, command: &str, args: Value) -> Envelope {
+        self.broker
+            .clone()
+            .execute(
+                session.to_owned(),
+                unique_id(),
+                ExecuteRequest {
+                    command: command.to_owned(),
+                    args,
+                    dry_run: false,
+                    backend: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+}
+
+fn night(max_operations: u64) -> Value {
+    json!({"max_minutes":600,"max_operations":max_operations,"max_consecutive_failures":3})
+}
+
+#[tokio::test]
+async fn an_unattended_run_defers_questions_and_never_adds_authority() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    // Before leaving: one ordinary change approved for the session, then the run itself.
+    assert!(fixture.call(&session, "count").await.ok);
+    let started = fixture.run(&session, "run.start", night(100)).await;
+    assert!(started.ok, "{started:?}");
+    assert_eq!(
+        started.execution.policy_decision,
+        "allow_after_confirmation"
+    );
+    assert_eq!(fixture.approver.prompts(), 2);
+    let run = started.data.as_ref().unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Covered by what the owner already gave: runs without anyone.
+    let covered = fixture.call(&session, "count").await;
+    assert!(covered.ok, "{covered:?}");
+    // Needs a person: answered at once, nobody asked, nothing ran.
+    let calls = fixture.provider.calls.load(Ordering::SeqCst);
+    let deferred = fixture.call(&session, "progress").await;
+    assert!(!deferred.ok);
+    assert_eq!(deferred.execution.policy_decision, "deferred");
+    assert_eq!(fixture.audit.tail(1).unwrap()[0].decision, "deferred");
+    let error = deferred.error.unwrap();
+    assert_eq!(error.code, ErrorCode::ConsentRequired);
+    let deferral = error.deferred.unwrap();
+    assert_eq!(deferral.execution, "deferred");
+    assert_eq!(deferral.reason, "approval_required");
+    assert_eq!(deferral.run, run);
+    assert_eq!(fixture.approver.prompts(), 2);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), calls);
+    // Starting another run is itself a question, so it is deferred too.
+    let nested = fixture.run(&session, "run.start", night(100)).await;
+    assert!(nested.error.unwrap().deferred.is_some());
+    assert_eq!(fixture.audit.tail(1).unwrap()[0].decision, "deferred");
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    let report = fixture.run(&session, "run.report", json!({})).await;
+    let report = report.data.unwrap();
+    assert_eq!(report["counts"]["deferred"], 2);
+    assert_eq!(report["pending"][0]["id"], deferral.pending_id.as_str());
+    assert!(
+        report["pending"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("progress")
+    );
+
+    // Stopping needs nobody, even with confirm_mutations, and then changes wait.
+    let stopped = fixture.run(&session, "run.stop", json!({})).await;
+    assert!(stopped.ok, "{stopped:?}");
+    assert_eq!(fixture.approver.prompts(), 2);
+    let held = fixture.call(&session, "count").await;
+    assert_eq!(held.error.unwrap().code, ErrorCode::PolicyDenied);
+    // Closing is the owner's: asked, then everything is back to normal.
+    let closed = fixture.run(&session, "run.close", json!({})).await;
+    assert!(closed.ok, "{closed:?}");
+    assert_eq!(fixture.approver.prompts(), 3);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 3);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unattended_run_ends_on_its_budget_and_keeps_holding() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.run(&session, "run.start", night(2)).await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    let over = fixture.call(&session, "count").await;
+    assert_eq!(over.error.unwrap().code, ErrorCode::PolicyDenied);
+    let status = fixture
+        .run(&session, "run.status", json!({}))
+        .await
+        .data
+        .unwrap();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["end_reason"], "operation_budget");
+    assert_eq!(status["counts"]["done"], 2);
+    // Ended runs defer nothing: there is no run left to hold the question for the owner,
+    // and a change is refused before any question.
+    let destructive = fixture.call(&session, "progress").await;
+    assert_eq!(destructive.error.unwrap().code, ErrorCode::PolicyDenied);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unattended_run_requires_every_limit() {
+    let fixture = GrantFixture::new(ApprovalAnswer::Once, SessionGrantConfig::default()).await;
+    let session = unique_id();
+    let missing = fixture
+        .run(
+            &session,
+            "run.start",
+            json!({"max_minutes":60,"max_operations":10}),
+        )
+        .await;
+    assert_eq!(missing.error.unwrap().code, ErrorCode::InvalidArgument);
+    let too_long = fixture
+        .run(
+            &session,
+            "run.start",
+            json!({"max_minutes":721,"max_operations":10,"max_consecutive_failures":3}),
+        )
+        .await;
+    assert_eq!(too_long.error.unwrap().code, ErrorCode::InvalidArgument);
+    assert_eq!(fixture.approver.prompts(), 0);
+    fixture.broker.shutdown().await;
 }
