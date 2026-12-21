@@ -1,6 +1,6 @@
 //! Deterministic fake desktop. Instantiated only by explicit fake-mode daemon/tests.
 use async_trait::async_trait;
-use semwright_backend_api::{Backend, Context, feature};
+use semwright_backend_api::{Backend, Context, UiActionTarget, feature};
 use semwright_types::*;
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -24,6 +24,8 @@ struct State {
     candidate_queries: u64,
     fail_next: bool,
     consent: bool,
+    /// Which run of the fixture app is open; see [`FakeDesktop::restart_app`].
+    run: u64,
 }
 pub struct FakeDesktop {
     state: Mutex<State>,
@@ -54,6 +56,7 @@ impl FakeDesktop {
                 candidate_queries: 0,
                 fail_next: false,
                 consent: false,
+                run: 1,
                 nodes: vec![
                     node("root", "frame", "Fixture Editor", vec![], None),
                     node("filename", "entry", "Filename", vec![], Some("root")),
@@ -74,6 +77,37 @@ impl FakeDesktop {
     pub fn disappear(&self, id: &str) {
         if let Ok(mut s) = self.state.lock() {
             s.nodes.retain(|n| n.id != id);
+            s.revision += 1;
+        }
+    }
+    /// Rename a node, as an app does when it relabels a control.
+    pub fn rename(&self, id: &str, name: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(node) = s.nodes.iter_mut().find(|n| n.id == id) {
+                node.name = name.into();
+            }
+            s.revision += 1;
+        }
+    }
+    /// Add a control to the fixture window.
+    pub fn add_node(&self, id: &str, role: &str, name: &str, actions: &[&str]) {
+        if let Ok(mut s) = self.state.lock() {
+            s.nodes.push(FakeNode {
+                id: id.into(),
+                role: role.into(),
+                name: name.into(),
+                actions: actions.iter().map(|a| (*a).into()).collect(),
+                parent: Some("root".into()),
+                text: String::new(),
+                value: 0.0,
+            });
+            s.revision += 1;
+        }
+    }
+    /// Close and reopen the fixture app: same controls, a new process run.
+    pub fn restart_app(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.run += 1;
             s.revision += 1;
         }
     }
@@ -490,6 +524,22 @@ impl Backend for FakeDesktop {
                 "No fixture implementation for this command",
             )),
         }
+    }
+    async fn ui_action_target(&self, target: &NativeTarget) -> Result<Option<UiActionTarget>> {
+        self.validate(target).await?;
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Fake state poisoned"))?;
+        Ok(s.nodes
+            .iter()
+            .find(|n| n.id == target.identity)
+            .map(|n| UiActionTarget {
+                process: format!("pid:7@{}", s.run),
+                name: n.name.clone(),
+                // The fixture marks its web view as a "document" node.
+                web_content: n.role == "document",
+            }))
     }
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
         let s = self

@@ -24,6 +24,21 @@ impl Context {
         }
     }
 }
+/// What a backend reports about the control a UI reference points to, for approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiActionTarget {
+    /// One run of the app the control belongs to, such as `pid:1234@133500000000000000`
+    /// (process id and start time). A restarted app, or a new process that reuses the id,
+    /// gets a different value.
+    pub process: String,
+    /// The control's accessible name as the app reports it. Only used to add caution.
+    pub name: String,
+    /// The control is web content, or belongs to a web browser. Its process hosts pages from
+    /// any origin, so one approval for the process would cover all of them: such a control
+    /// never gets an app permission.
+    pub web_content: bool,
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -67,6 +82,12 @@ pub trait Backend: Send + Sync {
             ErrorCode::Unsupported,
             "Backend does not validate this target type",
         ))
+    }
+    /// The app process and name of the control behind a UI reference, so that a per-app
+    /// session permission can be pinned to that process. `None` (the default) keeps one
+    /// approval per operation.
+    async fn ui_action_target(&self, _target: &NativeTarget) -> Result<Option<UiActionTarget>> {
+        Ok(None)
     }
     /// Conservative by default: input is forbidden unless a backend can prove focus.
     async fn is_focused(&self, _target: &NativeTarget) -> Result<bool> {
