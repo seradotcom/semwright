@@ -1050,7 +1050,7 @@ fn kill_child_tree(child: &mut tokio::process::Child) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 fn native_probe_has_script_error(output: &ProcessOutput) -> bool {
     output
         .stdout
