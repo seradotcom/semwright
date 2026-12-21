@@ -3007,6 +3007,10 @@ impl Broker {
         for backend in self.providers() {
             let _ = tokio::time::timeout(Duration::from_secs(5), backend.shutdown()).await;
         }
+        // Operations have drained: write what an active run collected since its last report.
+        if let Ok(mut runs) = self.runs() {
+            runs.flush();
+        }
     }
 }
 impl Drop for Broker {

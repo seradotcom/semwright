@@ -343,6 +343,12 @@ impl Unattended {
             self.persist();
         }
     }
+    /// Write a report that is behind the run, as when the broker shuts down.
+    pub(crate) fn flush(&mut self) {
+        if self.dirty {
+            self.persist();
+        }
+    }
     fn persist(&mut self) {
         self.dirty = false;
         self.written_at = Some(Instant::now());
@@ -813,6 +819,8 @@ mod tests {
         };
         // The start was just written, so the deferral waits for the next write.
         assert_eq!(read()["counts"]["deferred"], 0);
+        runs.flush();
+        assert_eq!(read()["counts"]["deferred"], 1);
         runs.report(now, wall);
         let markdown =
             std::fs::read_to_string(directory.path().join(&id).join("report.md")).unwrap();
