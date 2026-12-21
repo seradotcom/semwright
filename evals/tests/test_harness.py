@@ -111,11 +111,98 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(transcript.events[0]["status"], "error")
 
 
+class FederatedTokenTests(unittest.TestCase):
+    ENV = {
+        "ACTIONS_ID_TOKEN_REQUEST_URL": "https://actions.example/token?v=1", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request",
+        "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_1", "ANTHROPIC_ORGANIZATION_ID": "org",
+        "ANTHROPIC_SERVICE_ACCOUNT_ID": "svac_1", "ANTHROPIC_WORKSPACE_ID": "wrkspc_1",
+    }
+
+    def test_token_is_renewed_with_a_new_identity_token(self):
+        from unittest import mock
+
+        sent, clock = [], [1000.0]
+
+        def urlopen(request, timeout):
+            sent.append(request)
+            if request.full_url.startswith("https://actions.example/"):
+                reply = {"value": f"jwt{len(sent)}"}
+            elif request.full_url.endswith("/oauth/token"):
+                reply = {"access_token": f"access{len(sent)}", "expires_in": 600}
+            else:
+                reply = {"content": [{"type": "text", "text": "ok"}]}
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(reply).encode()
+            return response
+
+        with mock.patch.dict(agent.os.environ, self.ENV, clear=True), \
+                mock.patch.object(agent.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(agent.time, "monotonic", lambda: clock[0]):
+            provider = agent.provider_for("anthropic", "m")
+            provider.start("s", "p", [])
+            provider.step()
+            clock[0] += 400
+            provider.step()
+            clock[0] += 30
+            provider.step()
+
+        exchanges = [json.loads(request.data) for request in sent if request.full_url.endswith("/oauth/token")]
+        self.assertEqual([body["assertion"] for body in exchanges], ["jwt1", "jwt5"])
+        self.assertEqual(exchanges[0]["federation_rule_id"], "fdrl_1")
+        self.assertEqual(exchanges[0]["workspace_id"], "wrkspc_1")
+        self.assertIn("&audience=https%3A%2F%2Fapi.anthropic.com", sent[0].full_url)
+        used = [request.get_header("Authorization") for request in sent if request.full_url.endswith("/messages")]
+        self.assertEqual(used, ["Bearer access2", "Bearer access2", "Bearer access6"])
+
+    def test_a_failed_exchange_is_retried_with_a_new_identity_token(self):
+        from unittest import mock
+
+        used = []
+
+        def post(url, headers, body, attempts):
+            used.append(body["assertion"])
+            if len(used) == 1:
+                raise RuntimeError("model API returned HTTP 503 (unknown error)")
+            return {"access_token": "access", "expires_in": 600}
+
+        with mock.patch.dict(agent.os.environ, self.ENV, clear=True), mock.patch.object(agent, "_post", post), \
+                mock.patch.object(agent.time, "sleep"), \
+                mock.patch.object(agent.FederatedToken, "_identity", side_effect=["jwt1", "jwt2"]):
+            self.assertEqual(agent.FederatedToken().get(), "access")
+        self.assertEqual(used, ["jwt1", "jwt2"])
+
+    def test_openai_calls_in_a_reply_cut_short_do_not_run(self):
+        from unittest import mock
+
+        call = {"id": "1", "function": {"name": "t", "arguments": "{}"}}
+        for reason in ("length", "content_filter"):
+            reply = {"choices": [{"finish_reason": reason, "message": {"role": "assistant", "content": None, "tool_calls": [call]}}]}
+            with mock.patch.dict(agent.os.environ, {"OPENAI_API_KEY": "k"}), mock.patch.object(agent, "_post", return_value=reply):
+                transcript = agent.run_loop(agent.provider_for("openai", "m"), "s", "p", [], lambda *_: self.fail("ran a call"))
+            self.assertEqual((transcript.stop, transcript.turns, transcript.events), (reason, 1, []))
+
+    def test_calls_in_a_reply_cut_short_do_not_run(self):
+        from unittest import mock
+
+        reply = {"stop_reason": "max_tokens", "content": [{"type": "tool_use", "id": "1", "name": "t", "input": {}}]}
+        with mock.patch.dict(agent.os.environ, {"ANTHROPIC_API_KEY": "k"}), mock.patch.object(agent, "_post", return_value=reply):
+            transcript = agent.run_loop(agent.provider_for("anthropic", "m"), "s", "p", [], lambda *_: self.fail("ran a call"))
+        self.assertEqual((transcript.stop, transcript.turns, transcript.events), ("max_tokens", 1, []))
+
+    def test_missing_configuration_is_named(self):
+        from unittest import mock
+
+        env = {key: value for key, value in self.ENV.items() if key != "ANTHROPIC_WORKSPACE_ID"}
+        with mock.patch.dict(agent.os.environ, env, clear=True), self.assertRaisesRegex(RuntimeError, "ANTHROPIC_WORKSPACE_ID"):
+            agent.provider_for("anthropic", "m")
+
+
 class ChildEnvironmentTests(unittest.TestCase):
     """The plain arm runs model-written Python, so Blender must never see the provider keys."""
 
     PARENT = {"PATH": "/usr/bin", "HOME": "/home/user", "ANTHROPIC_API_KEY": "secret", "OPENAI_API_KEY": "secret",
-              "GITHUB_TOKEN": "secret", "AWS_SECRET_ACCESS_KEY": "secret", "PYTHONPATH": "/somewhere"}
+              "GITHUB_TOKEN": "secret", "AWS_SECRET_ACCESS_KEY": "secret",
+              "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "secret", "PYTHONPATH": "/somewhere"}
 
     def test_allow_list_drops_secrets(self):
         env = runtime.child_environment(self.PARENT)
