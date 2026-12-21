@@ -100,8 +100,13 @@ interrupted and a keystroke can never answer it. A quiet notification also annou
   `pointer.*`, `window.*` and `ui.*` commands that change something) wait instead of running, so
   the agent never types or clicks over you. Reads and driver operations (for example Blender or
   Figma edits through their drivers) keep running. A desktop action approved on a card waits
-  again after the answer, so it does not run while you type or after you pause. Only real input counts; the broker records
-  that input happened, never which key or where you typed.
+  again after the answer, so it does not run while you type or after you pause. Only real input
+  counts; the broker records that input happened, never which key or where you typed.
+- **Recipes and workflows that are already running are not paused.** The pause is checked when a
+  request starts and after an approval on the card. The steps of `recipe.run`, `workflow.replay`
+  or a promoted recipe that a session permission or an allow rule already covers keep running
+  while you type or after **Pause agent**, including `input.*` and `ui.*` steps. Use
+  **Stop all agent work** to end them.
 
 The card cannot be answered from the keyboard or with assistive technology, because it accepts
 only real clicks. Use the console mode when that matters.
