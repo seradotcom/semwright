@@ -277,11 +277,13 @@ mod tests {
                 max_operations_per_minute: 20,
                 max_items_per_operation: 25,
                 window_capture: false,
+                app_actions: false,
                 discloses_image: false,
                 idle_seconds: 600,
             }),
             escalation: None,
             pairing: None,
+            remember: None,
             shown: Default::default(),
         }
     }

@@ -8,6 +8,8 @@ license.workspace = true
 [features]
 default = []
 test-tools = []
+# Prints the original Host tool error class before redaction. Live test suites only.
+tool-failure-diagnostics = []
 
 [dependencies]
 base64.workspace = true
