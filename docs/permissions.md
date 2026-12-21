@@ -155,16 +155,49 @@ Only typed driver operations are eligible. Builtin commands such as raw keyboard
 input, generic UI automation, browser control, filesystem writes, recipes and workflow replay
 keep one prompt per operation: their effect depends on free-form arguments or on whatever
 currently holds focus, so one approval says little about the next call. Imported MCP tools
-and plugins are not eligible either. The one exception is looking at a window
+and plugins are not eligible either. There are two exceptions. Looking at a window
 (`screen.capture_window` and `screen.read_elements` with a `ref`), described above: that permission
-is pinned to one window reference and covers no other command.
+is pinned to one window reference and covers no other command. And acting on one app's
+controls, described next.
+
+### App permissions (Windows)
+
+`ui.invoke`, `ui.toggle`, `ui.expand`, `ui.select` and `ui.set_value` on a `ui:` reference act on
+one control through a typed accessibility pattern. On Windows, **Approve for this session** on
+one of them gives an app permission: Semwright may then use any of those five commands on that
+app's controls without asking, up to the approved risk, until the app closes. The permission is
+pinned to one run of the app (its process id and start time, as UI Automation reports them), so
+a restarted app, or a new process that reuses the id, asks again. It has the ordinary limits
+(`ttl_seconds`, `max_operations`, `max_operations_per_minute`, `idle_seconds`, failures).
+
+It never covers `ui.set_text` (free text), keyboard or pointer input, window actions, or any
+other app. Controls whose accessible name suggests deleting, overwriting, sending, paying,
+running code or changing an account (for example *Delete*, *Don't Save*, *Send*, *Pay*, *Run*,
+*Sign out*) ask every time, with an `Asked because:` line, and the permission stays for the
+app's other controls. Names are checked in English and Spanish only, so an app in another
+language gets no caution from its names. A control with no name, such as an icon button, also
+asks. The name comes from the app, so it can only add a question: a control whose name hides
+what it does still runs under the permission.
+
+No app permission is offered for web content or for web browsers. A page in Chrome, Edge,
+Firefox, an Electron app or a WebView2 control runs in the same process as every other page and
+tab, and its labels are chosen by the page, so one approval there would cover anything any page
+shows. Those controls keep one approval per operation until a permission can be pinned to one
+site.
+
+The confirmation buttons of a dialog (*OK*, *Yes*) run under the permission. The action that
+opened the dialog is the one to look at: if it was risky, it was asked about.
+
+On macOS and Linux these commands keep one prompt per operation.
 
 The broker returns to the operator, with a fresh prompt, when any of these happens:
 
 - the command is `destructive`, `secret_access`, `code_execution` or `privilege_sensitive`.
   These classes ask every time and never carry a session offer;
 - the request falls outside the permission: another session, provider, provider generation,
-  application, command (for `session-command`) or a higher risk;
+  application, command (for `session-command`), app run (for an app permission) or a higher
+  risk;
+- under an app permission, the control's name suggests a risky action;
 - the permission reaches `max_operations` or `ttl_seconds`;
 - more than `max_operations_per_minute` operations arrive within one minute;
 - one operation carries a collection larger than `max_items_per_operation` in its
@@ -255,9 +288,26 @@ Every operation is decided on its own, in this order:
 
 A session asks to work in a project by name. Naming a project gives nothing by itself: the
 policy removes a question only for an operation the broker places inside the project from its
-own facts, which are a file target under the project folder or a driver whose writable folders
-are all under it. A change the broker cannot place asks. A target outside the folder counts as
-leaving the project.
+own facts. An operation without a file target is placed there when all the writable folders of
+its driver are under the project folder. An operation with file targets is placed there when
+every one of them resolves under the project folder and, for a driver that can also write
+elsewhere, inside the driver's folders. File targets are the arguments named like a path
+(`path`, `output`, `files`, anything ending in `_path`, `_file` or `_dir`, at any level) and
+any argument that is an absolute location. A change the broker cannot place asks. A target
+outside the folder counts as leaving the project.
+
+How the effects of an operation are known depends on where it comes from. For built-in
+commands, focus, pointer and keyboard effects come from a fixed table. For everything else
+they are worked out from the command's risk class, the capabilities it requires, whether it
+has a file target and whether that file exists, and from words in the command's name:
+`delete`, `remove`, `trash` or `purge` for deleting, `render`, `export`, `publish`, `upload`,
+`share` and `install` for those effects. Drivers do not declare an effect class yet. The broker keeps a short list for the drivers
+that ship with Semwright, for commands whose effect the name does not show (starting a stream
+or a virtual camera in OBS publishes, recording, baking and movie capture render, running a
+Godot project's tests runs code). Any other driver command named differently is classified
+by its risk class and file targets alone. A
+destructive command is then treated as overwriting and always asks; a publishing command
+under another name is not recognised as publishing and follows the application row.
 
 ### Starting a project
 
@@ -285,6 +335,33 @@ or revoking one takes effect on the next operation in every session. A rule save
 integration version is sent back for review when the integration is updated, and an update
 never widens it.
 
+Where a platform backend can name the program an application is running as (its package, or
+the path of its executable), remembering a rule ties the application to that program. If the
+application later turns out to be another program, its rules are suspended until the owner
+looks at them. An app whose installer puts every version in its own folder counts as another
+program after an update. Nothing reports the running program to the broker for driver
+applications yet, so their rules rely on the integration version.
+
+### Applications without an integration
+
+A project policy has a row per application. An application with an installed integration is
+named by that integration. An application without one, such as a text editor reached through
+accessibility, is named by its program where the platform backend can read it from the running
+process: `package:<family name>` for a packaged Windows app, otherwise `exe:<path of the
+executable>`. Windows reports this for window and UI element references. On other platforms,
+and for a process that refuses to be identified, the operation stays under the row for
+applications that are not listed.
+
+Such a row decides two things. Its look setting says whether reading that application's
+windows and elements is allowed, asked about or denied. Its edit setting can deny changes or
+keep asking; it cannot allow them, because operations on an application without an
+integration are free-form input and always ask. The name comes from the process the reference
+was issued for, never from the window title or from anything a client sends. A program
+installed in another folder, including a new version of an app whose installer gives every
+version its own folder, is another application and starts under the row for applications that
+are not listed. The broker keeps the programs that operations in a project were about since it
+started, so a permissions surface can offer them to the owner by name.
+
 ### Task limits
 
 A session may work under a limit that narrows the project policy for one task: only some
@@ -311,6 +388,61 @@ tools can still use them, and a process running as the same user can rewrite the
 the confirmed copy detects an edited working file, it does not stop that. Keeping an agent to
 Semwright alone, or running it under another account, closes that gap; Semwright does not do
 it for you.
+### Asking about project permissions
+
+These commands answer questions about the permission policies before anything runs. They are
+broker commands, so they work from the CLI and, through `semwright_execute`, from MCP clients;
+an agent may use all of them:
+
+| CLI | Broker command | What it does |
+|---|---|---|
+| `semwright permissions use PROJECT [--read-only]` | `permissions.project.use` | Works in a project under its confirmed policy for this session |
+| `semwright permissions check CMD...`, `--steps-json`, or `--intent` | `permissions.check` | Sorts a task's steps into needed, optional, forbidden, unknown and allowed |
+| `semwright permissions explain CMD --args-json` | `permissions.explain` | Explains one decision layer by layer |
+| `semwright permissions list` | `permissions.list` | Lists rows, "never" rules and remembered rules with their use |
+| `semwright permissions revoke RULE... [--suspend]` | `permissions.revoke` | Removes or stops remembered rules |
+
+`check` and `explain` resolve every step with the same decision `execute` makes (global policy,
+then the project policy and any task limit) and execute, approve and record nothing. A step is:
+
+- **needed** when it is required and would ask the owner. Only these are proposed by default.
+- **optional** when it is an alternative, or marked optional, and would ask.
+- **forbidden** when a policy refuses it. No approval lets it through.
+- **unknown** when what it would touch is only known when it runs, for example a route that
+  still needs a live reference.
+- **allowed** when it runs without a question.
+
+`compatible` is `yes` when every required step is allowed, `no` when a required step is
+forbidden, and `partially` otherwise. `needs_interactive_desktop` says whether some step uses an
+accessibility or pixel route, or moves input, focus, the clipboard or reads the screen, and so
+needs a real unlocked desktop. With `--intent`, the route Semwright would select is the required
+step and the other routes are optional alternatives.
+
+Each step also carries its guarantee level (verified effect, typed operation, visual interaction),
+and every report repeats that Semwright governs only what goes through it: an agent with its
+own terminal or file tools can still act outside it.
+
+For a step that asks, the report shows the exact rule the owner could remember for the project,
+built from the same fields that decide what the rule covers, or says why the step asks every
+time (destructive, secret, code and privilege classes, and deleting, running code, publishing
+and installing). A global denial is never resolvable from a project.
+
+`permissions.project.use` only relaxes operations the broker itself places inside the project.
+A task limit passed with it can only narrow, binding the same project again keeps the limit,
+and a session under a task limit cannot switch to another project. Naming a new project with a
+`--root` folder asks the owner how it starts, at most three times per session; after that a new
+project waits until the owner sets it up. The name a client gives is only its label for the
+project, not an identity: a setup surface shows it as the client's label next to the folder
+the broker resolved, and the folder is what the policy covers.
+
+`permissions.list` shows an agent which operations skip a question in the current project.
+That is the purpose of the report, so give a project only the rules you are comfortable with an
+agent knowing about and using.
+
+None of these commands can give a project more permissions. `revoke` only removes or stops
+rules and ends every session permission issued under them; adding, resuming or widening a rule
+is the owner's decision in a Semwright window. A policy the owner has not confirmed is never
+used by these reports.
 
 ## Cross-root artifact transfer
 

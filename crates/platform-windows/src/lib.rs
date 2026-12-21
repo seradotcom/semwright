@@ -8,7 +8,7 @@ pub mod roles;
 pub mod uia;
 
 use async_trait::async_trait;
-use semwright_backend_api::{Backend, Context, ProviderSignal, feature};
+use semwright_backend_api::{Backend, Context, ProviderSignal, UiActionTarget, feature};
 use semwright_platform_common::keys::{self, Key, Modifier};
 use semwright_platform_windows_sys::{capture, clipboard, geometry, input, ocr, window};
 use semwright_types::{
@@ -796,6 +796,35 @@ impl Backend for Windows {
 
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
         self.validate_sync(target)
+    }
+    async fn app_identity(
+        &self,
+        target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        // A reference that is still valid belongs to the process it was issued for: its
+        // stamp holds that process's start time, so a reused process id fails here.
+        self.validate_sync(target)?;
+        let Some(pid) = target
+            .app
+            .strip_prefix("pid:")
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            return Ok(None);
+        };
+        match window::app_identity(pid) {
+            Ok(identity) => Ok(Some(identity)),
+            // A process that refuses to be identified (protected system processes) has no
+            // name to give; the caller treats the app as not listed.
+            Err(error) if error.code == ErrorCode::PermissionDenied => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    async fn ui_action_target(&self, target: &NativeTarget) -> Result<Option<UiActionTarget>> {
+        if target.kind == "ui" && target.identity.starts_with("uia:") {
+            self.uia.action_target(target.clone())
+        } else {
+            Ok(None)
+        }
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         if target.identity.starts_with("uia:") {

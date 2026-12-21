@@ -10,7 +10,7 @@ use semwright_policy::{
     ProjectRequest, ProjectStore, Rule, Source, Stopped, TaskLimit, Verdict, combine,
 };
 use semwright_registry::Metadata;
-use semwright_types::{CommandDescriptor, Error, ErrorCode, Result, Risk, SourceKind};
+use semwright_types::{AppIdentity, CommandDescriptor, Error, ErrorCode, Result, Risk, SourceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -182,6 +182,46 @@ struct State {
     workspaces: BTreeMap<String, (Option<String>, Vec<PathBuf>)>,
     /// Rules the owner allowed for one session only. Never saved.
     task_rules: BTreeMap<String, Vec<Rule>>,
+    /// Projects whose counted rule uses are newer than their file, with the time the file
+    /// was last written for that.
+    unsaved_uses: BTreeMap<String, u64>,
+    /// The program each application is running as now, by application, as
+    /// [`AppIdentity::app_key`]. Only what a platform backend observed is recorded here.
+    programs: BTreeMap<String, String>,
+    /// Programs without a driver that a session working in a project touched, by the name
+    /// their row in a project policy has. Kept in memory so the owner can be shown them.
+    seen: BTreeMap<String, SeenApp>,
+}
+
+/// A program without a driver that an operation in a project was about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeenApp {
+    /// The name of its row in a project policy: [`AppIdentity::app_key`].
+    pub app: String,
+    /// A short name to show next to it, taken from the executable or package name.
+    pub label: String,
+    /// When an operation was last about it, in seconds since the Unix epoch.
+    pub last_seen: u64,
+}
+
+/// Most programs remembered for the owner at once; the least recently seen leaves first.
+const MAX_SEEN_APPS: usize = 256;
+/// Longest application name a project policy accepts.
+const MAX_APP_NAME: usize = 256;
+
+/// A short name for a program-based application name: the file name of `exe:<path>` or the
+/// package name of `package:<family>`. Any other name is returned as it is.
+pub fn app_label(app: &str) -> String {
+    if let Some(path) = app.strip_prefix("exe:") {
+        path.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(path)
+            .to_string()
+    } else if let Some(family) = app.strip_prefix("package:") {
+        family.split('_').next().unwrap_or(family).to_string()
+    } else {
+        app.to_string()
+    }
 }
 
 /// Project policies known to the broker.
@@ -220,8 +260,22 @@ impl ProjectPolicies {
         };
         let mut state = self.state.lock().map_err(poisoned)?;
         match active {
-            Some(policy) => {
+            Some(mut policy) => {
                 let digest = policy.digest()?;
+                // Uses counted since the file was last written are kept across a reload.
+                if let Some(earlier) = state.loaded.get(project) {
+                    for rule in &mut policy.rules {
+                        if let Some(counted) = earlier
+                            .policy
+                            .rules
+                            .iter()
+                            .find(|entry| entry.id == rule.id && entry.uses > rule.uses)
+                        {
+                            rule.uses = counted.uses;
+                            rule.last_used = counted.last_used;
+                        }
+                    }
+                }
                 state.loaded.insert(
                     project.to_string(),
                     Entry {
@@ -363,6 +417,87 @@ impl ProjectPolicies {
         }
     }
 
+    /// Record which program `application` is running as, or that it is no longer known.
+    /// Only a platform backend's own observation belongs here, never a client's claim.
+    /// Returns whether the program differs from the one recorded before, in which case the
+    /// caller checks the projects in use again.
+    pub fn set_running_program(&self, application: &str, identity: Option<&AppIdentity>) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        match identity {
+            Some(identity) => {
+                let key = identity.app_key();
+                state.programs.insert(application.to_string(), key.clone()) != Some(key)
+            }
+            None => {
+                state.programs.remove(application);
+                false
+            }
+        }
+    }
+
+    /// The name a project policy uses for a program that has no driver: its package or its
+    /// executable path, as [`AppIdentity::app_key`]. The program is remembered so the owner
+    /// can be shown what a project touched. `None` when the name is longer than a policy
+    /// accepts; such a program stays under the row for applications that are not listed.
+    /// Only a platform backend's own observation belongs here, never a client's claim.
+    pub fn program_app(&self, identity: &AppIdentity) -> Option<String> {
+        let app = identity.app_key();
+        if app.len() > MAX_APP_NAME || app.chars().any(char::is_control) {
+            return None;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if !state.seen.contains_key(&app) && state.seen.len() >= MAX_SEEN_APPS {
+                let oldest = state
+                    .seen
+                    .values()
+                    .min_by_key(|seen| seen.last_seen)
+                    .map(|seen| seen.app.clone());
+                if let Some(oldest) = oldest {
+                    state.seen.remove(&oldest);
+                }
+            }
+            state.seen.insert(
+                app.clone(),
+                SeenApp {
+                    label: app_label(&app),
+                    app: app.clone(),
+                    last_seen: now_seconds(),
+                },
+            );
+        }
+        Some(app)
+    }
+
+    /// Programs without a driver that operations in a project were about since the broker
+    /// started, most recent first.
+    pub fn seen_apps(&self) -> Vec<SeenApp> {
+        let mut seen: Vec<SeenApp> = self
+            .state
+            .lock()
+            .map(|state| state.seen.values().cloned().collect())
+            .unwrap_or_default();
+        seen.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(a.app.cmp(&b.app)));
+        seen
+    }
+
+    /// The program each application was last seen running as.
+    pub fn running_programs(&self) -> BTreeMap<String, String> {
+        self.state
+            .lock()
+            .map(|state| state.programs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Projects with a confirmed policy in use.
+    pub fn loaded(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|state| state.loaded.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn provider_workspace(&self, provider: &str) -> Vec<PathBuf> {
         self.state
             .lock()
@@ -396,7 +531,14 @@ impl ProjectPolicies {
     /// Save a rule the owner chose to remember on a Semwright surface.
     pub fn remember(&self, project: &str, rule: Rule) -> Result<()> {
         let mut policy = self.current(project)?;
+        let running = rule
+            .app
+            .as_ref()
+            .and_then(|app| Some((app.clone(), self.running_programs().remove(app)?)));
         policy.remember(rule)?;
+        if let Some((app, program)) = running {
+            policy.tie_to_program(&app, program);
+        }
         self.confirm(&policy)
     }
 
@@ -431,19 +573,56 @@ impl ProjectPolicies {
         Ok(stopped)
     }
 
-    /// Record that `rule` let an operation through. Failing to record never blocks work.
+    /// Record that `rule` let an operation through. Uses are counted in memory and written to
+    /// the policy file at most once per [`USE_RECORD_INTERVAL_SECONDS`] for a project, so a
+    /// run of allowed operations does not rewrite the file each time. Failing to record never
+    /// blocks work.
     pub fn record_use(&self, project: &str, rule: &str, now: u64) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        let Some(entry) = state.loaded.get_mut(project) else {
-            return;
-        };
-        let mut policy = (*entry.policy).clone();
-        policy.record_use(rule, now);
-        let saved = self.store.save_narrowing(&policy);
-        if saved.is_ok() {
+        let due = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Some(entry) = state.loaded.get_mut(project) else {
+                return;
+            };
+            let mut policy = (*entry.policy).clone();
+            policy.record_use(rule, now);
             entry.policy = Arc::new(policy);
+            let saved_at = *state.unsaved_uses.entry(project.to_string()).or_insert(now);
+            now.saturating_sub(saved_at) >= USE_RECORD_INTERVAL_SECONDS
+        };
+        if due {
+            self.save_uses(project);
+        }
+    }
+
+    /// Write the rule uses counted for `project` since its file was last written. Called when
+    /// the interval has passed and when the broker stops.
+    pub fn save_uses(&self, project: &str) {
+        let policy = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.unsaved_uses.remove(project).is_none() {
+                return;
+            }
+            state.loaded.get(project).map(|entry| entry.policy.clone())
+        };
+        // The file is written without holding the lock that every decision takes.
+        if let Some(policy) = policy {
+            let _ = self.store.save_narrowing(&policy);
+        }
+    }
+
+    /// Write every project's counted rule uses.
+    pub fn save_all_uses(&self) {
+        let projects: Vec<String> = self
+            .state
+            .lock()
+            .map(|state| state.unsaved_uses.keys().cloned().collect())
+            .unwrap_or_default();
+        for project in projects {
+            self.save_uses(&project);
         }
     }
 
@@ -588,8 +767,103 @@ fn now_seconds() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Effects of first-party driver commands that neither their risk class nor their name
+/// shows. Entries only add effects, so a command listed here is never treated more leniently
+/// than the general rules would treat it. Drivers do not declare effects themselves yet.
+const DRIVER_EFFECTS: [(&str, Effect); 7] = [
+    // Sends video or audio out of this computer, or into other applications.
+    ("driver.obs.stream.start", Effect::Publish),
+    ("driver.obs.virtual_camera.start", Effect::Publish),
+    // Writes a new media file.
+    ("driver.obs.record.start", Effect::Render),
+    ("driver.obs.replay.save", Effect::Render),
+    ("driver.blender.bake.texture", Effect::Render),
+    ("driver.godot.movie.capture", Effect::Render),
+    // Runs the project's own scripts.
+    ("driver.godot.project.run_test", Effect::RunCode),
+];
+
+/// How often, at most, the uses of a project's remembered rules are written to its file.
+pub const USE_RECORD_INTERVAL_SECONDS: u64 = 60;
+
 /// Argument names that carry a file target.
-const PATH_ARGUMENTS: [&str; 5] = ["path", "output", "destination", "file", "target_path"];
+const PATH_ARGUMENTS: [&str; 13] = [
+    "path",
+    "paths",
+    "output",
+    "outputs",
+    "destination",
+    "file",
+    "files",
+    "filepath",
+    "filename",
+    "directory",
+    "folder",
+    "save_as",
+    "export_to",
+];
+const PATH_SUFFIXES: [&str; 5] = ["_path", "_file", "_dir", "_directory", "_folder"];
+/// How deep and how many file targets are read from the arguments. An operation with more
+/// is not placed at all.
+const MAX_PATH_DEPTH: usize = 4;
+const MAX_PATH_ARGUMENTS: usize = 64;
+
+/// Arguments that end like a path but name something inside a document: a Blender data path
+/// or a Godot node. An absolute location under one of them still counts as a file target.
+const NOT_FILE_PATHS: [&str; 5] = [
+    "data_path",
+    "node_path",
+    "parent_path",
+    "owner_path",
+    "spawn_path",
+];
+
+fn names_a_path(key: &str) -> bool {
+    !NOT_FILE_PATHS.contains(&key)
+        && (PATH_ARGUMENTS.contains(&key)
+            || PATH_SUFFIXES.iter().any(|suffix| key.ends_with(suffix)))
+}
+
+/// A value that can only be a location on this computer, whatever its argument is called.
+fn looks_absolute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    Path::new(text).is_absolute()
+        || text.starts_with("\\\\")
+        || text.starts_with("~/")
+        || text.starts_with("file:")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+/// Every file target the arguments carry: strings under an argument named like a path, at
+/// any level, and any string that is an absolute location. `false` when there are more than
+/// can be placed, so the caller treats the operation as not placed.
+fn path_arguments<'a>(
+    value: &'a Value,
+    named: bool,
+    depth: usize,
+    found: &mut Vec<&'a str>,
+) -> bool {
+    match value {
+        Value::String(text) if named || looks_absolute(text) => {
+            if found.len() == MAX_PATH_ARGUMENTS {
+                return false;
+            }
+            found.push(text);
+            true
+        }
+        Value::Array(items) if depth < MAX_PATH_DEPTH => items
+            .iter()
+            .all(|item| path_arguments(item, named, depth + 1, found)),
+        Value::Object(fields) if depth < MAX_PATH_DEPTH => fields
+            .iter()
+            .all(|(key, item)| path_arguments(item, named || names_a_path(key), depth + 1, found)),
+        // Deeper structure is not read; a path hidden there is placed by the driver's folders.
+        _ => true,
+    }
+}
 
 /// `path` without `.` and `..` steps, or nothing when it would climb above its start.
 fn lexical(path: &Path) -> Option<PathBuf> {
@@ -663,28 +937,38 @@ pub fn resolve_operation(
     let root = real(Path::new(&project.root));
     let mut effects = BTreeSet::new();
 
-    // Where the operation writes or reads, from its arguments.
-    let named = PATH_ARGUMENTS
-        .iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str));
+    // Where the operation writes or reads: every file target its arguments carry.
+    let mut named = Vec::new();
+    let countable = path_arguments(args, false, 0, &mut named);
     let granted_root = args
         .get("root")
         .and_then(Value::as_str)
         .and_then(|name| grants.iter().find(|grant| grant.name == name))
         .map(|grant| grant.path.clone());
+    let folders: Vec<PathBuf> = workspace.iter().filter_map(|folder| real(folder)).collect();
+    let workspace_inside = !workspace.is_empty()
+        && folders.len() == workspace.len()
+        && folders
+            .iter()
+            .all(|folder| root.as_ref().is_some_and(|root| folder.starts_with(root)));
     // A relative target of a driver with several folders could land in any of them, so it
     // is placed only when every candidate is inside the project.
-    let candidates: Vec<Option<PathBuf>> = match named.map(Path::new) {
-        None => Vec::new(),
-        Some(path) if path.is_absolute() => vec![real(path)],
-        Some(path) => match &granted_root {
-            Some(base) => vec![real(&base.join(path))],
-            None => workspace
-                .iter()
-                .map(|base| real(&base.join(path)))
-                .collect(),
-        },
-    };
+    let mut candidates: Vec<Option<PathBuf>> = Vec::new();
+    for text in &named {
+        let path = Path::new(text);
+        if path.is_absolute() {
+            candidates.push(real(path));
+        } else if looks_absolute(text) {
+            // A location this system cannot resolve (another form of absolute path).
+            candidates.push(None);
+        } else if let Some(base) = &granted_root {
+            candidates.push(real(&base.join(path)));
+        } else if workspace.is_empty() {
+            candidates.push(None);
+        } else {
+            candidates.extend(workspace.iter().map(|base| real(&base.join(path))));
+        }
+    }
     let placed: Vec<Option<String>> = candidates
         .iter()
         .map(|target| match (&root, target) {
@@ -692,23 +976,28 @@ pub fn resolve_operation(
             _ => None,
         })
         .collect();
-    let all_inside = !placed.is_empty() && placed.iter().all(Option::is_some);
-    let target = (candidates.len() == 1)
-        .then(|| candidates[0].clone())
-        .flatten();
-    let relative = (all_inside && placed.len() == 1)
-        .then(|| placed[0].clone())
-        .flatten();
-    let workspace_inside = !workspace.is_empty()
-        && workspace.iter().all(|folder| match (&root, real(folder)) {
-            (Some(root), Some(folder)) => folder.starts_with(root),
-            _ => false,
-        });
-    let inside_project = match named {
-        Some(_) => all_inside,
-        None => typed && workspace_inside,
+    let all_inside = countable && !placed.is_empty() && placed.iter().all(Option::is_some);
+    // A driver may write anywhere in its folders, whatever target it was given. Naming a
+    // target inside the project only places the operation there when the driver could not
+    // have written elsewhere: its folders are all inside the project, or the target is in
+    // one of them and that is where a typed operation writes.
+    let within_driver = !typed
+        || workspace_inside
+        || (!folders.is_empty()
+            && candidates.iter().all(|target| {
+                target
+                    .as_ref()
+                    .is_some_and(|target| folders.iter().any(|folder| target.starts_with(folder)))
+            }));
+    let single = named.len() == 1 && candidates.len() == 1;
+    let relative = (all_inside && single).then(|| placed[0].clone()).flatten();
+    let has_target = !named.is_empty() || !countable;
+    let inside_project = if has_target {
+        all_inside && within_driver
+    } else {
+        typed && workspace_inside
     };
-    if named.is_some() && !all_inside {
+    if has_target && !inside_project {
         effects.insert(Effect::OutsideProject);
     }
 
@@ -758,6 +1047,14 @@ pub fn resolve_operation(
             _ => {}
         }
     }
+    if typed {
+        effects.extend(
+            DRIVER_EFFECTS
+                .iter()
+                .filter(|(command, _)| *command == name)
+                .map(|(_, effect)| *effect),
+        );
+    }
     // What a builtin command does to the person's desktop is known per command and argument.
     // Drivers work inside their own application and are not in that table.
     if metadata.source == SourceKind::Builtin {
@@ -775,9 +1072,12 @@ pub fn resolve_operation(
             effects.insert(Effect::KeyboardInput);
         }
     }
-    if mutates && named.is_some() && descriptor.risk != Risk::Destructive {
-        // Without a single known target the file may exist, which is the stricter reading.
-        let exists = target.as_deref().is_none_or(Path::exists);
+    if mutates && has_target && descriptor.risk != Risk::Destructive {
+        // A target that cannot be resolved may exist, which is the stricter reading.
+        let exists = !countable
+            || candidates
+                .iter()
+                .any(|target| target.as_deref().is_none_or(Path::exists));
         effects.insert(if name.contains("render") {
             Effect::Render
         } else if name.contains("export") {
@@ -812,6 +1112,39 @@ mod tests {
     use super::*;
     use semwright_types::Idempotency;
     use serde_json::json;
+
+    #[test]
+    fn programs_without_a_driver_get_a_bounded_name_and_a_short_label() {
+        assert_eq!(
+            app_label(r"exe:c:\windows\system32\notepad.exe"),
+            "notepad.exe"
+        );
+        assert_eq!(app_label("exe:/usr/bin/gedit"), "gedit");
+        assert_eq!(
+            app_label("package:microsoft.windowsnotepad_8wekyb3d8bbwe"),
+            "microsoft.windowsnotepad"
+        );
+        assert_eq!(app_label("org.blender.Blender"), "org.blender.Blender");
+
+        let directory = tempfile::tempdir().unwrap();
+        let projects = ProjectPolicies::new(directory.path());
+        let program = |executable: String| AppIdentity {
+            executable,
+            package: None,
+            pid: 1,
+            started: 1,
+        };
+        let notepad = program("/opt/notepad".into());
+        assert_eq!(projects.program_app(&notepad), Some(notepad.app_key()));
+        // A name a policy could not hold is not used, so the program stays unlisted.
+        assert_eq!(projects.program_app(&program("x".repeat(300))), None);
+        assert_eq!(projects.program_app(&program("/opt/a\nb".into())), None);
+        // The list shown to the owner stays bounded and keeps the most recent programs.
+        for index in 0..MAX_SEEN_APPS + 10 {
+            projects.program_app(&program(format!("/opt/app-{index}")));
+        }
+        assert_eq!(projects.seen_apps().len(), MAX_SEEN_APPS);
+    }
 
     fn descriptor(name: &str, risk: Risk, requires: &[&str]) -> CommandDescriptor {
         CommandDescriptor {
@@ -1040,6 +1373,146 @@ mod tests {
     }
 
     #[test]
+    fn every_file_target_of_an_operation_is_placed() {
+        let fixture = fixture();
+        let workspace = fixture.project.path().join("assets");
+        let elsewhere = tempfile::tempdir().unwrap();
+        // The driver can also write outside the project.
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![workspace.clone(), elsewhere.path().into()],
+        );
+        fixture.policies.bind("s1", "robotgame", None).unwrap();
+        let export = descriptor("blender.export.glb", Risk::Mutating, &[]);
+        let inside = workspace.join("robot.glb");
+        let outside = elsewhere.path().join("robot.glb");
+        let placed = |args: Value| {
+            let decision = decide(&fixture, "s1", Decision::RequireConfirmation, &export, args);
+            let resolved = decision.resolved.clone().unwrap();
+            (decision.combined, resolved.inside_project)
+        };
+
+        // One target inside the project and inside the driver's folders is placed there.
+        let (combined, in_project) = placed(json!({"path": inside}));
+        assert!(in_project);
+        assert_eq!(combined, Decision::Allow);
+
+        // A second target outside is not hidden by the first, under any argument name or
+        // nesting, and neither is one whose argument has no telling name.
+        for args in [
+            json!({"path": inside, "output": outside}),
+            json!({"output": outside, "path": inside}),
+            json!({"path": inside, "texture_dir": outside}),
+            json!({"path": inside, "options": {"files": [outside]}}),
+            json!({"path": inside, "sidecar": outside}),
+            json!({"path": inside, "sidecar": "C:\\Users\\user\\robot.glb"}),
+        ] {
+            let (combined, in_project) = placed(args.clone());
+            assert!(!in_project, "{args}");
+            assert_ne!(combined, Decision::Allow, "{args}");
+        }
+
+        // A path inside a document is not a file target, unless it is an absolute location.
+        let (combined, in_project) = placed(json!({"path": inside, "node_path": "Main/Player"}));
+        assert!(in_project);
+        assert_eq!(combined, Decision::Allow);
+        let (_, in_project) = placed(json!({"path": inside, "node_path": outside}));
+        assert!(!in_project);
+
+        // A relative target could land in either folder.
+        let (combined, in_project) = placed(json!({"path": "robot.glb"}));
+        assert!(!in_project);
+        assert_ne!(combined, Decision::Allow);
+
+        // A target inside the project but outside what the driver may write says nothing
+        // about where a driver with folders elsewhere works.
+        let (combined, in_project) =
+            placed(json!({"path": fixture.project.path().join("notes.txt")}));
+        assert!(!in_project);
+        assert_ne!(combined, Decision::Allow);
+
+        // More targets than can be placed is not placed at all.
+        let many: Vec<_> = (0..=MAX_PATH_ARGUMENTS).map(|_| inside.clone()).collect();
+        let (combined, in_project) = placed(json!({"paths": many}));
+        assert!(!in_project);
+        assert_ne!(combined, Decision::Allow);
+    }
+
+    /// The effects list is matched by command name, so a driver renaming a command would
+    /// silently drop its entry. Each listed name must still be one its driver declares.
+    #[test]
+    fn every_listed_driver_command_is_declared_by_its_driver() {
+        let sources = [
+            (
+                "driver.obs.",
+                include_str!("../../driver-obs/src/capabilities.json"),
+            ),
+            (
+                "driver.godot.",
+                include_str!("../../driver-godot/src/catalog.rs"),
+            ),
+            (
+                "driver.blender.",
+                include_str!("../../driver-blender/src/main.rs"),
+            ),
+        ];
+        for (name, _) in DRIVER_EFFECTS {
+            let (prefix, source) = sources
+                .iter()
+                .find(|(prefix, _)| name.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{name} belongs to no driver this test knows"));
+            let local = name.strip_prefix(prefix).unwrap();
+            assert!(
+                source.contains(&format!("\"{name}\"")) || source.contains(&format!("\"{local}\"")),
+                "{name} is no longer declared by its driver"
+            );
+        }
+    }
+
+    #[test]
+    fn listed_driver_commands_carry_effects_their_names_do_not_show() {
+        let fixture = fixture();
+        fixture.policies.set_provider_workspace(
+            "driver:blender",
+            Some("org.blender.Blender".into()),
+            vec![fixture.project.path().join("assets")],
+        );
+        fixture.policies.bind("s1", "robotgame", None).unwrap();
+        let effects = |name: &str| {
+            decide(
+                &fixture,
+                "s1",
+                Decision::RequireConfirmation,
+                &descriptor(name, Risk::Mutating, &[]),
+                json!({}),
+            )
+        };
+        let stream = effects("driver.obs.stream.start");
+        assert!(
+            stream
+                .resolved
+                .as_ref()
+                .unwrap()
+                .effects
+                .contains(&Effect::Publish)
+        );
+        // Publishing is never allowed by a row, so it does not lose its question.
+        assert_ne!(stream.combined, Decision::Allow);
+        let bake = effects("driver.blender.bake.texture");
+        assert_eq!(
+            bake.resolved.as_ref().unwrap().effects,
+            BTreeSet::from([Effect::Render])
+        );
+        let tests = effects("driver.godot.project.run_test");
+        assert_ne!(tests.combined, Decision::Allow);
+        // A command that is not listed is unchanged.
+        let plain = effects("driver.blender.material.assign");
+        assert!(plain.resolved.as_ref().unwrap().effects.is_empty());
+        assert_eq!(plain.combined, Decision::Allow);
+    }
+
+    #[test]
     fn the_project_can_add_a_question_or_a_denial_to_a_global_allow() {
         let fixture = fixture();
         fixture.policies.set_provider_workspace(
@@ -1102,6 +1575,28 @@ mod tests {
         let active = fixture.policies.active("s1").unwrap();
         assert_eq!(active.policy.rules[0].uses, 1);
         assert_eq!(active.digest, trace.digest);
+
+        // Uses are counted at once and survive a reload, but the file is written at most
+        // once per interval, and when asked to.
+        let on_disk = || match fixture.policies.store().load("robotgame").unwrap() {
+            Loaded::Confirmed(policy) => policy.rules[0].uses,
+            other => panic!("{other:?}"),
+        };
+        fixture.policies.record_use("robotgame", "r1", 43);
+        fixture.policies.reload("robotgame").unwrap();
+        assert_eq!(
+            fixture.policies.active("s1").unwrap().policy.rules[0].uses,
+            2
+        );
+        assert_eq!(on_disk(), 0);
+        fixture
+            .policies
+            .record_use("robotgame", "r1", 42 + USE_RECORD_INTERVAL_SECONDS);
+        assert_eq!(on_disk(), 3);
+        fixture.policies.record_use("robotgame", "r1", 200);
+        assert_eq!(on_disk(), 3);
+        fixture.policies.save_all_uses();
+        assert_eq!(on_disk(), 4);
 
         fixture
             .policies

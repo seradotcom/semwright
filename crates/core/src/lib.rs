@@ -10,6 +10,7 @@ mod native_reads;
 mod operation_permits;
 #[cfg(all(test, target_os = "linux"))]
 mod owner_operation_process_tests;
+mod permissions;
 mod provider_mounts;
 mod providers;
 mod remembered_devices;
@@ -25,8 +26,8 @@ use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
     Authorization, Decision, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
-    WINDOW_CAPTURE, argument_items, confirmation_summary, displayed_summary_len, is_window_view,
-    reject_reserved_arguments,
+    WINDOW_CAPTURE, argument_items, confirmation_summary, control_caution, displayed_summary_len,
+    is_ui_action, is_window_view, reject_reserved_arguments,
 };
 pub use semwright_policy::{GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
@@ -45,6 +46,9 @@ use std::{
 };
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
+
+/// The most first-run questions about new projects one session can raise.
+pub const MAX_FIRST_RUN_QUESTIONS: usize = 3;
 
 /// Where an approval question was actually put in front of someone. Each approver marks the
 /// surface right before it shows the question, so the audit can tell a real prompt from a
@@ -167,6 +171,12 @@ pub fn window_permission_scope(offer: &GrantOffer) -> &'static str {
         "look at this same window again (capture it and read its text, whatever it shows next) while keeping the images inside Semwright,"
     }
 }
+/// What an app permission lets Semwright do, in the words every approval surface uses. It
+/// follows one run of the app: closing or restarting the app ends it.
+pub const APP_PERMISSION_SCOPE: &str =
+    "press, toggle, expand, select and set values on the controls of this app until it closes";
+/// Which controls still ask under an app permission.
+pub const APP_PERMISSION_CAUTION: &str = "Typing text, other apps, web pages, controls without a name, and controls whose English or Spanish names suggest deleting, overwriting, sending, paying, running code or changing an account still ask.";
 /// Operator instructions for one approval request, one entry per console line. Every
 /// interpolated value is broker-owned or escaped here.
 pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec<String> {
@@ -193,6 +203,20 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
                 offer.max_operations,
                 offer.ttl_seconds.div_ceil(60),
                 offer.idle_seconds.div_ceil(60),
+            ));
+            return lines;
+        }
+        if offer.app_actions {
+            lines.push(format!(
+                "To let Semwright {APP_PERMISSION_SCOPE} in this session without asking, type instead:"
+            ));
+            lines.push(format!("  session-command {challenge}"));
+            lines.push(format!(
+                "That permission ends after {} uses, {} minutes, {} minutes without use, more than {} uses in a minute, repeated failures or the end of the session. {APP_PERMISSION_CAUTION}",
+                offer.max_operations,
+                offer.ttl_seconds.div_ceil(60),
+                offer.idle_seconds.div_ceil(60),
+                offer.max_operations_per_minute,
             ));
             return lines;
         }
@@ -329,6 +353,9 @@ pub struct Broker {
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
     project_policies: StdRwLock<Option<Arc<project_policy::ProjectPolicies>>>,
     project_setup: StdRwLock<Option<Arc<dyn project_policy::ProjectSetup>>>,
+    /// How many first-run questions each session has caused, so a client cannot keep asking
+    /// the owner about new projects.
+    first_run_questions: StdMutex<BTreeMap<String, usize>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     unattended: StdMutex<unattended::Unattended>,
     /// Reports whether the interactive input desktop is locked; `None` where unknown.
@@ -398,6 +425,7 @@ impl Broker {
             project_graphs: StdMutex::new(None),
             project_policies: StdRwLock::new(None),
             project_setup: StdRwLock::new(None),
+            first_run_questions: StdMutex::new(BTreeMap::new()),
             governed_blender: StdRwLock::new(None),
             unattended: StdMutex::new(unattended::Unattended::default()),
             desktop_locked: StdRwLock::new(None),
@@ -470,6 +498,30 @@ impl Broker {
         application: Option<&str>,
         provider: Option<&str>,
     ) -> project_policy::ProjectDecision {
+        self.decide_as(
+            session,
+            descriptor,
+            metadata,
+            args,
+            application,
+            None,
+            provider,
+        )
+    }
+    /// [`Broker::decide`] for an operation on a program without a driver. The global policy
+    /// keeps `application`; the project policy looks the program up under `program`, the name
+    /// [`Broker::project_application`] gave it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_as(
+        &self,
+        session: &str,
+        descriptor: &CommandDescriptor,
+        metadata: &semwright_registry::Metadata,
+        args: &Value,
+        application: Option<&str>,
+        program: Option<&str>,
+        provider: Option<&str>,
+    ) -> project_policy::ProjectDecision {
         let global = self.policy.check(descriptor, args, application);
         match self.projects() {
             Some(projects) => projects.decide(
@@ -478,7 +530,7 @@ impl Broker {
                 descriptor,
                 metadata,
                 args,
-                application,
+                program.or(application),
                 provider.or(Some(metadata.provider.as_str())),
                 &self.policy.config().filesystem,
             ),
@@ -492,6 +544,36 @@ impl Broker {
                 remember: None,
             },
         }
+    }
+    /// The name a project policy uses for the program behind a window or UI reference, when
+    /// that program has no driver: its package or executable path, read by the platform
+    /// backend from the running process. `None` when the session works in no project, the
+    /// command belongs to a driver, or the backend cannot name the program; the operation
+    /// then falls under the row for applications that are not listed.
+    pub async fn project_application(
+        &self,
+        session: &str,
+        metadata: &semwright_registry::Metadata,
+        reference: Option<&Reference>,
+    ) -> Option<String> {
+        let reference = reference?;
+        if metadata.source != SourceKind::Builtin
+            || metadata.untrusted_metadata
+            || metadata.app.is_some()
+        {
+            return None;
+        }
+        let projects = self.projects()?;
+        projects.active(session)?;
+        let backend = self.provider(&reference.backend)?;
+        let identity = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.app_identity(&reference.target),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        projects.program_app(&identity)
     }
     /// Check a project's confirmed policy against the folder and the integrations present now,
     /// before a session starts working under it. A moved folder puts the policy on hold and
@@ -512,8 +594,7 @@ impl Broker {
             .unwrap_or_default();
         let conditions = semwright_policy::Conditions {
             root,
-            // No platform names the running program of an application yet.
-            executables: BTreeMap::new(),
+            executables: projects.running_programs(),
             provider_versions: self
                 .providers()
                 .into_iter()
@@ -548,6 +629,23 @@ impl Broker {
                     .with_attribute("project", json!(project))
                     .with_attribute("error", json!(error.message)),
             ),
+        }
+    }
+    /// A platform backend saw which program `application` is running as. When that is a
+    /// different program than before, every project in use is checked again, so rules tied to
+    /// the earlier program stop applying. Never call this with what a client claims.
+    pub fn note_running_program(
+        &self,
+        application: &str,
+        identity: Option<&semwright_types::AppIdentity>,
+    ) {
+        let Some(projects) = self.projects() else {
+            return;
+        };
+        if projects.set_running_program(application, identity) {
+            for project in projects.loaded() {
+                self.revalidate_project(&projects, &project);
+            }
         }
     }
     /// Trusted host initialization: the surface that asks the owner how a new project starts.
@@ -598,6 +696,24 @@ impl Broker {
         let root = resolved
             .to_str()
             .ok_or_else(|| Error::invalid("The project folder name is not valid text"))?;
+        // A client chooses project ids freely, so each session may raise only a few
+        // questions; past that a new project waits until the owner sets it up.
+        let asked = {
+            let mut questions = self
+                .first_run_questions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = questions.entry(session.to_string()).or_default();
+            *count += 1;
+            *count
+        };
+        if asked > MAX_FIRST_RUN_QUESTIONS {
+            self.event(
+                self.core_event("project_first_run_limited")
+                    .with_attribute("project", json!(project)),
+            );
+            return Ok(bound);
+        }
         let driver_apps = projects.driver_apps_inside(&resolved);
         let name = name.unwrap_or(project);
         let policy = semwright_policy::ProjectPolicy::start_working(
@@ -664,6 +780,10 @@ impl Broker {
             active.request_ids.remove(session);
             active.calls.remove(session).unwrap_or_default()
         };
+        self.first_run_questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session);
         for cancellation in pending.into_values() {
             cancellation.cancel();
         }
@@ -1146,6 +1266,30 @@ impl Broker {
     }
     fn resolve_reference(&self, session: &str, args: &Value) -> Result<Option<Reference>> {
         self.resolve_reference_field(session, args, "ref")
+    }
+    /// The app run and control name behind a UI reference, from the backend that issued it.
+    /// Any failure leaves the operation without a pinned target, so it is asked about on its
+    /// own instead of running under a permission.
+    async fn ui_action_target(
+        &self,
+        reference: &Reference,
+    ) -> Option<(String, semwright_backend_api::UiActionTarget)> {
+        let backend = self.provider(&reference.backend)?;
+        let target = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.ui_action_target(&reference.target),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let valid = |value: &str, max: usize| {
+            !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+        };
+        // Web pages share their browser's process, so a permission pinned to that process would
+        // cover every page in every tab. Until a permission can be pinned to one origin, web
+        // content asks once per operation.
+        (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
+            .then(|| (reference.backend.clone(), target))
     }
     fn application<'a>(
         &self,
@@ -1655,12 +1799,16 @@ impl Broker {
                 .map_err(Error::uncertain)?;
             return Ok(output);
         }
-        let decision = self.decide(
+        let program = self
+            .project_application(session, &capability.metadata, reference.as_ref())
+            .await;
+        let decision = self.decide_as(
             session,
             descriptor,
             &capability.metadata,
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
+            program.as_deref(),
             dynamic_provider
                 .as_ref()
                 .map(|provider| provider.identity.id.as_str()),
@@ -2018,9 +2166,11 @@ impl Broker {
             // include raw input, generic UI automation, browser, filesystem and compound
             // recipe/workflow execution, whose effect depends on free-form arguments or on
             // whatever holds focus. Imported MCP tools and plugins are not eligible either.
-            // The one exception is looking at a window the broker resolved itself (capture
-            // or text recognition): the grant is pinned to that window reference and its
-            // generation, which listing windows does not change.
+            // The exceptions are looking at a window the broker resolved itself (capture or
+            // text recognition), pinned to that window reference and its generation, which
+            // listing windows does not change; and typed accessibility actions on one control,
+            // pinned to the run of the app that control belongs to, as its backend reports it.
+            // A control whose name sounds risky is asked about even under that permission.
             let window_capture_target = is_window_view(&request.command)
                 .then_some(reference.as_ref())
                 .flatten()
@@ -2031,9 +2181,22 @@ impl Broker {
                         reference.backend, reference.target.identity, reference.target.revision
                     )
                 });
+            let ui_action = match reference.as_ref() {
+                Some(reference)
+                    if is_ui_action(&request.command) && reference.target.kind == "ui" =>
+                {
+                    self.ui_action_target(reference).await
+                }
+                _ => None,
+            };
+            let ui_action_target = ui_action
+                .as_ref()
+                .map(|(backend, target)| format!("{backend}:proc:{}", target.process));
+            let pinned_target = window_capture_target
+                .as_deref()
+                .or(ui_action_target.as_deref());
             let grant_eligible = !project_question
-                && (capability.metadata.source == SourceKind::Driver
-                    || window_capture_target.is_some());
+                && (capability.metadata.source == SourceKind::Driver || pinned_target.is_some());
             let grant_request = grant_eligible.then(|| GrantRequest {
                 session,
                 provider: selected_provider
@@ -2048,11 +2211,14 @@ impl Broker {
                 command: descriptor.name.as_str(),
                 risk: descriptor.risk,
                 items: argument_items(&request.args),
-                target: window_capture_target.as_deref(),
+                target: pinned_target,
                 // A window capture hands its image to the agent unless the caller opts out;
                 // text recognition never does.
                 discloses: request.command == WINDOW_CAPTURE
                     && request.args.get("include_image").and_then(Value::as_bool) != Some(false),
+                caution: ui_action
+                    .as_ref()
+                    .and_then(|(_, target)| control_caution(&target.name)),
             });
             let grant_lock = || {
                 self.grants
@@ -2602,6 +2768,14 @@ impl Broker {
             }
             "capabilities.describe" => self.catalog_describe(arg_str(args, "name")?).await,
             "route.plan" => self.route_plan(session, args).await,
+            "permissions.check" => self.permissions_check(session, args).await,
+            "permissions.explain" => self.permissions_explain(session, args).await,
+            "permissions.list" => self.permissions_list(session),
+            "permissions.project.use" => {
+                self.permissions_project_use(session, args, context.cancellation.clone())
+                    .await
+            }
+            "permissions.revoke" => self.permissions_revoke(session, args),
             "run.start" | "run.status" | "run.report" | "run.stop" | "run.close" => {
                 self.run_command(command, args)
             }
@@ -2808,6 +2982,9 @@ impl Broker {
 
     pub async fn shutdown(&self) {
         self.runtime_stop.cancel();
+        if let Some(projects) = self.projects() {
+            projects.save_all_uses();
+        }
         let outstanding = {
             let mut active = self
                 .active_calls
