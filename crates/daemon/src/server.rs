@@ -1,4 +1,5 @@
 //! Peer-authenticated local IPC, resumable bounded sessions and request cancellation.
+use crate::approval_dialog::APPROVAL_TIMEOUT;
 use crate::client_questions::ClientQuestions;
 use semwright_core::Broker;
 use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
@@ -50,6 +51,12 @@ impl Session {
 pub const DEFAULT_MAX_SESSIONS: usize = 32;
 pub const MIN_MAX_SESSIONS: usize = 4;
 pub const MAX_MAX_SESSIONS: usize = 128;
+/// Longest life of one request: a question that waits its full time for the owner, and then a
+/// command that runs for the longest time a command may declare.
+const REQUEST_LIFETIME: Duration = Duration::from_secs(APPROVAL_TIMEOUT.as_secs() + 330);
+/// A client that waits for an answer sends nothing meanwhile, so its connection outlives the
+/// request it waits for.
+const CONNECTION_IDLE_EXPIRY: Duration = Duration::from_secs(REQUEST_LIFETIME.as_secs() + 30);
 const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(1800);
 
 /// Session-scoped broker state the IPC layer must consult before forgetting a session.
@@ -385,7 +392,7 @@ where
     // Set only by this connection's own AcceptApprovalQuestions, and only when the broker offers it.
     let mut answering: Option<Arc<ClientQuestions>> = None;
     loop {
-        let message = tokio::select! {_ = local_stop.cancelled()=>break,message=tokio::time::timeout(Duration::from_secs(300),read_frame::<_,ClientMessage>(&mut read))=>match message{Ok(Ok(message))=>message,_=>break}};
+        let message = tokio::select! {_ = local_stop.cancelled()=>break,message=tokio::time::timeout(CONNECTION_IDLE_EXPIRY,read_frame::<_,ClientMessage>(&mut read))=>match message{Ok(Ok(message))=>message,_=>break}};
         match message {
             ClientMessage::Execute {
                 id: request_id,
@@ -454,7 +461,7 @@ where
                     let deadline=token.clone();
                     let envelope=tokio::select!{
                         result=broker.execute(session,request_id.clone(),request.clone(),token)=>result,
-                        _=tokio::time::sleep(Duration::from_secs(300))=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),Duration::from_secs(300),request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request lifetime exceeded five minutes").uncertain()))},
+                        _=tokio::time::sleep(REQUEST_LIFETIME)=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),REQUEST_LIFETIME,request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request exceeded its longest lifetime").uncertain()))},
                     };
                     let _=tokio::time::timeout(Duration::from_secs(5),tx.send(ServerMessage::Result{envelope:Box::new(envelope)})).await;
                 });

@@ -117,7 +117,7 @@ async fn wait_for_answer(fd: &AsyncFd<File>, cancellation: &CancellationToken) -
             ErrorCode::Cancelled,
             "Approval request cancelled before dispatch",
         )),
-        value = tokio::time::timeout(std::time::Duration::from_secs(120), line(fd)) => {
+        value = tokio::time::timeout(crate::approval_dialog::APPROVAL_TIMEOUT, line(fd)) => {
             value.unwrap_or_else(|_| Err(Error::new(
                 ErrorCode::ConsentRequired,
                 "Approval expired before dispatch",
