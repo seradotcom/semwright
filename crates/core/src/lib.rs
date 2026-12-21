@@ -498,6 +498,30 @@ impl Broker {
         application: Option<&str>,
         provider: Option<&str>,
     ) -> project_policy::ProjectDecision {
+        self.decide_as(
+            session,
+            descriptor,
+            metadata,
+            args,
+            application,
+            None,
+            provider,
+        )
+    }
+    /// [`Broker::decide`] for an operation on a program without a driver. The global policy
+    /// keeps `application`; the project policy looks the program up under `program`, the name
+    /// [`Broker::project_application`] gave it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_as(
+        &self,
+        session: &str,
+        descriptor: &CommandDescriptor,
+        metadata: &semwright_registry::Metadata,
+        args: &Value,
+        application: Option<&str>,
+        program: Option<&str>,
+        provider: Option<&str>,
+    ) -> project_policy::ProjectDecision {
         let global = self.policy.check(descriptor, args, application);
         match self.projects() {
             Some(projects) => projects.decide(
@@ -506,7 +530,7 @@ impl Broker {
                 descriptor,
                 metadata,
                 args,
-                application,
+                program.or(application),
                 provider.or(Some(metadata.provider.as_str())),
                 &self.policy.config().filesystem,
             ),
@@ -520,6 +544,36 @@ impl Broker {
                 remember: None,
             },
         }
+    }
+    /// The name a project policy uses for the program behind a window or UI reference, when
+    /// that program has no driver: its package or executable path, read by the platform
+    /// backend from the running process. `None` when the session works in no project, the
+    /// command belongs to a driver, or the backend cannot name the program; the operation
+    /// then falls under the row for applications that are not listed.
+    pub async fn project_application(
+        &self,
+        session: &str,
+        metadata: &semwright_registry::Metadata,
+        reference: Option<&Reference>,
+    ) -> Option<String> {
+        let reference = reference?;
+        if metadata.source != SourceKind::Builtin
+            || metadata.untrusted_metadata
+            || metadata.app.is_some()
+        {
+            return None;
+        }
+        let projects = self.projects()?;
+        projects.active(session)?;
+        let backend = self.provider(&reference.backend)?;
+        let identity = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.app_identity(&reference.target),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        projects.program_app(&identity)
     }
     /// Check a project's confirmed policy against the folder and the integrations present now,
     /// before a session starts working under it. A moved folder puts the policy on hold and
@@ -1754,12 +1808,16 @@ impl Broker {
                 .map_err(Error::uncertain)?;
             return Ok(output);
         }
-        let decision = self.decide(
+        let program = self
+            .project_application(session, &capability.metadata, reference.as_ref())
+            .await;
+        let decision = self.decide_as(
             session,
             descriptor,
             &capability.metadata,
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
+            program.as_deref(),
             dynamic_provider
                 .as_ref()
                 .map(|provider| provider.identity.id.as_str()),
