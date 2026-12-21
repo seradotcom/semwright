@@ -1,0 +1,447 @@
+{
+  "schema_version": 1,
+  "component_version": 1,
+  "id": "motion-library",
+  "generation": "6d6f74696f6e2d6c6962726172790000",
+  "revision": 1,
+  "settings": {
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "background": "#f7f5ee",
+    "color_space": "srgb"
+  },
+  "theme": {
+    "font_family": "Instrument Sans Variable",
+    "mono_family": "IBM Plex Mono",
+    "font_size": 36.0,
+    "font_weight": 500,
+    "spacing": 16.0,
+    "line_width": 2.0,
+    "radius": 16.0,
+    "colors": {
+      "paper": "#f7f5ee",
+      "surface": "#fdfcf8",
+      "ink": "#202d42",
+      "muted": "#5b6471",
+      "accent": "#234ea2",
+      "line": "#dadbd4",
+      "mint": "#dce9dc",
+      "peach": "#f2ddc8",
+      "lavender": "#e9e2f2",
+      "blue_soft": "#e4ebf8"
+    }
+  },
+  "scenes": [
+    {
+      "id": "library",
+      "name": "Motion library",
+      "duration_ms": 2000,
+      "nodes": [
+        {
+          "id": "stage",
+          "name": "stage",
+          "kind": "rect",
+          "properties": {
+            "width": 1280,
+            "height": 720,
+            "fill": "#1b2440"
+          }
+        },
+        {
+          "id": "bar-0",
+          "name": "bar-0",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              -440,
+              -150
+            ],
+            "width": 110,
+            "height": 300,
+            "fill": "#f2683c"
+          }
+        },
+        {
+          "id": "bar-1",
+          "name": "bar-1",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              -220,
+              -150
+            ],
+            "width": 110,
+            "height": 300,
+            "fill": "#f7c548"
+          }
+        },
+        {
+          "id": "bar-2",
+          "name": "bar-2",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              0,
+              -150
+            ],
+            "width": 110,
+            "height": 300,
+            "fill": "#3cc9a7"
+          }
+        },
+        {
+          "id": "bar-3",
+          "name": "bar-3",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              220,
+              -150
+            ],
+            "width": 110,
+            "height": 300,
+            "fill": "#4b7bec"
+          }
+        },
+        {
+          "id": "bar-4",
+          "name": "bar-4",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              440,
+              -150
+            ],
+            "width": 110,
+            "height": 300,
+            "fill": "#a55eea"
+          }
+        },
+        {
+          "id": "headline",
+          "name": "headline",
+          "kind": "text",
+          "properties": {
+            "position": [
+              0,
+              -150
+            ],
+            "text": "Motion library",
+            "font_size": 120,
+            "font_weight": 700,
+            "fill": "#ffffff"
+          }
+        },
+        {
+          "id": "glass",
+          "name": "glass",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              -300,
+              -150
+            ],
+            "width": 420,
+            "height": 200,
+            "radius": 100,
+            "fill": "#ffffff",
+            "pixel_effects": [
+              {
+                "id": "lens",
+                "kind": "liquid_glass",
+                "parameters": {
+                  "refraction": 60,
+                  "bezel": 60
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "split",
+          "name": "split",
+          "kind": "text",
+          "properties": {
+            "position": [
+              -440,
+              130
+            ],
+            "text": "Split",
+            "font_size": 90,
+            "font_weight": 700,
+            "fill": "#ffffff",
+            "pixel_effects": [
+              {
+                "id": "split",
+                "kind": "rgb_split",
+                "parameters": {
+                  "offset": 0
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "mosaic",
+          "name": "mosaic",
+          "kind": "group",
+          "properties": {
+            "position": [
+              -120,
+              130
+            ],
+            "pixel_effects": [
+              {
+                "id": "cells",
+                "kind": "pixelate",
+                "parameters": {
+                  "cell": 1
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "mosaic-disc",
+          "name": "mosaic-disc",
+          "kind": "circle",
+          "parent": "mosaic",
+          "properties": {
+            "width": 170,
+            "height": 170,
+            "fill": "#f7c548"
+          }
+        },
+        {
+          "id": "mosaic-mark",
+          "name": "mosaic-mark",
+          "kind": "text",
+          "parent": "mosaic",
+          "properties": {
+            "text": "Px",
+            "font_size": 90,
+            "font_weight": 700,
+            "fill": "#1b2440"
+          }
+        },
+        {
+          "id": "ripple",
+          "name": "ripple",
+          "kind": "text",
+          "properties": {
+            "position": [
+              170,
+              130
+            ],
+            "text": "Wave",
+            "font_size": 90,
+            "font_weight": 700,
+            "fill": "#3cc9a7",
+            "pixel_effects": [
+              {
+                "id": "ripple",
+                "kind": "wave",
+                "parameters": {
+                  "wavelength": 120,
+                  "amplitude": 10
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "vanish",
+          "name": "vanish",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              450,
+              130
+            ],
+            "width": 200,
+            "height": 170,
+            "radius": 24,
+            "fill": "#a55eea",
+            "pixel_effects": [
+              {
+                "id": "blocks",
+                "kind": "block_dissolve",
+                "parameters": {
+                  "cell": 20,
+                  "seed": 7
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "ball-spring",
+          "name": "ball-spring",
+          "kind": "circle",
+          "properties": {
+            "position": [
+              -500,
+              280
+            ],
+            "width": 50,
+            "height": 50,
+            "fill": "#f2683c"
+          }
+        },
+        {
+          "id": "ball-curve",
+          "name": "ball-curve",
+          "kind": "circle",
+          "properties": {
+            "position": [
+              -500,
+              335
+            ],
+            "width": 40,
+            "height": 40,
+            "fill": "#4b7bec"
+          }
+        }
+      ],
+      "animations": [
+        {
+          "id": "glass-move",
+          "target": "glass",
+          "property": "x",
+          "from": -300,
+          "to": 300,
+          "at": {
+            "cue": null,
+            "offset_ms": 200
+          },
+          "duration_ms": 1600,
+          "easing": {
+            "spring": {
+              "bounce": 0.35
+            }
+          }
+        },
+        {
+          "id": "split-out",
+          "target": "split",
+          "property": {
+            "pixel_effect": {
+              "effect": "split",
+              "parameter": "offset"
+            }
+          },
+          "from": 0,
+          "to": 18,
+          "at": {
+            "cue": null,
+            "offset_ms": 300
+          },
+          "duration_ms": 1000,
+          "easing": {
+            "cubic_bezier": {
+              "x1": 0.7,
+              "y1": 0,
+              "x2": 0.2,
+              "y2": 1
+            }
+          }
+        },
+        {
+          "id": "cells-up",
+          "target": "mosaic",
+          "property": {
+            "pixel_effect": {
+              "effect": "cells",
+              "parameter": "cell"
+            }
+          },
+          "from": 1,
+          "to": 28,
+          "at": {
+            "cue": null,
+            "offset_ms": 300
+          },
+          "duration_ms": 1200,
+          "easing": "ease_in_out_cubic"
+        },
+        {
+          "id": "ripple-run",
+          "target": "ripple",
+          "property": {
+            "pixel_effect": {
+              "effect": "ripple",
+              "parameter": "phase"
+            }
+          },
+          "to": 2,
+          "at": {
+            "cue": null,
+            "offset_ms": 0
+          },
+          "duration_ms": 2000,
+          "easing": "linear"
+        },
+        {
+          "id": "blocks-out",
+          "target": "vanish",
+          "property": {
+            "pixel_effect": {
+              "effect": "blocks",
+              "parameter": "progress"
+            }
+          },
+          "from": 0,
+          "to": 1,
+          "at": {
+            "cue": null,
+            "offset_ms": 400
+          },
+          "duration_ms": 1400,
+          "easing": "linear"
+        },
+        {
+          "id": "spring-ball",
+          "target": "ball-spring",
+          "property": "x",
+          "from": -500,
+          "to": 500,
+          "at": {
+            "cue": null,
+            "offset_ms": 200
+          },
+          "duration_ms": 1600,
+          "easing": {
+            "spring": {
+              "bounce": 0.6
+            }
+          }
+        },
+        {
+          "id": "curve-ball",
+          "target": "ball-curve",
+          "property": "x",
+          "from": -500,
+          "to": 500,
+          "at": {
+            "cue": null,
+            "offset_ms": 200
+          },
+          "duration_ms": 1600,
+          "easing": {
+            "cubic_bezier": {
+              "x1": 0.34,
+              "y1": 1.56,
+              "x2": 0.64,
+              "y2": 1
+            }
+          }
+        }
+      ],
+      "cues": [],
+      "transition": null
+    }
+  ],
+  "assets": [],
+  "audio": []
+}

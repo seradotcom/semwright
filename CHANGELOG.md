@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Motion Canvas: custom speed curves (`cubic_bezier`), springs with an exact authored duration
+  (`spring`) and five animatable pixel effects (`liquid_glass`, `rgb_split`, `pixelate`, `wave`,
+  `block_dissolve`), in managed projects and in Film documents. Effects need no GPU. Rust clients
+  that build `Subject` or `Properties` directly set the new `pixel_effects` field, and
+  `MotionEasing` is no longer `Eq`. See [Motion library](docs/motion-canvas/MOTION_LIBRARY.md).
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
