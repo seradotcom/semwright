@@ -549,14 +549,15 @@ impl Broker {
     /// that program has no driver: its package or executable path, read by the platform
     /// backend from the running process. `None` when the session works in no project, the
     /// command belongs to a driver, or the backend cannot name the program; the operation
-    /// then falls under the row for applications that are not listed.
+    /// then falls under the row for applications that are not listed. A read without a
+    /// reference that names one application in its arguments is about that program too.
     pub async fn project_application(
         &self,
         session: &str,
         metadata: &semwright_registry::Metadata,
+        request: &ExecuteRequest,
         reference: Option<&Reference>,
     ) -> Option<String> {
-        let reference = reference?;
         if metadata.source != SourceKind::Builtin
             || metadata.untrusted_metadata
             || metadata.app.is_some()
@@ -565,6 +566,15 @@ impl Broker {
         }
         let projects = self.projects()?;
         projects.active(session)?;
+        let Some(reference) = reference else {
+            return self
+                .named_application(
+                    &projects,
+                    request,
+                    self.application(request, None, metadata)?,
+                )
+                .await;
+        };
         let backend = self.provider(&reference.backend)?;
         let generation = backend.generation;
         if let Some(app) = projects.named_target(&reference.backend, generation, &reference.target)
@@ -581,6 +591,34 @@ impl Broker {
         let app = projects.program_app(&identity)?;
         projects.name_target(&reference.backend, generation, &reference.target, &app);
         Some(app)
+    }
+    /// The program an `app` argument of a UI read stands for on the backend that runs it. It is
+    /// read every time: unlike a reference, a process id can pass to another program.
+    async fn named_application(
+        &self,
+        projects: &project_policy::ProjectPolicies,
+        request: &ExecuteRequest,
+        app: &str,
+    ) -> Option<String> {
+        if !matches!(request.command.as_str(), "ui.snapshot" | "ui.find") {
+            return None;
+        }
+        let backends = match &request.backend {
+            Some(backend) => vec![backend.clone()],
+            None if self.fake => vec!["fake".into()],
+            None => self.describe("ui.snapshot").ok()?.backends,
+        };
+        for backend in backends {
+            let Some(backend) = self.provider(&backend) else {
+                continue;
+            };
+            if let Ok(Ok(Some(identity))) =
+                tokio::time::timeout(Duration::from_secs(3), backend.app_named(app)).await
+            {
+                return projects.program_app(&identity);
+            }
+        }
+        None
     }
     /// Check a project's confirmed policy against the folder and the integrations present now,
     /// before a session starts working under it. A moved folder puts the policy on hold and
@@ -1807,7 +1845,7 @@ impl Broker {
             return Ok(output);
         }
         let program = self
-            .project_application(session, &capability.metadata, reference.as_ref())
+            .project_application(session, &capability.metadata, request, reference.as_ref())
             .await;
         let decision = self.decide_as(
             session,
