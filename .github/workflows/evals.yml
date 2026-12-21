@@ -5,6 +5,8 @@ on:
     paths:
       - "evals/**"
       - "crates/driver-blender/src/**"
+      - "crates/driver-host/src/**"
+      - "crates/types/src/**"
       - "crates/core/src/audit.rs"
       - "crates/core/src/lib.rs"
       - "adapters/blender/**"
