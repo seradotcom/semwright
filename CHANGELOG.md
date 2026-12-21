@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Project permissions can have a row for an application without an integration. On Windows
+  the broker names such an application by its program (package, or executable path) read from
+  the process behind a window or UI element reference, so the owner can allow looking at one
+  program, keep asking, or keep a project away from it. Changes to such applications still ask
+  every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
+  that cannot name it keep the earlier behavior.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,

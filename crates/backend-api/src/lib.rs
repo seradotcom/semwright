@@ -83,6 +83,15 @@ pub trait Backend: Send + Sync {
             "Backend does not validate this target type",
         ))
     }
+    /// The running program behind a window or UI reference: its executable or package, process
+    /// id and start time. `None` (the default) when the backend cannot name it. The reference
+    /// is validated first, so the answer is about the process the reference was issued for.
+    async fn app_identity(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
     /// The app process and name of the control behind a UI reference, so that a per-app
     /// session permission can be pinned to that process. `None` (the default) keeps one
     /// approval per operation.
