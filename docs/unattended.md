@@ -95,7 +95,7 @@ This behaviour has not yet been checked on a real locked Windows machine.
 private directory under its state directory (`unattended/<run>/`). It lists what was done, what
 is pending and why, what failed and whether its outcome is known. While the run collects
 deferrals, refusals and failures, the files are rewritten at most every two seconds; a start, an
-end, a stop, a close and every `run.report` write them at once.
+end, a stop, a close, every `run.report` and a broker shutdown write them at once.
 
 Only operations that went through Semwright are in the report. Anything the agent did with other
 tools, such as its own shell or other MCP servers, is not governed or recorded by Semwright.
