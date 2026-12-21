@@ -9,6 +9,13 @@
   every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
   that cannot name it keep the earlier behavior. `permissions.check` names the program the same
   way as execution, and the program is read once per reference.
+- A project that keeps away from an application (look set to Deny, or a negative rule about it)
+  now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
+  `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without
+  such an application, `ui.snapshot`, `ui.find` and `ui.hit_test` over the whole desktop follow
+  the look setting for unlisted applications, where before they ran without a question. On Windows
+  `ui.snapshot` honors `app` (`pid:N`), which it ignored, and a read limited to one process
+  follows that program's row.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,

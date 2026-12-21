@@ -600,6 +600,20 @@ impl Backend for Windows {
                 let scoped = args
                     .get("_target")
                     .and_then(|v| serde_json::from_value::<NativeTarget>(v.clone()).ok());
+                // A snapshot scoped to one application walks only that application's windows.
+                let app = args.get("app").and_then(Value::as_str);
+                if let (None, Some(app)) = (&scoped, app) {
+                    if uia::app_pid(app).is_none() {
+                        return Err(Error::invalid(
+                            "Name the application as window.list reports it (pid:N)",
+                        ));
+                    }
+                    let selector = Selector {
+                        app: Some(app.to_string()),
+                        ..Selector::default()
+                    };
+                    return self.uia.find_candidates(selector, max_nodes, max_depth);
+                }
                 match scoped {
                     Some(reference) if reference.identity.starts_with("win:") => {
                         let hwnd = self.resolve_window(&reference)?;
@@ -804,11 +818,10 @@ impl Backend for Windows {
         // A reference that is still valid belongs to the process it was issued for: its
         // stamp holds that process's start time, so a reused process id fails here.
         self.validate_sync(target)?;
-        let Some(pid) = target
-            .app
-            .strip_prefix("pid:")
-            .and_then(|pid| pid.parse::<u32>().ok())
-        else {
+        self.app_named(&target.app).await
+    }
+    async fn app_named(&self, app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        let Some(pid) = uia::app_pid(app) else {
             return Ok(None);
         };
         match window::app_identity(pid) {
