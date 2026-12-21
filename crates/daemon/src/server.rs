@@ -57,6 +57,8 @@ const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(1800);
 trait SessionOwner {
     fn has_live_jobs(&self, session: &str) -> bool;
     fn revoke(&self, session: &str);
+    /// End the unattended run, which belongs to no session.
+    fn end_run(&self);
 }
 impl SessionOwner for Broker {
     fn has_live_jobs(&self, session: &str) -> bool {
@@ -64,6 +66,11 @@ impl SessionOwner for Broker {
     }
     fn revoke(&self, session: &str) {
         self.revoke_session(session);
+    }
+    fn end_run(&self) {
+        if let Err(error) = self.end_unattended_run() {
+            tracing::warn!(code = ?error.code, "the unattended run could not be ended");
+        }
     }
 }
 
@@ -636,7 +643,8 @@ pub async fn serve_with_options(
     serve_with_safety(path, broker, questions, None, stop, max_sessions).await
 }
 
-/// Let the person's desktop stop cancel every request and revoke every session's grants.
+/// Let the person's desktop stop end the unattended run, cancel every request and revoke every
+/// session's grants. The run ends first, so nothing starts under it while the rest is undone.
 fn register_stop<O: SessionOwner + Send + Sync + 'static>(
     safety: &Safety,
     sessions: &Arc<Sessions>,
@@ -645,8 +653,12 @@ fn register_stop<O: SessionOwner + Send + Sync + 'static>(
     let sessions = sessions.clone();
     let owner = Arc::downgrade(owner);
     safety.on_stop(move || {
+        let owner = owner.upgrade();
+        if let Some(owner) = &owner {
+            owner.end_run();
+        }
         sessions.cancel_all();
-        if let Some(owner) = owner.upgrade() {
+        if let Some(owner) = owner {
             for session in sessions.ids() {
                 owner.revoke(&session);
             }
@@ -937,12 +949,14 @@ mod tests {
         let mut revoked = owner.revoked.lock().unwrap().clone();
         revoked.sort();
         assert_eq!(revoked, sessions.ids());
+        assert_eq!(*owner.runs_ended.lock().unwrap(), 1);
     }
 
     #[derive(Default)]
     struct FakeOwner {
         live_jobs: Mutex<BTreeSet<String>>,
         revoked: Mutex<Vec<String>>,
+        runs_ended: Mutex<usize>,
     }
     impl SessionOwner for FakeOwner {
         fn has_live_jobs(&self, session: &str) -> bool {
@@ -950,6 +964,9 @@ mod tests {
         }
         fn revoke(&self, session: &str) {
             self.revoked.lock().unwrap().push(session.into());
+        }
+        fn end_run(&self) {
+            *self.runs_ended.lock().unwrap() += 1;
         }
     }
     fn age(sessions: &Sessions, session: &str) {

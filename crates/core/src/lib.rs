@@ -839,6 +839,15 @@ impl Broker {
         }
         Ok(output)
     }
+    /// End the active unattended run, if there is one, because the person at the computer
+    /// stopped all work. Changes then stay refused until the owner closes the run, and its
+    /// report is kept.
+    pub fn end_unattended_run(&self) -> Result<()> {
+        if self.runs()?.active() {
+            self.run_command("run.stop", &json!({}))?;
+        }
+        Ok(())
+    }
     pub fn configure_governed_blender(
         &self,
         config: governed::GovernedBlenderConfig,
