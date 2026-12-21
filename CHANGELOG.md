@@ -32,6 +32,9 @@
   approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
   project more permissions. A session can raise at most three first-run questions about new
   projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
+- Questions to the owner wait five minutes for an answer instead of two. The first-run question
+  about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
+  it before it could be read.
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux
