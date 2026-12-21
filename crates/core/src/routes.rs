@@ -147,8 +147,8 @@ pub(super) fn executed_fidelity(
         .unwrap_or(RouteFidelity::OpaqueAdopt)
 }
 
-struct PlannedCandidate {
-    row: Value,
+pub(super) struct PlannedCandidate {
+    pub(super) row: Value,
     level: Option<RouteLevel>,
     eligible: bool,
     proposer: Proposer,
@@ -361,7 +361,7 @@ impl Broker {
         }
     }
 
-    async fn plan_candidate(
+    pub(super) async fn plan_candidate(
         &self,
         session: &str,
         index: usize,

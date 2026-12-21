@@ -10,6 +10,7 @@ pub mod hyprland;
 pub mod pipewire_capture;
 pub mod portal;
 mod portal_state;
+pub mod process;
 pub mod sway;
 pub mod system;
 pub mod x11;
