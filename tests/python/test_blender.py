@@ -898,6 +898,25 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual((self.root / "task.blend").read_bytes(), b"other writer")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
 
+    def test_a_file_blender_cannot_read_or_write_says_so(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+
+        def broken(**_):
+            raise RuntimeError("Error: Cannot open file /somewhere/private")
+        self.bpy.ops.wm = types.SimpleNamespace(open_mainfile=broken, save_as_mainfile=broken)
+        for command, path, reason in (("blender.file.open", "scene.blend", "not_readable"),
+                                      ("blender.file.save", "scene.blend", "not_written"),
+                                      ("blender.file.save_current", "scene.blend", "not_written"),
+                                      ("blender.file.save_new", "copy.blend", "not_written")):
+            with self.subTest(command=command), self.assertRaises(CommandError) as caught:
+                self.commands(command, {"path": path})
+            self.assertEqual(getattr(caught.exception, "file_refusal", None), reason)
+            self.assertNotIn("private", str(caught.exception))
+        self.assertEqual([(p.name, p.read_bytes()) for p in self.root.iterdir()], [("scene.blend", b"original")])
+
     def test_render_replaces_only_its_own_pictures(self):
         render, during = self.bpy.context.scene.render, []
 

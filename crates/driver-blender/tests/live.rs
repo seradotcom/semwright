@@ -352,12 +352,12 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         (
             "driver.blender.file.open",
             json!({"path":"damaged.blend"}),
-            semwright_types::ErrorCode::BackendFailed,
+            semwright_types::ErrorCode::Conflict,
         ),
         (
             "driver.blender.file.save_new",
             json!({"path":"read-only/scene.blend"}),
-            semwright_types::ErrorCode::BackendFailed,
+            semwright_types::ErrorCode::Conflict,
         ),
     ] {
         let error = call(provider.as_ref(), &capabilities, name, args)

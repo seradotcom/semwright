@@ -1,7 +1,7 @@
-//! A change a driver or add-on refused before making it, because somebody else got there first:
-//! the file or the open scene is not as its session last saw it. The reason is one of the words
-//! below and the message is written here, so nothing from the file or the application crosses with
-//! it.
+//! A change a driver or add-on refused before making it, because somebody else got there first (the
+//! file or the open scene is not as its session last saw it) or because the file itself does not
+//! allow it. The reason is one of the words below and the message is written here, so nothing from
+//! the file or the application crosses with it.
 use crate::{Error, ErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,10 @@ pub enum FileRefusal {
     SceneChanged,
     /// The command only makes new files and there is already one with this name.
     Exists,
+    /// The application could not write the file.
+    NotWritten,
+    /// The application could not read the file.
+    NotReadable,
 }
 
 impl FileRefusal {
@@ -43,6 +47,12 @@ impl FileRefusal {
             }
             Self::Exists => {
                 "Nothing was changed: there is already a file with this name, and this command does not replace files it did not make. Choose a new name"
+            }
+            Self::NotWritten => {
+                "Nothing was saved: Blender could not write the file, so whatever was there before is as it was. The disk may be full, or the folder may not take new files. The open document keeps its changes. Tell the user, or save to another folder with file.save_new"
+            }
+            Self::NotReadable => {
+                "Nothing was opened: Blender could not read the file. It may be damaged, or not a .blend at all. The document that was open is still open. Tell the user"
             }
         }
     }
@@ -68,6 +78,8 @@ mod tests {
             ("read_only", FileRefusal::ReadOnly),
             ("scene_changed", FileRefusal::SceneChanged),
             ("exists", FileRefusal::Exists),
+            ("not_written", FileRefusal::NotWritten),
+            ("not_readable", FileRefusal::NotReadable),
         ] {
             assert_eq!(
                 serde_json::from_value::<FileRefusal>(word.into()).unwrap(),
