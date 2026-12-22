@@ -508,7 +508,7 @@ fn specs() -> Vec<Spec> {
         ),
         spec(
             "scene.inspect",
-            "Read the current scene in pages: total counts its nodes and next_offset continues where a page ended. properties false lists only paths, classes and groups, which suits a large scene",
+            "Read the current scene in pages: total counts its nodes and next_offset continues where a page ended. A node marked truncated holds more values than a page. properties false lists only paths, classes and groups, which suits a large scene",
             "scene",
             "scene",
             Route::Plugin,

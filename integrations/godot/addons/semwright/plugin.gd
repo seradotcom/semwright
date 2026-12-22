@@ -580,7 +580,13 @@ func _node_row(root: Node, node: Node, budget: Dictionary) -> Dictionary:
             stored[str(property.name)] = normalized
     var row := _node_outline(root, node)
     row["stored"] = stored
+    if _page_full(budget):
+        row["truncated"] = true
     return row
+
+# The largest single step of the codec takes two values, a key and what it holds.
+func _page_full(budget: Dictionary) -> bool:
+    return int(budget["remaining"]) < 2
 
 func _node_outline(root: Node, node: Node) -> Dictionary:
     return {
@@ -644,7 +650,7 @@ func _scene_inspect(args: Dictionary) -> Dictionary:
         var row := _node_row(root, all[index], budget) if with_properties else _node_outline(root, all[index])
         characters += JSON.stringify(row).length()
         # A row cut short by the budget belongs to the next page, unless it is alone in this one.
-        if not nodes.is_empty() and (int(budget["remaining"]) <= 0 or characters > PAGE_CHARS):
+        if not nodes.is_empty() and (_page_full(budget) or characters > PAGE_CHARS):
             break
         nodes.append(row)
     var next := offset + nodes.size()

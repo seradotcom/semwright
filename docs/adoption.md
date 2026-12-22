@@ -91,8 +91,11 @@ for them before the change, so an operation that reports success is one that sur
 - **`scene.save`** lists in `affected` every other file Godot wrote with the scene.
 
 Large scenes are read in pages too: `scene.inspect` reports `total` and `next_offset`, and
-`properties: false` lists only paths, classes and groups. The stamp an edit carries covers every node
-of the scene, so an edit planned before a person changed anything in it is refused.
+`properties: false` lists only paths, classes and groups. A single node with more values than a page
+holds comes alone, with `truncated: true`. The stamp an edit carries covers the stored properties of
+every node, so an edit planned before a person changed one of them, or added, moved or removed a
+node, is refused. A resource counts by its class and path only: a change inside one, such as the
+colour of a material stored in the scene, does not end the stamp.
 
 `integrations/godot/tests/persistence_contract.gd` tests these rules in the real engine.
 
@@ -123,8 +126,9 @@ project with `driver.blender.file.open` first.
 - C# and `@tool` GDScript edits are not verified, so those files are protected.
 - Godot node protection depends on the class registry of the running editor; the offline scan
   can only infer GDExtension classes by name.
-- Node paths that a script builds at run time, and paths that other scenes store to a node of the
-  open scene, are not found when that node is renamed, moved or removed.
+- Node paths that a script builds at run time, that are inside a dictionary or a nested resource, or
+  that other scenes store to a node of the open scene, are not found when that node is renamed,
+  moved or removed.
 - Protection covers the scene open in the editor and the files a command names. Changes that a
   scene's own scripts make at run time are outside Semwright's control.
 - Blender modifier inputs report the modifier's name as their group, not the node group's panel.

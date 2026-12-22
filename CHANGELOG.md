@@ -24,7 +24,7 @@
   - Scenes with more than about 200 nodes are read whole. `scene.inspect` returned the first nodes
     without saying that there were more, and a change a person made past them did not stop an edit
     planned earlier. It now has `offset`, `limit` and `properties`, and returns `total` and
-    `next_offset`.
+    `next_offset`. A node with more values than a page comes alone, marked `truncated`.
   - A scene made with Godot 3 is refused with that reason.
   See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,

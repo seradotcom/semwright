@@ -170,6 +170,12 @@ ADOPTED_CROWD = (
 ) + "".join(
     f'\n[node name="Walker{index:03d}" type="Sprite2D" parent="."]\n' for index in range(ADOPTED_CROWD_NODES - 1)
 )
+# Its first node alone holds more values than a page.
+ADOPTED_TABLE = (
+    '[gd_scene format=3]\n\n[node name="Table" type="Node2D"]\nmetadata/rows = '
+    + str([list(range(256)) for _ in range(40)])
+    + '\n\n[node name="Leg" type="Node2D" parent="."]\nposition = Vector2(3, 4)\n'
+)
 
 def V2(x, y):
     return {"$type": "Vector2", "value": [x, y]}
@@ -222,7 +228,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
     )
     # A third-party add-on scene: Semwright may open it but never changes it.
     (project / "adopted").mkdir()
-    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("crowd", ADOPTED_CROWD)):
+    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("crowd", ADOPTED_CROWD), ("table", ADOPTED_TABLE)):
         (project / "adopted" / f"{name}.tscn").write_text(text)
     (project / "adopted" / "crowd.gd").write_text(ADOPTED_CROWD_SCRIPT)
     (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
@@ -527,6 +533,12 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         ), "adopted-crowd-changed")
         assert refused["code"] == "Conflict", refused
         st = stamp(call("driver.godot.scene.inspect", {"session": sid, "limit": 1}))
+        mutate("driver.godot.scene.open", {"path": "res://adopted/table.tscn"})
+        table = call("driver.godot.scene.inspect", {"session": sid})["data"]
+        assert [row["path"] for row in table["nodes"]] == ["."] and table["nodes"][0]["truncated"], table["nodes"][0]["path"]
+        leg = call("driver.godot.scene.inspect", {"session": sid, "offset": table["next_offset"]})["data"]
+        assert [row["path"] for row in leg["nodes"]] == ["Leg"] and leg["next_offset"] is None
+        assert leg["nodes"][0]["stored"]["position"] == V2(3, 4) and "truncated" not in leg["nodes"][0], leg
 
         # Versioned introspection is descriptive only. It can search and describe
         # metadata but cannot invoke discovered methods.
