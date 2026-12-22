@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'crates/approval-surface/**'
       - 'crates/platform-macos/**'
       - 'crates/platform-macos-sys/**'
       - 'crates/platform-common/**'
@@ -19,6 +20,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - 'crates/approval-surface/**'
       - 'crates/platform-macos/**'
       - 'crates/platform-macos-sys/**'
       - 'crates/platform-common/**'
@@ -130,6 +132,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked             -p semwright-platform-api             -p semwright-platform-common             -p semwright-platform-macos             -p semwright-platform-macos-sys             -p semwright-platform-services             -p semwright-platform-host             --all-features             2>&1 | tee "verification/platform-ci/platform-tests-${{ matrix.arch }}.log"
+
+      - name: Test the approval card
+        env:
+          SEMWRIGHT_CARD_PICTURES: ${{ github.workspace }}/verification/platform-ci
+        run: |
+          set -euo pipefail
+          cargo test --locked -p semwright-approval-surface \
+            2>&1 | tee "verification/platform-ci/approval-card-${{ matrix.arch }}.log"
 
       - name: Link daemon and frontends
         run: |

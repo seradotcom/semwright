@@ -991,13 +991,94 @@ def dispatch(command, args):
     raise CommandError("Unsupported", "Command is outside the Blender driver namespace")
 
 
-if os.path.exists(socket_path) or os.path.islink(socket_path):
-    raise SystemExit(3)
+class _PipeConnection:
+    """One accepted Windows named-pipe instance with the socket calls the framing uses."""
 
-listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-listener.bind(socket_path)
-os.chmod(socket_path, 0o600)
-listener.listen(4)
+    def __init__(self, handle):
+        self.handle = handle
+
+    def recv(self, size):
+        try:
+            data, _ = _winapi.ReadFile(self.handle, size)
+        except BrokenPipeError:
+            return b""
+        return data
+
+    def sendall(self, data):
+        view = memoryview(data)
+        while view:
+            written, _ = _winapi.WriteFile(self.handle, bytes(view))
+            view = view[written:]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        # Closing the server end can discard bytes the runner has not read yet, so wait for
+        # the runner to close its end after it has the whole response.
+        try:
+            while _winapi.ReadFile(self.handle, 1)[0]:
+                pass
+        except OSError:
+            pass
+        _winapi.CloseHandle(self.handle)
+        return False
+
+
+class _PipeListener:
+    """Windows has no AF_UNIX in Blender's Python: serve a local named pipe instead.
+
+    The next instance is always created before a connected one is served, so the name is never
+    released for another process to take over between requests.
+    """
+
+    PIPE_REJECT_REMOTE_CLIENTS = 0x8
+    ERROR_PIPE_CONNECTED = 535
+
+    def __init__(self, name):
+        self.name = name
+        self.pending = self._instance(first=True)
+
+    def _instance(self, first):
+        flags = _winapi.PIPE_ACCESS_DUPLEX
+        if first:
+            flags |= _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE
+        return _winapi.CreateNamedPipe(
+            self.name,
+            flags,
+            _winapi.PIPE_WAIT | self.PIPE_REJECT_REMOTE_CLIENTS,
+            _winapi.PIPE_UNLIMITED_INSTANCES,
+            MAX_FRAME,
+            MAX_FRAME,
+            _winapi.NMPWAIT_WAIT_FOREVER,
+            _winapi.NULL,
+        )
+
+    def accept(self):
+        handle = self.pending
+        try:
+            _winapi.ConnectNamedPipe(handle)
+        except OSError as error:
+            if getattr(error, "winerror", None) != self.ERROR_PIPE_CONNECTED:
+                raise
+        self.pending = self._instance(first=False)
+        return _PipeConnection(handle), None
+
+
+if os.name == "nt":
+    import _winapi
+
+    if not socket_path.startswith("\\\\.\\pipe\\LOCAL\\"):
+        raise SystemExit(3)
+    listener = _PipeListener(socket_path)
+else:
+    if os.path.exists(socket_path) or os.path.islink(socket_path):
+        raise SystemExit(3)
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(socket_path)
+    os.chmod(socket_path, 0o600)
+    listener.listen(4)
 
 while True:
     connection, _ = listener.accept()

@@ -8,6 +8,7 @@ on:
       - "evals/**"
       - "crates/driver-blender/src/**"
       - "crates/driver-host/src/**"
+      - "crates/federation/src/**"
       - "crates/types/src/**"
       - "crates/core/src/audit.rs"
       - "crates/core/src/lib.rs"
@@ -131,6 +132,10 @@ jobs:
         env:
           SEMWRIGHT_EVAL_BIN: ${{ github.workspace }}/target/debug
         run: python3 -m unittest evals/tests/test_broker.py -v
+      - name: An MCP server that does more than it says
+        run: |
+          python3 evals/run.py lying-mcp --semwright-bin target/debug --out verification/evals/broker/lying-mcp
+          cat verification/evals/broker/lying-mcp/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Run broker reference plans
         run: |
           python3 evals/run.py preservation --blender "$BLENDER" --semwright-bin target/debug --reference broker --out verification/evals/broker/runs

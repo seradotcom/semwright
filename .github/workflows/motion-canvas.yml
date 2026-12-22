@@ -380,7 +380,8 @@ jobs:
             cd integrations/motion-canvas/runtime
             test ! -e native-authoring-check.ts
             cp ../../composition/motion/native.ts native-authoring-check.ts
-            trap 'rm -f native-authoring-check.ts' EXIT
+            cp ../../composition/motion/semwright-motion-library.ts .
+            trap 'rm -f native-authoring-check.ts semwright-motion-library.ts' EXIT
             ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --strict --skipLibCheck --allowSyntheticDefaultImports native-authoring-check.ts
           ) 2>&1 | tee verification/motion-canvas-host/subject-blend-typecheck.log
           cargo build --locked -p semwright-plugin-host --bin semwright-sandbox -p semwright-driver-motion-canvas --bin semwright-motion-canvas-driver
