@@ -2621,7 +2621,14 @@ impl SandboxLauncher for WindowsSandbox {
                 }
             });
         let memory_limit = limits
-            .map(|limit| usize::try_from(limit.address_space_bytes))
+            // Job memory counts committed pages, so a reservation is never charged.
+            .map(|limit| {
+                usize::try_from(
+                    limit
+                        .writable_memory_bytes
+                        .unwrap_or(limit.address_space_bytes),
+                )
+            })
             .transpose()
             .map_err(|_| {
                 Error::new(
