@@ -4,4 +4,5 @@
   `driver.blender.file.open` is an ordinary change too: the Blender of the
   driver belongs to one session, so opening a file replaces nothing of anybody else. Before, a task
   asked every time it opened or saved its file. `blender.file.save`, and `blender.file.open` in the
-  Blender of the user, still ask every time.
+  Blender of the user, still ask every time. The question for a save with `replace: true`
+  now says that anything others saved in the file will be lost.
