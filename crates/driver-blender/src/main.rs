@@ -406,6 +406,25 @@ fn semantic_descriptor(
     capability
 }
 
+/// The broker asks this before a task that was given a part of the file saves over it.
+fn still_opens_capability() -> Capability {
+    let mut capability = semantic_descriptor(
+        "driver.blender.file.still_opens",
+        "Say whether a .blend in the workspace would still open after a save over it, without saving: a second Blender with the same limits opens a copy and plays the scenes that can have changed. `no` means that it could not in 25 seconds, although it can do so with the file as it is now; `unknown` that it could not tell",
+        json!({"type":"object","properties":{
+            "path":{"type":"string","minLength":1,"maxLength":4096}
+        },"required":["path"],"additionalProperties":false}),
+        json!({"type":"object","properties":{
+            "still_opens":{"enum":["yes","no","unknown"]}
+        },"required":["still_opens"],"additionalProperties":false}),
+        Risk::ReadOnly,
+        Idempotency::ReadOnly,
+    );
+    // Two files, and a second Blender that starts for each.
+    capability.descriptor.timeout_ms = 180_000;
+    capability
+}
+
 /// Portable, effect-oriented snapshot of the open file. Entries carry root/name identities and
 /// digests instead of refs so that two files can be compared; details are bounded per call.
 fn semantic_state_capability(value: &Value) -> Capability {
@@ -523,6 +542,7 @@ fn semantic_capabilities() -> Vec<Capability> {
             Risk::ReadOnly,
             Idempotency::ReadOnly,
         ),
+        still_opens_capability(),
         semantic_descriptor(
             "driver.blender.semantic.objects",
             "List revision-bound refs for persistent Blender datablocks in an allowlisted RNA root",

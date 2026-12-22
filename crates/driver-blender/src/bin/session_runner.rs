@@ -2,14 +2,20 @@
 #[path = "session_runner/native_failure.rs"]
 mod native_failure;
 
+#[cfg(any(target_os = "linux", windows))]
+#[path = "session_runner/second_blender.rs"]
+mod second_blender;
+
 #[cfg(windows)]
 #[path = "session_runner/windows.rs"]
 mod windows;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::second_blender::{self, Tried};
     use semwright_types::{NativeFailurePhase, unique_id};
     use std::{
+        ffi::OsStr,
         fs::{self, File, OpenOptions},
         io::{self, Read, Write},
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -89,6 +95,7 @@ mod linux {
     const SEMANTIC_PY: &str = include_str!("../semantic.py");
     const OPERATIONS_PY: &str = include_str!("../operations.py");
     const PARTS_PY: &str = include_str!("../parts.py");
+    const STILL_OPENS_PY: &str = include_str!("../still_opens.py");
     const COMMANDS_PY: &str =
         include_str!("../../../../adapters/blender/semwright_blender/commands.py");
     const COMMANDS_JSON: &str =
@@ -238,14 +245,17 @@ mod linux {
         Ok(())
     }
 
+    fn private_folder(path: &Path) -> io::Result<()> {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+
     fn stage_runtime(scratch: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
         ensure_dir(scratch, "scratch root")?;
         let session = scratch.join(format!("blender-session-{}", unique_id()));
-        fs::create_dir(&session)?;
-        fs::set_permissions(&session, fs::Permissions::from_mode(0o700))?;
+        private_folder(&session)?;
         let package = session.join("semwright_blender_runtime");
-        fs::create_dir(&package)?;
-        fs::set_permissions(&package, fs::Permissions::from_mode(0o700))?;
+        private_folder(&package)?;
         write_private(&package.join("__init__.py"), b"")?;
         write_private(&package.join("commands.py"), COMMANDS_PY.as_bytes())?;
         write_private(&package.join("commands.json"), COMMANDS_JSON.as_bytes())?;
@@ -253,6 +263,7 @@ mod linux {
         write_private(&package.join("semantic.py"), SEMANTIC_PY.as_bytes())?;
         write_private(&package.join("operations.py"), OPERATIONS_PY.as_bytes())?;
         write_private(&package.join("parts.py"), PARTS_PY.as_bytes())?;
+        write_private(&package.join("still_opens.py"), STILL_OPENS_PY.as_bytes())?;
         write_private(
             &package.join("authoring_native.py"),
             AUTHORING_PY.as_bytes(),
@@ -260,9 +271,11 @@ mod linux {
         write_private(&package.join("export_scope.py"), EXPORT_SCOPE_PY.as_bytes())?;
         let bridge = session.join("bridge.py");
         write_private(&bridge, BRIDGE_PY.as_bytes())?;
-        let user = session.join("user");
-        fs::create_dir(&user)?;
-        fs::set_permissions(&user, fs::Permissions::from_mode(0o700))?;
+        write_private(
+            &session.join(second_blender::SCRIPT_NAME),
+            second_blender::SCRIPT.as_bytes(),
+        )?;
+        private_folder(&session.join("user"))?;
         Ok((session.clone(), bridge, session.join("bridge.sock")))
     }
 
@@ -290,11 +303,14 @@ mod linux {
         }
     }
 
+    /// Start Blender with one of our scripts. Everything it writes on its own goes to `folder`,
+    /// which is removed with it.
     fn spawn_blender(
         args: &Args,
-        session: &Path,
-        bridge: &Path,
-        socket: &Path,
+        folder: &Path,
+        script: &Path,
+        script_args: &[&OsStr],
+        gpu_policy: Option<&File>,
     ) -> io::Result<BlenderChild> {
         ensure_file(&args.blender, "Blender executable")?;
         ensure_dir(&args.workspace, "workspace mount")?;
@@ -306,7 +322,7 @@ mod linux {
             ensure_dir(&version_root.join(relative), "Blender runtime component")?;
         }
 
-        let log_path = session.join("blender.log");
+        let log_path = folder.join("blender.log");
         let log = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -315,12 +331,10 @@ mod linux {
             .open(&log_path)?;
         let log_err = log.try_clone()?;
         let native_log = log.try_clone()?;
-        let user = session.join("user");
+        let user = folder.join("user");
 
         let gpu_grant = std::env::var("SEMWRIGHT_NVIDIA_GPU").ok();
-        let policy_marker = std::env::var(NVIDIA_POLICY_FD_ENV).ok();
-        let gpu_policy = take_nvidia_policy_fd(gpu_grant.as_deref(), policy_marker.as_deref())?;
-        let mut command = if let Some(policy) = &gpu_policy {
+        let mut command = if let Some(policy) = gpu_policy {
             if args.blender != Path::new(NVIDIA_NATIVE_EXECUTABLE) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -351,12 +365,10 @@ mod linux {
             ])
             .arg(&log_path)
             .args(["--python-exit-code", "1", "--python"])
-            .arg(bridge)
+            .arg(script)
             .arg("--")
-            .arg(socket)
-            .arg(&args.workspace)
-            .arg(session)
-            .current_dir(session)
+            .args(script_args)
+            .current_dir(folder)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/home")
@@ -370,15 +382,15 @@ mod linux {
             .env("BLENDER_SYSTEM_PYTHON", version_root.join("python"))
             .env("PYTHONNOUSERSITE", "1")
             .env("BLENDER_USER_RESOURCES", &user)
-            .env("TMPDIR", session)
+            .env("TMPDIR", folder)
             .env("FONTCONFIG_PATH", &args.fontconfig)
             .env("FONTCONFIG_FILE", args.fontconfig.join("fonts.conf"))
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
-        configure_gpu_environment(&mut command, session, gpu_grant.as_deref())?;
+        configure_gpu_environment(&mut command, folder, gpu_grant.as_deref())?;
         command.process_group(0);
-        let policy_fd = gpu_policy.as_ref().map(AsRawFd::as_raw_fd);
+        let policy_fd = gpu_policy.map(AsRawFd::as_raw_fd);
 
         // Kill Blender if the v8 session runner is terminated by the Host pidfd path.
         // SAFETY: pre_exec executes after fork and before exec; prctl uses scalar arguments only.
@@ -403,7 +415,7 @@ mod linux {
         Ok(BlenderChild {
             child,
             pgid: pid as i32,
-            session_dir: session.to_path_buf(),
+            session_dir: folder.to_path_buf(),
             native_log,
             workspace: args.workspace.clone(),
         })
@@ -713,10 +725,33 @@ mod linux {
         serde_json::to_vec(&value).expect("native diagnostic serializes")
     }
 
+    /// Have a second Blender, with the same limits, open and play the file the bridge named.
+    fn try_file(args: &Args, session: &Path, gpu_policy: Option<&File>) -> Tried {
+        let folder = session.join(second_blender::FOLDER);
+        let request = session.join(second_blender::REQUEST);
+        let script = session.join(second_blender::SCRIPT_NAME);
+        let _ = fs::remove_dir_all(&folder);
+        private_folder(&folder)
+            .and_then(|()| private_folder(&folder.join("user")))
+            .and_then(|()| {
+                let script_args = [request.as_os_str(), folder.as_os_str()];
+                spawn_blender(args, &folder, &script, &script_args, gpu_policy)
+            })
+            .map_or(Tried::Unknown, |mut blender| {
+                second_blender::watch(&mut blender.child, &folder, STARTUP_TIMEOUT)
+            })
+    }
+
     pub fn run() -> io::Result<()> {
         let args = parse_args()?;
+        let gpu_policy = take_nvidia_policy_fd(
+            std::env::var("SEMWRIGHT_NVIDIA_GPU").ok().as_deref(),
+            std::env::var(NVIDIA_POLICY_FD_ENV).ok().as_deref(),
+        )?;
         let (session, bridge, socket) = stage_runtime(&args.scratch)?;
-        let mut blender = spawn_blender(&args, &session, &bridge, &socket)?;
+        let bridge_args = [&socket, &args.workspace, &session].map(|path| path.as_os_str());
+        let mut blender =
+            spawn_blender(&args, &session, &bridge, &bridge_args, gpu_policy.as_ref())?;
         if let Err(error) = wait_until_ready(&mut blender, &socket) {
             let response = failure_response(&mut blender, NativeFailurePhase::Startup, &error);
             let _ = write_host_frame(&mut io::stdout().lock(), &response);
@@ -738,7 +773,14 @@ mod linux {
                     return Err(error);
                 }
             };
-            let response = match send_socket_frame(&socket, &request) {
+            let answered = send_socket_frame(&socket, &request).and_then(|response| {
+                second_blender::settle(
+                    response,
+                    || try_file(&args, &session, gpu_policy.as_ref()),
+                    |message| send_socket_frame(&socket, message),
+                )
+            });
+            let response = match answered {
                 Ok(response) => response,
                 Err(error) => {
                     let response =

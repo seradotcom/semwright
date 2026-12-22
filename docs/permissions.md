@@ -721,6 +721,15 @@ work. If the server cannot set the part, it runs nothing. `permissions.check` re
 as `unknown`, because what they reach is only known when they run.
 `driver.blender.semantic.outside` answers it for Blender without making the change.
 
+In Blender, a change can stay inside the part and still take the project from everybody: a scene
+that saves in a second can be too heavy for any Blender to open. So before a task with a part saves
+over a file, a second Blender with the same limits opens a copy and plays the scenes that the task
+can have changed, which takes about a second for an ordinary scene. If it cannot in 25 seconds, you
+are asked before the file is replaced; in an unattended run nothing is saved. A scene that was
+already too much for that Blender without the change cannot be compared, so each save of it asks.
+The check looks at some frames of a scene, not at every one, so it cannot catch
+every case. `driver.blender.file.still_opens` answers it without saving.
+
 A part holds the session that has it and nothing else. Another client, a session without a part,
 or a program that the agent can run outside Semwright is not limited by it, so give every task that
 shares a document its own part.

@@ -18,6 +18,12 @@ mod places;
 const APPS: [&str; 3] = ["blender", "godot", "libreoffice"];
 /// The read-only commands of the drivers that say what a change reaches and where.
 const BLENDER_OUTSIDE: &str = "driver.blender.semantic.outside";
+const BLENDER_STILL_OPENS: &str = "driver.blender.file.still_opens";
+/// The commands that put the scene in the place of a file that others work with.
+const BLENDER_SAVES: [&str; 2] = [
+    "driver.blender.file.save",
+    "driver.blender.file.save_current",
+];
 const GODOT_SESSIONS: &str = "driver.godot.session.list";
 const GODOT_PROJECT: &str = "driver.godot.project.inspect";
 
@@ -184,6 +190,20 @@ fn question(part: &BTreeSet<String>, answer: Option<&Outside>) -> Option<String>
     Some(format!(
         "This changes something outside {part}, the part this task was given: {named}."
     ))
+}
+
+/// The question about a save that stays inside the part, or `None` when the project still opens.
+/// The path comes from the request and is not trusted.
+fn save_question(path: &Value, answer: &Value) -> Option<String> {
+    match answer["still_opens"].as_str() {
+        Some("yes") => None,
+        Some("no") => Some(format!(
+            "The scene got too heavy: a second Blender could not open and play it in 25 seconds. If it is saved, {path} may not open any more."
+        )),
+        _ => Some(format!(
+            "Semwright could not try whether {path} would still open after this save."
+        )),
+    }
 }
 
 impl Broker {
@@ -388,7 +408,18 @@ impl Broker {
                     })?
             }
         };
-        Ok(question(&part, answer.as_ref()))
+        if let Some(question) = question(&part, answer.as_ref()) {
+            return Ok(Some(question));
+        }
+        if app != "blender" || !BLENDER_SAVES.contains(&descriptor.name.as_str()) {
+            return Ok(None);
+        }
+        // A scene can be saved in a second and still be too heavy for anybody to open.
+        let request = json!({"path":args["path"]});
+        Ok(self
+            .ask_driver(context, descriptor, provider, BLENDER_STILL_OPENS, &request)
+            .await?
+            .and_then(|answer| save_question(&args["path"], &answer)))
     }
 }
 
