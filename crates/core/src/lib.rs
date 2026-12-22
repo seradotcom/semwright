@@ -566,6 +566,11 @@ impl Broker {
         let projects = self.projects()?;
         projects.active(session)?;
         let backend = self.provider(&reference.backend)?;
+        let generation = backend.generation;
+        if let Some(app) = projects.named_target(&reference.backend, generation, &reference.target)
+        {
+            return Some(app);
+        }
         let identity = tokio::time::timeout(
             Duration::from_secs(3),
             backend.app_identity(&reference.target),
@@ -573,7 +578,9 @@ impl Broker {
         .await
         .ok()?
         .ok()??;
-        projects.program_app(&identity)
+        let app = projects.program_app(&identity)?;
+        projects.name_target(&reference.backend, generation, &reference.target, &app);
+        Some(app)
     }
     /// Check a project's confirmed policy against the folder and the integrations present now,
     /// before a session starts working under it. A moved folder puts the policy on hold and
