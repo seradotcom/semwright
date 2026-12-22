@@ -18,6 +18,11 @@
   web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
   or Run still ask. See
   [App permissions](docs/permissions.md#app-permissions-windows).
+- Windows: a UI reference no longer goes stale because another application's windows changed.
+  An approved action failed with `StaleReference` when anything on the desktop moved while the
+  person read the question, including Semwright's own window. References still end when their
+  own application's structure, process or element changes, and an operation that changes
+  something now also refuses a control whose name is different from the one it was found under.
 - Project permissions place every file target of an operation, not only the first, before a
   project removes a question, and a driver that can write outside the project must also be
   given a target inside its own folders. Rule uses are written to the policy file at most once
