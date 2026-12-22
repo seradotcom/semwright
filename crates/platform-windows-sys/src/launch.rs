@@ -696,6 +696,16 @@ pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u
     read_verified_private_data_file(&path, max_bytes, true, true)
 }
 
+/// Say which folder a check refused and what to choose instead. This is for the owner's command
+/// line and the daemon's start; a caller that answers a client must replace the message, because
+/// it holds a local path.
+fn refused_folder(reason: &str, folder: &Path) -> String {
+    format!(
+        "{reason}: \"{}\". Choose a folder that other accounts cannot read or change, such as a new one directly in your user folder",
+        folder.display()
+    )
+}
+
 /// Retain the selected setup directory and its ancestors while setup writes.
 /// Existing ACLs are verified rather than modified.
 pub struct PrivateSetupDirectory {
@@ -717,7 +727,10 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         let file = options.open(ancestor).map_err(|_| {
             Error::new(
                 ErrorCode::PermissionDenied,
-                "Setup directory ancestry could not be safely retained",
+                refused_folder(
+                    "Setup directory ancestry could not be safely retained",
+                    ancestor,
+                ),
             )
         })?;
         let metadata = info(&file)?;
@@ -726,7 +739,10 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         {
             return Err(Error::new(
                 ErrorCode::PermissionDenied,
-                "Setup directory ancestry must be non-reparse directories",
+                refused_folder(
+                    "Setup directory ancestry must be non-reparse directories",
+                    ancestor,
+                ),
             ));
         }
         // The volume anchor is retained against deletion/rename; its owner and
@@ -734,12 +750,7 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         if index != 0 {
             verify_trusted_file_acl(&file, "setup directory", index + 1 == count, true).map_err(
                 |mut error| {
-                    error.message = format!(
-                        "{} (setup path component {} of {})",
-                        error.message,
-                        index,
-                        count - 1
-                    );
+                    error.message = refused_folder(&error.message, ancestor);
                     error
                 },
             )?;
