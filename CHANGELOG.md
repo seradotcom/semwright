@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blender: `blender.material.assign` and `driver.blender.material.assign` change only the Object they
+  name. Before, Objects sharing its data got the material too, data linked from another file could
+  be written, and an Object holding its own material kept it although the command reported a change.
+  To change all users of shared data, assign the material to each Object, or use
+  `driver.blender.semantic.relation.set` with `allow_shared: true`.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
