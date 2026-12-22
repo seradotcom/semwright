@@ -30,6 +30,9 @@
 - Blender: when a command is cancelled or takes too long, Blender finishes it and stays open with its
   document. Before, one Blender that did not answer closed the Blender of every client. An answer
   over 256 KiB no longer closes it either, and when Blender did close, the next answer says so.
+- Blender stays open with its document when it cannot read or write a file, for example a damaged
+  .blend, a read-only folder or a full disk. Before, a save that failed closed Blender, and lost the
+  work it was meant to keep.
 - A client can send any number of requests. Before, every one after the first 4,096 was refused, the
   one to save as well. When the broker has no place for another client, it no longer ends a quiet
   one that has an application open.
