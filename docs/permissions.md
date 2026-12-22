@@ -46,7 +46,7 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
 - `--approval-dialog`: a broker-owned desktop window with the buttons **Approve once**,
   **Approve for this session** (only when a session permission is offered) and **Decline**.
   Windows uses a task dialog, macOS `osascript`, and Linux `zenity` from `/usr/bin` in a
-  graphical session. Closing the window, Escape, or no answer within two minutes declines.
+  graphical session. Closing the window, Escape, or no answer within five minutes declines.
   **Approve for this session** issues the narrowest permission, `session-command`. A broker
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
   (no graphical session, no `zenity`), the broker still starts, and every approval is refused.
@@ -362,6 +362,18 @@ version its own folder, is another application and starts under the row for appl
 are not listed. An `exe:` row names a path, not the file's contents or its signature: whatever
 program is at that path later gets the row. The broker keeps the programs that operations in a project were about since it
 started, so a permissions surface can offer them to the owner by name.
+
+A read that is not tied to one application can show any of them: `ui.snapshot` and `ui.find`
+without an application, `ui.hit_test`, and screen captures and screen text without a window.
+In a project such a read follows the look setting for applications that are not listed. While
+the project keeps away from an application, by a look setting of Deny or by a negative rule
+about it, the read is refused and the reason names that application; reading one application or
+window still works. On Windows, `ui.snapshot` and `ui.find` limited to `pid:N` follow the row
+of that process's program. On Linux and macOS the broker cannot tell which program a window
+belongs to, so a Deny row for a program without a driver is enforced only on Windows. On the
+other systems, a read that names such a program follows the look setting for applications that
+are not listed. `window.list` and `app.list` stay available, because they give the references
+that name one application, so the titles of open windows remain visible to the client.
 
 ### Task limits
 

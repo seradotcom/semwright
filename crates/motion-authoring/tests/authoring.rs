@@ -703,3 +703,109 @@ fn subject_blend_v2_preserves_legacy_wire_and_rejects_unknown_modes() {
         serde_json::json!("destination-out");
     assert!(strict_decode::<Film>(&serde_json::to_vec(&explicit).unwrap()).is_err());
 }
+
+/// The TypeScript runtime repeats the contract's bounds so that it can fail closed on its own.
+#[test]
+fn pixel_effect_table_matches_the_native_runtime() {
+    let source =
+        include_str!("../../../integrations/composition/motion/semwright-motion-library.ts");
+    let table = source
+        .split_once("// BEGIN PIXEL EFFECT TABLE\nconst EFFECTS=")
+        .and_then(|(_, rest)| rest.split_once(" as const;\n// END PIXEL EFFECT TABLE"))
+        .expect("runtime effect table")
+        .0;
+    let native: serde_json::Value = serde_json::from_str(table).unwrap();
+    assert_eq!(
+        native.as_object().unwrap().len(),
+        PixelEffectKind::ALL.len()
+    );
+    for kind in PixelEffectKind::ALL.iter().copied() {
+        let name = serde_json::to_value(kind).unwrap();
+        let entry = native[name.as_str().unwrap()].as_object().unwrap();
+        assert_eq!(entry.len(), kind.parameters().len(), "{name}");
+        for spec in kind.parameters() {
+            assert_eq!(
+                serde_json::to_value(spec.parameter).unwrap(),
+                spec.parameter.name()
+            );
+            let bounds: [f64; 3] =
+                serde_json::from_value(entry[spec.parameter.name()].clone()).unwrap();
+            assert_eq!(bounds, [spec.min, spec.max, spec.default], "{name}");
+            assert!((spec.min..=spec.max).contains(&spec.default));
+        }
+    }
+}
+
+fn effect_film(motion: Primitive, easing: MotionEasing) -> Film {
+    let mut film = fixture();
+    let shot = &mut film.sequences[0].beats[0].shots[0];
+    let subject = shot.subjects.iter_mut().find(|s| s.id == "box_a").unwrap();
+    subject.pixel_effects = vec![PixelEffect {
+        id: "split".into(),
+        kind: PixelEffectKind::RgbSplit,
+        parameters: [(PixelParameter::Offset, 4.0)].into(),
+    }];
+    shot.motion[0].primitive = motion;
+    shot.motion[0].easing = easing;
+    film
+}
+fn split_tween(effect: &str, parameter: PixelParameter, to: f64) -> Primitive {
+    Primitive::PixelEffectTween {
+        target: "box_a".into(),
+        effect: effect.into(),
+        parameter,
+        from: None,
+        to,
+    }
+}
+
+#[test]
+fn pixel_effect_tween_realizes_with_custom_curves() {
+    for easing in [
+        MotionEasing::Spring(Spring { bounce: 0.3 }),
+        MotionEasing::CubicBezier(CubicBezier {
+            x1: 0.7,
+            y1: 0.0,
+            x2: 0.2,
+            y2: 1.0,
+        }),
+    ] {
+        let film = effect_film(split_tween("split", PixelParameter::Offset, 40.0), easing);
+        let bytes = serde_json::to_vec(&film).unwrap();
+        assert_eq!(strict_decode::<Film>(&bytes).unwrap(), film);
+        let realized = realize(&film).unwrap();
+        assert_eq!(realized.instructions.len(), 1);
+        assert_eq!(realized.instructions[0].easing, easing);
+        assert_eq!(
+            realized.instructions[0].operation.writes(),
+            [("box_a", "pixel_effect:split:offset".into())]
+        );
+    }
+}
+
+#[test]
+fn pixel_effects_stay_closed_and_absent_from_existing_films() {
+    let encoded = serde_json::to_string(&fixture()).unwrap();
+    assert!(!encoded.contains("pixel_effects"));
+    let linear = MotionEasing::Linear;
+    for rejected in [
+        effect_film(split_tween("split", PixelParameter::Offset, 257.0), linear),
+        effect_film(split_tween("split", PixelParameter::Cell, 4.0), linear),
+        effect_film(split_tween("other", PixelParameter::Offset, 4.0), linear),
+        effect_film(
+            split_tween("split", PixelParameter::Offset, 4.0),
+            MotionEasing::Spring(Spring { bounce: 0.91 }),
+        ),
+        effect_film(
+            split_tween("split", PixelParameter::Offset, 4.0),
+            MotionEasing::CubicBezier(CubicBezier {
+                x1: 1.2,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 1.0,
+            }),
+        ),
+    ] {
+        assert!(rejected.validate().is_err());
+    }
+}
