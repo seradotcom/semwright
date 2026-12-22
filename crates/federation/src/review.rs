@@ -3,9 +3,10 @@
 //! An upstream's `ToolAnnotations` are hints written by the server itself, so they never
 //! lower risk on their own. They only feed a *suggestion* that the owner accepts or changes
 //! with a local command. The accepted risk is stored in the owner registry together with a
-//! fingerprint of everything the server said about the tool (name, title, description,
-//! schemas and annotations). When any of that changes, the review no longer matches and the
-//! tool falls back to `privilege_sensitive`, which asks the operator on every call.
+//! fingerprint of what the server said about the tool: name, title, description, schemas and
+//! annotations. When any of that changes, the review no longer matches and the tool falls
+//! back to `privilege_sensitive`, which asks the operator on every call. A review covers
+//! that description only; it cannot tell what the server does when the tool is called.
 use semwright_types::{Error, Idempotency, Result, Risk};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -68,6 +69,12 @@ impl ReviewedRisk {
                     "Unknown tool risk; use read_only, mutating_reversible, mutating, destructive or code_execution",
                 )
             })
+    }
+    /// Whether the broker asks before a call at this risk, given the owner's
+    /// `confirm_mutations`. This mirrors the policy crate, for text shown to the owner.
+    pub fn asks(self, confirm_mutations: bool) -> bool {
+        let risk = self.risk();
+        risk.sensitive() || (confirm_mutations && risk.mutates())
     }
     /// What the broker does with a call at this risk under default policy.
     pub fn approval(self) -> &'static str {
@@ -139,8 +146,8 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
-/// Digest of everything the upstream says about a tool. A review applies only while this
-/// value is unchanged.
+/// Digest of a tool's name, title, description, schemas and annotations. A review applies
+/// only while this value is unchanged. Icons and `_meta` are left out.
 pub fn tool_fingerprint(tool: &rmcp::model::Tool) -> String {
     let annotations = tool.annotations.as_ref().map(|a| {
         json!({

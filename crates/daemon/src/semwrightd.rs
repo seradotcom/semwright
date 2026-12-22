@@ -73,6 +73,16 @@ fn protected_runtime_paths(runtime: &Path, state: &Path, data_root: Option<&Path
     protected
 }
 
+/// The MCP upstream registry and the folder with bearer tokens of remote upstreams, where
+/// they exist. Both stay out of reach of every filesystem grant.
+fn protected_upstream_paths(registry: &Path) -> Result<Vec<PathBuf>> {
+    let secrets = semwright_federation::remote::secret_directory(registry)?;
+    Ok([registry.to_path_buf(), secrets]
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect())
+}
+
 fn main() {
     let args = Args::parse();
     #[cfg(unix)]
@@ -218,17 +228,8 @@ async fn run(args: Args) -> Result<()> {
         if let Some(path) = &args.config {
             protected.push(path.clone());
         }
-        if let Some(path) = &upstream_registry_path
-            && path.exists()
-        {
-            protected.push(path.clone());
-        }
-        // Bearer tokens of remote upstreams stay out of reach of every filesystem grant.
         if let Some(path) = &upstream_registry_path {
-            let secrets = semwright_federation::remote::secret_directory(path)?;
-            if secrets.exists() {
-                protected.push(secrets);
-            }
+            protected.extend(protected_upstream_paths(path)?);
         }
         for path in config.plugins.iter().chain(&config.drivers) {
             if path.exists() {
@@ -647,6 +648,52 @@ mod data_root_grant_tests {
             protected_runtime_paths(&runtime, &state, None),
             vec![runtime, state]
         );
+    }
+}
+
+#[cfg(test)]
+mod upstream_token_grant_tests {
+    use super::*;
+
+    fn confine(path: &Path, protected: &[PathBuf]) -> Result<()> {
+        let mut config = config::Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "test-scope".into(),
+                path: path.to_path_buf(),
+                read: true,
+                write: false,
+            });
+        config::confine_grants(&config, protected)
+    }
+
+    #[test]
+    fn grants_that_reach_stored_tokens_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let base = temp.path().to_path_buf();
+        #[cfg(not(windows))]
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let config_dir = base.join("config");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        semwright_platform_services::private_directory(&config_dir).unwrap();
+        let registry = config_dir.join("mcp-upstreams.toml");
+        assert!(protected_upstream_paths(&registry).unwrap().is_empty());
+
+        // Only the token folder exists, so only it can cause the refusals below.
+        semwright_federation::remote::save_token(&registry, "figma", "s3cret").unwrap();
+        let secrets = semwright_federation::remote::secret_directory(&registry).unwrap();
+        let protected = protected_upstream_paths(&registry).unwrap();
+        assert_eq!(protected, vec![secrets.clone()]);
+
+        for path in [&secrets, &config_dir, &base] {
+            let error = confine(path, &protected).expect_err("the grant reaches the tokens");
+            assert_eq!(error.code, ErrorCode::PolicyDenied, "{}", path.display());
+        }
+        confine(&workspace, &protected).unwrap();
     }
 }
 

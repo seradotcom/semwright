@@ -651,7 +651,8 @@ pub struct McpConnectOptions {
     /// policy.allow) without asking.
     #[arg(long)]
     pub grant: bool,
-    /// Replace an existing definition with the same name.
+    /// Replace an existing definition with the same name. For the same URL, its tool reviews
+    /// and its stored token are kept unless you give a new token.
     #[arg(long)]
     pub replace: bool,
 }
@@ -718,6 +719,11 @@ pub enum McpUpstream {
     },
     /// Connect, list the server's tools with their suggested and reviewed risk, disconnect.
     Tools {
+        slug: String,
+    },
+    /// Let Semwright use a server that is already connected: adds external-mcp:SLUG to
+    /// policy.allow. Its definition, reviews and token stay as they are.
+    Grant {
         slug: String,
     },
     /// Record the risk of the server's tools. Reviewed read-only tools run without approval.
