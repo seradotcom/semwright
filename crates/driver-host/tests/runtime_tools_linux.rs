@@ -771,7 +771,7 @@ async fn linux_runtime_tool_sessions_last_as_long_as_their_user_sessions() {
         .unwrap_or_else(|error| panic!("session {user}: {error:?}"));
         open.push(started["session"].as_str().unwrap().to_owned());
     }
-    // The next one hears why, in words of the Host.
+    // The next one hears why, in words of the Host, and that nothing was started.
     let full = run("user-16", serde_json::json!({"action":"start"}))
         .await
         .unwrap_err();
@@ -780,6 +780,7 @@ async fn linux_runtime_tool_sessions_last_as_long_as_their_user_sessions() {
         full.message.starts_with("16 sessions already have"),
         "{full:?}"
     );
+    assert!(full.outcome_known, "{full:?}");
 
     // Session 1 is also used by user 2, so it outlives user 1. Session 0 ends with user 0.
     run("user-2", say(&open[1])).await.expect("shared session");
@@ -812,6 +813,13 @@ async fn linux_runtime_tool_sessions_last_as_long_as_their_user_sessions() {
     for id in &open[1..] {
         run("user-2", say(id)).await.expect("the others stay open");
     }
+
+    // The manifest allows a request five seconds. One that needs longer ends alone.
+    let slow = run("user-5", ask(&open[5], "slow")).await.unwrap_err();
+    assert_eq!(slow.code, ErrorCode::Timeout, "{slow:?}");
+    assert!(!slow.outcome_known);
+    run("user-4", say(&open[4])).await.expect("still there");
+    run("user-5", say(&open[5])).await.expect("still open");
 
     // An answer that is too large costs only the answer. A crash is told as what it is.
     let large = run("user-3", ask(&open[3], "answer-too-large"))

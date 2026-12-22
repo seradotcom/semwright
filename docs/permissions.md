@@ -203,7 +203,8 @@ step: *Let the agent work in Notepad?*
   later changes in that application, without another question.
 
 The answer lasts until the application closes or the session ends, and never more than eight
-hours. It is pinned to one run of the program, like the permission above. Changes stay within
+hours. It also ends when the client asks for nothing for 30 minutes, even if the client is still
+open. It is pinned to one run of the program, like the permission above. Changes stay within
 `max_operations_per_minute`, and repeated failures or an uncertain result end it.
 
 These still ask every time: controls without a name or with a risky one, typing or

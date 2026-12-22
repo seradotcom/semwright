@@ -2599,6 +2599,12 @@ async fn one_answer_covers_working_in_one_application() {
     assert!(f.call("ui.set_text", field(&name)).await.ok);
     assert!(approver.asked().is_empty());
 
+    // The answer is for the task. It ends with it, although the client is still there.
+    f.broker.end_session_task(&f.session);
+    let export = f.find("Export").await;
+    assert!(f.call("ui.invoke", press(&export)).await.ok);
+    assert_eq!(approver.asked().len(), 1);
+
     // A control whose name sounds risky asks on its own, without offering the application, and
     // an application answer to that question approves nothing.
     f.desktop.rename("export", "Delete all");
