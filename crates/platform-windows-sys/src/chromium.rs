@@ -43,6 +43,12 @@ pub fn is_chromium_window(hwnd: HWND) -> bool {
     class_name(hwnd).starts_with(WIDGET_CLASS_PREFIX)
 }
 
+/// Whether a top-level window is drawn by a web engine (Chromium or Gecko), so what it shows can
+/// come from any origin.
+pub fn is_web_window(hwnd: HWND) -> bool {
+    is_chromium_window(hwnd) || class_name(hwnd).starts_with("Mozilla")
+}
+
 unsafe extern "system" fn collect_render_host(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: lparam is the &mut Vec passed by render_hosts for this synchronous enumeration.
     let hosts = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };

@@ -2541,3 +2541,178 @@ async fn a_question_names_the_program_and_control_the_broker_found() {
     assert_eq!(f.desktop.invocations(), 0);
     f.broker.shutdown().await;
 }
+
+/// Answers every question the same way and keeps the application offers.
+struct AppApprover {
+    answer: semwright_core::ApprovalAnswer,
+    offers: std::sync::Mutex<Vec<Option<semwright_core::ApplicationOffer>>>,
+}
+impl AppApprover {
+    fn new(access: semwright_core::ApprovedAccess) -> Arc<Self> {
+        Arc::new(Self {
+            answer: semwright_core::ApprovalAnswer::Application(access),
+            offers: std::sync::Mutex::default(),
+        })
+    }
+    /// The offers of the questions asked since the last call.
+    fn asked(&self) -> Vec<Option<semwright_core::ApplicationOffer>> {
+        std::mem::take(&mut self.offers.lock().unwrap())
+    }
+}
+#[async_trait::async_trait]
+impl semwright_core::Approver for AppApprover {
+    async fn approve(
+        &self,
+        approval: semwright_core::Approval,
+        _: CancellationToken,
+    ) -> semwright_types::Result<semwright_core::ApprovalAnswer> {
+        self.offers.lock().unwrap().push(approval.application);
+        Ok(self.answer)
+    }
+}
+fn asking() -> PolicyConfig {
+    PolicyConfig {
+        profile: Profile::Desktop,
+        confirm_mutations: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn one_answer_covers_working_in_one_application() {
+    let approver = AppApprover::new(semwright_core::ApprovedAccess::Work);
+    let f = Fixture::with_approver(asking(), approver.clone());
+    let field = |found: &Value| json!({"ref":found["nodes"][0]["ref"],"text":"Hello"});
+    let press = |found: &Value| json!({"ref":found["nodes"][0]["ref"]});
+
+    let name = f.find("Filename").await;
+    let typed = f.call("ui.set_text", field(&name)).await;
+    assert!(typed.ok, "{typed:?}");
+    let asked = approver.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(!asked[0].as_ref().unwrap().typing_asks);
+
+    // Another control and more typing need no further question.
+    let export = f.find("Export").await;
+    assert!(f.call("ui.invoke", press(&export)).await.ok);
+    let name = f.find("Filename").await;
+    assert!(f.call("ui.set_text", field(&name)).await.ok);
+    assert!(approver.asked().is_empty());
+
+    // A control whose name sounds risky asks on its own, without offering the application, and
+    // an application answer to that question approves nothing.
+    f.desktop.rename("export", "Delete all");
+    let delete = f.find("Delete all").await;
+    assert!(!f.call("ui.invoke", press(&delete)).await.ok);
+    assert_eq!(approver.asked(), vec![None]);
+
+    // Another run of the program starts over.
+    f.desktop.restart_app();
+    f.desktop.rename("export", "Export");
+    let export = f.find("Export").await;
+    assert!(f.call("ui.invoke", press(&export)).await.ok);
+    assert_eq!(approver.asked().len(), 1);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_look_refuses_changes_without_asking_again() {
+    let approver = AppApprover::new(semwright_core::ApprovedAccess::Look);
+    let f = Fixture::with_approver(asking(), approver.clone());
+    let export = f.find("Export").await;
+    let press = json!({"ref":export["nodes"][0]["ref"]});
+    for questions in [1, 0] {
+        let refused = f.call("ui.invoke", press.clone()).await;
+        assert_eq!(refused.error.unwrap().code, ErrorCode::PolicyDenied);
+        assert_eq!(approver.asked().len(), questions);
+    }
+    assert_eq!(f.desktop.invocations(), 0);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_programs_and_typing_into_a_terminal_keep_asking() {
+    let approver = AppApprover::new(semwright_core::ApprovedAccess::Work);
+    let f = Fixture::with_approver(asking(), approver.clone());
+    let export = f.find("Export").await;
+    let press = json!({"ref":export["nodes"][0]["ref"]});
+    f.desktop.set_app_kind(true, false);
+    assert!(!f.call("ui.invoke", press.clone()).await.ok);
+    assert_eq!(approver.asked(), vec![None]);
+
+    f.desktop.set_app_kind(false, true);
+    assert!(f.call("ui.invoke", press).await.ok);
+    assert!(approver.asked()[0].as_ref().unwrap().typing_asks);
+    let name = f.find("Filename").await;
+    let typing = json!({"ref":name["nodes"][0]["ref"],"text":"rm -rf"});
+    assert!(!f.call("ui.set_text", typing).await.ok);
+    assert_eq!(approver.asked(), vec![None]);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_application_answer_works_inside_a_project_and_a_deny_row_wins() {
+    use semwright_policy::{AppAccess, ProjectPolicy, Setting};
+    let approver = AppApprover::new(semwright_core::ApprovedAccess::Work);
+    let f = Fixture::with_approver(asking(), approver.clone());
+    let root = f._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    f.broker
+        .configure_project_policies(&f._dir.path().join("permissions"))
+        .unwrap();
+    let projects = f.broker.projects().unwrap();
+    let editor = semwright_types::AppIdentity {
+        executable: "/opt/fixture/editor".into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    };
+    f.desktop.set_program(Some(editor.clone()));
+    // References taken before the project applies; the fixture's nodes have no process id.
+    let name = f.find("Filename").await;
+    let mut policy = ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        Vec::<String>::new(),
+    )
+    .unwrap();
+    projects.confirm(&policy).unwrap();
+    projects.bind(&f.session, "demo", None).unwrap();
+
+    // The first look at an unlisted application asks; the answer covers the work after it.
+    let find =
+        |name: &str| json!({"selector":{"app":"pid:4242","name":{"value":name,"op":"exact"}}});
+    let found = f.call("ui.find", find("Export")).await;
+    assert!(found.ok, "{found:?}");
+    assert_eq!(approver.asked().len(), 1);
+    let typing = json!({"ref":name["nodes"][0]["ref"],"text":"Hello"});
+
+    // Reading the whole desktop is not work in this application.
+    assert!(!f.call("ui.snapshot", json!({})).await.ok);
+    assert_eq!(approver.asked(), vec![None]);
+
+    // The owner's row wins over the answer given before it.
+    policy.apps.insert(
+        editor.app_key(),
+        AppAccess {
+            look: Setting::Deny,
+            edit: Setting::Deny,
+            executable: None,
+        },
+    );
+    projects.confirm(&policy).unwrap();
+    for (command, args) in [("ui.find", find("Export")), ("ui.set_text", typing.clone())] {
+        let refused = f.call(command, args).await;
+        assert_eq!(refused.error.unwrap().code, ErrorCode::PolicyDenied);
+    }
+    assert!(approver.asked().is_empty());
+
+    // Without the row, the answer still covers typing: nothing was asked for it.
+    policy.apps.clear();
+    projects.confirm(&policy).unwrap();
+    let typed = f.call("ui.set_text", typing).await;
+    assert!(typed.ok, "{typed:?}");
+    assert!(approver.asked().is_empty());
+    f.broker.shutdown().await;
+}
