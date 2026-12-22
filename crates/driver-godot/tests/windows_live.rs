@@ -81,6 +81,18 @@ fn harden(path: &Path) {
     assert!(status.success(), "DACL hardening must succeed");
 }
 
+/// Godot enters its project folder with `SetCurrentDirectory`, which needs the traverse right the
+/// Host's read and write grants leave out. This entry covers folders only, so files stay
+/// non-executable, and names the packages that run with the least privileges.
+fn allow_traverse(path: &Path) {
+    let status = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/grant", "*S-1-15-2-2:(CI)(X)"])
+        .status()
+        .expect("run icacls");
+    assert!(status.success(), "the traverse entry must be added");
+}
+
 fn grant(name: &str, path: &Path, write: bool) -> FilesystemGrant {
     FilesystemGrant {
         name: name.into(),
@@ -251,6 +263,8 @@ async fn real_godot_records_a_movie_and_exports_inside_windows_sandbox() {
     ] {
         std::fs::write(project.path().join(name), text).unwrap();
     }
+    allow_traverse(project.path());
+    allow_traverse(output.path());
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
         .local_addr()
