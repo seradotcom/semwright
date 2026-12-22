@@ -21,9 +21,9 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
-/// How long a shown card waits for an answer. The broker ends any request after five minutes,
-/// so the card must answer, or expire, before that.
-pub const CARD_TIMEOUT: Duration = Duration::from_secs(240);
+/// How long a shown card waits for an answer. Time in the queue does not count, but the broker
+/// still ends a request at its longest lifetime.
+pub const CARD_TIMEOUT: Duration = crate::approval_dialog::APPROVAL_TIMEOUT;
 
 /// Where a card is drawn. The surface reports the pressed button's index through `pressed`.
 pub trait CardSurface: Send + Sync {
@@ -593,6 +593,6 @@ mod tests {
         let (heading, body) = card_question(&approval("driver.blender.light.set", true));
         assert_eq!(heading, "Allow driver.blender.light.set?");
         assert!(body.contains("up to 50 operations or 15 minutes"));
-        assert!(body.contains("No answer within 4 minutes declines."));
+        assert!(body.contains("No answer within 5 minutes declines."));
     }
 }
