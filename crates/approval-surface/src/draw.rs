@@ -2,7 +2,7 @@
 use crate::{
     Indicator,
     card::{
-        Card, DETAILS_INSET, ICON, ICON_TILE, LAST_CALL, MARK, PADDING, Part, Press, Rect, STRIPE,
+        Card, DETAILS_INSET, ICON, LAST_CALL, MARK, PADDING, Part, Press, Rect, STRIPE, time_width,
         toggle_label,
     },
     text::{Fonts, Place, Style},
@@ -253,7 +253,7 @@ fn chevron(pixmap: &mut Pixmap, toggle: Rect, color: Color, open: bool, scale: f
     }
 }
 
-/// The program's icon on a tile, or its first letter while there is none.
+/// The program's icon, or its first letter on a tile while there is none.
 fn draw_program(
     pixmap: &mut Pixmap,
     fonts: &mut Fonts,
@@ -262,14 +262,11 @@ fn draw_program(
     program: &str,
     icon: Option<&IconImage>,
 ) {
-    let size = card.px(ICON_TILE);
+    let size = card.px(ICON);
     let (left, top) = (card.px(PADDING), card.heading_rect.top);
     let tile = Rect::new(left, top, left + size, top + size);
-    let radius = 10.0 * card.scale;
-    rounded(pixmap, tile, radius, theme.details, theme.line, None);
     if let Some(IconImage { pixels }) = icon {
-        let shown = card.px(ICON) as f32;
-        let fit = shown / pixels.width().max(pixels.height()) as f32;
+        let fit = size as f32 / pixels.width().max(pixels.height()) as f32;
         let inset = |length: u32| (size as f32 - length as f32 * fit) / 2.0;
         let place = Transform::from_scale(fit, fit).post_translate(
             left as f32 + inset(pixels.width()),
@@ -282,6 +279,8 @@ fn draw_program(
         pixmap.draw_pixmap(0, 0, pixels.as_ref(), &paint, place, None);
         return;
     }
+    let radius = 9.0 * card.scale;
+    rounded(pixmap, tile, radius, theme.details, theme.details, None);
     let letter: String = program
         .chars()
         .find(|character| character.is_alphanumeric())
@@ -291,7 +290,7 @@ fn draw_program(
         pixmap,
         &letter,
         Style::Title,
-        theme.accent,
+        theme.muted,
         tile,
         Place::Center,
         None,
@@ -314,13 +313,6 @@ pub(crate) fn render(
     let scale = card.scale;
     let client = Rect::new(0, 0, width, height);
     fill(picture, client, theme.background);
-    // A line in Semwright's color, or the warning color for an action that needs care.
-    let stripe = if card.content.warning.is_some() {
-        theme.caution
-    } else {
-        theme.accent
-    };
-    fill(picture, Rect::new(0, 0, width, card.px(STRIPE)), stripe);
 
     // Who is asking, and how many more questions wait.
     let (padding, mark) = (card.px(PADDING), card.px(MARK));
@@ -328,7 +320,7 @@ pub(crate) fn render(
         padding,
         card.px(STRIPE + 14),
         width - padding,
-        card.heading_rect.top - card.px(16),
+        card.heading_rect.top - card.px(12),
     );
     let mark_top = (caption.top + caption.bottom - mark) / 2;
     draw_mark(picture, padding, mark_top, mark);
@@ -339,8 +331,8 @@ pub(crate) fn render(
     fonts.draw(
         picture,
         "Semwright",
-        Style::SmallBold,
-        theme.text,
+        Style::Small,
+        theme.muted,
         name,
         Place::Left,
         None,
@@ -349,13 +341,14 @@ pub(crate) fn render(
     if card.waiting > 0 {
         let waiting = format!("{} more waiting", card.waiting);
         let text = fonts.measure_line(&waiting, Style::Small, scale).0;
+        let (middle, half) = (mark_top + mark / 2, card.px(11));
         let pill = Rect::new(
             caption.right - text - card.px(20),
-            mark_top,
+            middle - half,
             caption.right,
-            mark_top + mark,
+            middle + half,
         );
-        let radius = mark as f32 / 2.0;
+        let radius = half as f32;
         rounded(picture, pill, radius, theme.details, theme.details, None);
         fonts.draw(
             picture,
@@ -385,11 +378,19 @@ pub(crate) fn render(
     draw_footer(picture, fonts, theme, card, armed, now);
     // A thin edge, so the card stands out on a background of its own color.
     for edge in [
+        Rect::new(0, 0, width, 1),
         Rect::new(0, height - 1, width, height),
-        Rect::new(0, card.px(STRIPE), 1, height),
-        Rect::new(width - 1, card.px(STRIPE), width, height),
+        Rect::new(0, 0, 1, height),
+        Rect::new(width - 1, 0, width, height),
     ] {
-        fill(picture, edge, theme.edge);
+        fill(picture, edge, theme.outline);
+    }
+    if card.content.warning.is_some() {
+        fill(
+            picture,
+            Rect::new(0, 0, width, card.px(STRIPE)),
+            theme.caution,
+        );
     }
     Some(pixmap)
 }
@@ -444,7 +445,7 @@ fn draw_body(picture: &mut Pixmap, fonts: &mut Fonts, theme: &Theme, card: &Card
                 fonts.draw(
                     picture,
                     toggle_label(&card.content),
-                    Style::SmallBold,
+                    Style::Small,
                     color,
                     rect,
                     Place::Left,
@@ -502,32 +503,7 @@ fn draw_footer(
     let (scale, top) = (card.scale, card.footer_top);
     fill(picture, Rect::new(0, top, width, height), theme.footer);
     fill(picture, Rect::new(0, top, width, top + 1), theme.line);
-    if let Some((left, part)) = card.time_left(now) {
-        let (bar, text) = if left <= LAST_CALL {
-            (theme.caution, theme.caution)
-        } else {
-            (theme.edge, theme.muted)
-        };
-        let right = (width as f32 * part) as i32;
-        fill(picture, Rect::new(0, top, right, top + card.px(2)), bar);
-        // Rounded up, so it never says 0:00 while an answer still counts.
-        let seconds = left.as_millis().div_ceil(1000);
-        let label = format!("Declines by itself in {}:{:02}", seconds / 60, seconds % 60);
-        let below = card
-            .button_rects
-            .last()
-            .map_or(top, |rect| rect.bottom + card.px(6));
-        fonts.draw(
-            picture,
-            &label,
-            Style::Small,
-            text,
-            Rect::new(0, below, width, height - card.px(10)),
-            Place::Center,
-            None,
-            scale,
-        );
-    }
+    let left = card.time_left(now);
     for (index, (rect, label)) in card
         .button_rects
         .iter()
@@ -552,24 +528,61 @@ fn draw_footer(
         } else {
             (theme.button, theme.edge, theme.text)
         };
-        rounded(picture, *rect, 5.0 * scale, inside, edge, None);
+        rounded(picture, *rect, theme.corner * scale, inside, edge, None);
+        let time = card.time_label(index, left);
+        let room = time
+            .as_ref()
+            .map_or(0, |time| time_width(fonts, time, scale));
+        let inner = rect.inset(card.px(4));
+        let shown = fonts
+            .measure_line(label, Style::Text, scale)
+            .0
+            .min(inner.width() - room);
+        let start = inner.left + (inner.width() - room - shown) / 2;
         fonts.draw(
             picture,
             label,
             Style::Text,
             text,
-            rect.inset(card.px(4)),
-            Place::Center,
+            Rect {
+                left: start,
+                right: start + shown,
+                ..inner
+            },
+            Place::Left,
             None,
             scale,
         );
+        if let Some(time) = &time {
+            // The time is not the label's equal, until it is about to run out.
+            let color = if card.pressed == this || !armed || card.content.primary == Some(index) {
+                text
+            } else if left.is_some_and(|left| left <= LAST_CALL) {
+                theme.hurry
+            } else {
+                theme.muted
+            };
+            fonts.draw(
+                picture,
+                time,
+                Style::Text,
+                color,
+                Rect {
+                    left: start + shown + card.px(5),
+                    ..inner
+                },
+                Place::Left,
+                None,
+                scale,
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Appearance, CardContent};
+    use crate::{Appearance, CardContent, theme::System};
     use std::time::Duration;
 
     fn sample() -> CardContent {
@@ -584,6 +597,7 @@ mod tests {
             executable: None,
             buttons: vec!["For this task".into(), "Only look".into(), "Decline".into()],
             primary: Some(0),
+            decline: Some(2),
             expires_in: Some(Duration::from_secs(300)),
         }
     }
@@ -594,14 +608,30 @@ mod tests {
         let Ok(mut fonts) = Fonts::new() else {
             return;
         };
-        for (name, appearance, scale) in [
-            ("light", Appearance::Light, 1.0),
-            ("dark", Appearance::Dark, 2.0),
-            ("light-150", Appearance::Light, 1.5),
+        let plain = CardContent {
+            warning: None,
+            notes: String::new(),
+            details_open: false,
+            ..sample()
+        };
+        let timeless = CardContent {
+            expires_in: None,
+            ..plain.clone()
+        };
+        let (light, dark) = (Appearance::Light, Appearance::Dark);
+        for (name, system, content, waiting, appearance, scale) in [
+            ("linux-light", System::Linux, &plain, 4, light, 2.0),
+            ("linux-dark", System::Linux, &plain, 4, dark, 2.0),
+            ("linux-no-time", System::Linux, &timeless, 0, light, 2.0),
+            ("linux-warning", System::Linux, &sample(), 1, dark, 1.5),
+            ("mac-light", System::Mac, &plain, 4, light, 2.0),
+            ("mac-dark", System::Mac, &plain, 4, dark, 2.0),
+            ("mac-no-time", System::Mac, &timeless, 0, dark, 2.0),
+            ("mac-warning", System::Mac, &sample(), 1, light, 1.0),
         ] {
-            let mut card = Card::new(1, sample(), 2);
+            let mut card = Card::new(1, content.clone(), waiting);
             card.arrange(&mut fonts, scale, (1920, 1080));
-            let theme = Theme::of(appearance);
+            let theme = Theme::of(system, appearance);
             let picture = render(&card, &mut fonts, &theme, None, true, Instant::now()).unwrap();
             assert!(picture.pixels().iter().all(|pixel| pixel.alpha() == 255));
             // Every button is inside the footer, and its fill was drawn.
@@ -624,6 +654,22 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn the_time_is_on_the_button_that_says_no_and_moves_nothing() {
+        let Ok(mut fonts) = Fonts::new() else {
+            return;
+        };
+        let card = Card::new(1, sample(), 0);
+        let at = |millis| card.time_label(2, Some(Duration::from_millis(millis)));
+        assert_eq!(at(300_000).as_deref(), Some("(5:00)"));
+        assert_eq!(at(59_001).as_deref(), Some("(1:00)"));
+        assert_eq!(at(1).as_deref(), Some("(0:01)"));
+        assert_eq!(card.time_label(0, card.time_left(Instant::now())), None);
+        assert_eq!(card.time_label(2, None), None);
+        let mut width = |time| time_width(&mut fonts, time, 1.0);
+        assert_eq!(width("(5:00)"), width("(1:11)"));
     }
 
     #[test]

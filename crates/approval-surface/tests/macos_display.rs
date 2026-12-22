@@ -99,6 +99,7 @@ mod mac {
                 program: Some("Notes".into()),
                 buttons: vec!["Approve once".into(), "Decline".into()],
                 primary: Some(0),
+                decline: Some(1),
                 expires_in: Some(Duration::from_secs(300)),
                 ..Default::default()
             },

@@ -8,18 +8,17 @@ use std::time::{Duration, Instant};
 
 /// How long a card must have been on screen before a press on it counts.
 pub(crate) const ARMING_DELAY: Duration = Duration::from_millis(700);
-/// The countdown stands out from here on.
+/// The time left stands out from here on.
 pub(crate) const LAST_CALL: Duration = Duration::from_secs(30);
 
-// Layout in pixels at normal scale, equal to the Windows card's.
+// Layout in pixels at normal scale.
 const CARD_WIDTH: i32 = 440;
 const MARGIN: i32 = 16;
-pub(crate) const PADDING: i32 = 22;
-pub(crate) const MARK: i32 = 22;
+pub(crate) const PADDING: i32 = 20;
+pub(crate) const MARK: i32 = 16;
 pub(crate) const STRIPE: i32 = 3;
-pub(crate) const ICON_TILE: i32 = 48;
-pub(crate) const ICON: i32 = 32;
-const ICON_GAP: i32 = 16;
+pub(crate) const ICON: i32 = 40;
+const ICON_GAP: i32 = 14;
 pub(crate) const DETAILS_INSET: i32 = 8;
 const GAP: i32 = 8;
 const BUTTON_HEIGHT: i32 = 32;
@@ -179,7 +178,7 @@ impl Card {
         let width = px(CARD_WIDTH).min(room.0 - 2 * px(MARGIN)).max(px(200));
         let inner = width - 2 * padding;
         let beside = if self.content.program.is_some() {
-            px(ICON_TILE + ICON_GAP)
+            px(ICON + ICON_GAP)
         } else {
             0
         };
@@ -187,7 +186,13 @@ impl Card {
             .content
             .buttons
             .iter()
-            .map(|label| fonts.measure_line(label, Style::Text, scale).0 + 2 * px(BUTTON_PADDING))
+            .enumerate()
+            .map(|(index, label)| {
+                // Room for the time from the start, so nothing moves as it runs.
+                let time = self.time_label(index, self.content.expires_in);
+                let time = time.map_or(0, |time| time_width(fonts, &time, scale));
+                fonts.measure_line(label, Style::Text, scale).0 + time + 2 * px(BUTTON_PADDING)
+            })
             .collect();
         let caption = fonts.measure_line("Semwright", Style::Small, scale).1;
         let text = inner - beside;
@@ -196,22 +201,17 @@ impl Card {
             .1;
         let (parts, body_height) = body_parts(fonts, &self.content, text, scale);
 
-        let heading_top = px(STRIPE + 14) + caption.max(px(MARK)) + px(16);
+        let heading_top = px(STRIPE + 14) + caption.max(px(MARK)) + px(12);
         let body_top = heading_top + heading + px(4);
         let button_height = px(BUTTON_HEIGHT);
         let placed = arrange_buttons(&widths, inner, gap);
         let rows = placed.last().map_or(0, |(row, _, _)| row + 1);
-        let countdown = if self.content.expires_in.is_some() {
-            px(6) + caption
-        } else {
-            0
-        };
-        let footer = 2 * px(14) + rows * button_height + (rows - 1).max(0) * gap + countdown;
-        let below = px(18) + footer;
+        let footer = 2 * px(14) + rows * button_height + (rows - 1).max(0) * gap;
+        let below = px(12) + footer;
         let body_visible = body_height.min((room.1 * 17 / 20 - body_top - below).max(px(48)));
         // Never shorter than the icon beside the text.
         let content =
-            (body_top + body_visible).max(heading_top + if beside > 0 { px(ICON_TILE) } else { 0 });
+            (body_top + body_visible).max(heading_top + if beside > 0 { px(ICON) } else { 0 });
         // Wayland takes only pictures whose sides are whole multiples of the scale.
         let grid = scale.ceil() as i32;
         let height = (content + below + grid - 1) / grid * grid;
@@ -321,12 +321,33 @@ impl Card {
         std::mem::replace(&mut self.scroll, next) != next
     }
 
-    /// The time left and the part of the whole it is.
-    pub fn time_left(&self, now: Instant) -> Option<(Duration, f32)> {
+    pub fn time_left(&self, now: Instant) -> Option<Duration> {
         let whole = self.content.expires_in?;
-        let left = whole.saturating_sub(now.saturating_duration_since(self.created));
-        Some((left, left.as_secs_f32() / whole.as_secs_f32().max(0.001)))
+        Some(whole.saturating_sub(now.saturating_duration_since(self.created)))
     }
+
+    /// The time to show after the label of button `index`.
+    pub fn time_label(&self, index: usize, left: Option<Duration>) -> Option<String> {
+        let left = left.filter(|_| self.content.decline == Some(index))?;
+        // Rounded up, so it never says 0:00 while an answer still counts.
+        let seconds = left.as_millis().div_ceil(1000);
+        Some(format!("({}:{:02})", seconds / 60, seconds % 60))
+    }
+}
+
+/// The space `time` and the gap before it take, the same for every time as long.
+pub(crate) fn time_width(fonts: &mut Fonts, time: &str, scale: f32) -> i32 {
+    let widest: String = time
+        .chars()
+        .map(|character| {
+            if character.is_ascii_digit() {
+                '0'
+            } else {
+                character
+            }
+        })
+        .collect();
+    fonts.measure_line(&widest, Style::Text, scale).0 + px(5, scale)
 }
 
 pub(crate) fn px(value: i32, scale: f32) -> i32 {
@@ -365,7 +386,7 @@ fn body_parts(
         place(Part::Notes, (width, height), 10);
     }
     if !content.details.is_empty() {
-        let (text, height) = fonts.measure_line(toggle_label(content), Style::SmallBold, scale);
+        let (text, height) = fonts.measure_line(toggle_label(content), Style::Small, scale);
         place(Part::Toggle, (text + px(14), height + px(8)), 6);
         if content.details_open {
             let inset = px(DETAILS_INSET);
