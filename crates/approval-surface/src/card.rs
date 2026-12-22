@@ -144,6 +144,13 @@ pub(crate) struct Card {
 
 impl Card {
     pub fn new(id: u64, content: CardContent, waiting: usize) -> Self {
+        debug_assert!(
+            content.expires_in.is_none()
+                || content
+                    .decline
+                    .is_some_and(|index| index < content.buttons.len()),
+            "a card that runs out has to name the button that shows the time"
+        );
         Self {
             id,
             content,

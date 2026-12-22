@@ -112,6 +112,6 @@ pub struct CardContent {
     /// The button that says no. Running out of time counts as the same answer, so the time left
     /// is shown on it.
     pub decline: Option<usize>,
-    /// How long the question stays open. Only the caller ends it.
+    /// How long the question stays open. Only the caller ends it. Needs `decline`.
     pub expires_in: Option<Duration>,
 }

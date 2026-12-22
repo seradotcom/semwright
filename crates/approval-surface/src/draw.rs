@@ -515,7 +515,8 @@ fn draw_footer(
         let (inside, edge, text) = if card.pressed == this {
             (theme.pressed, theme.pressed, theme.pressed_text)
         } else if !armed {
-            (theme.footer, theme.line, theme.disabled)
+            // The edge shows where the buttons will be.
+            (theme.footer, theme.button, theme.disabled)
         } else if card.content.primary == Some(index) {
             let color = if hot {
                 theme.accent_hover

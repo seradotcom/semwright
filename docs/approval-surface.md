@@ -106,5 +106,6 @@ On a Mac, also check:
     through, such as a screen annotation tool, draw over a button, and click it. Record whether the
     card answers.
 12. No Dock icon, and nothing new in the menu bar but the status icon, while a card is open.
+13. The shadow must follow the rounded corners, also after **Details** opens and closes.
 
 Record the system version, the processor, the screens and their scale, and the result of each step.
