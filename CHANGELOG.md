@@ -47,6 +47,12 @@
   web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
   or Run still ask. See
   [App permissions](docs/permissions.md#app-permissions-windows).
+- Blender: the first command of a session waits up to 60 seconds for Blender to start, and only then
+  does its own time begin. Before, the wait counted against the command, so a slow first start, which
+  is common on Windows, ended in a timeout and closed the Blender that was about to answer.
+- Blender sessions run inside the Windows Driver Host sandbox, as they do on Linux: objects, Cycles
+  renders, images from the workspace and saving. Setup is in
+  [Blender on Windows](crates/driver-blender/README.md#windows).
 - Windows: a UI reference no longer goes stale because another application's windows changed.
   An approved action failed with `StaleReference` when anything on the desktop moved while the
   person read the question, including Semwright's own window. References still end when their
