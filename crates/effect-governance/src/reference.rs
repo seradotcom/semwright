@@ -358,6 +358,9 @@ struct Session {
 pub struct ReferenceAdapter {
     schema: ApiSchema,
     session: Mutex<Session>,
+    /// Planted defect for conformance tests: a property that is declared managed but
+    /// silently reverts to its constructor default on save.
+    unpersisted: Option<String>,
 }
 
 impl Default for ReferenceAdapter {
@@ -375,6 +378,16 @@ impl ReferenceAdapter {
         Self {
             schema: reference_schema(),
             session: Mutex::new(Session::default()),
+            unpersisted: None,
+        }
+    }
+
+    /// An adapter whose saves drop `property`, as a buggy adapter would. Only for
+    /// proving that the conformance kit catches a managed property that does not persist.
+    pub fn with_unpersisted(property: &str) -> Self {
+        Self {
+            unpersisted: Some(property.into()),
+            ..Self::new()
         }
     }
 
@@ -404,6 +417,20 @@ impl ReferenceAdapter {
             .get(path)
             .cloned()
             .ok_or_else(|| invalid(format!("unknown source document {path}")))
+    }
+}
+
+fn revert(node: &mut ToyNode, property: &str) {
+    let fresh = if node.kind == LAYER {
+        ToyNode::layer()
+    } else {
+        ToyNode::item(MODES[0])
+    };
+    if let Some(default) = fresh.values.get(property) {
+        node.values.insert(property.into(), default.clone());
+    }
+    for child in node.items.values_mut().chain(node.layers.iter_mut()) {
+        revert(child, property);
     }
 }
 
@@ -615,11 +642,19 @@ impl EffectAdapter for ReferenceAdapter {
 
     async fn save_and_reopen(&self) -> Result<StateTree> {
         let mut session = self.session()?;
-        let (path, document) = session
+        let (path, mut document) = session
             .open
             .clone()
             .ok_or_else(|| invalid("no document is open"))?;
-        session.documents.insert(path, document.clone());
+        if let Some(property) = &self.unpersisted {
+            for members in document.roots.values_mut() {
+                for node in members.values_mut() {
+                    revert(node, property);
+                }
+            }
+        }
+        session.documents.insert(path.clone(), document.clone());
+        session.open = Some((path, document.clone()));
         session.saves += 1;
         document_state(&self.schema, &document)
     }
