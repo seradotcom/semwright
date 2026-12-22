@@ -65,6 +65,30 @@ regenerated with `scripts/godot/gen_adoption_classes.py`.
   `node.remove` on any subtree that contains one. A contract test loads a real GDExtension to
   prove it (`integrations/godot/tests/adoption_contract.gd`).
 
+### Instanced, inherited and shared data in Godot
+
+A Godot editor accepts some changes that it then leaves out of the saved scene. Semwright checks
+for them before the change, so an operation that reports success is one that survives a save.
+
+- **Opening a scene.** If Godot cannot open it, `scene.open` fails and names the missing files, or
+  says that the project needs the .NET edition of Godot. The scene that was open stays open.
+- **Nodes inside an instanced scene** are refused unless a person turned on Editable Children for
+  that instance. The refusal names the scene to open instead. The instance itself can be changed,
+  moved or removed. With Editable Children on, properties can change but nodes can only be
+  removed, renamed or moved in their own scene.
+- **Nodes inherited from a base scene** can change their properties. They are removed, renamed or
+  moved in the base scene.
+- **Paths to a node.** `node.rename` and `node.reparent` update the animation tracks and node paths
+  stored in the scene, and list the nodes they updated in `affected`. Paths written in a script, or
+  in an animation kept in another file, are not rewritten: the operation is refused and names them.
+  `node.remove` is refused while something in the scene still points at the node.
+- **Resources kept in their own file**, such as an animation library or a navigation mesh, are
+  written to that file as part of the change, which affects every scene that uses it. Resources
+  that belong to an add-on or to an imported model are refused.
+- **`scene.save`** lists in `affected` every other file Godot wrote with the scene.
+
+`integrations/godot/tests/persistence_contract.gd` tests these rules in the real engine.
+
 ## Blender
 
 `driver.blender.adoption.scan` maps the `.blend` file open in the driver session. Open the
@@ -92,6 +116,8 @@ project with `driver.blender.file.open` first.
 - C# and `@tool` GDScript edits are not verified, so those files are protected.
 - Godot node protection depends on the class registry of the running editor; the offline scan
   can only infer GDExtension classes by name.
+- Node paths that a script builds at run time, and paths that other scenes store to a node of the
+  open scene, are not found when that node is renamed, moved or removed.
 - Protection covers the scene open in the editor and the files a command names. Changes that a
   scene's own scripts make at run time are outside Semwright's control.
 - Blender modifier inputs report the modifier's name as their group, not the node group's panel.

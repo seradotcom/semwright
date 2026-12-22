@@ -7,6 +7,19 @@
   every unsaved change in it was lost.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
+- Godot: edits to existing projects no longer get lost or land in the wrong place.
+  - `scene.open` fails when Godot could not open the scene. Before, it reported success and the
+    next edit went to the scene that was open before.
+  - Changes that Godot does not save, inside instanced scenes or to the structure of inherited
+    ones, are refused and name the scene to open instead.
+  - Renaming or moving a node updates the animation tracks and node paths stored in the scene.
+    Renaming, moving or removing a node is refused when it would break paths that cannot be
+    updated, such as those in scripts.
+  - Changing an animation, curve or navigation mesh kept in its own file writes that file.
+  - `scene.save` lists every file Godot wrote.
+  - These refusals reach the client through the broker with their message, the affected names as
+    `candidates` and a known outcome, like the shared-data refusal in Blender.
+  See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
