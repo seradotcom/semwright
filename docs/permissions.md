@@ -359,7 +359,8 @@ integration are free-form input and always ask. The name comes from the process 
 was issued for, never from the window title or from anything a client sends. A program
 installed in another folder, including a new version of an app whose installer gives every
 version its own folder, is another application and starts under the row for applications that
-are not listed. The broker keeps the programs that operations in a project were about since it
+are not listed. An `exe:` row names a path, not the file's contents or its signature: whatever
+program is at that path later gets the row. The broker keeps the programs that operations in a project were about since it
 started, so a permissions surface can offer them to the owner by name.
 
 ### Task limits
