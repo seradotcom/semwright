@@ -57,7 +57,11 @@ const REQUEST_LIFETIME: Duration = Duration::from_secs(APPROVAL_TIMEOUT.as_secs(
 /// A client that waits for an answer sends nothing meanwhile, so its connection outlives the
 /// request it waits for.
 const CONNECTION_IDLE_EXPIRY: Duration = Duration::from_secs(REQUEST_LIFETIME.as_secs() + 30);
+/// A session whose client has gone. `semwright-mcp` calls in every ten minutes while it runs, so a
+/// quiet chat keeps its session and the applications open in it.
 const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(1800);
+/// How often the broker looks for sessions to end. A much longer gap means the computer slept.
+const SESSION_CHECK: Duration = Duration::from_secs(60);
 
 /// Session-scoped broker state the IPC layer must consult before forgetting a session.
 trait SessionOwner {
@@ -85,6 +89,7 @@ struct Sessions {
     entries: Mutex<BTreeMap<String, Session>>,
     limit: usize,
     idle_expiry: Duration,
+    checked: Mutex<Instant>,
 }
 impl Default for Sessions {
     fn default() -> Self {
@@ -97,6 +102,7 @@ impl Sessions {
             entries: Mutex::new(BTreeMap::new()),
             limit: limit.clamp(MIN_MAX_SESSIONS, MAX_MAX_SESSIONS),
             idle_expiry: SESSION_IDLE_EXPIRY,
+            checked: Mutex::new(Instant::now()),
         }
     }
     /// Disconnected, with no in-flight request and no unfinished job. Revoking such a
@@ -118,20 +124,51 @@ impl Sessions {
         }
         usage
     }
-    fn handshake(&self, ticket: Option<String>, owner: &dyn SessionOwner) -> Result<String> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| Error::new(ErrorCode::Internal, "Session store lock poisoned"))?;
+    /// Forget the sessions whose client has gone, except `returning`, whose client is here now.
+    fn expire(
+        &self,
+        entries: &mut BTreeMap<String, Session>,
+        returning: Option<&String>,
+        owner: &dyn SessionOwner,
+    ) {
+        if let Ok(mut checked) = self.checked.lock() {
+            // On some systems the clock runs while the computer sleeps. No client could call in
+            // during that time, so it does not count against any of them.
+            let asleep = checked.elapsed().saturating_sub(SESSION_CHECK * 2);
+            if !asleep.is_zero() {
+                for session in entries.values_mut() {
+                    session.touched = (session.touched + asleep).min(Instant::now());
+                }
+            }
+            *checked = Instant::now();
+        }
         let expired: Vec<_> = entries
             .iter()
-            .filter(|(id, s)| s.touched.elapsed() > self.idle_expiry && Self::idle(id, s, owner))
+            .filter(|(id, s)| {
+                s.touched.elapsed() > self.idle_expiry
+                    && Self::idle(id, s, owner)
+                    && Some(*id) != returning
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
             entries.remove(&id);
             owner.revoke(&id);
         }
+    }
+    /// The periodic check: without it the applications of the last client would stay open until
+    /// another one connects.
+    fn check(&self, owner: &dyn SessionOwner) {
+        if let Ok(mut entries) = self.entries.lock() {
+            self.expire(&mut entries, None, owner);
+        }
+    }
+    fn handshake(&self, ticket: Option<String>, owner: &dyn SessionOwner) -> Result<String> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Session store lock poisoned"))?;
+        self.expire(&mut entries, ticket.as_ref(), owner);
         if let Some(ticket) = ticket {
             valid_id(&ticket)?;
             let session=entries.get_mut(&ticket).ok_or_else(||Error::new(ErrorCode::StaleReference,"Broker session expired or belongs to an earlier broker process; reconnect with a fresh session"))?;
@@ -639,9 +676,12 @@ pub async fn serve_with_options(
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
     let mut accept_errors = AcceptErrors::default();
+    let mut check = tokio::time::interval(SESSION_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _=stop.cancelled()=>break,
+            _=check.tick()=>sessions.check(&*broker),
             joined=handlers.join_next(),if !handlers.is_empty()=>{let _=joined;},
             accepted=listener.accept()=>{
                 let stream = match accepted {
@@ -701,10 +741,13 @@ pub async fn serve_reserved_windows_endpoint(
     let mut handlers = JoinSet::new();
     let WindowsEndpointReservation { path, mut listener } = reservation;
     let mut accept_errors = AcceptErrors::default();
+    let mut check = tokio::time::interval(SESSION_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             _=stop.cancelled()=>break,
+            _=check.tick()=>sessions.check(&*broker),
             joined=handlers.join_next(),if !handlers.is_empty()=>{let _=joined;},
             connected=listener.connect()=>{
                 if let Err(error) = connected {
@@ -951,6 +994,68 @@ mod tests {
         let revoked = owner.revoked.lock().unwrap().clone();
         assert_eq!(revoked.len(), 2);
         assert!(revoked.contains(&working) && revoked.contains(&other));
+    }
+
+    #[test]
+    fn a_client_that_is_still_there_keeps_its_session() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions {
+            idle_expiry: Duration::from_millis(500),
+            ..Sessions::default()
+        };
+        let quiet = sessions.handshake(None, &owner).unwrap();
+        let gone = sessions.handshake(None, &owner).unwrap();
+        for id in [&quiet, &gone] {
+            sessions.detach(id);
+            age(&sessions, id);
+        }
+        // Back after the limit, and nobody looked in between: the session is still its own.
+        assert_eq!(
+            sessions.handshake(Some(quiet.clone()), &owner).unwrap(),
+            quiet
+        );
+        assert_eq!(*owner.revoked.lock().unwrap(), vec![gone]);
+        sessions.detach(&quiet);
+        sessions.check(&owner);
+        assert_eq!(owner.revoked.lock().unwrap().len(), 1);
+        // Nobody has to connect for a session to end.
+        age(&sessions, &quiet);
+        sessions.check(&owner);
+        assert_eq!(owner.revoked.lock().unwrap().last(), Some(&quiet));
+        assert!(sessions.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_time_a_computer_sleeps_does_not_end_a_session() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::default();
+        let id = sessions.handshake(None, &owner).unwrap();
+        sessions.detach(&id);
+        // As if the last check and the last contact were nine hours ago, both before the sleep.
+        let slept = Duration::from_secs(9 * 3600);
+        let Some(before) = Instant::now().checked_sub(slept) else {
+            return; // The clock started less than nine hours ago.
+        };
+        sessions
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .touched = before;
+        *sessions.checked.lock().unwrap() = before;
+        sessions.check(&owner);
+        assert!(owner.revoked.lock().unwrap().is_empty());
+        // Awake the whole time, the same silence ends it.
+        sessions
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .touched = before;
+        sessions.check(&owner);
+        assert_eq!(*owner.revoked.lock().unwrap(), vec![id]);
     }
 
     #[tokio::test]

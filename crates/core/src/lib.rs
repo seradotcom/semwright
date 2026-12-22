@@ -859,6 +859,9 @@ impl Broker {
         if let Ok(catalog) = self.registry.read() {
             for lease in catalog.providers.values() {
                 lease.operation_gate.revoke_session(session);
+                if let Some(driver) = &lease.host_driver {
+                    driver.end_user_session(session);
+                }
             }
         }
         if let Ok(mut jobs) = self.jobs.lock() {

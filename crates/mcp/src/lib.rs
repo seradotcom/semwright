@@ -18,7 +18,7 @@ use semwright_types::{
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -35,11 +35,16 @@ const MAPPINGS: [(&str, &str); 10] = [
     ("capabilities_describe", "capabilities.describe"),
     ("semwright_route_plan", "route.plan"),
 ];
+/// How often a quiet server calls in, so the broker keeps its session: a third of the time after
+/// which the broker takes a client for gone and closes the applications open in its session.
+const PRESENCE: Duration = Duration::from_secs(600);
+
 #[derive(Clone)]
 pub struct Server {
     socket: PathBuf,
     ticket: Option<PathBuf>,
     session: Arc<Mutex<Option<String>>>,
+    presence: Arc<OnceLock<()>>,
     tools: Arc<Vec<Tool>>,
     autostart: Option<Arc<autostart::Autostart>>,
 }
@@ -49,6 +54,7 @@ impl Server {
             socket,
             ticket,
             session: Arc::new(Mutex::new(None)),
+            presence: Arc::new(OnceLock::new()),
             tools: Arc::new(tools()?),
             autostart: None,
         })
@@ -118,6 +124,13 @@ impl Server {
             Client::connect(&self.socket, None).await?
         };
         *ticket = Some(client.session.clone());
+        self.presence.get_or_init(|| {
+            tokio::spawn(stay_present(
+                self.socket.clone(),
+                Arc::downgrade(&self.session),
+                PRESENCE,
+            ));
+        });
         Ok(client)
     }
     async fn forward(&self, request: ExecuteRequest, ct: CancellationToken) -> Envelope {
@@ -739,8 +752,78 @@ impl ServerHandler for Server {
         ))
     }
 }
+/// Call in with the session's ticket until the server is gone. Each command opens its own
+/// connection, so between commands the broker cannot tell a quiet chat from one that was closed.
+async fn stay_present(socket: PathBuf, session: Weak<Mutex<Option<String>>>, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        let ticket = session.lock().await.clone();
+        if let Some(ticket) = ticket {
+            // A broker that is not there, or no longer knows the ticket, is for the next command
+            // to handle.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(6),
+                Client::connect(&socket, Some(ticket)),
+            )
+            .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiet_server_calls_in_until_it_is_gone() {
+        use super::*;
+        use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("broker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let session = Arc::new(Mutex::new(None));
+        let every = Duration::from_millis(40);
+        let task = tokio::spawn(stay_present(socket, Arc::downgrade(&session), every));
+        // Before the first command there is no session to keep.
+        assert!(
+            tokio::time::timeout(every * 5, listener.accept())
+                .await
+                .is_err()
+        );
+        let ticket = unique_id();
+        *session.lock().await = Some(ticket.clone());
+        for _ in 0..3 {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("it calls in")
+                .unwrap();
+            let hello: ClientMessage = read_frame(&mut stream).await.unwrap();
+            let ClientMessage::Hello {
+                version,
+                session: Some(asked),
+            } = hello
+            else {
+                panic!("expected the ticket of the session");
+            };
+            assert_eq!(asked, ticket);
+            let welcome = ServerMessage::Welcome {
+                version,
+                session: asked,
+                approval_questions: false,
+            };
+            write_frame(&mut stream, &welcome).await.unwrap();
+        }
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(8), task)
+            .await
+            .expect("it stops with its server")
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn a_question_settled_elsewhere_closes_the_client_form() {
         use rmcp::{
