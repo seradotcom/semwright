@@ -1,9 +1,11 @@
 name: V1 multiplatform distribution
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 
 on:
   workflow_call:
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'release-readiness.json'
       - 'tests/python/test_release_admission.py'
@@ -37,6 +39,7 @@ env:
 
 jobs:
   staging-admission:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Staging admission (not publication)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -49,6 +52,7 @@ jobs:
       - run: python3 -m unittest discover -s tests/python -p test_staging_bundle.py -v
 
   linux:
+    if: ${{ github.event.pull_request.draft != true }}
     needs: staging-admission
     name: Linux ${{ matrix.arch }} packages
     strategy:
@@ -106,6 +110,7 @@ jobs:
           retention-days: 30
 
   windows:
+    if: ${{ github.event.pull_request.draft != true }}
     needs: staging-admission
     name: Windows ${{ matrix.arch }} portable ZIP
     strategy:
@@ -163,6 +168,7 @@ jobs:
           retention-days: 30
 
   macos:
+    if: ${{ github.event.pull_request.draft != true }}
     needs: staging-admission
     name: macOS ${{ matrix.arch }} portable archive
     strategy:
@@ -221,6 +227,7 @@ jobs:
           retention-days: 30
 
   manifest:
+    if: ${{ github.event.pull_request.draft != true }}
     name: V1 distribution manifest
     needs: [linux, windows, macos]
     runs-on: ubuntu-24.04
@@ -248,6 +255,7 @@ jobs:
           retention-days: 30
 
   mcpb:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Claude Desktop bundles (.mcpb)
     # Built only from the certified portable packages, after the manifest job has
     # verified every package, so a bundle never carries uncertified binaries.
