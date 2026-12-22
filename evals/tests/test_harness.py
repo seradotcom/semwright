@@ -49,7 +49,7 @@ class ToolsetTests(unittest.TestCase):
         self.assertIn("allow_shared", tools["driver.blender.semantic.property.set"].input_schema["properties"])
 
     def test_shared_hints_match_the_driver(self):
-        source = SHARED_DATA_RS.read_text()
+        source = SHARED_DATA_RS.read_text(encoding="utf-8")
         for hint in toolsets.SHARED_HINTS.values():
             self.assertIn(json.dumps(hint), source)
 
