@@ -76,7 +76,7 @@ impl Effect {
         )
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::CreateFile => "create files",
             Self::ModifyFile => "modify existing files",
@@ -128,7 +128,7 @@ impl Never {
         }
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Delete => "never delete".into(),
             Self::Overwrite => "never overwrite existing files".into(),
@@ -255,6 +255,11 @@ impl Rule {
                 "This class of operation asks every time and cannot be remembered",
             ));
         }
+        if request.app.is_none() || request.provider_version.is_none() {
+            return Err(Error::invalid(
+                "An operation can be remembered only when its application and integration version are known",
+            ));
+        }
         if let Some(effect) = request.effects.iter().find(|effect| !effect.delegable()) {
             return Err(Error::invalid(format!(
                 "An operation that would {} cannot be remembered",
@@ -365,8 +370,12 @@ impl Rule {
             .collect::<Vec<_>>()
             .join(", ");
         let mut text = format!("{commands} ({})", self.provider);
-        if let Some(app) = &self.app {
-            text.push_str(&format!(" in {app}"));
+        match &self.app {
+            Some(app) => text.push_str(&format!(" in {app}")),
+            None => text.push_str(" in any application"),
+        }
+        if self.provider_version.is_none() {
+            text.push_str(", kept across integration updates");
         }
         match &self.folder {
             Some(folder) => text.push_str(&format!(", only inside {folder}/")),
@@ -459,10 +468,25 @@ impl TaskLimit {
         {
             return Some("This task is limited to other applications");
         }
-        if let (Some(folders), Some(path)) = (&self.folders, request.path)
-            && !(relative(path) && folders.iter().any(|folder| within(path, folder)))
-        {
-            return Some("This task is limited to other folders of the project");
+        if let Some(folders) = &self.folders {
+            if request.effects.contains(&Effect::OutsideProject) {
+                return Some("This task is limited to folders of the project");
+            }
+            match request.path {
+                Some(path) => {
+                    if !(relative(path) && folders.iter().any(|folder| within(path, folder))) {
+                        return Some("This task is limited to other folders of the project");
+                    }
+                }
+                // A change whose target the broker cannot place inside the allowed folders
+                // is refused; looking without a file target is not bound to a folder.
+                None if request.risk.mutates() => {
+                    return Some(
+                        "This task is limited to some folders and the target of this change is not known",
+                    );
+                }
+                None => {}
+            }
         }
         None
     }
@@ -509,6 +533,8 @@ pub enum Source {
     FreeForm,
     Rule(String),
     Rows,
+    /// The policy is on hold until the owner confirms it again.
+    Held,
 }
 
 /// A verdict with the reason an owner needs to understand and resolve it.
@@ -547,7 +573,9 @@ impl Outcome {
     }
 }
 
-/// Current facts a stored policy is checked against before it authorizes anything.
+/// Current facts a stored policy is checked against before it authorizes anything. An
+/// application or provider that is absent from the maps is not running or not installed now:
+/// nothing can be done through it, so its rules are left as they are until it is seen again.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Conditions {
     /// Real project folder, after resolving links.
@@ -594,6 +622,10 @@ pub struct ProjectPolicy {
     pub never: BTreeSet<Never>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Why the whole policy is on hold. While set, nothing is allowed without a question;
+    /// denials still apply. Only the owner can lift it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 impl ProjectPolicy {
@@ -643,6 +675,7 @@ impl ProjectPolicy {
             .into(),
             never: BTreeSet::new(),
             rules: Vec::new(),
+            held: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -678,6 +711,18 @@ impl ProjectPolicy {
                 "Project policy has an unsupported version, identity or size",
             ));
         }
+        if self.other_apps.executable.is_some() {
+            return Err(Error::invalid(
+                "Only a listed application can be tied to one program",
+            ));
+        }
+        if self
+            .held
+            .as_deref()
+            .is_some_and(|reason| !bounded(reason, MAX_TEXT))
+        {
+            return Err(Error::invalid("Project policy hold reason is too long"));
+        }
         if let Some((effect, _)) = self
             .effects
             .iter()
@@ -703,6 +748,19 @@ impl ProjectPolicy {
     /// The verdict still has to be combined with the global policy by [`combine`]; on its own it
     /// grants nothing.
     pub fn evaluate(&self, request: &ProjectRequest<'_>, task: Option<&TaskLimit>) -> Outcome {
+        let outcome = self.evaluate_parts(request, task);
+        match &self.held {
+            Some(reason) if outcome.verdict == Verdict::Allow => Outcome::new(
+                Verdict::Ask,
+                Source::Held,
+                format!("This project's permissions are on hold: {reason}"),
+            )
+            .resolve("Confirm the project's permissions again"),
+            _ => outcome,
+        }
+    }
+
+    fn evaluate_parts(&self, request: &ProjectRequest<'_>, task: Option<&TaskLimit>) -> Outcome {
         if let Some(never) = self.never.iter().find(|never| never.forbids(request)) {
             return Outcome::new(
                 Verdict::Deny,
@@ -796,9 +854,14 @@ impl ProjectPolicy {
 
     /// Record that `rule` authorized an operation at `now` (Unix seconds).
     pub fn record_use(&mut self, rule: &str, now: u64) {
+        self.record_uses(rule, 1, now);
+    }
+
+    /// Record `count` uses of `rule`, the latest at `now`.
+    pub fn record_uses(&mut self, rule: &str, count: u64, now: u64) {
         if let Some(rule) = self.rules.iter_mut().find(|entry| entry.id == rule) {
-            rule.last_used = Some(now);
-            rule.uses = rule.uses.saturating_add(1);
+            rule.last_used = Some(rule.last_used.map_or(now, |earlier| earlier.max(now)));
+            rule.uses = rule.uses.saturating_add(count);
         }
     }
 
@@ -815,6 +878,24 @@ impl ProjectPolicy {
         }
         self.rules.push(rule);
         Ok(())
+    }
+
+    /// Tie `app` to the program it is running as, when the owner has not tied it to one yet.
+    /// Rules for the application then stop applying if it turns out to be another program.
+    /// The application keeps the access it had; this never widens anything.
+    pub fn tie_to_program(&mut self, app: &str, program: String) {
+        if !bounded(&program, MAX_ROOT) || !bounded(app, MAX_TEXT) {
+            return;
+        }
+        if let Some(access) = self.apps.get_mut(app) {
+            if access.executable.is_none() {
+                access.executable = Some(program);
+            }
+        } else if self.apps.len() < MAX_APPS {
+            let mut access = self.other_apps.clone();
+            access.executable = Some(program);
+            self.apps.insert(app.to_string(), access);
+        }
     }
 
     /// Remove a rule for good. The caller must end every session permission issued under the
@@ -846,6 +927,9 @@ impl ProjectPolicy {
     /// Returns what stopped, so the caller can end session permissions and tell the owner.
     pub fn revalidate(&mut self, now: &Conditions) -> Vec<Stopped> {
         let root_moved = self.root != now.root;
+        if root_moved && self.held.is_none() {
+            self.held = Some("The project folder changed".into());
+        }
         let mut stopped = Vec::new();
         for rule in &mut self.rules {
             if rule.state != RuleState::Active {
@@ -855,12 +939,17 @@ impl ProjectPolicy {
                 self.apps
                     .get(app)
                     .and_then(|access| access.executable.as_ref())
-                    .is_some_and(|pinned| now.executables.get(app) != Some(pinned))
+                    .is_some_and(|pinned| {
+                        now.executables
+                            .get(app)
+                            .is_some_and(|running| running != pinned)
+                    })
             });
-            let version_changed = rule
-                .provider_version
-                .as_ref()
-                .is_some_and(|saved| now.provider_versions.get(&rule.provider) != Some(saved));
+            let version_changed = rule.provider_version.as_ref().is_some_and(|saved| {
+                now.provider_versions
+                    .get(&rule.provider)
+                    .is_some_and(|installed| installed != saved)
+            });
             let (state, reason) = if root_moved {
                 (RuleState::Suspended, "The project folder changed")
             } else if executable_changed {
@@ -898,15 +987,13 @@ impl ProjectPolicy {
 
     /// Digest of everything that carries authority. Usage counters are left out, so recording a
     /// use never looks like a policy change.
-    pub fn digest(&self) -> String {
+    pub fn digest(&self) -> Result<String> {
         let mut stable = self.clone();
         for rule in &mut stable.rules {
             rule.last_used = None;
             rule.uses = 0;
         }
-        hex::encode(Sha256::digest(
-            serde_json::to_vec(&stable).unwrap_or_default(),
-        ))
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&stable)?)))
     }
 
     /// Differences from `self` (the confirmed policy) to `proposed`, in words, each marked as
@@ -929,6 +1016,19 @@ impl ProjectPolicy {
                 format!("Project folder: {} becomes {}", self.root, proposed.root),
                 true,
             );
+        }
+        match (&self.held, &proposed.held) {
+            (Some(_), None) => push(
+                &mut changes,
+                "The project's permissions apply again".into(),
+                true,
+            ),
+            (None, Some(reason)) => push(
+                &mut changes,
+                format!("The project's permissions are put on hold: {reason}"),
+                false,
+            ),
+            _ => {}
         }
         if self.name != proposed.name {
             push(
@@ -1499,14 +1599,14 @@ mod tests {
         policy
             .remember(Rule::from_request(&asked, "r1", "approval card", 100).unwrap())
             .unwrap();
-        let digest = policy.digest();
+        let digest = policy.digest().unwrap();
         assert_eq!(policy.unused_rules(100 + 30 * 86_400, 30).len(), 1);
         policy.record_use("r1", 100 + 29 * 86_400);
         assert_eq!(policy.rules[0].uses, 1);
-        assert_eq!(policy.digest(), digest);
+        assert_eq!(policy.digest().unwrap(), digest);
         assert!(policy.unused_rules(100 + 30 * 86_400, 30).is_empty());
         policy.suspend("r1", "Stopped by the owner").unwrap();
-        assert_ne!(policy.digest(), digest);
+        assert_ne!(policy.digest().unwrap(), digest);
     }
 
     #[test]
@@ -1618,5 +1718,138 @@ mod tests {
         assert!(
             Rule::from_request(&request("a.b", Risk::Destructive, &none), "r1", "card", 0).is_err()
         );
+    }
+
+    #[test]
+    fn rules_of_an_integration_that_is_not_present_are_left_alone() {
+        let mut policy = policy();
+        let modify = effects(&[Effect::ModifyFile]);
+        let rule = Rule::from_request(
+            &request("material.set", Risk::MutatingReversible, &modify),
+            "r1",
+            "approval",
+            0,
+        )
+        .unwrap();
+        policy.remember(rule).unwrap();
+        policy
+            .apps
+            .get_mut("org.blender.Blender")
+            .unwrap()
+            .executable = Some("blender-5".into());
+        let absent = Conditions {
+            root: policy.root.clone(),
+            executables: BTreeMap::new(),
+            provider_versions: BTreeMap::new(),
+        };
+        assert!(policy.revalidate(&absent).is_empty());
+        assert_eq!(policy.rules[0].state, RuleState::Active);
+    }
+
+    #[test]
+    fn a_folder_limit_refuses_targets_it_cannot_place() {
+        let policy = policy();
+        let limit = TaskLimit {
+            apps: None,
+            folders: Some(["assets".to_string()].into()),
+            read_only: false,
+        };
+        let outside = effects(&[Effect::OutsideProject]);
+        let leaving = request("file.export", Risk::MutatingReversible, &outside);
+        let outcome = policy.evaluate(&leaving, Some(&limit));
+        assert_eq!(
+            (outcome.verdict, outcome.source),
+            (Verdict::Deny, Source::TaskLimit)
+        );
+
+        let none = effects(&[]);
+        let unplaced = request("material.set", Risk::MutatingReversible, &none);
+        assert_eq!(
+            policy.evaluate(&unplaced, Some(&limit)).source,
+            Source::TaskLimit
+        );
+        let looking = request("scene.inspect", Risk::ReadOnly, &none);
+        assert_eq!(
+            policy.evaluate(&looking, Some(&limit)).verdict,
+            Verdict::Allow
+        );
+        let mut inside = unplaced;
+        inside.path = Some("assets/robot.blend");
+        assert_eq!(
+            policy.evaluate(&inside, Some(&limit)).verdict,
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn a_moved_project_folder_puts_the_whole_policy_on_hold() {
+        let mut policy = policy();
+        let none = effects(&[]);
+        let edit = request("material.set", Risk::MutatingReversible, &none);
+        assert_eq!(policy.evaluate(&edit, None).verdict, Verdict::Allow);
+
+        let confirmed = policy.clone();
+        policy.revalidate(&Conditions {
+            root: "/elsewhere/robotgame".into(),
+            executables: BTreeMap::new(),
+            provider_versions: BTreeMap::new(),
+        });
+        let outcome = policy.evaluate(&edit, None);
+        assert_eq!(
+            (outcome.verdict, outcome.source),
+            (Verdict::Ask, Source::Held)
+        );
+        // Denials still hold while the policy waits.
+        let delete = effects(&[Effect::DeleteFile]);
+        let deleting = request("file.delete", Risk::Destructive, &delete);
+        assert_eq!(policy.evaluate(&deleting, None).verdict, Verdict::Deny);
+
+        // Putting it on hold removes authority; lifting the hold is the owner's to confirm.
+        assert!(
+            confirmed
+                .changes_to(&policy)
+                .iter()
+                .all(|change| !change.widens)
+        );
+        assert!(
+            policy
+                .changes_to(&confirmed)
+                .iter()
+                .any(|change| change.widens)
+        );
+    }
+
+    #[test]
+    fn remembering_needs_the_application_and_the_integration_version() {
+        let modify = effects(&[Effect::ModifyFile]);
+        let mut unknown_app = request("material.set", Risk::MutatingReversible, &modify);
+        unknown_app.app = None;
+        assert!(Rule::from_request(&unknown_app, "r1", "approval card", 0).is_err());
+        let mut unknown_version = request("material.set", Risk::MutatingReversible, &modify);
+        unknown_version.provider_version = None;
+        assert!(Rule::from_request(&unknown_version, "r1", "approval card", 0).is_err());
+
+        let mut policy = policy();
+        policy.other_apps.executable = Some("sha256:abc".into());
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn tying_an_application_to_a_program_keeps_its_access_and_an_earlier_choice() {
+        let mut policy = ProjectPolicy::start_working("demo", "Demo", "/work/demo", []).unwrap();
+        policy.other_apps.look = Setting::Allow;
+        policy.tie_to_program("org.example.Editor", "exe:/opt/editor".into());
+        let access = &policy.apps["org.example.Editor"];
+        assert_eq!(access.look, Setting::Allow);
+        assert_eq!(access.edit, policy.other_apps.edit);
+        assert_eq!(access.executable.as_deref(), Some("exe:/opt/editor"));
+
+        policy.tie_to_program("org.example.Editor", "exe:/tmp/editor".into());
+        assert_eq!(
+            policy.apps["org.example.Editor"].executable.as_deref(),
+            Some("exe:/opt/editor")
+        );
+        assert!(policy.other_apps.executable.is_none());
+        policy.validate().unwrap();
     }
 }

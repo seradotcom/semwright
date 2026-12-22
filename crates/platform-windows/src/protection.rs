@@ -3,7 +3,10 @@
 //! window reference, and the UI Automation tree (`ui.*`).
 use semwright_platform_windows_sys::window;
 use semwright_types::{Error, ErrorCode};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// Executables whose windows Semwright never lists, captures, reads or sends input to:
 /// password managers, Windows credential and sign-in prompts, and Semwright itself (its
@@ -31,6 +34,37 @@ pub(crate) const PROTECTED_EXECUTABLES: &[&str] = &[
     "semwright-sandbox.exe",
 ];
 
+/// Web browsers. Their windows and controls host pages from any origin in one process, so an
+/// app permission is never offered for them. Compared like [`PROTECTED_EXECUTABLES`].
+pub(crate) const BROWSER_EXECUTABLES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+    "chromium.exe",
+    "iexplore.exe",
+    "waterfox.exe",
+    "librewolf.exe",
+    "zen.exe",
+];
+
+/// UI Automation framework ids of web content: Chromium (browsers, Electron, WebView2) and
+/// Gecko (Firefox).
+const WEB_FRAMEWORKS: &[&str] = &["chrome", "gecko"];
+
+/// Whether a control is web content or belongs to a web browser.
+pub(crate) fn web_content(framework: &str, image: Option<&Path>) -> bool {
+    WEB_FRAMEWORKS.contains(&framework.to_ascii_lowercase().as_str())
+        || image
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| BROWSER_EXECUTABLES.contains(&name.to_ascii_lowercase().as_str()))
+}
+
 pub(crate) fn protected_image(image: Option<&Path>) -> bool {
     image
         .and_then(Path::file_name)
@@ -55,29 +89,56 @@ pub(crate) fn protected_error() -> Error {
     )
 }
 
+/// Whether a process is protected, from its executable image if it could be read.
+fn classify(image: Option<&Path>, unidentified_allowed: bool) -> bool {
+    match image {
+        Some(image) => protected_image(Some(image)),
+        None => !unidentified_allowed,
+    }
+}
+
 /// Remembers which processes are protected, keyed by process id and start time so a reused
 /// process id is looked up again.
+///
+/// A process whose executable cannot be read counts as protected: the check fails closed.
+/// The one exception is a process named with `allow_unidentified`, which the UI Automation
+/// actor uses for the owner of the desktop root (`csrss.exe`, which refuses every query) so the
+/// desktop itself stays walkable; its children are checked on their own.
 #[derive(Default)]
-pub(crate) struct ProtectedProcesses(BTreeMap<u32, (u64, bool)>);
+pub(crate) struct ProtectedProcesses {
+    known: BTreeMap<u32, (u64, bool)>,
+    unidentified_allowed: BTreeSet<u32>,
+}
 
 /// Processes remembered at once; the cache is cleared when it grows past this.
 const MAX_REMEMBERED: usize = 4096;
 
 impl ProtectedProcesses {
+    /// Let one process that cannot be identified through (see the type's documentation).
+    pub(crate) fn allow_unidentified(&mut self, pid: u32) {
+        self.unidentified_allowed.insert(pid);
+    }
+
     pub(crate) fn is_protected(&mut self, pid: u32) -> bool {
-        // A process that refuses even a query handle (csrss.exe and other system processes)
-        // reports generation 0; its image is looked up the same way.
-        let start = window::process_creation_time(pid).unwrap_or(0);
-        if let Some((known, protected)) = self.0.get(&pid)
+        // A process that refuses even a query handle has no readable start time. Its answer is
+        // never cached, so a later process that reuses the id is looked up again.
+        let start = window::process_creation_time(pid).ok();
+        if let Some(start) = start
+            && let Some((known, protected)) = self.known.get(&pid)
             && *known == start
         {
             return *protected;
         }
-        let protected = protected_image(window::process_image(pid).as_deref());
-        if self.0.len() >= MAX_REMEMBERED {
-            self.0.clear();
+        let protected = classify(
+            window::process_image(pid).as_deref(),
+            self.unidentified_allowed.contains(&pid),
+        );
+        if let Some(start) = start {
+            if self.known.len() >= MAX_REMEMBERED {
+                self.known.clear();
+            }
+            self.known.insert(pid, (start, protected));
         }
-        self.0.insert(pid, (start, protected));
         protected
     }
 }
@@ -85,6 +146,28 @@ impl ProtectedProcesses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_content_and_browsers_never_get_an_app_permission() {
+        let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+        let code = Path::new(r"C:\Users\user\AppData\Local\Programs\Microsoft VS Code\Code.exe");
+        // Pages in Chromium (browsers, Electron, WebView2) and Firefox, whatever the process.
+        assert!(web_content("Chrome", Some(code)));
+        assert!(web_content("chrome", Some(notepad)));
+        assert!(web_content("Gecko", None));
+        // Every control of a browser, including its own toolbar.
+        for image in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        ] {
+            assert!(web_content("Win32", Some(Path::new(image))), "{image}");
+        }
+        // Native controls of other apps.
+        assert!(!web_content("Win32", Some(notepad)));
+        assert!(!web_content("WinUI", Some(code)));
+        assert!(!web_content("", None));
+    }
 
     #[test]
     fn password_managers_and_semwright_windows_are_protected() {
@@ -112,6 +195,25 @@ mod tests {
         // A test binary is not protected, and asking again answers from the cache.
         assert!(!known.is_protected(pid));
         assert!(!known.is_protected(pid));
-        assert_eq!(known.0.len(), 1);
+        assert_eq!(known.known.len(), 1);
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_identified_is_protected_unless_allowed() {
+        assert!(classify(None, false));
+        assert!(!classify(None, true));
+        // An allowed process is still judged by its image when the image can be read.
+        assert!(classify(
+            Some(Path::new(r"C:\Program Files\KeePassXC\KeePassXC.exe")),
+            true
+        ));
+        assert!(!classify(Some(Path::new(r"C:\Windows\notepad.exe")), false));
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_fails_closed_and_is_not_remembered() {
+        let mut known = ProtectedProcesses::default();
+        assert!(known.is_protected(u32::MAX - 2));
+        assert!(known.known.is_empty());
     }
 }

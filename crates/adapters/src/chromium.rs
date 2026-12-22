@@ -802,7 +802,11 @@ impl Cdp {
         tokio::time::timeout(std::time::Duration::from_secs(15), receiver)
             .await
             .map_err(|_| {
-                Error::new(ErrorCode::Timeout, "Browser CDP response timed out").uncertain()
+                Error::new(
+                    ErrorCode::Timeout,
+                    format!("Browser CDP response to {method} timed out"),
+                )
+                .uncertain()
             })?
             .map_err(|_| Error::unavailable("Browser CDP response channel closed").uncertain())?
     }
