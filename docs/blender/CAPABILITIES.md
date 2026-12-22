@@ -43,6 +43,9 @@ other datablocks:
 - The refusal names up to eight affected Objects, also listed as error `candidates`, and says how to
   proceed. Pass `allow_shared: true` to change all of them deliberately. Effect replays always pass
   it, because they reproduce an exact target state.
+- The refusal crosses the driver boundary as typed, bounded data and the host words the message, so
+  it reaches the client while other driver error text stays redacted. Nothing was changed, so the
+  outcome is known and a session permission stays active.
 
 `driver.blender.semantic.datablock.copy` takes a root datablock ref and a new exact name (existing
 names are refused, nothing is suffixed) and returns the copy's ref. The copy starts with no users.
@@ -130,6 +133,8 @@ Shared rules:
 armatures and empties to a new `.glb` within the granted workspace. Parents and
 armature dependencies must be in the collection. Instancers are rejected because
 the native exporter expands them beyond the selected object set and object budget.
+Textures outside the workspace are refused, both in materials of the Mesh and in materials that an
+Object's slot holds itself.
 Animation is enabled by default.
 The fixed exporter returns SHA-256, byte size and object count; it restores editor
 selection and refuses existing outputs. It does not expose generic operators or

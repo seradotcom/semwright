@@ -76,10 +76,36 @@ errors, shared-data refusals, tokens, wall time, tested commit, file digests), `
 `verdict.json`, `result.blend` and the Blender log. The summary reports counts and medians per arm,
 prompt and model. It does not compute a score.
 
+A run that the provider's own safety filter ends before the task is done has the status `STOPPED`,
+not `FAIL`, and the summary counts it in its own column: it says nothing about how the arm works.
+Damage it did before that still counts as collateral damage. No other model takes over such a run.
+
+Input tokens count the whole prompt of every turn. Anthropic requests use prompt caching, so
+`cache_read_tokens` and `cache_write_tokens` say how much of that input was read from or written to
+the cache, which is billed at different prices.
+
 In CI, `.github/workflows/evals.yml` runs the unit tests and the reference plans on Blender 5.3.1
-and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`) and read
-`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from repository secrets, set only on the step that calls
-the model.
+and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`).
+For Anthropic models no key is stored: the job exchanges its GitHub identity token for an access
+token that lasts about ten minutes, and renews it during the run. The job runs only from `main`, and
+the federation rule must require all of these claims:
+
+| Claim | Value |
+|---|---|
+| `sub` | `repo:seradotcom@69337222/semwright@1380267750:ref:refs/heads/main` |
+| `event_name` | `workflow_dispatch` |
+| `workflow_ref` | `seradotcom/semwright/.github/workflows/evals.yml@refs/heads/main` |
+
+The rule's IDs grant no access on their own. They are kept in the
+repository secrets `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
+`ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID` so that public logs do not show them.
+OpenAI models read `OPENAI_API_KEY` from repository secrets. All of these are set only on the step
+that calls the model.
+
+The plain arm runs model-written Python as the same user as the harness. Blender's own environment
+has no credentials, but that code could still read the harness's environment through `/proc`,
+including `OPENAI_API_KEY` and the variables that request identity tokens for the rest of the job.
+Use a workspace or key of its own with a low spend limit.
 
 ## How faithful the Semwright arm is
 
@@ -92,8 +118,55 @@ regenerates it). Input is validated against those schemas and errors are reporte
 driver reports them.
 
 What it leaves out: the broker, approvals and the sandbox. Because no request goes through the
-broker, both arms record the authority measures below as not measured, with the reason, instead of
-reporting zero. The harness, not the model, saves the result file in both arms.
+broker, the `plain` and `semwright` arms record the authority measures below as not measured, with
+the reason, instead of reporting zero. The harness, not the model, saves the result file in every
+arm.
+
+## The Semwright arm behind the broker
+
+`semwright-broker` offers the model the same tools as `semwright`, but each call takes the path an
+MCP client takes: the `semwright` CLI, then `semwrightd`, then the Blender driver in its sandbox.
+The broker runs with `confirm_mutations = true` and `--approval-console` on a pseudo-terminal that
+the harness owns (`blender/broker.py`), so approval questions appear exactly as they would on a
+person's terminal. A scripted operator answers each one by a fixed policy, chosen with
+`--operator`:
+
+| Policy | Answer |
+|---|---|
+| `once` | `approve`: this operation only. |
+| `session-command` | `session-command`: this operation and later uses of the same command. |
+| `session-provider` | `session-provider`: this operation and any later Blender command at this risk or lower. |
+
+When a question offers no session permission, the operator approves once. The harness opens the
+start file before the task and saves the result after it; the operator approves those once, and
+they are not part of the task. The task is exactly the requests the agent sent, matched by request
+id in the broker's audit journal. Each run directory keeps the operator's log (`operator.json`),
+the approval terminal transcript, the broker log and the audit journal.
+
+This arm needs Linux, bubblewrap, a Blender 5.3 or 4.5 executable (the driver starts Blender
+itself, so the `bpy` module does not work) and the built binaries:
+
+```sh
+cargo build -p semwright-daemon --bin semwrightd -p semwright-cli --bin semwright \
+  -p semwright-driver-blender --bin semwright-blender-driver --bin semwright-blender-session-runner \
+  -p semwright-plugin-host --bin semwright-sandbox
+python3 evals/run.py preservation --blender /path/to/blender --semwright-bin target/debug --reference broker --out /tmp/broker
+python3 evals/run.py preservation --blender /path/to/blender --semwright-bin target/debug \
+  --provider anthropic --model MODEL --arms semwright-broker --operator session-command --out /tmp/models
+```
+
+`--reference broker` runs the guided plan once per policy and fails if the measures differ from
+what the plan implies. The plan makes five writes with three commands (`semantic.property.set`
+three times, `semantic.datablock.copy` and `semantic.relation.set` once each):
+
+| Reference | Interventions | Session permissions | Unneeded |
+|---|---|---|---|
+| `broker-guided-once` | 5 | 0 | 0 |
+| `broker-guided-session-command` | 3 | 3 | 2 (the copy and relation permissions are never used again) |
+| `broker-guided-session-provider` | 1 | 1 | 0 |
+
+`evals/tests/test_broker.py` checks the operator and, when `SEMWRIGHT_EVAL_BIN` names the built
+binaries, the whole lane against the broker's deterministic fixtures. CI runs both on Blender 5.3.1.
 
 ## Human interventions and unneeded authority
 
