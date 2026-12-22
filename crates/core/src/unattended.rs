@@ -23,6 +23,15 @@ const MAX_RUN_OPERATIONS: u64 = 100_000;
 const MAX_RUN_FAILURES: u64 = 100;
 /// A run keeps at most this many pending items and failures; later ones are only counted.
 const MAX_LISTED: usize = 500;
+/// Shown to the owner with the `run.start` question, before the arguments. It names the one
+/// thing a run extends.
+pub(crate) const START_NOTICE: &str = "Start an unattended run for every session on this broker. \
+Questions are set aside for you instead of waiting, and nothing runs that would not run without \
+the run. While it lasts, session permissions you already gave do not expire when idle; their end \
+time, operation budget and rate limit still apply.";
+/// Report files are rewritten at most this often while a run collects deferrals, refusals and
+/// failures. A change of state (start, end, stop, close) and `run.report` write at once.
+const REPORT_INTERVAL: Duration = Duration::from_secs(2);
 /// Commands that act on the interactive desktop. While the input desktop is locked they cannot
 /// do what they say (input goes nowhere, captures are blank), so a run sets their changes aside.
 const DESKTOP_PREFIXES: [&str; 6] = [
@@ -142,6 +151,9 @@ pub(crate) enum Question {
 pub(crate) struct Unattended {
     run: Option<Run>,
     reports: Option<PathBuf>,
+    /// The report on disk is behind the run.
+    dirty: bool,
+    written_at: Option<Instant>,
 }
 
 fn unix(now: SystemTime) -> u64 {
@@ -319,7 +331,27 @@ impl Unattended {
                     .any(|item| item.id == deferral.pending_id)
         })
     }
-    fn persist(&self) {
+    /// Write the report soon: now if the last write is older than `REPORT_INTERVAL`, otherwise
+    /// with the next write or the next operation the run gates.
+    fn persist_batched(&mut self) {
+        let recent = self
+            .written_at
+            .is_some_and(|at| at.elapsed() < REPORT_INTERVAL);
+        if recent {
+            self.dirty = true;
+        } else {
+            self.persist();
+        }
+    }
+    /// Write a report that is behind the run, as when the broker shuts down.
+    pub(crate) fn flush(&mut self) {
+        if self.dirty {
+            self.persist();
+        }
+    }
+    fn persist(&mut self) {
+        self.dirty = false;
+        self.written_at = Some(Instant::now());
         let (Some(directory), Some(run)) = (&self.reports, &self.run) else {
             return;
         };
@@ -376,6 +408,9 @@ impl Unattended {
         Ok(self.status(now, wall))
     }
     pub(crate) fn status(&mut self, now: Instant, wall: SystemTime) -> Value {
+        if self.dirty {
+            self.persist_batched();
+        }
         match &mut self.run {
             None => json!({"state":"none"}),
             Some(run) => {
@@ -439,9 +474,13 @@ impl Unattended {
         if is_run_command(command) || risk == Risk::ReadOnly {
             return Admission::Unaffected;
         }
+        if self.dirty {
+            self.persist_batched();
+        }
         let Some(run) = self.run.as_mut() else {
             return Admission::Unaffected;
         };
+        let was_active = run.state == State::Active;
         run.check_deadline(now, wall);
         if run.state == State::Active && run.operations >= run.limits.max_operations {
             run.end("operation_budget", wall);
@@ -449,7 +488,11 @@ impl Unattended {
         if run.state != State::Active {
             run.refused += 1;
             let error = run.ended_error();
-            self.persist();
+            if was_active {
+                self.persist();
+            } else {
+                self.persist_batched();
+            }
             return Admission::Refused(error);
         }
         run.operations += 1;
@@ -508,7 +551,7 @@ impl Unattended {
             reason: reason.into(),
             alternatives,
         }));
-        self.persist();
+        self.persist_batched();
         Question::Deferred(error)
     }
     /// Feed back the result of an operation `admit` counted.
@@ -555,7 +598,11 @@ impl Unattended {
                 } else if run.consecutive_failures >= run.limits.max_consecutive_failures {
                     run.end("consecutive_failures", wall);
                 }
-                self.persist();
+                if run.state == State::Active {
+                    self.persist_batched();
+                } else {
+                    self.persist();
+                }
             }
         }
     }
@@ -748,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_are_written_for_the_morning() {
+    fn reports_are_written_for_the_morning_in_batches() {
         let directory = tempfile::tempdir().unwrap();
         let mut runs = Unattended::default();
         runs.configure_reports(directory.path().to_owned());
@@ -764,16 +811,36 @@ mod tests {
             "{}",
             wall,
         );
+        let read = || -> Value {
+            serde_json::from_slice(
+                &std::fs::read(directory.path().join(&id).join("report.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        // The start was just written, so the deferral waits for the next write.
+        assert_eq!(read()["counts"]["deferred"], 0);
+        runs.flush();
+        assert_eq!(read()["counts"]["deferred"], 1);
+        runs.report(now, wall);
         let markdown =
             std::fs::read_to_string(directory.path().join(&id).join("report.md")).unwrap();
         assert!(markdown.contains("ui.invoke"));
         assert!(markdown.contains("desktop_locked"));
         assert!(markdown.contains("Outside Semwright"));
-        let json: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join(&id).join("report.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(json["counts"]["deferred"], 1);
+        assert_eq!(read()["counts"]["deferred"], 1);
+        // Ending the run is written at once.
+        let _ = runs.question(
+            "s",
+            "r2",
+            "ui.invoke",
+            Risk::Mutating,
+            "desktop_locked",
+            "{}",
+            wall,
+        );
+        runs.stop(now, wall).unwrap();
+        assert_eq!(read()["counts"]["deferred"], 2);
+        assert_eq!(read()["state"], "ended");
     }
 
     #[test]
