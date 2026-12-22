@@ -58,9 +58,23 @@ shape keys. To give one Object its own version of a shared Material:
 3. `driver.blender.semantic.property.set` `{ref: <objects/Chair.002 material_slots[0]>, property: "link", value: "OBJECT"}`.
 4. `driver.blender.semantic.relation.set` `{ref: <the same slot>, property: "material", target_ref: <the copy>}`.
 
-The shared Mesh and the other Objects are left unchanged. Object data cannot be reassigned through
-generic semantics (`Object.data` is domain-specific), so a shared Mesh can only be changed for all
-its users with `allow_shared: true`.
+The shared Mesh and the other Objects are left unchanged.
+
+`driver.blender.semantic.relation.single_user` does the same in one call, like Blender's *Make Single
+User*. It takes the ref that holds the pointer, the pointer property and a new exact name, copies
+the datablock and assigns the copy to that user only:
+
+| To separate | `ref` | `property` |
+|---|---|---|
+| an Object's Mesh, Light, Text or other data | the Object | `data` |
+| the Material of one Object | its material slot | `material` |
+| a node group used by several Materials | the group node | `node_tree` |
+| an Action used by several Objects | the Object's `animation_data` | `action` |
+
+A material slot of Object data that is shared, or linked from another file, is linked to the Object
+first, so that data stays as it is; an animated owner keeps its Action slot. It refuses, with the same `Conflict`, a pointer that
+itself lives in shared data, and returns `copied: false` when the datablock already has one user.
+This is the only generic way to reassign `Object.data`.
 
 ## High-level authoring overlays
 

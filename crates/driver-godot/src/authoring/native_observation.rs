@@ -176,6 +176,7 @@ pub enum NativeVerifyResult {
 }
 
 impl NativeVerifyResult {
+    #[cfg(target_os = "linux")]
     pub(crate) fn binding(&self) -> &NativeEvidenceBinding {
         match self {
             Self::Inspect { binding, .. }

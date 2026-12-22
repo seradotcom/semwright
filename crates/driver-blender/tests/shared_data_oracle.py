@@ -165,6 +165,85 @@ def test_copy_and_object_slot_changes_one_object():
     print("copy plus object slot changes one object: ok")
 
 
+def test_single_user_gives_one_user_its_own_copy():
+    # A material slot of a shared Mesh: the slot keeps the copy, the Mesh is untouched.
+    build()
+    before = entries()
+    slot = child(ref("objects", "Chair.002"), "material_slots")
+    made = store.relation_single_user(slot, "material", "Wood.Chair002")
+    assert (made["root"], made["name"], made["rna_type"], made["copied"]) == ("materials", "Wood.Chair002", "Material", True), made
+    assert store._resolve(made["ref"])[3] == bpy.data.objects["Chair.002"].material_slots[0].material
+    store.property_set(base_color_ref("Wood.Chair002"), "default_value", RED)
+    assert base_color("Chair.002") == RED
+    assert base_color("Chair.001") == base_color("Chair.003") == [0.8, 0.8, 0.8, 1.0]
+    after = entries()
+    changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    assert changed == {("materials", "Wood.Chair002"), ("objects", "Chair.002")}, sorted(changed)
+
+    # Object data, which relation.set cannot reassign.
+    build()
+    made = store.relation_single_user(ref("objects", "Chair.001"), "data", "ChairMesh.One")
+    assert made["root"] == "meshes" and bpy.data.objects["Chair.001"].data.name == "ChairMesh.One"
+    assert {bpy.data.objects[name].data.name for name in CHAIRS[1:]} == {"ChairMesh"}
+    store.property_set(ref("meshes", "ChairMesh.One"), "use_auto_texspace", False)
+    # Asking again changes nothing: it already has a single user.
+    again = store.relation_single_user(ref("objects", "Chair.001"), "data", "ChairMesh.Two")
+    assert again["copied"] is False and again["name"] == "ChairMesh.One", again
+    assert bpy.data.meshes.get("ChairMesh.Two") is None
+    expect_error("Conflict", store.relation_single_user, ref("objects", "Chair.002"), "data", "ChairMesh.One")
+    assert bpy.data.objects["Chair.002"].data.name == "ChairMesh"
+
+    # A node group inside each chair's own material, and an action shared by two Objects.
+    build(shared_mesh=False)
+    group = bpy.data.node_groups.new("Weathering", "ShaderNodeTree")
+    for name in CHAIRS[:2]:
+        own = bpy.data.materials["Wood"].copy()
+        own.name = "Wood." + name
+        node = own.node_tree.nodes.new("ShaderNodeGroup")
+        node.name, node.node_tree = "Dirt", group
+        bpy.data.objects[name].data.materials[0] = own
+    for name in CHAIRS[:2]:
+        obj = bpy.data.objects[name]
+        if name == CHAIRS[0]:
+            obj.keyframe_insert("location", frame=1)
+            obj.animation_data.action.name = "Slide"
+        else:
+            obj.animation_data_create().action = bpy.data.actions["Slide"]
+            if hasattr(obj.animation_data, "action_slot"):
+                obj.animation_data.action_slot = bpy.data.actions["Slide"].slots[0]
+    store.changed()
+    tree = child(ref("materials", "Wood.Chair.001"), "node_tree")
+    store.relation_single_user(child(tree, "nodes", "Dirt"), "node_tree", "Weathering.One")
+    assert bpy.data.materials["Wood.Chair.001"].node_tree.nodes["Dirt"].node_tree.name == "Weathering.One"
+    assert bpy.data.materials["Wood.Chair.002"].node_tree.nodes["Dirt"].node_tree.name == "Weathering"
+    store.relation_single_user(child(ref("objects", "Chair.002"), "animation_data"), "action", "Slide.Two")
+    first, second = (bpy.data.objects[name].animation_data for name in CHAIRS[:2])
+    assert (first.action.name, second.action.name) == ("Slide", "Slide.Two")
+    if hasattr(second, "action_slot"):
+        assert second.action_slot is not None and second.action_slot.identifier == first.action_slot.identifier
+
+    # A pointer inside data that several Objects share changes all of them, so it is refused.
+    build()
+    group = bpy.data.node_groups.new("Weathering", "ShaderNodeTree")
+    wood = bpy.data.materials["Wood"]
+    for owner in (wood, bpy.data.materials.new("Other")):
+        owner.use_nodes = True
+        node = owner.node_tree.nodes.new("ShaderNodeGroup")
+        node.name, node.node_tree = "Dirt", group
+    store.changed()
+    dirt = child(child(ref("materials", "Wood"), "node_tree"), "nodes", "Dirt")
+    error = expect_error("Conflict", store.relation_single_user, dirt, "node_tree", "Weathering.Wood")
+    assert error.shared["name"] == "Wood" and bpy.data.node_groups.get("Weathering.Wood") is None, error.shared
+    store.relation_single_user(dirt, "node_tree", "Weathering.Wood", allow_shared=True)
+    assert wood.node_tree.nodes["Dirt"].node_tree.name == "Weathering.Wood"
+    # Only pointers to datablocks that can be copied.
+    expect_error("Unsupported", store.relation_single_user, ref("objects", "Chair.001"), "animation_data", "X")
+    expect_error("NotFound", store.relation_single_user, ref("objects", "Chair.001"), "missing", "X")
+    for action in list(bpy.data.actions):
+        bpy.data.actions.remove(action)
+    print("single user copies: ok")
+
+
 def test_copy_validation():
     build()
     expect_error("Conflict", store.datablock_copy, ref("materials", "Wood"), "Wood")
@@ -251,12 +330,114 @@ def test_message_truncates_names():
     print("message names at most eight objects: ok")
 
 
+def test_failed_single_user_restores_everything():
+    def fail_with(wrong):
+        """Make the store hand `wrong` to the assignment instead of the copy it just made."""
+        copy, root = store.datablock_copy, store._root
+
+        def copy_then_break(reference, name):
+            made = copy(reference, name)
+            real = root(made["root"])
+            store._root = lambda _root: types.SimpleNamespace(
+                get=lambda _name: wrong, remove=lambda _item: real.remove(real[made["name"]]))
+            return made
+
+        store.datablock_copy = copy_then_break
+
+    def heal():
+        del store.datablock_copy, store._root
+
+    # The slot already held a material of its own, hidden while the slot is linked to the Mesh.
+    build()
+    kept = bpy.data.materials.new("Kept")
+    slot = bpy.data.objects["Chair.002"].material_slots[0]
+    slot.link = "OBJECT"
+    slot.material = kept
+    slot.link = "DATA"
+    store.changed()
+    slot_ref = child(ref("objects", "Chair.002"), "material_slots")
+    fail_with(bpy.data.meshes["ChairMesh"])
+    expect_error("InvalidArgument", store.relation_single_user, slot_ref, "material", "Wood.Chair002")
+    heal()
+    slot = bpy.data.objects["Chair.002"].material_slots[0]
+    assert slot.link == "DATA" and slot.material.name == "Wood", (slot.link, slot.material)
+    slot.link = "OBJECT"
+    assert slot.material == kept, slot.material
+    assert bpy.data.materials.get("Wood.Chair002") is None
+
+    # The action goes back together with the slot this Object was using.
+    build()
+    first, second = (bpy.data.objects[name] for name in CHAIRS[:2])
+    first.keyframe_insert("location", frame=1)
+    action = first.animation_data.action
+    second.animation_data_create().action = action
+    if hasattr(second.animation_data, "action_slot"):
+        other = action.slots.new("OBJECT", "Other")
+        second.animation_data.action_slot = other
+        store.changed()
+        empty = bpy.data.actions.new("Empty")
+        fail_with(empty)
+        expect_error("InvalidArgument", store.relation_single_user, child(ref("objects", "Chair.002"), "animation_data"), "action", "Slide.Two")
+        heal()
+        assert second.animation_data.action == action
+        assert second.animation_data.action_slot == other, second.animation_data.action_slot
+    for item in list(bpy.data.actions):
+        bpy.data.actions.remove(item)
+    print("failed single user restores everything: ok")
+
+
+def test_linked_mesh_is_never_written():
+    """A slot of a Mesh linked from another file: the Object keeps the copy, and it survives a save."""
+    build(shared_mesh=False)
+    library = workspace / "library.blend"
+    bpy.data.libraries.write(str(library), {bpy.data.meshes["Chair.001Mesh"]})
+    reset()
+    with bpy.data.libraries.load(str(library), link=True) as (available, loaded):
+        loaded.meshes = list(available.meshes)
+    mesh = loaded.meshes[0]
+    chair = bpy.data.objects.new("Chair.001", mesh)
+    bpy.context.scene.collection.objects.link(chair)
+    # The slot's material is local to this file here, so only the linked Mesh is in question.
+    wood = bpy.data.materials.new("Oak")
+    wood.use_nodes = True
+    mesh.materials[0] = wood
+    wood.use_fake_user = True
+    bpy.data.objects.new("Table", bpy.data.meshes.new("TableMesh")).data.materials.append(wood)
+    store.changed()
+    assert mesh.library is not None and mesh.users == 1 and chair.material_slots[0].link == "DATA"
+
+    # Blender refuses an ordinary assignment through this slot.
+    bpy.data.materials.new("Pine")
+    store.changed()
+    slot = child(ref("objects", "Chair.001"), "material_slots")
+    for options in ({}, {"allow_shared": True}):
+        expect_error("InvalidArgument", store.relation_set, slot, "material", ref("materials", "Pine"), **options)
+    assert mesh.materials[0] == wood
+
+    made = store.relation_single_user(slot, "material", "Oak.Chair001")
+    assert made["copied"] is True, made
+    assert mesh.materials[0] == wood, "the linked Mesh was changed"
+    assert chair.material_slots[0].link == "OBJECT" and chair.material_slots[0].material.name == "Oak.Chair001"
+
+    saved = workspace / "saved.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(saved), copy=True)
+    bpy.ops.wm.open_mainfile(filepath=str(saved), load_ui=False)
+    store.changed()
+    reopened = bpy.data.objects["Chair.001"]
+    assert reopened.data.library is not None
+    assert reopened.material_slots[0].material.name == "Oak.Chair001", reopened.material_slots[0].material
+    print("linked mesh is never written: ok")
+
+
 test_shared_material_refused_with_names()
 test_allow_shared_changes_all()
 test_copy_and_object_slot_changes_one_object()
+test_single_user_gives_one_user_its_own_copy()
 test_copy_validation()
 test_shared_mesh_refused()
 test_single_user_material_allowed()
 test_shared_node_group_counts_objects()
 test_message_truncates_names()
+test_failed_single_user_restores_everything()
+test_linked_mesh_is_never_written()
 print("blender shared data oracle: ok")
