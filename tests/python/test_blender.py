@@ -854,6 +854,36 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual((self.root / "late.png").read_bytes(), b"arrived first")
         self.assertEqual(render.filepath, "")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["late.png", "ours.png", "photo.png"])
+        # Our picture was deleted, and another one arrives right after the last look.
+        during.clear()
+        ours.unlink()
+        module = sys.modules[Commands.__module__]
+        real = module.publish_new
+        def after_another(temporary, target):
+            ours.write_bytes(b"arrived last")
+            real(temporary, target)
+        with mock.patch.object(module, "publish_new", after_another):
+            refused("ours.png")
+        self.assertEqual(ours.read_bytes(), b"arrived last")
+
+    @unittest.skipIf(os.name == "nt", "Windows renames the file instead")
+    def test_a_drive_without_hard_links_keeps_the_picture(self):
+        render = self.bpy.context.scene.render
+        def write(write_still):
+            Path(render.filepath).write_bytes(b"picture")
+            os.utime(render.filepath, (1, 1))
+            return {"FINISHED"}
+        self.bpy.ops.render = types.SimpleNamespace(render=write)
+        with mock.patch("os.link", side_effect=PermissionError("no hard links")):
+            for _ in range(2):  # The second one replaces our own picture.
+                self.commands("blender.render", {"path": "ours.png"})
+            module = sys.modules[Commands.__module__]
+            (self.root / "new.png").write_bytes(b"new")
+            (self.root / "taken.png").write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                module.publish_new(str(self.root / "new.png"), str(self.root / "taken.png"))
+        self.assertEqual((self.root / "taken.png").read_bytes(), b"keep")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["new.png", "ours.png", "taken.png"])
 
     def writer(self, before_finish=None):
         """A fake Blender whose saves write a new version; `before_finish` runs during the write."""

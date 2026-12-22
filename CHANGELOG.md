@@ -24,9 +24,10 @@
   file and the check is repeated right before it takes the place of the old one, which Blender's
   `.blend1` backups still keep.
 - Godot and LibreOffice: a change refused because somebody else got there first now says so, with a
-  known outcome: the open scene changed since the session looked at it, or the spreadsheet is open
-  in another program. Before, both were a bare error with an uncertain outcome, which also ended
-  the session permission, so the owner was asked the same question again after every collision.
+  known outcome: the open scene changed since the session looked at it, the spreadsheet is open in
+  another program, or it is read-only. Before, they were a bare error with an uncertain outcome,
+  which also ended the session permission, so the owner was asked the same question again after
+  every collision.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which

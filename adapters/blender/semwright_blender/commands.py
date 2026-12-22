@@ -6,6 +6,7 @@ import struct
 import tempfile
 import os
 import secrets
+import shutil
 import stat
 from pathlib import Path
 
@@ -228,7 +229,19 @@ def publish_new(temporary, target):
     if os.name == "nt":
         os.rename(temporary, target)  # Windows rename refuses an existing target.
         return
-    os.link(temporary, target)  # link() refuses an existing target atomically.
+    try:
+        os.link(temporary, target)  # link() refuses an existing target atomically.
+    except FileExistsError:
+        raise
+    except OSError:
+        # Some drives, such as exFAT ones, have no hard links. "x" refuses an existing target too.
+        with open(temporary, "rb") as source, open(target, "xb") as copy:
+            try:
+                shutil.copyfileobj(source, copy)
+            except BaseException:
+                os.unlink(target)
+                raise
+        shutil.copystat(temporary, target)
     os.unlink(temporary)
 
 
@@ -545,6 +558,7 @@ class Commands:
             state = file_state(target)
             if state is not None and state != self.rendered.get(target):
                 raise FileRefusal("exists")
+            return state
 
         check()
         temporary = os.path.join(os.path.dirname(target), f".semwright-render-{secrets.token_hex(8)}.png")
@@ -557,10 +571,9 @@ class Commands:
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Render did not finish")
             os.chmod(temporary, 0o600)
-            # A render takes a while; look again right before the picture takes its place.
-            check()
             state = file_state(temporary)
-            if target in self.rendered:
+            # A render takes a while; look again right before the picture takes its place.
+            if check():
                 os.replace(temporary, target)
             else:
                 try:

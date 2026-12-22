@@ -13,8 +13,10 @@ pub enum FileRefusal {
     ChangedOnDisk,
     /// The file exists and the open scene did not come from it.
     NotOpened,
-    /// Another program holds the document open for writing.
+    /// Another program has the document open.
     InUse,
+    /// The file itself is marked read-only.
+    ReadOnly,
     /// The scene open in the editor changed after the session looked at it.
     SceneChanged,
     /// The command only makes new files and there is already one with this name.
@@ -32,6 +34,9 @@ impl FileRefusal {
             }
             Self::InUse => {
                 "Nothing was changed: the document is open in another program, which may hold changes that are not saved yet. Try again in a moment. If it stays open, tell the user"
+            }
+            Self::ReadOnly => {
+                "Nothing was changed: the file is read-only. Tell the user, or work on a copy with a new name"
             }
             Self::SceneChanged => {
                 "Nothing was changed: the open scene changed after this session looked at it, by the user or another session. Inspect it again, check that the change still makes sense, and send it with the new stamp"
@@ -60,6 +65,7 @@ mod tests {
             ("changed_on_disk", FileRefusal::ChangedOnDisk),
             ("not_opened", FileRefusal::NotOpened),
             ("in_use", FileRefusal::InUse),
+            ("read_only", FileRefusal::ReadOnly),
             ("scene_changed", FileRefusal::SceneChanged),
             ("exists", FileRefusal::Exists),
         ] {
