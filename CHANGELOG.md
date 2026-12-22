@@ -2,12 +2,99 @@
 
 ## Unreleased
 
+- Blender: when a write is refused because several objects share the data, the refusal now reaches
+  the client through the broker with its message, the affected objects as `candidates` and a known
+  outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
+  also ended the session permission just given. All other driver error text is still redacted.
+- Project permissions can have a row for an application without an integration. On Windows
+  the broker names such an application by its program (package, or executable path) read from
+  the process behind a window or UI element reference, so the owner can allow looking at one
+  program, keep asking, or keep a project away from it. Changes to such applications still ask
+  every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
+  that cannot name it keep the earlier behavior.
+- Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
+  `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
+  app's controls until it closes (pinned to that process run). Typing text, input, other apps,
+  web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
+  or Run still ask. See
+  [App permissions](docs/permissions.md#app-permissions-windows).
+- Project permissions place every file target of an operation, not only the first, before a
+  project removes a question, and a driver that can write outside the project must also be
+  given a target inside its own folders. Rule uses are written to the policy file at most once
+  a minute. Remembering a rule ties the application to the program it was running as, where
+  the platform can name it.
+- Project permissions: an owner policy per project folder that says which applications and
+  kinds of effect are allowed, asked about or denied, with approvals that can be remembered for
+  the project or kept for one task. The first time an agent works in a folder the owner chooses
+  between starting with the usual policy and reviewing it first. Rules are checked on every
+  operation, can be suspended or revoked at any time, and are recorded with each decision. An
+  agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
+- `semwright permissions check / explain / list / use / revoke`. Before a task runs, `check` sorts
+  its steps into needed, optional, forbidden, unknown and allowed, says which steps need a real
+  unlocked desktop, and shows the exact rule the owner could remember for each step that asks.
+  `explain` gives one decision layer by layer. Both use the same decision as execution and run,
+  approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
+  project more permissions. A session can raise at most three first-run questions about new
+  projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
+- `AppIdentity` names one running app process: executable, package for packaged Windows apps,
+  process id and start time. `app_key` names the app across runs, and `same_process` never
+  matches a reused process id. Windows (`window::app_identity`) and Linux
+  (`process::app_identity`) can produce it; macOS does not yet.
+- Unattended runs: the owner can let an agent keep working while nobody is at the computer.
+  `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
+  and a failure limit) makes every operation that would ask a person return at once with
+  `ConsentRequired` and a `deferred` object instead of waiting, and records it as pending for the
+  owner. A run never adds authority. It ends on any of its limits and then refuses changes until
+  the owner closes it. On Windows, changes to the desktop are deferred while the screen is locked.
+  `run.report` and the report files list what was done, pending and failed. See
+  [Unattended runs](docs/unattended.md).
+- Windows: an app whose executable cannot be identified is now treated as protected instead of
+  exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals: manual model runs can sign in to the model provider with short-lived tokens from
+  the workflow's own identity instead of a stored API key. A reply cut short by the token limit or a
+  refusal is recorded as such, and none of its tool calls run.
+- Semwright Evals report two authority measures per task, read from the broker audit journal:
+  human interventions (approval questions a person actually saw, by answer and surface) and
+  unneeded authority (session grants issued during the task that it never used).
+  `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
+  or say why they were not measured. See
+  [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
   commands, and an independent checker reads the saved file to confirm nothing else changed. CI
   runs reference plans on Blender 5.3.1 and 4.5.17; model runs are manual. See
   [Semwright Evals](evals/README.md).
+- Approvals happen only in the Semwright window, which now opens at once for every question. An
+  MCP client is told about the question at the same time and can only decline (which closes the
+  window); its answers can no longer approve. Mark Semwright's tools as always allowed in the
+  client so a person approves once.
+- Looking at a window is no longer handing it over. A window permission granted while the image
+  stayed inside Semwright (`include_image: false`, or text recognition) does not cover a capture
+  that sends the image to the agent; that asks on its own. A capture with `include_image: false`
+  no longer returns the file path.
+- Session permissions end after a period without use (`idle_seconds`, default 10 minutes).
+  Window permissions have their own limits under `[policy.session_grants.window]`: 2 hours,
+  1,000 uses and 15 minutes without use by default. The approval text says that a window
+  permission covers whatever that window shows next.
+- When an approval is answered in the Semwright window first, the agent's client is told to close
+  its own form for that question instead of leaving it open until it times out.
+- On Windows, `screen.capture_window` with `include_image: false` (and the capture behind
+  `screen.read_elements` with a window `ref`) keeps the image in broker memory only and writes no
+  file, so nothing on disk can hand it to the agent. The memory copy is forgotten after 120 seconds,
+  like a file.
+- The broker no longer has an "approved in the client" answer: the `approved_in_client` approval
+  answer and the `allow_after_client_confirmation` decision are gone, since a client can only
+  decline.
+- A command whose approval is answered in the Semwright window returns at once, even while the
+  agent's client still shows its own form for that question. No late answer is sent for it.
+- On Windows, windows of password managers, credential prompts and Semwright's own executables are
+  left out of `window.list`, and every command that takes a window reference (capture, text
+  recognition, window actions) refuses them. The UI Automation tree (`ui.*`) is filtered the same
+  way: `ui.snapshot` and `ui.find` leave those apps' elements out, an app-scoped `ui.find` for one
+  of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
+  goes by executable name, so a password manager running inside a browser (an extension or a web
+  vault) is not covered.
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass

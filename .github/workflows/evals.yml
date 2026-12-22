@@ -5,6 +5,10 @@ on:
     paths:
       - "evals/**"
       - "crates/driver-blender/src/**"
+      - "crates/driver-host/src/**"
+      - "crates/types/src/**"
+      - "crates/core/src/audit.rs"
+      - "crates/core/src/lib.rs"
       - "adapters/blender/**"
       - "scripts/ci/fetch-blender.sh"
       - ".github/workflows/evals.yml"
@@ -78,9 +82,12 @@ jobs:
 
   models:
     name: Preservation model runs (${{ inputs.provider }} ${{ inputs.model }})
-    if: github.event_name == 'workflow_dispatch' && inputs.provider != 'none'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.provider != 'none'
     needs: references
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # exchanged for a short-lived Anthropic token; no Anthropic key is stored
     timeout-minutes: 120
     env:
       BLENDER: /usr/local/blender-5.3.1-linux-x64/blender
@@ -97,7 +104,10 @@ jobs:
           sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
       - name: Run models
         env:
-          ANTHROPIC_API_KEY: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_API_KEY || '' }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_FEDERATION_RULE_ID || '' }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_ORGANIZATION_ID || '' }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_SERVICE_ACCOUNT_ID || '' }}
+          ANTHROPIC_WORKSPACE_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_WORKSPACE_ID || '' }}
           OPENAI_API_KEY: ${{ inputs.provider == 'openai' && secrets.OPENAI_API_KEY || '' }}
           PROVIDER: ${{ inputs.provider }}
           MODEL: ${{ inputs.model }}

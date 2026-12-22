@@ -20,7 +20,7 @@ from harness.schema import SchemaError, validate
 HERE = Path(__file__).resolve().parent
 SEMWRIGHT_CATALOG = HERE / "semwright-tools.json"
 PREFIX = "driver.blender."
-# Kept in step with `shared_data_conflict` in crates/driver-blender/src/main.rs.
+# Kept in step with `SharedDataHint` in crates/types/src/shared_data.rs.
 SHARED_HINTS = {
     "copy": "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them.",
     "object_data": "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them.",

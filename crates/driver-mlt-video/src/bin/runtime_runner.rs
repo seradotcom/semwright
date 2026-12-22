@@ -254,6 +254,64 @@ fn runtime_entry(runtime_root: &Path, sealed_tool: &Path, name: &str) -> Result<
     if !matches!(name, "melt" | "ffprobe" | "ffmpeg") {
         return Err("runtime entrypoint is not allowlisted".into());
     }
+    semwright_mlt_video::runtime::bind_media_runtime_root(runtime_root)
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    #[cfg(windows)]
+    return windows_runtime_entry(runtime_root, sealed_tool, name);
+    #[cfg(unix)]
+    unix_runtime_entry(runtime_root, sealed_tool, name)
+}
+
+/// Windows: the entry is `bin\<name>.exe` of the delegated runtime. Inside the
+/// LPAC sandbox neither the mount manager nor the grant's ancestors are
+/// readable, so instead of canonicalizing, every component below the runtime
+/// root is required to be a real directory or file (never a reparse point).
+#[cfg(windows)]
+fn windows_runtime_entry(
+    runtime_root: &Path,
+    sealed_tool: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const REPARSE: u32 = 0x400;
+    const DIRECTORY: u32 = 0x10;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    if !runtime_root.is_absolute() {
+        return Err("MLT runtime root must be an absolute directory".into());
+    }
+    let open = |path: &Path, directory: bool| {
+        std::fs::OpenOptions::new()
+            .read(!directory)
+            .access_mode(if directory { 0x80 } else { 0x8000_0000 })
+            .custom_flags(OPEN_REPARSE_POINT | if directory { BACKUP_SEMANTICS } else { 0 })
+            .open(path)
+            .and_then(|file| file.metadata())
+    };
+    let bin = runtime_root.join("bin");
+    let candidate = bin.join(format!("{name}.exe"));
+    for (path, directory) in [(runtime_root, true), (bin.as_path(), true)] {
+        let meta = open(path, directory)
+            .map_err(|_| "MLT runtime directory is unavailable".to_string())?;
+        if meta.file_attributes() & REPARSE != 0 || meta.file_attributes() & DIRECTORY == 0 {
+            return Err("MLT runtime root must be a real directory, not a reparse point".into());
+        }
+    }
+    let meta =
+        open(&candidate, false).map_err(|_| format!("{name} runtime entrypoint is unavailable"))?;
+    if meta.file_attributes() & (REPARSE | DIRECTORY) != 0 {
+        return Err(format!("{name} runtime entrypoint must be a regular file"));
+    }
+    compare_sealed(sealed_tool, &candidate, name)?;
+    Ok(candidate)
+}
+
+#[cfg(unix)]
+fn unix_runtime_entry(
+    runtime_root: &Path,
+    sealed_tool: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
     let root_meta = std::fs::symlink_metadata(runtime_root)
         .map_err(|_| "MLT runtime root is unavailable".to_string())?;
     if !runtime_root.is_absolute() || !root_meta.is_dir() || root_meta.file_type().is_symlink() {
@@ -276,6 +334,12 @@ fn runtime_entry(runtime_root: &Path, sealed_tool: &Path, name: &str) -> Result<
             "Canonical {name} runtime entrypoint must be a regular file"
         ));
     }
+    compare_sealed(sealed_tool, &candidate, name)?;
+    Ok(candidate)
+}
+
+/// The delegated runtime entry must be byte-identical to the Host-sealed tool.
+fn compare_sealed(sealed_tool: &Path, candidate: &Path, name: &str) -> Result<(), String> {
     let (sealed_hash, sealed_size) = reader_hash(
         std::fs::File::open(sealed_tool)
             .map_err(|_| format!("sealed {name} dependency is unreadable"))?,
@@ -283,7 +347,7 @@ fn runtime_entry(runtime_root: &Path, sealed_tool: &Path, name: &str) -> Result<
     )
     .map_err(|error| format!("{}: {}", error.code, error.message))?;
     let (runtime_hash, runtime_size) = reader_hash(
-        std::fs::File::open(&candidate)
+        std::fs::File::open(candidate)
             .map_err(|_| format!("{name} runtime entrypoint is unreadable"))?,
         64 * 1024 * 1024,
     )
@@ -293,7 +357,7 @@ fn runtime_entry(runtime_root: &Path, sealed_tool: &Path, name: &str) -> Result<
             "{name} runtime entrypoint does not match the Host-sealed tool bytes"
         ));
     }
-    Ok(candidate)
+    Ok(())
 }
 
 fn execute(
@@ -897,7 +961,7 @@ fn discover(melt: &Path) -> Result<Value, String> {
     let (stdout, stderr) = execute(
         melt,
         vec!["-version".into()],
-        Path::new("/tmp"),
+        &semwright_mlt_video::fs::scratch_base(),
         Duration::from_secs(3),
         30,
         4_294_967_296,
@@ -919,7 +983,7 @@ fn discover(melt: &Path) -> Result<Value, String> {
         let (stdout, stderr) = execute(
             melt,
             vec![OsString::from("-query"), OsString::from(group)],
-            Path::new("/tmp"),
+            &semwright_mlt_video::fs::scratch_base(),
             Duration::from_secs(3),
             30,
             4_294_967_296,
