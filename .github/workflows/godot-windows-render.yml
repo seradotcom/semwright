@@ -63,6 +63,7 @@ jobs:
       - name: Verify the Godot signature online
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016 # PowerShell expands these variables
           status="$(pwsh -NoProfile -NonInteractive -Command \
             '(Get-AuthenticodeSignature -LiteralPath $env:SEMWRIGHT_TEST_GODOT_BIN).Status.ToString()' | tr -d '\r')"
           echo "signature=$status" | tee verification/godot-windows/signature.txt
@@ -70,12 +71,36 @@ jobs:
       - name: Godot driver checks on Windows
         run: |
           cargo clippy --locked -p semwright-driver-godot --lib --bins --test windows_live -- -D warnings
+      - name: Keep crash dumps of the sandboxed processes
+        run: |
+          # shellcheck disable=SC2016 # PowerShell expands these variables
+          pwsh -NoProfile -NonInteractive -Command '
+            $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+            New-Item -Path $key -Force | Out-Null
+            New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value (Join-Path $env:RUNNER_TEMP "dumps") -Force | Out-Null
+            New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null'
       - name: Real Godot through the Windows Driver Host sandbox
         env:
           SEMWRIGHT_TEST_GODOT_EVIDENCE: ${{ github.workspace }}\verification\godot-windows\artifacts
         run: |
           cargo test --locked -p semwright-driver-godot --test windows_live -- --ignored --nocapture 2>&1 |
             tee verification/godot-windows/render.log
+      - name: Name the module and stack of each crash
+        if: failure()
+        run: |
+          # shellcheck disable=SC2016 # PowerShell expands these variables
+          pwsh -NoProfile -NonInteractive -Command '
+            Get-WinEvent -FilterHashtable @{LogName="Application"; ProviderName="Application Error"} -MaxEvents 6 -ErrorAction SilentlyContinue |
+              ForEach-Object { $_.Message }
+            $cdb = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Debuggers\x64\cdb.exe"
+            Write-Output "cdb present: $(Test-Path $cdb)"
+            Get-ChildItem (Join-Path $env:RUNNER_TEMP "dumps") -Filter *.dmp -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object {
+              Write-Output "dump: $($_.Name)"
+              if (Test-Path $cdb) {
+                & $cdb -z $_.FullName -y "srv*$env:RUNNER_TEMP\symbols*https://msdl.microsoft.com/download/symbols" -c ".ecxr; kn 40; q" |
+                  Select-Object -Last 60
+              }
+            }' | tee verification/godot-windows/crashes.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
