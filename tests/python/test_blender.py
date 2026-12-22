@@ -13,6 +13,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 POSIX = os.name != "nt"
@@ -869,6 +870,23 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
         self.assertEqual(scene.read_bytes(), b"someone else's work")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["scene.blend"])
+
+    def test_a_change_right_after_a_save_is_not_taken_for_ours(self):
+        """Someone else's save can land between our file reaching its place and us noting it."""
+        scene = self.root / "scene.blend"
+        self.writer()
+        module = sys.modules[Commands.__module__]
+        for command, path, publish in (("blender.file.save_new", "new.blend", "publish_new"),
+                                       ("blender.file.save", "scene.blend", "replace_with_backup")):
+            real = getattr(module, publish)
+            def then_other_person_saves(*args, real=real, path=path):
+                real(*args)
+                self.other_person_saves(path)
+            with mock.patch.object(module, publish, then_other_person_saves):
+                self.commands(command, {"path": path})
+            self.assertEqual(self.refused({"path": path}), "changed_on_disk", command)
+            self.assertEqual((self.root / path).read_bytes(), b"someone else's work")
+        self.assertTrue(scene.exists())
 
     def test_save_refuses_a_file_this_session_never_opened(self):
         (self.root / "scene.blend").write_bytes(b"keep")

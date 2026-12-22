@@ -71,8 +71,8 @@ the datablock and assigns the copy to that user only:
 | a node group used by several Materials | the group node | `node_tree` |
 | an Action used by several Objects | the Object's `animation_data` | `action` |
 
-A material slot of shared Object data is linked to the Object first, so the shared data stays as it
-is; an animated owner keeps its Action slot. It refuses, with the same `Conflict`, a pointer that
+A material slot of Object data that is shared, or linked from another file, is linked to the Object
+first, so that data stays as it is; an animated owner keeps its Action slot. It refuses, with the same `Conflict`, a pointer that
 itself lives in shared data, and returns `copied: false` when the datablock already has one user.
 This is the only generic way to reassign `Object.data`.
 

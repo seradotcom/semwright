@@ -1174,24 +1174,29 @@ class SemanticStore:
         if not isinstance(allow_shared, bool):
             raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
         source_root = self._root_of(source)
-        # A material slot can hold its material itself, so a slot of shared Object data needs no
-        # change to that data. Any other pointer inside shared data would change all of its users.
+        # A material slot can hold its material itself, so a slot of Object data that other Objects
+        # share, or that belongs to another .blend file, needs no change to that data. Any other
+        # pointer inside shared data would change all of its users.
         slot_type = getattr(self.bpy.types, "MaterialSlot", None)
-        move_slot = False
+        shared_slot = linked_slot = False
         if property_id == "material" and slot_type is not None and isinstance(item, slot_type) and item.link == "DATA":
             data = item.id_data.data
-            move_slot = data.users - int(bool(data.use_fake_user)) > 1
+            shared_slot = data.users - int(bool(data.use_fake_user)) > 1
+            linked_slot = data.library is not None
+        move_slot = shared_slot or linked_slot
         if not allow_shared and not move_slot:
             _require_unshared(self, reference, property_id)
-        if not move_slot and source.users - int(bool(source.use_fake_user)) < 2:
+        if not shared_slot and source.users - int(bool(source.use_fake_user)) < 2:
             return {"ref": self._ref(source_root, source.name), "root": source_root, "name": _text(source.name, MAX_NAME), "rna_type": _text(source.bl_rna.identifier, 256), "copied": False, "generation": self.generation}
-        slot = getattr(item, "action_slot", None) if property_id == "action" else None
-        slot = getattr(slot, "identifier", None)
+        action_slot = getattr(item, "action_slot", None) if property_id == "action" else None
+        slot = getattr(action_slot, "identifier", None)
+        held = None  # what a DATA-linked slot holds for the Object itself, normally unseen
         copy = self.datablock_copy(self._ref(source_root, source.name), name)
         copied = self._root(source_root).get(copy["name"])
         try:
             if move_slot:
                 item.link = "OBJECT"
+                held = item.material
             setattr(item, property_id, copied)
             if slot is not None and getattr(item.action_slot, "identifier", None) != slot:
                 item.action_slot = next(entry for entry in copied.slots if entry.identifier == slot)
@@ -1200,9 +1205,13 @@ class SemanticStore:
         except Exception as error:
             try:
                 if move_slot:
-                    item.link = "DATA"
+                    if item.link == "OBJECT":
+                        item.material = held
+                        item.link = "DATA"
                 else:
                     setattr(item, property_id, source)
+                    if action_slot is not None:
+                        item.action_slot = action_slot
                 self._root(source_root).remove(copied)
             except Exception:
                 raise SemanticError("BackendFailed", "Blender rejected the copy and the previous state could not be restored") from error

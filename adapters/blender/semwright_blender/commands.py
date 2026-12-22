@@ -503,8 +503,11 @@ class Commands:
         with self.written_copy(target) as temporary:
             # Writing a large scene takes a while; look again right before replacing the file.
             check()
+            # Moving the file keeps this state. Reading it again afterwards could take a save that
+            # someone else makes in that moment for ours.
+            state = file_state(temporary)
             replace_with_backup(temporary, target, getattr(filepaths, "save_version", 0))
-        self.seen.note(target)
+        self.seen.note(target, state)
         return {"changed": True, "path": args["path"], "copy": True}
 
     def save_new(self, args):
@@ -512,12 +515,13 @@ class Commands:
         if os.path.lexists(target):
             raise CommandError("Conflict", "File exists; save_new never replaces a file")
         with self.written_copy(target) as temporary:
+            state = file_state(temporary)
+            digest, size = file_digest(temporary)
             try:
                 publish_new(temporary, target)
             except FileExistsError as error:
                 raise CommandError("Conflict", "File exists; save_new never replaces a file") from error
-        self.seen.note(target)
-        digest, size = file_digest(target)
+        self.seen.note(target, state)
         return {"changed": True, "path": args["path"], "copy": True, "bytes": size, "sha256": digest}
 
     def export_glb(self, args):
