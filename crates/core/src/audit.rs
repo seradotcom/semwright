@@ -1,6 +1,6 @@
 //! Append-only metadata journal with bounded rotation and a SHA-256 hash chain.
 //! This detects accidental corruption, not a malicious process with the same Unix UID.
-//! Rotation forgets requests that changed nothing; the others are kept apart, see [`kept`].
+//! Rotation forgets requests that changed nothing; the others are kept apart, see `audit/kept.rs`.
 mod kept;
 #[cfg(unix)]
 use semwright_protocol::current_uid;
@@ -1327,6 +1327,56 @@ mod tests {
         store.take_from(&journal).unwrap();
         assert_eq!(store.newest().len(), 3);
         assert_eq!(kept(&directory).len(), 1);
+        // Stopped in the middle of a line: the next copy starts on a new one.
+        let path = kept(&directory).remove(0);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 40]).unwrap();
+        assert_eq!(store.newest().len(), 2);
+        store.take_from(&journal).unwrap();
+        assert_eq!(store.newest().len(), 3);
+    }
+
+    #[test]
+    fn a_damaged_line_is_kept_as_it_is_and_stops_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        let audit = small(&directory, kept::KEEP_BYTES, kept::KEEP_FOR);
+        let changed = request(&audit, Risk::Mutating, Ok(serde_json::json!({})));
+        // A disk fault or another program leaves bytes that are not text in a rotated file.
+        let damaged = b"{\"sequence\":\xff\xfe\x00}\n";
+        OpenOptions::new()
+            .append(true)
+            .open(directory.join("audit.jsonl"))
+            .unwrap()
+            .write_all(damaged)
+            .unwrap();
+        flood(&audit);
+        let files = kept(&directory);
+        let bytes = std::fs::read(&files[0]).unwrap();
+        assert!(bytes.windows(damaged.len()).any(|part| part == damaged));
+        assert!(
+            kept::read(&files[0])
+                .unwrap()
+                .iter()
+                .any(|row| row.request_id == changed)
+        );
+        assert!(audit.require_room(Risk::Mutating).is_ok());
+        drop(audit);
+        // Nor does one in a rotated file that a new broker reads.
+        OpenOptions::new()
+            .append(true)
+            .open(directory.join("audit.jsonl.1"))
+            .unwrap()
+            .write_all(damaged)
+            .unwrap();
+        let audit = small(&directory, kept::KEEP_BYTES, kept::KEEP_FOR);
+        assert!(
+            audit
+                .changes(10)
+                .unwrap()
+                .iter()
+                .any(|row| row.request_id == changed)
+        );
     }
 
     #[test]

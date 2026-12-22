@@ -8,7 +8,8 @@ use super::{MAX_LINE, Record, open};
 use semwright_types::{Error, ErrorCode, Result};
 use std::{
     collections::BTreeSet,
-    io::Write,
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -88,7 +89,7 @@ impl Kept {
             .filter(|record| record.phase != "start")
             .map(|record| (record.session_tag.as_str(), record.request_id.as_str()))
             .collect();
-        let mut lines = String::new();
+        let mut lines = vec![];
         let mut first = None;
         for (line, record) in &rows[from..] {
             let keep = match record {
@@ -105,8 +106,8 @@ impl Kept {
             };
             if keep {
                 first = first.or(record.as_ref().map(|record| record.sequence));
-                lines.push_str(line);
-                lines.push('\n');
+                lines.extend_from_slice(line);
+                lines.push(b'\n');
             }
         }
         if !lines.is_empty() {
@@ -115,7 +116,10 @@ impl Kept {
                 _ => self.new_segment(first.unwrap_or_default())?,
             };
             let mut file = open(&path)?;
-            file.write_all(lines.as_bytes())?;
+            if cut_short(&mut file)? {
+                file.write_all(b"\n")?;
+            }
+            file.write_all(&lines)?;
             file.sync_all()?;
         }
         self.expire()
@@ -195,6 +199,17 @@ fn total(segments: &[Segment]) -> u64 {
     segments.iter().map(|segment| segment.bytes).sum()
 }
 
+/// Whether the file ends in the middle of a line, as after a broker stopped while writing it.
+fn cut_short(file: &mut File) -> Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
 fn number(path: &Path) -> Option<u64> {
     let digits = path
         .file_name()?
@@ -204,12 +219,12 @@ fn number(path: &Path) -> Option<u64> {
     (digits.len() == 20).then(|| digits.parse().ok()).flatten()
 }
 
-fn rows(text: &str) -> Vec<(&str, Option<Record>)> {
-    text.lines()
+fn rows(text: &[u8]) -> Vec<(&[u8], Option<Record>)> {
+    text.split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
         .map(|line| {
             let record = (line.len() <= MAX_LINE)
-                .then(|| serde_json::from_str(line).ok())
+                .then(|| serde_json::from_slice(line).ok())
                 .flatten();
             (line, record)
         })
@@ -224,12 +239,13 @@ pub(super) fn read(path: &Path) -> Result<Vec<Record>> {
         .collect())
 }
 
-fn text(path: &Path) -> Result<String> {
+/// The bytes of one file. They may not all be text: a damaged line must not stop the copy.
+fn text(path: &Path) -> Result<Vec<u8>> {
     if std::fs::metadata(path)?.len() > MAX_READ {
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
             "Audit file is larger than any this broker writes",
         ));
     }
-    Ok(std::fs::read_to_string(path)?)
+    Ok(std::fs::read(path)?)
 }
