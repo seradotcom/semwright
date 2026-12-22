@@ -389,6 +389,148 @@ async fn real_motion_canvas_render_runs_inside_sandbox() {
     Provider::shutdown(provider.as_ref()).await.unwrap();
 }
 
+/// Decoded RGBA frame for pixel assertions.
+struct Frame {
+    width: usize,
+    pixels: Vec<u8>,
+}
+impl Frame {
+    fn read(path: &Path) -> Self {
+        let mut decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+        decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::EXPAND);
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        Self {
+            width: info.width as usize,
+            pixels,
+        }
+    }
+    /// Count matching pixels in a rectangle given in authored, centre-based coordinates.
+    fn count(&self, center: [i32; 2], half: [i32; 2], accept: impl Fn(&[u8]) -> bool) -> usize {
+        let height = self.pixels.len() / 4 / self.width;
+        let (x, y) = (
+            self.width as i32 / 2 + center[0],
+            height as i32 / 2 + center[1],
+        );
+        (y - half[1]..y + half[1])
+            .flat_map(|row| (x - half[0]..x + half[0]).map(move |column| (column, row)))
+            .filter(|(column, row)| {
+                let at = (*row as usize * self.width + *column as usize) * 4;
+                accept(&self.pixels[at..at + 4])
+            })
+            .count()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Node/Firefox Motion Canvas runtime plus production Driver Host"]
+async fn library_real_motion_canvas_render_runs_inside_sandbox() {
+    if std::env::var_os("SEMWRIGHT_TEST_MOTION_CANVAS_RENDER").is_none() {
+        return;
+    }
+    let h = Harness::new();
+    std::fs::write(
+        h.project.path().join("semwright-motion.json"),
+        include_bytes!("../../../fixtures/motion-canvas/motion-library/semwright-motion.json"),
+    )
+    .unwrap();
+    let runtime =
+        PathBuf::from(std::env::var_os("SEMWRIGHT_TEST_MOTION_RUNTIME").expect("runtime root env"));
+    let node =
+        PathBuf::from(std::env::var_os("SEMWRIGHT_TEST_MOTION_NODE").expect("Node tool env"));
+    let grants = vec![
+        grant("project", h.project.path(), true),
+        grant("output", h.output.path(), true),
+        grant("runtime", &runtime, false),
+        grant("fontconfig", Path::new("/etc/fonts"), false),
+        grant("motion-node-tool", &node, false),
+    ];
+    let provider = DriverProvider::connect(
+        manifest(h.executable.clone(), digest(&node)),
+        h.state.path(),
+        &h.helper,
+        &grants,
+        false,
+    )
+    .await
+    .unwrap();
+    let caps = Provider::capabilities(provider.as_ref()).await.unwrap();
+    let inspected = call(
+        provider.as_ref(),
+        &caps,
+        "driver.motion-canvas.project.inspect",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let rendered = call(
+        provider.as_ref(),
+        &caps,
+        "driver.motion-canvas.render.execute",
+        json!({"expected_fingerprint":inspected["fingerprint"],"profile":{"first_frame":0,"end_frame_exclusive":60,"scale":"full","transparent":false,"timeout_ms":240000}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rendered["state"], "succeeded", "render: {rendered:#}");
+    assert_eq!(rendered["artifact"]["frame_count"], 60);
+    let frames = h
+        .output
+        .path()
+        .join(rendered["artifact"]["directory"].as_str().unwrap())
+        .join("frames");
+    let frame = |index: u32| frames.join(format!("{index:06}.png"));
+    if let Some(evidence) = std::env::var_os("SEMWRIGHT_TEST_MOTION_EVIDENCE").map(PathBuf::from) {
+        std::fs::create_dir_all(&evidence).unwrap();
+        for index in [0, 24, 59] {
+            std::fs::copy(
+                frame(index),
+                evidence.join(format!("motion-library-{index:02}.png")),
+            )
+            .unwrap();
+        }
+    }
+    let (first, middle, last) = (
+        Frame::read(&frame(0)),
+        Frame::read(&frame(24)),
+        Frame::read(&frame(59)),
+    );
+
+    // Dissolving removes blocks progressively and finishes with nothing left.
+    let purple = |p: &[u8]| p[0].abs_diff(165) < 8 && p[1].abs_diff(94) < 8 && p[2] > 220;
+    let block = |f: &Frame| f.count([450, 130], [100, 85], purple);
+    assert!(block(&first) > 30_000, "{}", block(&first));
+    assert!(
+        (5_000..30_000).contains(&block(&middle)),
+        "{}",
+        block(&middle)
+    );
+    assert_eq!(block(&last), 0);
+
+    // Split channels leave pure red and blue fringes around white text.
+    let fringe =
+        |p: &[u8]| (p[0] > 200 && p[1] < 60 && p[2] < 90) || (p[2] > 200 && p[0] < 60 && p[1] < 60);
+    let split = |f: &Frame| f.count([-440, 130], [150, 60], fringe);
+    assert!(split(&first) < 20, "{}", split(&first));
+    assert!(split(&last) > 200, "{}", split(&last));
+
+    // The glass is a white rectangle in the document; only refraction shows the bars.
+    let white = |p: &[u8]| p[..3].iter().all(|c| *c > 250);
+    let solid = first.count([-300, -190], [150, 20], white);
+    assert!(solid < 3_000, "{solid}");
+
+    // The spring passes its target before settling exactly on it.
+    let orange = |p: &[u8]| p[0] > 225 && p[1].abs_diff(104) < 12 && p[2].abs_diff(60) < 12;
+    let past =
+        (6..54).any(|index| Frame::read(&frame(index)).count([545, 280], [15, 20], orange) > 100);
+    assert!(past, "spring never overshot");
+    assert!(last.count([500, 280], [15, 15], orange) == 900);
+
+    Provider::shutdown(provider.as_ref()).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires pinned Motion Canvas runtime plus production Broker and Driver Host"]
 async fn composition_authoring_runs_through_broker_driver_host_and_native_renderer() {
@@ -1073,7 +1215,7 @@ async fn subject_blend_native_pixels() {
     .unwrap();
     let caps = Provider::capabilities(provider.as_ref()).await.unwrap();
     let plan_cap = find(&caps, "driver.motion-canvas.composition.plan");
-    assert_eq!(plan_cap.descriptor.version, "1.1");
+    assert_eq!(plan_cap.descriptor.version, "1.2");
     let audit = Audit::open(&h.state.path().join("broker-audit"), 65_536, 2).unwrap();
     let policy = Policy::new(PolicyConfig {
         allow: [provider.identity().id.clone()].into(),
