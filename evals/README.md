@@ -176,7 +176,7 @@ journal (`audit.jsonl` and its rotations) and never from the model's transcript:
 - **Human interventions**: requests where an approval question reached a person, that is, a
   finishing audit record whose `approval.shown` lists at least one surface (`client`, `window`,
   `console`). They are broken down by answer (`approved_once`, `approved_for_session`,
-  `approved_for_task`, `approved_and_remembered`, `declined`, `expired`, `cancelled`, `failed`) and by surface. Requests that needed
+  `approved_for_task`, `approved_and_remembered`, `approved_for_application`, `approved_look_only`, `declined`, `expired`, `cancelled`, `failed`) and by surface. Requests that needed
   approval but had nowhere to show it (`not_shown`) are counted apart as
   `needed_but_not_shown`, because nobody was interrupted.
 - **Unneeded authority**: session grants issued during the task (`approved_for_session` with a
