@@ -7,7 +7,7 @@ use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
 use semwright_protocol::{current_uid, private_directory};
 use semwright_types::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -29,9 +29,16 @@ struct Active {
     token: CancellationToken,
     connection: String,
 }
+/// Request IDs remembered per session. Only the newest are kept: a long chat never runs out.
+const SEEN_REQUESTS: usize = 4_096;
 struct Session {
+    /// When its client was last heard of.
     touched: Instant,
+    /// When its client last asked for something. Being there is not a request.
+    worked: Instant,
     seen: BTreeSet<String>,
+    /// The entries of `seen`, oldest first.
+    order: VecDeque<String>,
     active: BTreeMap<String, Active>,
     /// Live IPC connections attached to this session. A connected client is never evicted.
     connections: usize,
@@ -40,7 +47,9 @@ impl Session {
     fn new() -> Self {
         Self {
             touched: Instant::now(),
+            worked: Instant::now(),
             seen: BTreeSet::new(),
+            order: VecDeque::new(),
             active: BTreeMap::new(),
             connections: 0,
         }
@@ -66,14 +75,24 @@ const SESSION_CHECK: Duration = Duration::from_secs(60);
 /// Session-scoped broker state the IPC layer must consult before forgetting a session.
 trait SessionOwner {
     fn has_live_jobs(&self, session: &str) -> bool;
+    /// Whether ending the session closes an application, with whatever is not saved in it.
+    fn has_open_application(&self, session: &str) -> bool;
     fn revoke(&self, session: &str);
+    /// The task is over, its client is not: what the owner allowed for the task ends.
+    fn end_task(&self, session: &str);
 }
 impl SessionOwner for Broker {
     fn has_live_jobs(&self, session: &str) -> bool {
         self.session_has_live_jobs(session)
     }
+    fn has_open_application(&self, session: &str) -> bool {
+        self.session_has_open_application(session)
+    }
     fn revoke(&self, session: &str) {
         self.revoke_session(session);
+    }
+    fn end_task(&self, session: &str) {
+        self.end_session_task(session);
     }
 }
 
@@ -155,6 +174,12 @@ impl Sessions {
             entries.remove(&id);
             owner.revoke(&id);
         }
+        for (id, session) in entries.iter_mut() {
+            if session.worked.elapsed() > self.idle_expiry && Self::idle(id, session, owner) {
+                owner.end_task(id);
+                session.worked = Instant::now();
+            }
+        }
     }
     /// The periodic check: without it the applications of the last client would stay open until
     /// another one connects.
@@ -178,10 +203,11 @@ impl Sessions {
         }
         if entries.len() >= self.limit {
             // Under pressure, admit the new client by forgetting the least recently used
-            // idle session instead of waiting for the expiry above.
+            // idle session instead of waiting for the expiry above. Never one with an open
+            // application: its client may only be quiet, and unsaved work would go with it.
             let reclaim = entries
                 .iter()
-                .filter(|(id, s)| Self::idle(id, s, owner))
+                .filter(|(id, s)| Self::idle(id, s, owner) && !owner.has_open_application(id))
                 .min_by_key(|(_, s)| s.touched)
                 .map(|(id, _)| id.clone());
             match reclaim {
@@ -203,13 +229,14 @@ impl Sessions {
                         limit = self.limit,
                         connected = usage.connected,
                         running = usage.running,
-                        "rejected a new broker session: every session is connected or has unfinished work"
+                        idle = usage.idle,
+                        "rejected a new broker session: every session is connected, has unfinished work or keeps an application open"
                     );
                     return Err(Error::new(
                         ErrorCode::ResourceExhausted,
                         format!(
-                            "Broker session limit reached: {} sessions have a connected client and {} have unfinished work (limit {}). Close Semwright clients you no longer use, let running work finish, or raise max_sessions in the broker configuration (at most {MAX_MAX_SESSIONS})",
-                            usage.connected, usage.running, self.limit
+                            "Broker session limit reached: {} sessions have a connected client, {} have unfinished work and {} keep an application open (limit {}). Close Semwright clients you no longer use, let running work finish, or raise max_sessions in the broker configuration (at most {MAX_MAX_SESSIONS})",
+                            usage.connected, usage.running, usage.idle, self.limit
                         ),
                     ));
                 }
@@ -250,13 +277,20 @@ impl Sessions {
                 "Request id was already used in this session; replaying mutations is forbidden",
             ));
         }
-        if state.active.len() >= 16 || state.seen.len() >= 4096 {
+        if state.active.len() >= 16 {
             return Err(Error::new(
                 ErrorCode::ResourceExhausted,
-                "Session request budget exhausted",
+                "Session already has too many requests in flight",
             ));
         }
         state.touched = Instant::now();
+        state.worked = Instant::now();
+        if state.order.len() >= SEEN_REQUESTS
+            && let Some(oldest) = state.order.pop_front()
+        {
+            state.seen.remove(&oldest);
+        }
+        state.order.push_back(id.into());
         state.seen.insert(id.into());
         state.active.insert(
             id.into(),
@@ -273,6 +307,7 @@ impl Sessions {
         {
             state.active.remove(id);
             state.touched = Instant::now();
+            state.worked = Instant::now();
         }
     }
     fn cancel(&self, session: &str, id: &str) {
@@ -869,14 +904,22 @@ mod tests {
     #[derive(Default)]
     struct FakeOwner {
         live_jobs: Mutex<BTreeSet<String>>,
+        applications: Mutex<BTreeSet<String>>,
         revoked: Mutex<Vec<String>>,
+        ended_tasks: Mutex<Vec<String>>,
     }
     impl SessionOwner for FakeOwner {
         fn has_live_jobs(&self, session: &str) -> bool {
             self.live_jobs.lock().unwrap().contains(session)
         }
+        fn has_open_application(&self, session: &str) -> bool {
+            self.applications.lock().unwrap().contains(session)
+        }
         fn revoke(&self, session: &str) {
             self.revoked.lock().unwrap().push(session.into());
+        }
+        fn end_task(&self, session: &str) {
+            self.ended_tasks.lock().unwrap().push(session.into());
         }
     }
     fn age(sessions: &Sessions, session: &str) {
@@ -958,6 +1001,96 @@ mod tests {
         assert_eq!(owner.revoked.lock().unwrap().len(), 1);
         assert!(!request.is_cancelled());
         assert!(sessions.handshake(Some(open), &owner).is_ok());
+    }
+
+    #[test]
+    fn a_quiet_session_with_an_open_application_keeps_its_place() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::with_limit(MIN_MAX_SESSIONS);
+        let quiet: Vec<_> = (0..MIN_MAX_SESSIONS)
+            .map(|_| {
+                let id = sessions.handshake(None, &owner).unwrap();
+                sessions.detach(&id);
+                id
+            })
+            .collect();
+        owner
+            .applications
+            .lock()
+            .unwrap()
+            .extend(quiet[..3].to_vec());
+        for id in &quiet[..3] {
+            age(&sessions, id);
+        }
+        // The only one without an application leaves, although it is the newest.
+        let new = sessions.handshake(None, &owner).unwrap();
+        assert_eq!(*owner.revoked.lock().unwrap(), quiet[3..]);
+        let error = sessions.handshake(None, &owner).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceExhausted);
+        assert!(error.message.contains("3 keep an application open"));
+        sessions.detach(&new);
+        assert!(sessions.handshake(None, &owner).is_ok());
+        assert!(!owner.revoked.lock().unwrap().contains(&quiet[0]));
+    }
+
+    #[test]
+    fn what_was_allowed_for_a_task_ends_when_its_client_asks_for_nothing() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions {
+            idle_expiry: Duration::from_millis(500),
+            ..Sessions::default()
+        };
+        let quiet = sessions.handshake(None, &owner).unwrap();
+        let working = sessions.handshake(None, &owner).unwrap();
+        let request = unique_id();
+        for id in [&quiet, &working] {
+            sessions
+                .start(id, &request, "c", CancellationToken::new())
+                .unwrap();
+        }
+        sessions.finish(&quiet, &request);
+        for id in [&quiet, &working] {
+            sessions.detach(id);
+            let mut entries = sessions.entries.lock().unwrap();
+            let state = entries.get_mut(id).unwrap();
+            state.worked = state.worked.checked_sub(Duration::from_secs(1)).unwrap();
+        }
+        // Its client is there, and that does not keep the task.
+        sessions.handshake(Some(quiet.clone()), &owner).unwrap();
+        sessions.detach(&quiet);
+        sessions.check(&owner);
+        assert_eq!(*owner.ended_tasks.lock().unwrap(), vec![quiet]);
+        assert!(owner.revoked.lock().unwrap().is_empty());
+        // The end of a long command counts as work too.
+        sessions.finish(&working, &request);
+        sessions.check(&owner);
+        assert_eq!(owner.ended_tasks.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_long_chat_never_runs_out_of_requests() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::default();
+        let id = sessions.handshake(None, &owner).unwrap();
+        let mut last = String::new();
+        for _ in 0..SEEN_REQUESTS + 10 {
+            last = unique_id();
+            sessions
+                .start(&id, &last, "c", CancellationToken::new())
+                .unwrap();
+            sessions.finish(&id, &last);
+        }
+        assert_eq!(
+            sessions
+                .start(&id, &last, "c", CancellationToken::new())
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            sessions.entries.lock().unwrap()[&id].seen.len(),
+            SEEN_REQUESTS
+        );
     }
 
     #[test]
