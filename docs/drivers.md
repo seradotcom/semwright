@@ -115,6 +115,14 @@ limits (128 file descriptors, 32 processes, 20 CPU seconds, 512 MiB virtual addr
 ceilings. Scratch/cache/config state is redirected into the sandbox-private `/tmp`, not the
 user's real home directory.
 
+A Host-mediated tool can declare its own `resources` when it does heavier work than its driver, such
+as a browser renderer or a video encoder. This workload may widen three limits only: the address
+space it reserves (up to 256 GiB), its CPU seconds and its largest file (up to 64 GiB). Browser
+engines reserve tens of gigabytes of addresses at startup without using them, so the reservation is
+bounded apart from memory: each process can still make writable only the driver's own
+`address_space_bytes`, through `RLIMIT_DATA` on Linux and the Job memory limit on Windows. Open
+files, processes, mounts, network isolation and the wall-clock deadline do not change.
+
 The manifest defines what the driver needs; it never creates a policy grant. Capability calls
 still pass through the broker's normal risk, confirmation, cancellation and audit path.
 
