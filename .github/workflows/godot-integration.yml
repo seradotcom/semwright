@@ -227,6 +227,8 @@ jobs:
       - name: Godot command tests
         run: cargo test --locked -p semwright-cli --lib godot
       - name: Build the installed programs
+        # One run tells about the tests and about the real connection.
+        if: ${{ !cancelled() }}
         run: >-
           cargo build --locked
           -p semwright-cli --bin semwright
@@ -234,6 +236,7 @@ jobs:
           -p semwright-driver-godot --bin semwright-godot-driver
           -p semwright-plugin-host --bin semwright-sandbox
       - name: Connect and disconnect an existing project
+        if: ${{ !cancelled() }}
         run: |
           set -o pipefail
           python -u crates/driver-godot/tools/connect_real.py 2>&1 \
