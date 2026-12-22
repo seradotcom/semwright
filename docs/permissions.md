@@ -46,7 +46,7 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
 - `--approval-dialog`: a broker-owned desktop window with the buttons **Approve once**,
   **Approve for this session** (only when a session permission is offered) and **Decline**.
   Windows uses a task dialog, macOS `osascript`, and Linux `zenity` from `/usr/bin` in a
-  graphical session. Closing the window, Escape, or no answer within two minutes declines.
+  graphical session. Closing the window, Escape, or no answer within five minutes declines.
   **Approve for this session** issues the narrowest permission, `session-command`. A broker
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
   (no graphical session, no `zenity`), the broker still starts, and every approval is refused.
