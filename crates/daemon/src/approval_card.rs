@@ -1,4 +1,4 @@
-//! Approval questions as a card in the corner of the screen that never takes focus.
+//! Approval questions as a card, movable with the mouse, that never takes focus.
 //!
 //! Questions wait in a first-come queue and the card shows one at a time, with how many more
 //! are waiting. Like the approval window, the card belongs to the broker: no client or agent
