@@ -1,4 +1,4 @@
-use crate::{Invocation, TemporalGraph};
+use crate::{Invocation, PixelEffect, TemporalGraph};
 use schemars::JsonSchema;
 use semwright_media_time::{CueGraph, Rate, Rational};
 use semwright_semantic_composition::Digest;
@@ -229,6 +229,10 @@ pub struct Subject {
     /// Omitted normal preserves legacy serialized intent and digest.
     #[serde(default, skip_serializing_if = "SubjectBlendMode::is_normal")]
     pub blend_mode: SubjectBlendMode,
+    /// Ordered first-party effects over the subject subtree. Omitted when empty,
+    /// which preserves earlier serialized intent and digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pixel_effects: Vec<PixelEffect>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

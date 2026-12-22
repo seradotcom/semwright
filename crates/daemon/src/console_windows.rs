@@ -104,7 +104,7 @@ impl Approver for Console {
             approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\r\n"),
         ))?;
         let answer = tokio::time::timeout(
-            Duration::from_secs(120),
+            crate::approval_dialog::APPROVAL_TIMEOUT,
             read_answer(&terminal.0, &cancellation),
         )
         .await

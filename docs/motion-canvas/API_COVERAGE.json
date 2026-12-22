@@ -620,8 +620,18 @@
           "status": "represented_by"
         },
         "shaders": {
-          "reason": "shader configuration can carry executable shader source and requires a separate trusted shader domain",
-          "status": "unsupported_by_design"
+          "reason": "first-party pixel effects are managed data; shader source is executable",
+          "status": "mixed",
+          "variants": {
+            "first_party_effects": {
+              "semantic": "pixel_effects",
+              "status": "represented_by"
+            },
+            "shader_source": {
+              "reason": "arbitrary shader programs are executable source",
+              "status": "unsupported_by_design"
+            }
+          }
         },
         "shadowBlur": {
           "semantic": "shadow_blur",
