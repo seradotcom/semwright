@@ -341,6 +341,8 @@ impl Ui {
         // Shows the panel without making this program active.
         self.panel.orderFrontRegardless();
         CATransaction::flush();
+        // The shadow follows the drawn corners, and the size may have changed.
+        self.panel.invalidateShadow();
         // Events carry the same clock: the time since the computer started.
         let shown = uptime();
         if let Some(card) = &mut self.model.card {
