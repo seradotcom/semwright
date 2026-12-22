@@ -48,7 +48,9 @@ therefore copied to `kept-*.jsonl` in the same folder before the journal overwri
 stay for at least 30 days. `semwright audit tail --changes` shows the latest of them. Refused
 requests and reads are not kept this way, because sending them costs nothing. When these files
 reach 1 GiB the broker refuses every operation that could change something, instead of
-forgetting one, until the owner moves the files out of the folder; reading goes on.
+forgetting one, until the owner moves the files out of the folder. Reading goes on, and so do the
+commands that only stop something or give up authority, such as `run.stop`,
+`permissions.revoke` and `screen.stream.stop`.
 
 Errors redact backend body text. The inspector
 escapes terminal control characters. Portal and browser screenshots are temporary private

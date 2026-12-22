@@ -113,6 +113,18 @@ pub struct Approval {
 /// Opens the question about a write that would replace a file the agent did not write.
 const REPLACE_NOTICE: &str =
     "This replaces a file that already exists. Its current contents will be lost.";
+/// Builtin commands that can only stop something or give up authority. They run also when the
+/// record of changes is full: refusing them would leave more going on, not less.
+const STOPPING_COMMANDS: [&str; 8] = [
+    "browser.page.stop",
+    "permissions.revoke",
+    "portal.restore.clear",
+    "portal.stop",
+    "providers.release_bound",
+    "run.stop",
+    "screen.stream.stop",
+    "workflow.record.stop",
+];
 /// Lets one exact file copy replace its destination while it is held.
 struct ApprovedHandoff<'a> {
     broker: &'a Broker,
@@ -1725,6 +1737,10 @@ impl Broker {
                 invocation.capability.descriptor.risk
             }
         });
+        let only_stops = descriptor.as_ref().is_ok_and(|invocation| {
+            invocation.capability.metadata.source == SourceKind::Builtin
+                && STOPPING_COMMANDS.contains(&safe_name.as_str())
+        });
         let mut audit = match self.audit.begin_with_parent_provenance(
             &safe_name,
             risk,
@@ -1753,7 +1769,10 @@ impl Broker {
                 .with_attribute("request_id", json!(id)),
         );
         let mut selected = "unselected".to_owned();
-        let room = risk.map_or(Ok(()), |risk| self.audit.require_room(risk));
+        let room = match risk {
+            Some(risk) if !only_stops => self.audit.require_room(risk),
+            _ => Ok(()),
+        };
         let result = match room {
             Ok(()) => {
                 self.perform(
