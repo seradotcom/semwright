@@ -1214,7 +1214,7 @@ async fn subject_blend_native_pixels() {
     .unwrap();
     let caps = Provider::capabilities(provider.as_ref()).await.unwrap();
     let plan_cap = find(&caps, "driver.motion-canvas.composition.plan");
-    assert_eq!(plan_cap.descriptor.version, "1.1");
+    assert_eq!(plan_cap.descriptor.version, "1.2");
     let audit = Audit::open(&h.state.path().join("broker-audit"), 65_536, 2).unwrap();
     let policy = Policy::new(PolicyConfig {
         allow: [provider.identity().id.clone()].into(),
