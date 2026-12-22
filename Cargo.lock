@@ -3803,6 +3803,7 @@ dependencies = [
  "semwright-platform-api",
  "semwright-platform-common",
  "semwright-platform-windows-sys",
+ "semwright-registry",
  "semwright-screen-text",
  "semwright-types",
  "serde",
