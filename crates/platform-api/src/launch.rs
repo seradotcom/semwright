@@ -92,7 +92,8 @@ pub const SANDBOX_HOST_TOOL_TYPED_ARGS_ENV: &str = "SEMWRIGHT_HOST_TOOL_TYPED_AR
 pub const SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV: &str =
     "SEMWRIGHT_HOST_TOOL_WINDOWS_CAPABILITIES";
 /// Windows LPAC capability names a typed Host-tool child may declare, in canonical order.
-pub const HOST_TOOL_WINDOWS_CAPABILITIES: [&str; 2] = ["lpacCom", "registryRead"];
+pub const HOST_TOOL_WINDOWS_CAPABILITIES: [&str; 3] =
+    ["lpacAppExperience", "lpacCom", "registryRead"];
 pub const HOST_TOOL_ARG_PREFIX: &str = "__SEMWRIGHT_INTERNAL_TOOL_ARG_V1__";
 const MAX_MATERIALIZED_MOUNTS: usize = 32;
 const MAX_MOUNT_ENV_BYTES: usize = 16 * 1024;
@@ -1115,6 +1116,9 @@ mod tests {
             .validate()
             .unwrap();
         spec(typed_child("registryRead")).validate().unwrap();
+        spec(typed_child("lpacAppExperience,lpacCom,registryRead"))
+            .validate()
+            .unwrap();
         for invalid in [
             "",
             "registryRead,lpacCom",
