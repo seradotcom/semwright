@@ -11,7 +11,7 @@ use super::{
     write_host_tool_session_frame,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
@@ -69,6 +69,14 @@ fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The caller of a request is no longer there.
+fn left() -> Error {
+    Error::new(
+        ErrorCode::Cancelled,
+        "Runtime-tool session request cancelled",
+    )
+}
+
 fn gone() -> Error {
     Error::new(
         ErrorCode::NotFound,
@@ -78,6 +86,9 @@ fn gone() -> Error {
 
 pub(super) struct Sessions {
     entries: StdMutex<BTreeMap<String, Arc<Session>>>,
+    /// The last user sessions that ended. A request of theirs that is still on its way must not
+    /// open an application for them, or keep one. Taken after `entries`.
+    ended: StdMutex<VecDeque<String>>,
     /// Why the Host itself turned a request down, for the caller to read.
     refused: StdMutex<BTreeMap<String, Error>>,
     /// The driver's input, to tell it which sessions are over.
@@ -90,6 +101,7 @@ impl Sessions {
     pub fn new(driver: Arc<Mutex<SandboxStdin>>) -> Arc<Self> {
         Arc::new(Self {
             entries: StdMutex::default(),
+            ended: StdMutex::default(),
             refused: StdMutex::default(),
             driver,
             runtime: tokio::runtime::Handle::current(),
@@ -160,19 +172,23 @@ impl Sessions {
             channel: Mutex::new(channel),
             idle,
             ends: StdMutex::new(Instant::now() + idle),
-            users: StdMutex::new(user.into_iter().collect()),
+            users: StdMutex::new(user.iter().cloned().collect()),
             over: CancellationToken::new(),
         });
-        let inserted = {
+        let (inserted, ended) = {
             let mut entries = lock(&self.entries);
-            let place = entries.len() < MAX_SESSIONS && !entries.contains_key(&id);
+            let ended = self.has_ended(user.as_deref());
+            let place = !ended && entries.len() < MAX_SESSIONS && !entries.contains_key(&id);
             if place {
                 entries.insert(id.clone(), session.clone());
             }
-            place
+            (place, ended)
         };
         if !inserted {
             session.reap().await;
+            if ended {
+                return Err(left());
+            }
             self.admit(request)?;
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -199,17 +215,20 @@ impl Sessions {
     ) {
         let deadline = Instant::now() + timeout;
         let (request, user) = parent;
-        let Some(session) = lock(&self.entries).get(id).cloned() else {
-            return reply(Err(self.missing(request))).await;
+        let session = {
+            let entries = lock(&self.entries);
+            match entries.get(id) {
+                Some(_) if self.has_ended(user) => Err(left()),
+                Some(session) => {
+                    lock(&session.users).extend(user.map(str::to_owned));
+                    Ok(session.clone())
+                }
+                None => Err(self.missing(request)),
+            }
         };
-        if let Some(user) = user {
-            lock(&session.users).insert(user.to_owned());
-        }
-        let left = || {
-            Error::new(
-                ErrorCode::Cancelled,
-                "Runtime-tool session request cancelled",
-            )
+        let session = match session {
+            Ok(session) => session,
+            Err(error) => return reply(Err(error)).await,
         };
         let mut channel = tokio::select! {
             biased;
@@ -302,10 +321,29 @@ impl Sessions {
         }
     }
 
+    pub fn has_user(&self, user: &str) -> bool {
+        lock(&self.entries)
+            .values()
+            .any(|session| lock(&session.users).contains(user))
+    }
+
+    fn has_ended(&self, user: Option<&str>) -> bool {
+        user.is_some_and(|user| lock(&self.ended).iter().any(|ended| ended == user))
+    }
+
     /// A user session is over: stop the applications that only it was using, and tell the driver.
     pub fn end_user(&self, user: &str) {
         let mut ended = Vec::new();
-        lock(&self.entries).retain(|id, session| {
+        let mut entries = lock(&self.entries);
+        {
+            let mut users = lock(&self.ended);
+            // More than can still have a request on its way.
+            if users.len() >= 256 {
+                users.pop_front();
+            }
+            users.push_back(user.to_owned());
+        }
+        entries.retain(|id, session| {
             let mut users = lock(&session.users);
             let over = users.remove(user) && users.is_empty();
             if over {
@@ -313,6 +351,7 @@ impl Sessions {
             }
             !over
         });
+        drop(entries);
         for (id, session) in ended {
             let driver = self.driver.clone();
             self.runtime.spawn(async move {

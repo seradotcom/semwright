@@ -328,7 +328,9 @@ When an ordinary typed operation inside the project asks, the approval shows the
 that can be kept: the command, the application, the folder and the effects it may have. The
 owner can approve once, keep the rule for the rest of the session, or remember it for the
 project. The answer carries only that choice. The broker keeps the rule it showed, so no
-surface can save a different one, and an agent can never create, widen or renew a rule.
+surface can save a different one, and an agent can never create, widen or renew a rule. A rule
+kept for the session also ends when its client asks for nothing for 30 minutes, even if the client
+is still open.
 
 Rules are checked on every operation and are never turned into stored permissions. Suspending
 or revoking one takes effect on the next operation in every session. A rule saved for one

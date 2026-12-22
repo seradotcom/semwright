@@ -801,6 +801,14 @@ async fn linux_runtime_tool_sessions_last_as_long_as_their_user_sessions() {
     assert_eq!(ended, open[0], "the driver hears which session is over");
     let gone = run("user-0", say(&open[0])).await.unwrap_err();
     assert_eq!(gone.code, ErrorCode::NotFound);
+    // A request that comes late from a user session that is over neither keeps an application open
+    // nor starts one.
+    for late in [say(&open[1]), serde_json::json!({"action":"start"})] {
+        let refused = run("user-1", late).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Cancelled, "{refused:?}");
+    }
+    assert!(!provider.has_open_application("user-1"));
+    assert!(provider.has_open_application("user-2"));
     for id in &open[1..] {
         run("user-2", say(id)).await.expect("the others stay open");
     }

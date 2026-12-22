@@ -4760,6 +4760,14 @@ impl DriverProvider {
         }
     }
 
+    /// Whether an application process stays open for this user session.
+    pub fn has_open_application(&self, session: &str) -> bool {
+        match &self.io {
+            ProtocolIo::V1(_) => false,
+            ProtocolIo::V2(io) => io.tool_sessions.has_user(session),
+        }
+    }
+
     /// A user session is over: stop the application processes that only it was using.
     pub fn end_user_session(&self, session: &str) {
         if let ProtocolIo::V2(io) = &self.io {
