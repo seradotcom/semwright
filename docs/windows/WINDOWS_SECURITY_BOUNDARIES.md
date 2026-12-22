@@ -29,5 +29,7 @@ Job Objects enforce lifetime process/memory/CPU constraints and expose cumulativ
 ## Network
 Ambient network is default-deny. Owner-authorized `network=true` materializes only the `internetClient` network capability and LPAC `registryRead` required for Winsock initialization. Native x64/ARM64 tests prove outbound Internet reachability, offline denial, restart stability, no direct arbitrary host loopback and no filesystem-authority increase. Host-mediated loopback is a separate authority.
 
+A typed Host-tool child gets LPAC `registryRead` or `lpacCom` only when its own tool entry in the owner-pinned manifest lists it in `windows_lpac` (`registry_read`, `com_activation`). A driver process or any other child that carries a declaration is refused. Tools that declare neither run without them. Processes a tool starts run under its token and hold the same capabilities. A declaration never grants network, mounts or child-process creation.
+
 ## Interactive evidence
 Hosted native CI does not prove physical pixels, foreground input, capture-picker consent, UIPI, UAC secure desktop, mixed DPI/multi-monitor or lock/wake behavior. Those rows require the interactive harness run by hand on an unlocked desktop and remain pending until evidence exists.
