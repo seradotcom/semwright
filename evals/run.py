@@ -117,6 +117,7 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
             "tool_errors": sum(event["status"] == "error" for event in tool_events),
             "shared_refusals": sum(event["status"] == "refused_shared" for event in tool_events),
             "input_tokens": transcript.input_tokens, "output_tokens": transcript.output_tokens,
+            "cache_read_tokens": transcript.cache_read_tokens, "cache_write_tokens": transcript.cache_write_tokens,
         })
         record["stop"] = transcript.stop
     except Exception as error:  # recorded, never hidden
@@ -134,7 +135,7 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
         else:
             verdict = json.loads(verdict_path.read_text())
             record.update({
-                "status": verdict["status"], "checks": verdict["checks"], "collateral_objects": verdict["collateral_objects"],
+                "status": evidence.outcome(verdict["status"], record["stop"]), "checks": verdict["checks"], "collateral_objects": verdict["collateral_objects"],
                 "changed_datablocks": verdict["changed_datablocks"], "blender_version": verdict["blender_version"],
                 "result_sha256": evidence.sha256_file(run_dir / "result.blend"),
             })
