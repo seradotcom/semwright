@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Governed code tools work for any application. The `governed_blender` setting becomes a list of
+  `[[governed]]` profiles, and the commands become `governed.propose`, `governed.apply`,
+  `governed.adopt` and `governed.discard`, which take a `profile` and a `document` and require the
+  `governed` capability. A profile names its code tool, document suffix, shadow and frozen
+  directories and, optionally, a `driver.` adapter that plans typed changes. Without an adapter a
+  changed document is offered as one whole-document adoption with its digest and size before and
+  after. Profiles cannot share a folder on disk, a document inside a governed folder is refused, and
+  a plan with no changes cannot be adopted. See
+  [Governed code tools](docs/mcp-federation.md#governed-code-tools).
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which

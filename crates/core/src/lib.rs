@@ -916,6 +916,12 @@ impl Broker {
                 ),
             ));
         }
+        service.check_folders(|root| {
+            filesystem
+                .iter()
+                .find(|grant| grant.name == root)
+                .map(|grant| grant.path.clone())
+        })?;
         let mut state = self
             .governed_profiles
             .write()
