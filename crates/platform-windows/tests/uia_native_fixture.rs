@@ -602,6 +602,31 @@ async fn real_win32_fixture_exercises_uia_without_pixel_fallback() {
         .expect_err("password text must stay protected");
     assert_eq!(denied.code, ErrorCode::PolicyDenied);
 
+    // A control approved under one name is not acted on once it has another.
+    let named = native_ref(find_node(&refreshed, |node| {
+        node["role"] == "button" && node["name"] == "Invoke me"
+    }));
+    // SAFETY: the button is a child of the live fixture window, and the text is static.
+    unsafe {
+        let button = FindWindowExW(
+            Some(HWND(hwnd as *mut core::ffi::c_void)),
+            None,
+            w!("BUTTON"),
+            w!("Invoke me"),
+        )
+        .expect("fixture button");
+        SetWindowTextW(button, w!("Something else")).expect("rename the button");
+    }
+    let renamed = backend
+        .execute(
+            &ctx,
+            "ui.invoke",
+            &json!({"_target":named,"action":"click"}),
+        )
+        .await
+        .expect_err("a renamed control must be observed again");
+    assert_eq!(renamed.code, ErrorCode::StaleReference);
+
     // SAFETY: hwnd came from the live fixture and WM_CLOSE is a standard async message.
     unsafe {
         PostMessageW(
