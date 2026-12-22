@@ -2675,6 +2675,50 @@ async fn one_answer_covers_working_in_one_application() {
 }
 
 #[tokio::test]
+async fn an_application_answer_does_not_reach_outside_a_part_of_its_document() {
+    let approver = AppApprover::new(semwright_core::ApprovedAccess::Work);
+    let f = Fixture::with_approver(asking(), approver.clone());
+    f.desktop.set_program(Some(semwright_types::AppIdentity {
+        executable: "/opt/blender-4.5/blender".into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    }));
+    let press = async || json!({"ref":f.find("Export").await["nodes"][0]["ref"]});
+    for questions in [1, 0] {
+        let pressed = f.call("ui.invoke", press().await).await;
+        assert!(pressed.ok, "{pressed:?}");
+        assert_eq!(approver.asked().len(), questions);
+    }
+
+    // Nobody can tell what a control changes in the document, so it asks each time from here on,
+    // and the question offers nothing that lasts.
+    let part = json!({"app":"blender","inside":["Attic"]});
+    let taken = f.call("permissions.part.use", part).await;
+    assert!(taken.ok, "{taken:?}");
+    for _ in 0..2 {
+        assert!(!f.call("ui.invoke", press().await).await.ok);
+        assert_eq!(approver.asked(), vec![None]);
+    }
+    assert_eq!(f.desktop.invocations(), 2);
+
+    // The same when nothing can name the program, but not in a program that is known to be
+    // another one.
+    f.desktop.set_program(None);
+    assert!(!f.call("ui.invoke", press().await).await.ok);
+    assert_eq!(approver.asked(), vec![None]);
+    f.desktop.set_program(Some(semwright_types::AppIdentity {
+        executable: "/usr/bin/gedit".into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    }));
+    assert!(f.call("ui.invoke", press().await).await.ok);
+    assert!(approver.asked().is_empty());
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn only_look_refuses_changes_without_asking_again() {
     let approver = AppApprover::new(semwright_core::ApprovedAccess::Look);
     let f = Fixture::with_approver(asking(), approver.clone());
