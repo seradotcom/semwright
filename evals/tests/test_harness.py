@@ -154,6 +154,23 @@ class FederatedTokenTests(unittest.TestCase):
         used = [request.get_header("Authorization") for request in sent if request.full_url.endswith("/messages")]
         self.assertEqual(used, ["Bearer access2", "Bearer access2", "Bearer access6"])
 
+    def test_a_retry_asks_for_the_token_again(self):
+        from unittest import mock
+
+        sent, tokens = [], iter(["old", "new"])
+
+        def urlopen(request, timeout):
+            sent.append(request.get_header("Authorization"))
+            if len(sent) == 1:
+                raise agent.urllib.error.HTTPError(request.full_url, 503, "busy", {}, None)
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = b"{}"
+            return response
+
+        with mock.patch.object(agent.urllib.request, "urlopen", urlopen), mock.patch.object(agent.time, "sleep"):
+            agent._post("https://api.example/", lambda: {"authorization": next(tokens)}, {})
+        self.assertEqual(sent, ["old", "new"])
+
     def test_a_failed_exchange_is_retried_with_a_new_identity_token(self):
         from unittest import mock
 
