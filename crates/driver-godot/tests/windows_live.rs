@@ -101,10 +101,7 @@ fn mount(root: &str, read_only: bool) -> DriverMount {
 }
 
 fn tool(root: &str, name: &str, sha256: String, dependencies: &[&str]) -> DriverToolMount {
-    let mut windows_capabilities = vec![
-        WindowsToolCapability::RegistryRead,
-        WindowsToolCapability::LpacCom,
-    ];
+    let mut windows_capabilities = vec![WindowsToolCapability::RegistryRead];
     // Only the engine itself opens a window. The export entry point stays headless.
     if name == "godot" {
         windows_capabilities.push(WindowsToolCapability::LpacAppExperience);
@@ -227,7 +224,9 @@ fn avi_frames(avi: &[u8]) -> Vec<&[u8]> {
     frames
 }
 
-#[tokio::test]
+// The Host hashes and copies the 180 MB engine while the driver polls it, so one thread is not
+// enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the official Windows Godot release and the Windows Driver Host sandbox"]
 async fn real_godot_records_a_movie_and_exports_inside_windows_sandbox() {
     let release = PathBuf::from(
