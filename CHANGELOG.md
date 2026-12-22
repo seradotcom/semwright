@@ -65,6 +65,12 @@
   `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
   or say why they were not measured. See
   [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
+- Semwright Evals can run the Preservation Challenge's Semwright arm behind the real broker
+  (`--arms semwright-broker`), with a scripted operator answering approval questions on the
+  broker's console by a fixed policy (`--operator once|session-command|session-provider`). Those
+  runs report measured human interventions and unneeded authority. CI runs the guided reference
+  plan under each policy on Blender 5.3.1. See
+  [Semwright Evals](evals/README.md#the-semwright-arm-behind-the-broker).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed

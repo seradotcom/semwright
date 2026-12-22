@@ -19,8 +19,10 @@ Two numbers come out of that, per task:
 Project rules with a last-use time will join the second number when the broker records them; until
 then `rules` is reported as not measured rather than as zero.
 
-A task is selected by broker session tag (the 16-hex-digit SHA-256 prefix the journal stores) and
-by a unix_ms window, or both. Only metadata is read; the journal never holds arguments or results.
+A task is selected by broker session tag (the 16-hex-digit SHA-256 prefix the journal stores), by a
+unix_ms window, by a range of journal sequence numbers, by the request ids the task sent, or any mix
+of these. Only metadata is read;
+the journal never holds arguments or results.
 """
 from __future__ import annotations
 
@@ -81,7 +83,7 @@ def load_journal(directory: Path) -> list[dict]:
     return [by_sequence[key] for key in sorted(by_sequence)]
 
 
-def select(records: list[dict], session_tags=None, since_ms=None, until_ms=None) -> list[dict]:
+def select(records: list[dict], session_tags=None, since_ms=None, until_ms=None, since_sequence=None, until_sequence=None, request_ids=None) -> list[dict]:
     tags = None if session_tags is None else set(session_tags)
     for tag in tags or ():
         if not re.fullmatch(r"[0-9a-f]{16}", tag):
@@ -89,6 +91,12 @@ def select(records: list[dict], session_tags=None, since_ms=None, until_ms=None)
     chosen = []
     for record in records:
         if tags is not None and record.get("session_tag") not in tags:
+            continue
+        if request_ids is not None and record.get("request_id") not in request_ids:
+            continue
+        if since_sequence is not None and record["sequence"] < since_sequence:
+            continue
+        if until_sequence is not None and record["sequence"] > until_sequence:
             continue
         stamp = record.get("unix_ms")
         if since_ms is not None and (not isinstance(stamp, int) or stamp < since_ms):
