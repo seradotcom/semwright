@@ -45,8 +45,7 @@ use windows_sys::Win32::{
             SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
         },
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
-            NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
             Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
@@ -620,7 +619,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             last_report: None,
         })
     });
-    tray(NIM_ADD, None);
+    tray(NIM_ADD);
     let _ = ready.send(Ok((host as isize, shortcut)));
     // SAFETY: MSG is plain data; all-zero is a valid value.
     let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -650,8 +649,8 @@ fn icon(indicator: Indicator) -> HICON {
     unsafe { LoadIconW(std::ptr::null_mut(), name) }
 }
 
-/// Add, update or remove the tray icon, optionally with a quiet notification balloon.
-fn tray(message: u32, balloon: Option<(&str, &str)>) {
+/// Add, update or remove the tray icon.
+fn tray(message: u32) {
     let Some((host, tooltip, indicator)) =
         with_ui(|ui| (ui.host, ui.tooltip.clone(), ui.indicator))
     else {
@@ -667,18 +666,12 @@ fn tray(message: u32, balloon: Option<(&str, &str)>) {
         ..Default::default()
     };
     fill(&mut data.szTip, &tooltip);
-    if let Some((title, text)) = balloon {
-        data.uFlags |= NIF_INFO;
-        data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-        fill(&mut data.szInfoTitle, title);
-        fill(&mut data.szInfo, text);
-    }
     // SAFETY: `data` is a fully initialized NOTIFYICONDATAW for this thread's window.
     unsafe { Shell_NotifyIconW(message, &data) };
 }
 
 fn shutdown() {
-    tray(NIM_DELETE, None);
+    tray(NIM_DELETE);
     if let Some((host, card, mouse, keyboard, shortcut)) = with_ui(|ui| {
         ui.fonts = None;
         (
@@ -720,7 +713,6 @@ fn drain_commands() {
                 buttons,
                 waiting,
             } => {
-                let balloon = heading.clone();
                 with_ui(|ui| {
                     ui.card = Some(Card {
                         id,
@@ -740,7 +732,6 @@ fn drain_commands() {
                     })
                 });
                 place_card();
-                tray(NIM_MODIFY, Some(("Semwright approval waiting", &balloon)));
             }
             Command::Waiting { id, waiting } => {
                 let window = with_ui(|ui| match &mut ui.card {
@@ -780,7 +771,7 @@ fn drain_commands() {
                     ui.indicator = indicator;
                     ui.paused = paused;
                 });
-                tray(NIM_MODIFY, None);
+                tray(NIM_MODIFY);
             }
             Command::Quit => {
                 shutdown();
@@ -1449,7 +1440,7 @@ unsafe extern "system" fn host_procedure(
     }
     if with_ui(|ui| ui.taskbar_created).is_some_and(|created| created != 0 && created == message) {
         // Explorer restarted: the notification area forgot the icon.
-        tray(NIM_ADD, None);
+        tray(NIM_ADD);
         return 0;
     }
     // SAFETY: default handling for this window's messages.
