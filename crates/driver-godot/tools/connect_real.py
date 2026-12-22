@@ -111,7 +111,8 @@ def main():
                 env=environment,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=240,
             )
             if fails:
@@ -164,6 +165,28 @@ def main():
             assert again["changes"] == {"addon": "none", "project_godot": "none"}, again
             assert again["editor_connected"] is True and "editor_pid" not in again, again
             assert semwright("godot", "status")["projects"][0]["editor_connected"] is True
+
+            # A second project joins while the first one is being served, and leaves again.
+            other = base / "other game"
+            other.mkdir(mode=0o700)
+            (other / "project.godot").write_bytes(SETTINGS.replace("Existing", "Other").encode())
+            (other / "main.tscn").write_bytes(SCENE.encode())
+            untouched = snapshot(other)
+            joined = semwright(
+                "godot", "connect", str(other), "--godot", str(GODOT), "--no-launch", "--yes"
+            )
+            assert joined["checks"] is True, joined
+            deadline = time.monotonic() + 60
+            while True:
+                served = semwright("godot", "status")["projects"]
+                assert len(served) == 2, served
+                if any(entry["editor_connected"] for entry in served):
+                    break
+                assert time.monotonic() < deadline, "the first editor did not come back"
+                time.sleep(0.5)
+            left = semwright("godot", "disconnect", str(other), "--yes")
+            assert left["undone"]["settings_exact"] is True, left
+            assert snapshot(other) == untouched, "disconnecting left a change behind"
 
             semwright("godot", "disconnect", str(project), fails="open in Godot")
             stop(editor)

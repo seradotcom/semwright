@@ -351,6 +351,12 @@ async fn read_output(mut command: tokio::process::Command, limit: Duration) -> O
     Some(output.stdout)
 }
 
+/// The PowerShell that is part of Windows.
+pub fn windows_powershell() -> Option<PathBuf> {
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from)?;
+    Some(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+}
+
 /// Whether the driver sandbox will accept the signature of this Godot.
 ///
 /// On Windows the sandbox verifies signatures without the network, and official Godot files do not
@@ -360,12 +366,10 @@ pub async fn signature_accepted(path: &Path) -> bool {
     if !cfg!(target_os = "windows") {
         return true;
     }
-    let Some(system) = std::env::var_os("SystemRoot").map(PathBuf::from) else {
+    let Some(powershell) = windows_powershell() else {
         return false;
     };
-    let mut command = tokio::process::Command::new(
-        system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    );
+    let mut command = tokio::process::Command::new(powershell);
     command
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg("(Get-AuthenticodeSignature -LiteralPath $env:SEMWRIGHT_GODOT_FILE).Status.ToString()")

@@ -217,6 +217,8 @@ fn detach(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // The broker outlives this process, so it must not hold the output its caller is reading.
+    semwright_platform_services::keep_standard_streams();
     command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
 #[cfg(not(any(unix, target_os = "windows")))]

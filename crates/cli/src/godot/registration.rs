@@ -212,6 +212,18 @@ fn pretty(value: &impl Serialize) -> Result<String> {
     Ok(serde_json::to_string_pretty(value)? + "\n")
 }
 
+/// Remove a folder. Windows keeps the files of a program for a moment after it ends.
+async fn remove_when_released(folder: &Path) {
+    let attempts = if cfg!(target_os = "windows") { 30 } else { 1 };
+    for _ in 0..attempts {
+        let _ = std::fs::remove_dir_all(folder);
+        if !folder.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 pub struct Store {
     root: PathBuf,
 }
@@ -248,8 +260,11 @@ impl Store {
     fn output(&self) -> PathBuf {
         self.root.join("output")
     }
+    fn secrets(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
     fn secret(&self, connection: &Connection) -> PathBuf {
-        self.root.join("secrets").join(connection.slug())
+        self.secrets().join(connection.slug())
     }
 
     /// Create the folders. They hold secrets and programs the broker runs, so they are the
@@ -450,8 +465,8 @@ impl Store {
         Ok(manifest)
     }
 
-    /// Broker grants of the driver, with the folder of its configuration.
-    fn grants(&self, record: &Record, config: &Path) -> Vec<FilesystemGrant> {
+    /// Broker grants of the driver, with the folders of its configuration and of its secrets.
+    fn grants(&self, record: &Record, config: &Path, secrets: &Path) -> Vec<FilesystemGrant> {
         let grant = |name: String, path: &Path, write| FilesystemGrant {
             name,
             path: path.to_path_buf(),
@@ -465,18 +480,26 @@ impl Store {
         }
         for project in record.active() {
             grants.push(grant(project.mount(), &project.path, true));
-            grants.push(grant(project.secret_name(), &self.secret(project), false));
+            let secret = secrets.join(project.slug());
+            grants.push(grant(project.secret_name(), &secret, false));
         }
         grants
     }
 
-    /// Start the driver once in its real sandbox, on another port and with its configuration in
-    /// a temporary folder, before anything the broker reads changes.
+    /// Start the driver once in its real sandbox, on another port and with its configuration and
+    /// secrets of its own in a temporary folder, before anything the broker reads changes. The
+    /// real secrets stay out of it: on Windows a running driver holds them, and a second one is
+    /// refused.
     pub async fn rehearse(&self, record: &Record, helper: &Path) -> Result<()> {
         let folder = self.root.join(format!("rehearsal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         semwright_platform_services::private_data_directory(&folder)?;
         let result = async {
+            let secrets = folder.join("secrets");
+            semwright_platform_services::private_data_directory(&secrets)?;
+            for project in record.active() {
+                write_private(&secrets.join(project.slug()), &new_secret())?;
+            }
             let config = folder.join("driver");
             semwright_platform_services::private_data_directory(&config)?;
             let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
@@ -492,13 +515,13 @@ impl Store {
                 self.driver_manifest(record, port)?,
                 &state,
                 helper,
-                &self.grants(record, &config),
+                &self.grants(record, &config, &secrets),
                 false,
             )
             .await
         }
         .await;
-        let _ = std::fs::remove_dir_all(&folder);
+        remove_when_released(&folder).await;
         result.map(|_| ())
     }
 
@@ -548,6 +571,37 @@ impl Store {
                     // command tries again.
                     let _ = std::fs::remove_file(path);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the programs that a broker still ran while the last project was disconnected, now
+    /// that it stopped. Another command may have connected a project since; then they are its.
+    pub async fn remove_released(&self) -> Result<()> {
+        if !self.programs().exists() {
+            return Ok(());
+        }
+        let Ok(_lock) = self.lock(&Record::default()) else {
+            return Ok(());
+        };
+        remove_when_released(&self.programs()).await;
+        self.remove()
+    }
+
+    /// Give the secrets back to the owner alone. On Windows a driver that was ended abruptly
+    /// leaves its own access on them, and then none may read them. Only while no broker runs.
+    pub fn protect_secrets(&self, record: &Record) -> Result<()> {
+        for secret in record.projects.iter().map(|project| self.secret(project)) {
+            if !secret.is_file() {
+                continue;
+            }
+            #[cfg(target_os = "windows")]
+            semwright_platform_services::protect_owner_only_file(&secret)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&secret, PermissionsExt::from_mode(0o600))?;
             }
         }
         Ok(())
@@ -725,7 +779,7 @@ impl BrokerConfig {
             allow.retain(|item| item.as_str() != Some(DRIVER_AUTHORITY));
         }
         let grants = if wanted {
-            store.grants(record, &store.driver_config())
+            store.grants(record, &store.driver_config(), &store.secrets())
         } else {
             vec![]
         };
@@ -902,8 +956,8 @@ mod tests {
     #[test]
     fn the_private_folder_matches_the_addon() {
         let env = UserEnv {
-            home: Some("/home/me".into()),
-            local_appdata: Some(r"C:\Users\me\AppData\Local".into()),
+            home: Some("/home/user".into()),
+            local_appdata: Some(r"C:\Users\user\AppData\Local".into()),
             ..UserEnv::default()
         };
         let folder = |os, data: Option<&str>| {
@@ -915,7 +969,7 @@ mod tests {
         };
         assert_eq!(
             folder(HostOs::Linux, None),
-            "/home/me/.local/share/semwright-godot"
+            "/home/user/.local/share/semwright-godot"
         );
         assert_eq!(
             folder(HostOs::Linux, Some("/data")),
@@ -923,11 +977,11 @@ mod tests {
         );
         assert_eq!(
             folder(HostOs::Linux, Some("relative")),
-            "/home/me/.local/share/semwright-godot"
+            "/home/user/.local/share/semwright-godot"
         );
         assert_eq!(
             folder(HostOs::Windows, None),
-            "C:/Users/me/AppData/Local/Semwright/godot"
+            "C:/Users/user/AppData/Local/Semwright/godot"
         );
         assert!(private_folder(HostOs::Linux, &UserEnv::default(), None).is_err());
         let pairing =
@@ -945,7 +999,10 @@ mod tests {
     #[test]
     fn the_broker_configuration_gains_and_loses_only_our_entries() {
         let setup = setup();
-        let original = "# Mine\n\ndrivers = [\"/drivers/figma.json\"]\nmax_sessions = 12\n\n[policy]\nprofile = \"workspace\"\nallow = [\"blender.observe\"]\n\n[[policy.filesystem]]\nname = \"docs\"\npath = \"/docs\"\nread = true\nwrite = false\n";
+        // The policy only takes absolute folders, which on Windows start at a drive.
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let original = "# Mine\n\ndrivers = [\"/drivers/figma.json\"]\nmax_sessions = 12\n\n[policy]\nprofile = \"workspace\"\nallow = [\"blender.observe\"]\n\n[[policy.filesystem]]\nname = \"docs\"\npath = \"/docs\"\nread = true\nwrite = false\n".replace("\"/", &format!("\"{root}"));
+        let original = original.as_str();
         let mut config = config(&setup, Some(original));
         assert!(!config.allows_driver().unwrap());
         let connected = config.merged(&setup.store, &setup.record).unwrap().unwrap();

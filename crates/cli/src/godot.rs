@@ -373,13 +373,15 @@ fn running_editors() -> Option<Vec<(Vec<String>, Option<PathBuf>)>> {
 fn running_editors() -> Option<Vec<(Vec<String>, Option<PathBuf>)>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("powershell.exe")
+    let output = std::process::Command::new(detect::windows_powershell()?)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE '%godot%'\" -ErrorAction Stop | ForEach-Object { $_.CommandLine }",
         ])
+        // Set by a newer PowerShell, it hides the modules of this one.
+        .env_remove("PSModulePath")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
@@ -450,6 +452,8 @@ fn launch_editor(connection: &Connection, headless: bool) -> Result<u32> {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // The editor outlives this command, so it must not hold the output its caller is reading.
+        semwright_platform_services::keep_standard_streams();
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     // Not waited for: the editor keeps running after this command ends.
@@ -675,7 +679,7 @@ async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
 
     let mut view = plan.view("connected");
     view["checks"] = json!(record.checks().is_some());
-    let ready = refresh_broker(context, &config, &record, options.yes).await;
+    let ready = refresh_broker(context, &store, &config, &record, options.yes).await;
     let mut client = match ready {
         Ok(Some(client)) => client,
         Ok(None) => {
@@ -827,6 +831,7 @@ fn forget(
 /// Make the broker see the configuration. `None` when the owner has to restart it.
 async fn refresh_broker(
     context: &Context<'_>,
+    store: &Store,
     config: &BrokerConfig,
     record: &Record,
     yes: bool,
@@ -845,6 +850,7 @@ async fn refresh_broker(
             context.say(format!("  ! {}", escape_terminal_text(&how)));
             return Ok(None);
         }
+        broker::Found::Stopped => store.protect_secrets(record)?,
         _ => {}
     }
     let client = broker::start(&broker::sibling("semwrightd")?, &config.path).await?;
@@ -1000,7 +1006,7 @@ async fn open(context: &Context<'_>, path: &Path, headless: bool, yes: bool) -> 
     let lock = store.lock(&record)?;
     // Leaves out a project that was moved or deleted since, which would keep the driver off.
     store.publish(&mut record, &mut config)?;
-    let Some(mut client) = refresh_broker(context, &config, &record, yes).await? else {
+    let Some(mut client) = refresh_broker(context, &store, &config, &record, yes).await? else {
         return Err(Error::unavailable(
             "Semwright has to restart to see this project. Restart it or your MCP client, or run this command with --yes",
         ));
@@ -1161,7 +1167,7 @@ async fn disconnect(context: &Context<'_>, path: &Path, force: bool, yes: bool) 
             "The project is open in Godot, which could write the add-on's settings back. Save and close the editor first, or add --force",
         ));
     }
-    let _lock = store.lock(&record)?;
+    let lock = store.lock(&record)?;
     let undone = if connection.present() {
         Some(project::undo(
             &connection.path,
@@ -1174,9 +1180,13 @@ async fn disconnect(context: &Context<'_>, path: &Path, force: bool, yes: bool) 
     forget(&store, &mut record, &mut config, &connection)?;
     // Restart only a broker that runs; nothing here needs one that does not.
     let refreshed = broker::find(&config.path).await? == broker::Found::Stopped
-        || refresh_broker(context, &config, &record, yes)
+        || refresh_broker(context, &store, &config, &record, yes)
             .await?
             .is_some();
+    drop(lock);
+    if refreshed && record.projects.is_empty() {
+        store.remove_released().await?;
+    }
     view["status"] = json!("disconnected");
     view["undone"] = json!(undone);
     view["broker_restart_needed"] = json!(!refreshed);
