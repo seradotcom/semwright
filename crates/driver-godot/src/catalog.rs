@@ -546,7 +546,7 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             path_mutation_in,
-            mutation_out,
+            mutation_lost_out,
         ),
         spec(
             "scene.save",
@@ -560,6 +560,20 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             scene_save_in,
+            mutation_out,
+        ),
+        spec(
+            "scene.save.drop_lost",
+            "Save the current scene and lose the settings that scene.save refused to erase",
+            "scene",
+            "scene",
+            Route::Plugin,
+            Destructive,
+            NonIdempotent,
+            15_000,
+            true,
+            true,
+            scene_save_drop_lost_in,
             mutation_out,
         ),
         spec(
@@ -658,7 +672,7 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             mutation_in,
-            mutation_out,
+            mutation_lost_out,
         ),
         spec(
             "scene.instantiate",
@@ -2310,7 +2324,7 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             path_mutation_in,
-            mutation_out,
+            mutation_lost_out,
         ),
         spec(
             "asset.import.inspect",
@@ -3189,6 +3203,20 @@ fn scene_save_in() -> Value {
         &["session", "expect", "dry_run"],
     )
 }
+fn scene_save_drop_lost_in() -> Value {
+    object(
+        Map::from_iter([
+            session_prop(),
+            expect_prop(),
+            dry_prop(),
+            (
+                "count".into(),
+                json!({"type":"integer","minimum":1,"maximum":65536,"description":"How many settings scene.save reported. The save is refused when the scene would lose a different number."}),
+            ),
+        ]),
+        &["session", "expect", "dry_run", "count"],
+    )
+}
 fn path_mutation_in() -> Value {
     object(
         Map::from_iter([
@@ -3617,6 +3645,27 @@ fn mutation_out() -> Value {
         ]),
         &["applied", "stamp", "affected", "undo"],
     )
+}
+/// A mutation that also says when the open scene keeps settings for nodes that the scenes and models
+/// it uses no longer have. Saving the scene is refused then.
+fn mutation_lost_out() -> Value {
+    let mut output = mutation_out();
+    output["properties"]["lost_settings"] = object(
+        Map::from_iter([
+            ("subject".into(), string(256)),
+            ("file".into(), string(256)),
+            (
+                "names".into(),
+                json!({"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}}),
+            ),
+            (
+                "count".into(),
+                json!({"type":"integer","minimum":1,"maximum":65536}),
+            ),
+        ]),
+        &["subject", "names", "count"],
+    );
+    output
 }
 fn diff_out() -> Value {
     object(
