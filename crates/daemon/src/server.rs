@@ -42,6 +42,8 @@ struct Session {
     active: BTreeMap<String, Active>,
     /// Live IPC connections attached to this session. A connected client is never evicted.
     connections: usize,
+    /// Its client said that it ends and does not come back.
+    left: bool,
 }
 impl Session {
     fn new() -> Self {
@@ -52,6 +54,7 @@ impl Session {
             order: VecDeque::new(),
             active: BTreeMap::new(),
             connections: 0,
+            left: false,
         }
     }
 }
@@ -66,8 +69,9 @@ const REQUEST_LIFETIME: Duration = Duration::from_secs(APPROVAL_TIMEOUT.as_secs(
 /// A client that waits for an answer sends nothing meanwhile, so its connection outlives the
 /// request it waits for.
 const CONNECTION_IDLE_EXPIRY: Duration = Duration::from_secs(REQUEST_LIFETIME.as_secs() + 30);
-/// A session whose client has gone. `semwright-mcp` calls in every ten minutes while it runs, so a
-/// quiet chat keeps its session and the applications open in it.
+/// A session whose client has gone without a word. `semwright-mcp` calls in every ten minutes while
+/// it runs, so a quiet chat keeps its session and the applications open in it, and says so when it
+/// ends.
 const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(1800);
 /// How often the broker looks for sessions to end. A much longer gap means the computer slept.
 const SESSION_CHECK: Duration = Duration::from_secs(60);
@@ -164,7 +168,7 @@ impl Sessions {
         let expired: Vec<_> = entries
             .iter()
             .filter(|(id, s)| {
-                s.touched.elapsed() > self.idle_expiry
+                (s.left || s.touched.elapsed() > self.idle_expiry)
                     && Self::idle(id, s, owner)
                     && Some(*id) != returning
             })
@@ -199,6 +203,7 @@ impl Sessions {
             let session=entries.get_mut(&ticket).ok_or_else(||Error::new(ErrorCode::StaleReference,"Broker session expired or belongs to an earlier broker process; reconnect with a fresh session"))?;
             session.touched = Instant::now();
             session.connections += 1;
+            session.left = false;
             return Ok(ticket);
         }
         if entries.len() >= self.limit {
@@ -256,6 +261,14 @@ impl Sessions {
             state.touched = Instant::now();
         }
     }
+    /// Its client does not come back. The next check ends the session, once nothing runs in it.
+    fn leave(&self, session: &str) {
+        if let Ok(mut entries) = self.entries.lock()
+            && let Some(state) = entries.get_mut(session)
+        {
+            state.left = true;
+        }
+    }
     fn start(
         &self,
         session: &str,
@@ -271,7 +284,7 @@ impl Sessions {
         let state = entries
             .get_mut(session)
             .ok_or_else(|| Error::new(ErrorCode::StaleReference, "Session is no longer active"))?;
-        if state.seen.contains(id) {
+        if state.seen.contains(id) || state.active.contains_key(id) {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Request id was already used in this session; replaying mutations is forbidden",
@@ -426,7 +439,7 @@ where
             return Ok(());
         }
     };
-    let _attachment = Attachment {
+    let attachment = Attachment {
         sessions: sessions.clone(),
         session: session.clone(),
     };
@@ -463,6 +476,7 @@ where
     let permits = Arc::new(Semaphore::new(8));
     // Set only by this connection's own AcceptApprovalQuestions, and only when the broker offers it.
     let mut answering: Option<Arc<ClientQuestions>> = None;
+    let mut left = false;
     loop {
         let message = tokio::select! {_ = local_stop.cancelled()=>break,message=tokio::time::timeout(CONNECTION_IDLE_EXPIRY,read_frame::<_,ClientMessage>(&mut read))=>match message{Ok(Ok(message))=>message,_=>break}};
         match message {
@@ -550,6 +564,10 @@ where
                 if let Some(questions) = &answering {
                     questions.answer(&id, &question, decision);
                 }
+            }
+            ClientMessage::Leave {} => {
+                left = true;
+                break;
             }
             ClientMessage::Ping {} => {
                 if tx.send(ServerMessage::Pong).await.is_err() {
@@ -645,6 +663,11 @@ where
     local_stop.cancel();
     if let Some(task) = subscription {
         task.abort();
+    }
+    if left {
+        sessions.leave(&session);
+        drop(attachment);
+        sessions.check(broker.as_ref());
     }
     drop(tx);
     let _ = writer.await;
@@ -1072,6 +1095,10 @@ mod tests {
         let owner = FakeOwner::default();
         let sessions = Sessions::default();
         let id = sessions.handshake(None, &owner).unwrap();
+        let slow = unique_id();
+        sessions
+            .start(&id, &slow, "c", CancellationToken::new())
+            .unwrap();
         let mut last = String::new();
         for _ in 0..SEEN_REQUESTS + 10 {
             last = unique_id();
@@ -1080,13 +1107,16 @@ mod tests {
                 .unwrap();
             sessions.finish(&id, &last);
         }
-        assert_eq!(
-            sessions
-                .start(&id, &last, "c", CancellationToken::new())
-                .unwrap_err()
-                .code,
-            ErrorCode::Conflict
-        );
+        // Neither a recent request nor one that still runs can be sent again.
+        for id_in_use in [&last, &slow] {
+            assert_eq!(
+                sessions
+                    .start(&id, id_in_use, "c", CancellationToken::new())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Conflict
+            );
+        }
         assert_eq!(
             sessions.entries.lock().unwrap()[&id].seen.len(),
             SEEN_REQUESTS
@@ -1156,6 +1186,30 @@ mod tests {
         sessions.check(&owner);
         assert_eq!(owner.revoked.lock().unwrap().last(), Some(&quiet));
         assert!(sessions.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_client_that_leaves_ends_its_session_when_its_work_is_done() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::default();
+        let [first, busy, back] = [(); 3].map(|()| sessions.handshake(None, &owner).unwrap());
+        owner.live_jobs.lock().unwrap().insert(busy.clone());
+        for id in [&first, &busy, &back] {
+            sessions.leave(id);
+            sessions.detach(id);
+        }
+        // A client that returns after all did not leave.
+        sessions.handshake(Some(back.clone()), &owner).unwrap();
+        sessions.detach(&back);
+        assert_eq!(*owner.revoked.lock().unwrap(), vec![first]);
+        owner.live_jobs.lock().unwrap().clear();
+        sessions.check(&owner);
+        assert_eq!(owner.revoked.lock().unwrap().last(), Some(&busy));
+        sessions.check(&owner);
+        assert_eq!(
+            sessions.entries.lock().unwrap().keys().collect::<Vec<_>>(),
+            [&back]
+        );
     }
 
     #[test]

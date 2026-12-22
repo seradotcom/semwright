@@ -170,8 +170,8 @@ workspace.
 ## How long Blender stays open
 
 Each client gets its own Blender, up to 16 at once. It stays open, with the changes that are not
-saved yet, until that client is gone for 30 minutes, asks to close it, or sends nothing for seven
-days. A command that is cancelled or takes too long does not close it: Blender finishes that command
+saved yet, until that client ends, asks to close it, or sends nothing for seven days. A client that
+stops without a word, such as after a crash, keeps it for 30 more minutes. A command that is cancelled or takes too long does not close it: Blender finishes that command
 first, and the next one waits. If Blender still does not answer after five minutes, it is closed.
 
 Commands that change something run one at a time, so a long render makes the other clients wait.
