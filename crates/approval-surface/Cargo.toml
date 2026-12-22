@@ -1,0 +1,47 @@
+[package]
+name = "semwright-approval-surface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The approval card drawn the same way on every desktop"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+fontique.workspace = true
+parley.workspace = true
+semwright-types.workspace = true
+swash.workspace = true
+tiny-skia.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+x11rb = { workspace = true, features = ["randr", "xinput"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+objc2-quartz-core.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+tempfile.workspace = true
+
+# AppKit needs the main thread, which the usual test harness does not give.
+[[test]]
+name = "macos_display"
+harness = false

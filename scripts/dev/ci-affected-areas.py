@@ -56,6 +56,7 @@ CORE = (
     "crates/core/**",
     "crates/protocol/**",
     "crates/policy/**",
+    "crates/approval-surface/**",
     "crates/backend-api/**",
     "crates/platform-api/**",
     "crates/platform-common/**",
@@ -190,6 +191,7 @@ def classify(paths: list[str], full: bool = False) -> dict[str, bool]:
             out["native_sway"] = True
 
         if common_host or matches(path, (
+            "crates/approval-surface/**",
             "crates/platform-macos/**",
             "crates/platform-macos-sys/**",
             ".github/workflows/platformization-macos.yml",

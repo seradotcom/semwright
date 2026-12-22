@@ -2,15 +2,17 @@
 
 ## Unreleased
 
-- When a driver refuses a call because a reference is out of date, the error now says to look the
-  item up again and use the new reference. Before, it only said that the operation was rejected or
-  that the driver reported an error. The driver's own text is still redacted.
+- Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
+  texture outside the workspace is refused in both cases.
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
   also ended the session permission just given. All other driver error text is still redacted.
+- When a driver refuses a call because a reference is out of date, the error now says to look the
+  item up again and use the new reference. Before, it only said that the operation was rejected or
+  that the driver reported an error. The driver's own text is still redacted.
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
@@ -18,6 +20,13 @@
   every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
   that cannot name it keep the earlier behavior. `permissions.check` names the program the same
   way as execution, and the program is read once per reference.
+- A project that keeps away from an application (look set to Deny, or a negative rule about it)
+  now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
+  `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without
+  such an application, `ui.snapshot`, `ui.find` and `ui.hit_test` over the whole desktop follow
+  the look setting for unlisted applications, where before they ran without a question. On Windows
+  `ui.snapshot` honors `app` (`pid:N`), which it ignored, and a read limited to one process
+  follows that program's row.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,
@@ -47,6 +56,13 @@
   approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
   project more permissions. A session can raise at most three first-run questions about new
   projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
+- Questions to the owner wait five minutes for an answer instead of two. The first-run question
+  about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
+  it before it could be read.
+- The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
+  look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
+  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux
@@ -115,6 +131,11 @@
   of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
   goes by executable name, so a password manager running inside a browser (an extension or a web
   vault) is not covered.
+- Motion Canvas: custom speed curves (`cubic_bezier`), springs with an exact authored duration
+  (`spring`) and five animatable pixel effects (`liquid_glass`, `rgb_split`, `pixelate`, `wave`,
+  `block_dissolve`), in managed projects and in Film documents. Effects need no GPU. Rust clients
+  that build `Subject` or `Properties` directly set the new `pixel_effects` field, and
+  `MotionEasing` is no longer `Eq`. See [Motion library](docs/motion-canvas/MOTION_LIBRARY.md).
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass

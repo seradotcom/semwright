@@ -5,7 +5,7 @@ blend modes. Use `Subject.blend_mode` in `semwright-motion-authoring`. The nativ
 projection is implemented by `semwright-driver-motion-canvas` and its generated
 Motion Canvas 3.17.2 scene, not by an arbitrary script or a preview-only effect.
 
-Before submitting v2, check the composition plan descriptor version (1.1) and
+Before submitting v2, check the composition plan descriptor version (1.1 or later; currently 1.2) and
 inspect the driver's reported `authoring_version` (2). The plan capability also
 advertises the tag `film-v2-subject-blend-v1`. Use the established composition
 plan/apply and render start/status/result protocol; no new write authority is
@@ -24,7 +24,7 @@ and traversal order. Rust clients constructing Subject directly must set the
 new field (SubjectBlendMode::Normal for existing content). Non-normal v1 and
 non-normal camera subjects are Unsupported before planning effects. Unknown
 modes are rejected by typed deserialization. The compiler extension version is
-3 (the previous managed-font compiler already used 2); regenerate compiled artifacts instead of treating v1 render receipts as v2
+4 (blend modes arrived in 3 and the [motion library](MOTION_LIBRARY.md) in 4); regenerate compiled artifacts instead of treating v1 render receipts as v2
 proof.
 
 For v2, layer order is ascending among siblings; equal-order siblings retain
