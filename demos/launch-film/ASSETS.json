@@ -42,7 +42,7 @@
   },
   "runtime_lock": {
     "file": "../../integrations/motion-canvas/runtime/package-lock.json",
-    "sha256": "5e46543a8623ac9540d4248e7f0289624b26ffd323548298c08167bbc95a908d",
+    "sha256": "98973b20ad930ce9c6ab8346843cd58c16cf9480ac393094bbfaf262ca1cb2aa",
     "rendered_with_sha256": "ad80a11a188c70ea8bd28e1fd194d871e9f22479d20c29bb0ead0406dde890b8",
     "note": "The runtime lock was updated after the film was rendered (dependency security fixes, Vite plugin fork rebuild); rendered_with_sha256 is the lock used for the published render."
   }

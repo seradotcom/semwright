@@ -1,7 +1,8 @@
 use std::io::{Read, Write};
 
+/// Reports whether the token carries internetClient, and how many capability SIDs it carries.
 #[cfg(target_os = "windows")]
-fn internet_client_capability_present() -> bool {
+fn token_capabilities() -> (bool, usize) {
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{
@@ -36,7 +37,7 @@ fn internet_client_capability_present() -> bool {
     // sizing probe and required is a valid writable output.
     let _ = unsafe { GetTokenInformation(token.0, TokenCapabilities, None, 0, &mut required) };
     if required == 0 {
-        return false;
+        return (false, 0);
     }
     assert!(
         required >= std::mem::size_of::<u32>() as u32,
@@ -57,7 +58,7 @@ fn internet_client_capability_present() -> bool {
 
     let count = u32::from_ne_bytes(buffer[..4].try_into().expect("GroupCount bytes")) as usize;
     if count == 0 {
-        return false;
+        return (false, 0);
     }
     assert!(
         required >= std::mem::size_of::<TOKEN_GROUPS>() as u32,
@@ -90,17 +91,18 @@ fn internet_client_capability_present() -> bool {
         "fixture capability count exceeds sanity bound"
     );
     let first = std::ptr::addr_of!(groups.Groups).cast::<SID_AND_ATTRIBUTES>();
-    (0..count).any(|index| {
+    let internet_client = (0..count).any(|index| {
         // SAFETY: index is bounded by GroupCount from the validated token-information buffer.
         let capability = unsafe { &*first.add(index) };
         // SAFETY: both SIDs are live for this comparison.
         unsafe { EqualSid(capability.Sid, target).is_ok() }
-    })
+    });
+    (internet_client, count)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn internet_client_capability_present() -> bool {
-    false
+fn token_capabilities() -> (bool, usize) {
+    (false, 0)
 }
 
 fn main() {
@@ -127,9 +129,13 @@ fn main() {
         }
     }
     let path_visible = std::env::var_os("PATH").is_some();
-    let network = internet_client_capability_present();
+    let (network, capabilities) = token_capabilities();
     let mut output = std::io::stdout().lock();
-    write!(output, "{tag}|path={path_visible}|network={network}|").expect("fixture prefix");
+    write!(
+        output,
+        "{tag}|path={path_visible}|network={network}|capabilities={capabilities}|"
+    )
+    .expect("fixture prefix");
     output.write_all(&input).expect("fixture echo");
     output.flush().expect("fixture flush");
 }
