@@ -1,9 +1,9 @@
 // @generated from Godot's extension API (`godot --headless --dump-extension-api`).
-// Godot 4.7.2-stable: engine (core API) classes derived from Node or Resource,
+// Godot 4.8.0-stable: engine (core API) classes derived from Node or Resource,
 // with their direct parent. Regenerate with scripts/godot/gen_adoption_classes.py when the
 // supported Godot version changes.
 
-pub const GODOT_API_VERSION: &str = "4.7.2";
+pub const GODOT_API_VERSION: &str = "4.8.0";
 
 /// Sorted by class name for binary search.
 pub const ENGINE_CLASSES: &[(&str, &str)] = &[
@@ -27,6 +27,10 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("AnimationNodeBlendSpace2D", "AnimationRootNode"),
     ("AnimationNodeBlendTree", "AnimationRootNode"),
     ("AnimationNodeExtension", "AnimationNode"),
+    ("AnimationNodeObserver", "Resource"),
+    ("AnimationNodeObserverBlendSpace", "AnimationNodeObserver"),
+    ("AnimationNodeObserverOneShot", "AnimationNodeObserver"),
+    ("AnimationNodeObserverTransition", "AnimationNodeObserver"),
     ("AnimationNodeOneShot", "AnimationNodeSync"),
     ("AnimationNodeOutput", "AnimationNode"),
     ("AnimationNodeStateMachine", "AnimationRootNode"),
@@ -101,6 +105,7 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("BoneAttachment3D", "Node3D"),
     ("BoneConstraint3D", "SkeletonModifier3D"),
     ("BoneMap", "Resource"),
+    ("BoneSpaceAdjuster3D", "SkeletonModifier3D"),
     ("BoneTwistDisperser3D", "SkeletonModifier3D"),
     ("BoxContainer", "Container"),
     ("BoxMesh", "PrimitiveMesh"),
@@ -309,6 +314,7 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("LightmapProbe", "Node3D"),
     ("LimitAngularVelocityModifier3D", "SkeletonModifier3D"),
     ("Line2D", "Node2D"),
+    ("LineBase3D", "GeometryInstance3D"),
     ("LineEdit", "Control"),
     ("LinkButton", "BaseButton"),
     ("LookAtModifier3D", "SkeletonModifier3D"),
@@ -370,6 +376,7 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("OpenXRCompositionLayerEquirect", "OpenXRCompositionLayer"),
     ("OpenXRCompositionLayerQuad", "OpenXRCompositionLayer"),
     ("OpenXRDpadBindingModifier", "OpenXRIPBindingModifier"),
+    ("OpenXRFoveatedInsetViewport", "SubViewport"),
     ("OpenXRHand", "Node3D"),
     ("OpenXRHapticBase", "Resource"),
     ("OpenXRHapticVibration", "OpenXRHapticBase"),
@@ -511,6 +518,7 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("StaticBody2D", "PhysicsBody2D"),
     ("StaticBody3D", "PhysicsBody3D"),
     ("StatusIndicator", "Node"),
+    ("StreamedTexture2D", "Texture2D"),
     ("StyleBox", "Resource"),
     ("StyleBoxEmpty", "StyleBox"),
     ("StyleBoxFlat", "StyleBox"),
@@ -549,6 +557,7 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("Timer", "Node"),
     ("TorusMesh", "PrimitiveMesh"),
     ("TouchScreenButton", "Node2D"),
+    ("Trail3D", "LineBase3D"),
     ("Translation", "Resource"),
     ("Tree", "Control"),
     ("TubeTrailMesh", "PrimitiveMesh"),
@@ -574,6 +583,7 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
     ("VisibleOnScreenNotifier3D", "VisualInstance3D"),
     ("VisualInstance3D", "Node3D"),
     ("VisualShader", "Shader"),
+    ("VisualShaderGroup", "Resource"),
     ("VisualShaderNode", "Resource"),
     ("VisualShaderNodeBillboard", "VisualShaderNode"),
     (
@@ -628,7 +638,10 @@ pub const ENGINE_CLASSES: &[(&str, &str)] = &[
         "VisualShaderNodeGlobalExpression",
         "VisualShaderNodeExpression",
     ),
+    ("VisualShaderNodeGroup", "VisualShaderNode"),
     ("VisualShaderNodeGroupBase", "VisualShaderNodeResizableBase"),
+    ("VisualShaderNodeGroupInput", "VisualShaderNode"),
+    ("VisualShaderNodeGroupOutput", "VisualShaderNode"),
     ("VisualShaderNodeIf", "VisualShaderNode"),
     ("VisualShaderNodeInput", "VisualShaderNode"),
     ("VisualShaderNodeIntConstant", "VisualShaderNodeConstant"),

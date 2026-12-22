@@ -271,7 +271,7 @@ operating systems, not completion of the Linux semantic driver surface.
 
 ## Acceptance evidence
 
-The real acceptance harness uses the production Rust driver and Godot 4.7.2-stable to create,
+The real acceptance harness uses the production Rust driver and Godot 4.7.2-stable and 4.8-stable to create,
 mutate, persist, reload, validate and run a disposable Lab Room. It exercises representative
 operations from every first-class semantic domain, exports a PCK, checks runtime output for
 Godot errors, verifies cooperative cancellation and observes child events.

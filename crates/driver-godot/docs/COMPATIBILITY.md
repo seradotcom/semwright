@@ -2,8 +2,8 @@
 
 ## Certified target
 
-The integration target for this closeout is **Godot 4.7.2-stable on Linux x86_64** with the
-standard editor.
+The integration target for this closeout is **Godot 4.7.2-stable and 4.8-stable on Linux
+x86_64** with the standard editor.
 
 The real acceptance harness records the exact engine version and verifies the official
 downloaded binary SHA-256 before use.
@@ -20,7 +20,7 @@ execution.
 
 | Platform | Driver source | Real editor acceptance | Driver Host confinement |
 | --- | --- | --- | --- |
-| Linux x86_64 | supported | Godot 4.7.2 certified | bubblewrap + Landlock CI gate |
+| Linux x86_64 | supported | Godot 4.7.2 and 4.8 certified | bubblewrap + Landlock CI gate |
 | Linux ARM64 | expected portable | not live-certified here | requires native Godot runner evidence |
 | macOS | source-level portability | not certified | requires real Godot + platform-host acceptance |
 | Windows | source-level portability | not certified | requires real Godot + Windows Driver Host acceptance |
@@ -29,7 +29,7 @@ No platform is inferred from a successful build on another OS.
 
 ## Version policy
 
-The certified engine version is Godot 4.7.2. New Godot releases must pass the real editor
+The certified engine versions are Godot 4.7.2 and 4.8. New Godot releases must pass the real editor
 acceptance suite before the supported-version list is widened.
 
 Unknown APIs may be described through bounded read-only introspection, but discovered methods are

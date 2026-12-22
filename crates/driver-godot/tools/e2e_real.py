@@ -5,6 +5,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 BIN_DIR = pathlib.Path(os.environ.get("BIN_DIR", ROOT / "target" / "debug"))
 DRIVER = BIN_DIR / "semwright-godot-driver"
 GODOT = pathlib.Path(os.environ["SEMWRIGHT_TEST_GODOT_BIN"]).resolve()
+# Certified engine versions; the workflow runs this file once with each.
+CERTIFIED = ("4.7.2", "4.8")
+ENGINE = next((
+    version for version in CERTIFIED
+    if subprocess.run(
+        [str(GODOT), "--version"], capture_output=True, text=True, check=True,
+    ).stdout.startswith(f"{version}.stable")
+), None)
 FIXTURE = ROOT / "integrations/godot/fixtures/basic"
 PLUGIN = ROOT / "integrations/godot/addons/semwright"
 CHILD_EVENTS = []
@@ -18,6 +26,9 @@ if not DRIVER.is_file():
     raise SystemExit(f"missing Godot driver binary: {DRIVER}")
 if not GODOT.is_file():
     raise SystemExit(f"missing pinned Godot binary: {GODOT}")
+
+if ENGINE is None:
+    raise SystemExit(f"{GODOT} is not a certified Godot version: {', '.join(CERTIFIED)}")
 
 def file_sha(path):
     h = hashlib.sha256()
@@ -527,7 +538,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             "session": sid, "class": "Node3D", "include_inherited": True,
             "properties": True, "methods": True, "signals": True, "enums": True,
         })
-        assert api_node3d["data"]["engine_version"].startswith("4.7.2")
+        assert api_node3d["data"]["engine_version"].startswith(ENGINE)
         assert any(row["name"] == "transform" for row in api_node3d["data"]["properties"])
         assert any(row["name"] == "translate" for row in api_node3d["data"]["methods"])
 
