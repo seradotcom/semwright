@@ -7,7 +7,7 @@ use semwright_backend_api::{Context, ProvidedCapability, Provider};
 use semwright_driver_host::{DriverProvider, DriverStartupStderrCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
-    Transport,
+    Transport, WindowsToolCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -72,6 +72,7 @@ fn tool(
     sha256: String,
     mounts: &[&str],
     dependencies: &[&str],
+    windows_capabilities: Vec<WindowsToolCapability>,
 ) -> DriverToolMount {
     DriverToolMount {
         root: root.into(),
@@ -82,6 +83,7 @@ fn tool(
         dependencies: dependencies.iter().map(|value| (*value).into()).collect(),
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities,
     }
 }
 
@@ -116,8 +118,20 @@ fn manifest(executable: PathBuf, runner: &Path, blender: &Path, series: &str) ->
                 digest(runner),
                 &["workspace", "blender-runtime", "scratch", "font-config"],
                 &["blender"],
+                // The runner starts Blender as a child process, which needs registry reads.
+                vec![
+                    WindowsToolCapability::RegistryRead,
+                    WindowsToolCapability::LpacCom,
+                ],
             ),
-            tool("blender-executable", "blender", digest(blender), &[], &[]),
+            tool(
+                "blender-executable",
+                "blender",
+                digest(blender),
+                &[],
+                &[],
+                vec![],
+            ),
         ],
         network: false,
         nvidia_gpu: false,
