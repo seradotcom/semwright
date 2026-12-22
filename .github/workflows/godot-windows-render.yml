@@ -77,7 +77,7 @@ jobs:
         run: |
           cargo test --locked -p semwright-driver-godot --test windows_live -- --ignored --nocapture 2>&1 |
             tee verification/godot-windows/render.log
-      - name: Measure which sandbox identity can open the Godot window
+      - name: Measure which launch conditions let Godot open its window
         if: always()
         run: |
           cargo test --locked -p semwright-platform-windows-sys --test window_capability_probe -- --ignored --nocapture 2>&1 |
