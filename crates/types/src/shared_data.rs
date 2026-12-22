@@ -56,10 +56,32 @@ fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= MAX_NAME_CHARS
 }
 
+/// Invisible and bidirectional formatting characters, which could make a name read differently.
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
 fn printable(value: &str) -> String {
     value
         .chars()
-        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || is_format_char(ch) {
+                '?'
+            } else {
+                ch
+            }
+        })
         .collect()
 }
 
@@ -136,6 +158,15 @@ mod tests {
         );
         assert_eq!(error.candidates, ["Chair.001", "Chair?002"]);
         assert_eq!(error.shared_data.as_deref(), Some(&refusal()));
+    }
+
+    #[test]
+    fn invisible_and_bidirectional_characters_are_replaced() {
+        assert_eq!(
+            printable("Silla\u{202e}1\u{200b}\u{2066}\u{feff}"),
+            "Silla?1???"
+        );
+        assert_eq!(printable("Stuhl größer 椅子"), "Stuhl größer 椅子");
     }
 
     #[test]
