@@ -8,6 +8,8 @@ import type {ThreadGenerator,TimingFunction} from '@motion-canvas/core';
 import {parser as jsParser} from '@lezer/javascript';
 import {parser as pythonParser} from '@lezer/python';
 import {parser as rustParser} from '@lezer/rust';
+import {customCurve,installPixelEffects,pixelEffectParameter} from './semwright-motion-library';
+import type {CustomCurve,PixelEffect} from './semwright-motion-library';
 
 type Json = null|boolean|number|string|Json[]|{[key:string]:Json};
 type Rat = {num:string;den:string};
@@ -26,14 +28,15 @@ type NativeOp =
  {operation:'morph_points';target:string;from:Point[];to:Point[];closed:boolean}|
  {operation:'code_selection';target:string;first_line:number;end_line_exclusive:number}|
  {operation:'counter';target:string;from:number;to:number;decimal_places:number;prefix:string;suffix:string}|
+ {operation:'pixel_effect_tween';target:string;effect:string;parameter:string;from:number|null;to:number}|
  {operation:'hold';targets:string[]}|
  {operation:'local_region';target:string;overlay:string;center:Point;size:Size};
-export type Instruction = {id:string;invocation:string;sequence:string;shot:string;start:Rat;duration:Rat;easing:string;operation:NativeOp};
+export type Instruction = {id:string;invocation:string;sequence:string;shot:string;start:Rat;duration:Rat;easing:string|CustomCurve;operation:NativeOp};
 type Run={text:string;weight:number;color:string|null;emphasis:boolean};
 type Content = {kind:'group'}|{kind:'text';runs:Run[];style:string;line_height?:number|null;direction:'auto'|'ltr'|'rtl';language:string;wrap:boolean;truncate:boolean}|{kind:'rectangle';fill:string;stroke:string|null;radius:number}|{kind:'circle';fill:string;stroke:string|null}|{kind:'path';points:Point[];closed:boolean;stroke:string;stroke_width:number}|{kind:'image';asset_id:string;fit:string;ratio:number}|{kind:'video';asset_id:string;fit:string;ratio:number;source_offset:Rat}|{kind:'code';source:string;language:string;font_style:string}|{kind:'camera';zoom:number};
 type Spatial = {kind:'flow';grow:number;align:string}|{kind:'fixed';position:Point;size:Size}|{kind:'stack';axis:string;gap:number;padding:Insets;align:string}|{kind:'split';ratio:number;gap:number;portrait_axis:string}|{kind:'grid';columns:number;gap:number;portrait_columns:number}|{kind:'overlay';anchor:string;offset:Point;intentional:boolean};
 type SubjectBlendMode='normal'|'multiply'|'screen'|'add';
-type Subject={id:string;role:string;parent:string|null;layer:string;content:Content;layout:Spatial;initially_visible:boolean;clip_intentional:boolean;blend_mode?:SubjectBlendMode};
+type Subject={id:string;role:string;parent:string|null;layer:string;content:Content;layout:Spatial;initially_visible:boolean;clip_intentional:boolean;blend_mode?:SubjectBlendMode;pixel_effects?:PixelEffect[]};
 type NativeShot={id:string;archetype:string;start:Rat;end:Rat;subjects:Subject[];layers:{id:string;order:number;intentional_overlay:boolean}[];annotations:{id:string;subject:string;anchor_subject:string;offset:Point}[];captions:{id:string;subject:string;cue_id:string;language:string;text:string}[]};
 type FontSpec={family:string;asset_digest:string|null;fallback:string;permitted_fallbacks:string[]};
 type Editorial={font:FontSpec;mono_font:FontSpec;type_scale:Record<string,number>;colors:Record<string,string>;spacing:Record<string,number>;stroke:number;corner_radius:number};
@@ -61,6 +64,10 @@ function align(v:string){switch(v){case 'start':return 'start';case 'end':return
 function color(s:string){requireValue(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s),'unsafe color');return s;}
 function asset(urls:AssetUrls,id:string){const url=urls[id];requireValue(typeof url==='string' && /^(\/(?!\/)|\.\/|data:)/.test(url),'asset must be a generated local import');return url;}
 const timings:Record<string,TimingFunction>={linear,in_cubic:easeInCubic,out_cubic:easeOutCubic,in_out_cubic:easeInOutCubic,out_back:easeOutBack,out_expo:easeOutExpo,in_out_sine:easeInOutSine,out_elastic:easeOutElastic};
+function timing(easing:string|CustomCurve):TimingFunction{
+ if(typeof easing!=='string')return customCurve(easing);
+ const named=timings[easing];requireValue(named,'unknown easing');return named;
+}
 const archetypes:Record<string,{direction:'row'|'column';justify:'start'|'center'|'space-between';align:'start'|'center'|'stretch';columns:number;titleGrow:number}>={
  statement:{direction:'column',justify:'center',align:'start',columns:1,titleGrow:0},
  split_explanation:{direction:'row',justify:'start',align:'stretch',columns:2,titleGrow:0},
@@ -119,6 +126,7 @@ function newSubject(s:Subject,d:NativeSceneData,urls:AssetUrls):Node {
  // the parent's active draw target; the existing alpha and clip stack apply.
  if(operation!=='source-over')n.compositeOperation(operation);
  if(n instanceof Layout){n.clip(n.clip()||s.clip_intentional);layoutSubject(n,s,d);}
+ if(s.pixel_effects?.length){requireValue(c.kind!=='camera','pixel effects require a drawable subject');installPixelEffects(n,s.pixel_effects);}
  return n;
 }
 function layoutSubject(n:Layout,s:Subject,d:NativeSceneData){
@@ -229,7 +237,7 @@ function resolve(o:Operand,target:string,c:Channel,initial:Map<string,RuntimeVal
  switch(o.value){case 'number':return finite(o.data,'operand');case 'text':return o.data;case 'color':return color(o.data);case 'vector':return vec(o.data);case 'original':return read(target,c);case 'original_offset':return plus(read(target,c),o.data);case 'original_scale':return times(read(target,c),o.data);case 'peer':return read(o.data.subject,o.data.channel);case 'peer_offset':return plus(read(o.data.subject,'world_position'),o.data.offset);case 'exploded':return vec(o.data.origin).add(asVector(read(target,c)).sub(vec(o.data.origin)).scale(o.data.spread));}
 }
 function* executeInstruction(i:Instruction,nodes:Map<string,Node>,initial:Map<string,RuntimeValue>):ThreadGenerator {
- const op=i.operation;const duration=sec(i.duration);const easing=timings[i.easing];requireValue(easing,'unknown easing');
+ const op=i.operation;const duration=sec(i.duration);const easing=timing(i.easing);
  const node=(id:string)=>{const n=nodes.get(id);requireValue(n,`missing subject ${id}`);return n;};
  switch(op.operation){
   case 'tween':{const signal=sig(node(op.target),op.channel);if(op.from)signal.set(resolve(op.from,op.target,op.channel,initial));yield* signal.tween(resolve(op.to,op.target,op.channel,initial),duration,easing);break;}
@@ -240,6 +248,7 @@ function* executeInstruction(i:Instruction,nodes:Map<string,Node>,initial:Map<st
   case 'morph_points':{const target=node(op.target);requireValue(target instanceof Line&&op.from.length===op.to.length&&op.from.length>=2,'incompatible morph topology');target.closed(op.closed);target.points(op.from.map(vec));yield* target.points(op.to.map(vec),duration,easing);break;}
   case 'code_selection':{const code=node(op.target);requireValue(code instanceof Code,'selection requires Code');yield* code.selection(lines(op.first_line,op.end_line_exclusive-1),duration,easing);break;}
   case 'counter':{const text=node(op.target);requireValue(text instanceof Txt,'counter requires text');yield* tween(duration,p=>{text.text(op.prefix+(op.from+(op.to-op.from)*easing(p)).toFixed(op.decimal_places)+op.suffix);});break;}
+  case 'pixel_effect_tween':{const parameter=pixelEffectParameter(node(op.target),op.effect,op.parameter);const from=op.from??parameter.get();yield* tween(duration,p=>parameter.set(from+(op.to-from)*easing(p)));break;}
   case 'hold':yield* waitFor(duration);break;
   case 'local_region':{const target=node(op.target);const overlay=node(op.overlay);requireValue(overlay instanceof Layout,'region requires Layout');overlay.absolutePosition(()=>vec(op.center).transformAsPoint(target.localToWorld()));overlay.size([op.size.width,op.size.height]);break;}
  }

@@ -71,6 +71,7 @@ fn manifest(executable: PathBuf, tool_digest: String, protocol: u32) -> Manifest
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }],
         network: false,
         nvidia_gpu: false,
@@ -110,6 +111,7 @@ fn manifest_v7(executable: PathBuf, probe_digest: String, helper_digest: String)
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     });
     candidate
 }
