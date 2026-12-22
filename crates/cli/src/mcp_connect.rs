@@ -5,6 +5,7 @@
 //! add the definition, review its tools, and (with the owner's consent) grant the policy
 //! scope the broker needs to use it.
 use crate::connect::{ClientKind, Roots};
+use semwright_federation::ReviewedRisk;
 use semwright_types::*;
 use serde::Serialize;
 use serde_json::Value;
@@ -18,12 +19,81 @@ pub struct Candidate {
     pub name: String,
     /// Semwright name proposed for it.
     pub slug: Option<String>,
+    #[serde(serialize_with = "shown_url")]
     pub url: Option<String>,
     #[serde(skip)]
     pub token: Option<String>,
     pub has_token: bool,
     /// Why this entry cannot be imported, if it cannot.
     pub skipped: Option<String>,
+}
+
+fn shown_url<S: serde::Serializer>(
+    url: &Option<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    url.as_deref()
+        .map(semwright_federation::remote::display_url)
+        .serialize(serializer)
+}
+
+/// `policy.confirm_mutations` in the owner's daemon configuration text. Missing means off,
+/// as in the broker.
+pub fn confirm_mutations(text: &str) -> Result<bool> {
+    let document: toml::Value = toml::from_str(text)
+        .map_err(|_| Error::invalid("Cannot parse the Semwright daemon configuration"))?;
+    Ok(document
+        .get("policy")
+        .and_then(|policy| policy.get("confirm_mutations"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false))
+}
+
+/// The same, read from the daemon configuration at `path`; no file means the default, off.
+pub fn confirm_mutations_in(path: &Path) -> Result<bool> {
+    confirm_mutations(&crate::connect::read_existing(path)?.unwrap_or_default())
+}
+
+/// Ask whether to use the server's suggestions, saying what will happen afterwards.
+/// `outcome` holds, for every tool of the server, the risk it would have after a yes; `None`
+/// stays unreviewed. `config` is where `confirm_mutations` was read.
+pub fn suggestion_question(
+    suggestions: usize,
+    outcome: &[Option<ReviewedRisk>],
+    confirm_mutations: bool,
+    config: &Path,
+) -> String {
+    let unasked: Vec<_> = outcome
+        .iter()
+        .flatten()
+        .filter(|risk| !risk.asks(confirm_mutations))
+        .collect();
+    let reads = unasked
+        .iter()
+        .filter(|risk| ***risk == ReviewedRisk::ReadOnly)
+        .count();
+    let changes = unasked.len() - reads;
+    let mut effect = Vec::new();
+    if reads > 0 {
+        effect.push(format!(
+            "{reads} read-only tool(s) will run without asking."
+        ));
+    }
+    if changes > 0 {
+        effect.push(format!(
+            "{changes} tool(s) that make ordinary changes will also run without asking, because confirm_mutations is off in {}.",
+            config.display()
+        ));
+    }
+    let asking = outcome.len() - unasked.len();
+    if asking > 0 {
+        effect.push(format!("{asking} tool(s) will ask every time."));
+    }
+    format!(
+        "Use the suggested risk for {suggestions} of {} tool(s)? It comes from what the server says about itself. {}",
+        outcome.len(),
+        effect.join(" ")
+    )
 }
 
 /// A canonical Semwright upstream name derived from free text, such as a client entry
@@ -180,6 +250,14 @@ pub fn grant_scope(text: &str, scope: &str) -> Result<Option<String>> {
     Ok(Some(document.to_string()))
 }
 
+/// Whether the daemon configuration at `path` already grants `scope`.
+pub fn scope_granted_in(path: &Path, scope: &str) -> Result<bool> {
+    match crate::connect::read_existing(path)? {
+        Some(text) => Ok(grant_scope(&text, scope)?.is_none()),
+        None => Ok(false),
+    }
+}
+
 /// Grant `scope` in the daemon configuration at `path`. Returns true when it changed.
 pub fn grant_scope_in(path: &Path, scope: &str) -> Result<bool> {
     let original = crate::connect::read_existing(path)?.ok_or_else(|| {
@@ -245,6 +323,58 @@ mod tests {
         );
         assert_eq!(vscode.len(), 1);
         assert!(vscode[0].skipped.is_none());
+    }
+
+    #[test]
+    fn the_question_says_what_the_broker_will_do() {
+        use ReviewedRisk::*;
+        let config = Path::new("daemon.toml");
+        let outcome = [Some(ReadOnly), Some(Mutating), Some(CodeExecution), None];
+        let off = suggestion_question(3, &outcome, false, config);
+        assert!(off.contains("1 read-only tool(s) will run without asking."));
+        assert!(off.contains("1 tool(s) that make ordinary changes will also run without asking"));
+        assert!(off.contains("2 tool(s) will ask every time."));
+        let on = suggestion_question(3, &outcome, true, config);
+        assert!(!on.contains("ordinary changes"));
+        assert!(on.contains("3 tool(s) will ask every time."));
+
+        // A missing setting is off, as in the policy crate.
+        assert!(!confirm_mutations("").unwrap());
+        assert!(!confirm_mutations("[policy]\nprofile = \"desktop\"\n").unwrap());
+        assert!(confirm_mutations("[policy]\nconfirm_mutations = true\n").unwrap());
+        assert!(confirm_mutations("[policy").is_err());
+    }
+
+    #[test]
+    fn asks_agrees_with_the_policy_for_every_risk() {
+        for confirm in [false, true] {
+            let mut config = semwright_policy::PolicyConfig {
+                confirm_mutations: confirm,
+                ..Default::default()
+            };
+            config.allow.insert("external-mcp:x".into());
+            let policy = semwright_policy::Policy::new(config).unwrap();
+            for risk in ReviewedRisk::ALL {
+                let command = CommandDescriptor {
+                    name: "external.x.tool".into(),
+                    version: "1".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    output_schema: serde_json::json!({}),
+                    requires: vec!["external-mcp:x".into()],
+                    risk: risk.risk(),
+                    idempotency: risk.idempotency(),
+                    timeout_ms: 1_000,
+                    dry_run: false,
+                    interactive_consent: risk.risk().sensitive(),
+                    backends: vec!["external-mcp:x".into()],
+                };
+                let asks = policy
+                    .enforce(&command, &serde_json::json!({}), None)
+                    .unwrap();
+                assert_eq!(risk.asks(confirm), asks, "{risk:?} {confirm}");
+            }
+        }
     }
 
     #[test]

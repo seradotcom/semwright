@@ -474,6 +474,9 @@ pub struct ExternalMcpProvider {
     request_timeout: Duration,
     reviews: Vec<ToolReview>,
     server_name: String,
+    /// Set for remote upstreams. Cancelling it ends the connection, so the owner of the
+    /// provider connects from the start: identity, tool list and reviews.
+    lost: Option<CancellationToken>,
     _staged: Option<Arc<StagedFile>>,
 }
 
@@ -574,6 +577,7 @@ impl ExternalMcpProvider {
             request_timeout: Duration::from_millis(config.request_timeout_ms),
             reviews: config.tools.clone(),
             server_name: server_name.chars().take(128).collect(),
+            lost: None,
             _staged: Some(staged),
         });
         tokio::spawn(async move {
@@ -607,7 +611,9 @@ impl ExternalMcpProvider {
         let url = validate_remote_url(&config.url)?;
         let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
             .max_concurrent_requests(8)
-            .reinit_on_expired_session(true);
+            // The library would open a new session and send the call again by itself, on a
+            // server whose name and tools nobody has checked. End the connection instead.
+            .reinit_on_expired_session(false);
         match (config.auth, token) {
             (RemoteAuth::None, None) => {}
             (RemoteAuth::Bearer, Some(token)) => {
@@ -645,7 +651,9 @@ impl ExternalMcpProvider {
         identity.origin = format!("remote-mcp:{}", remote::remote_origin(&url));
         identity.validate_external()?;
         let closed = CancellationToken::new();
+        let lost = CancellationToken::new();
         let cancel = service.cancellation_token();
+        let cancel_lost = service.cancellation_token();
         let provider = Arc::new(Self {
             identity,
             peer,
@@ -656,10 +664,19 @@ impl ExternalMcpProvider {
             request_timeout: Duration::from_millis(config.request_timeout_ms),
             reviews: config.tools.clone(),
             server_name: server_name.chars().take(128).collect(),
+            lost: Some(lost.clone()),
             _staged: None,
         });
         tokio::spawn(async move {
-            let _ = service.waiting().await;
+            let waiting = service.waiting();
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => {}
+                _ = lost.cancelled() => {
+                    cancel_lost.cancel();
+                    let _ = waiting.await;
+                }
+            }
             closed.cancel();
             let _ = signals.send(ProviderSignal::Disconnected);
         });
@@ -834,6 +851,50 @@ impl ExternalMcpProvider {
         Ok(capabilities)
     }
 
+    /// End a remote connection that cannot be trusted or used any more. Leaving it open would
+    /// keep a provider that fails until the broker restarts.
+    fn disconnect_remote(&self) {
+        if let Some(lost) = &self.lost {
+            lost.cancel();
+        }
+    }
+
+    /// Check a remote upstream's tools right before a call. A server can be replaced behind
+    /// the same address at any time, and one without sessions gives no sign of it.
+    async fn confirm_current(&self, descriptor: &CommandDescriptor) -> Result<()> {
+        if self.lost.is_none() {
+            return Ok(());
+        }
+        if let Err(error) = self.refresh_tools().await {
+            // A slow server may be busy with another call; closing would cut that call off.
+            if error.code == ErrorCode::Timeout {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "The MCP server did not list its tools in time, so nothing was sent; it may be busy",
+                ));
+            }
+            self.disconnect_remote();
+            return Err(Error::unavailable(
+                "The MCP server stopped answering or was restarted, so nothing was sent. Semwright connects again and checks its tools; try again shortly",
+            ));
+        }
+        let digest = descriptor_digest(descriptor)?;
+        let current = self
+            .imported
+            .read()
+            .await
+            .get(&descriptor.name)
+            .is_some_and(|tool| tool.descriptor_sha256 == digest);
+        if !current {
+            let _ = self.signals.send(ProviderSignal::CapabilitiesChanged);
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "The MCP server changed this tool since it was listed, so nothing was sent; rediscover it before executing",
+            ));
+        }
+        Ok(())
+    }
+
     fn transport_error(message: &'static str) -> Error {
         Error::new(ErrorCode::BackendFailed, message).uncertain()
     }
@@ -947,7 +1008,11 @@ impl Provider for ExternalMcpProvider {
     }
 
     async fn capabilities(&self) -> Result<Vec<ProvidedCapability>> {
-        self.refresh_tools().await
+        let refreshed = self.refresh_tools().await;
+        if refreshed.is_err() {
+            self.disconnect_remote();
+        }
+        refreshed
     }
 
     async fn probe(&self) -> Vec<Feature> {
@@ -998,6 +1063,7 @@ impl Provider for ExternalMcpProvider {
         descriptor: &CommandDescriptor,
         args: &Value,
     ) -> Result<Value> {
+        self.confirm_current(descriptor).await?;
         let imported = self
             .imported
             .read()

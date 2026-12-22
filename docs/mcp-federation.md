@@ -21,10 +21,19 @@ semwright mcp connect http://127.0.0.1:3845/mcp
 `connect` reaches the server, lists its tools with a suggested risk for each, asks whether to use
 the suggestions, and asks whether Semwright may use the server (which adds `external-mcp:<name>` to
 `policy.allow` in the owner's `daemon.toml`, keeping the rest of the file and a backup). Restart the
-broker afterwards. In scripts, `--accept-suggested` and `--grant` answer both questions,
+broker afterwards. Before you answer, it says how many tools will run without asking under your
+current `confirm_mutations`; pressing Enter answers no. In scripts, `--accept-suggested` and `--grant` answer both questions,
 `--token-stdin` reads a bearer token from standard input, and `--name` chooses the Semwright name
-(by default it comes from the server's own name). The server's reported name is pinned, so another
-server answering at the same address later is refused.
+(by default it comes from the server's own name). If you did not grant the permission then,
+`semwright mcp upstream grant <name>` adds it later and leaves the definition, reviews and token as
+they are. `--replace` keeps the reviews and the stored token when the URL is the same.
+
+The name the server reports is stored, and a server that reports another name at that address is
+refused. This catches mistakes, such as another application using the same port. It is **not proof
+of identity**: any program can report any name. On a loopback address, a program that takes the port
+while the application is closed and reports the same name and tools is accepted, inherits the
+reviews, and receives the bearer token over plain `http`. With `https`, the certificate identifies
+the host.
 
 ```sh
 semwright mcp import                 # list servers found in your MCP clients; changes nothing
@@ -57,6 +66,13 @@ semwright mcp upstream doctor linear
   running, the broker starts anyway and retries with backoff up to once a minute; after a
   disconnect it removes the stale provider and reconnects. Each reconnection is a new MCP session
   and its tools are checked against the reviews again. Calls are never replayed.
+- Right before each call, Semwright lists the server's tools again. If the server ended the session,
+  as after a restart, nothing is sent and Semwright connects from the start. If the tool's
+  definition changed, nothing is sent and the tool asks every time until you review it again. This
+  also covers servers that do not use sessions, except that their reported name is checked only when
+  Semwright connects.
+- Commands show URLs with their query values hidden, because some services put a key there. The
+  registry file keeps the full URL.
 - Provenance reports the origin as `remote-mcp:<scheme>://<host>:<port>`.
 
 ## Execution path
@@ -96,9 +112,14 @@ code, scripts, commands or evaluation is suggested as `code_execution` whatever 
 say. Review such tools as `code_execution`, never lower: approving a code tool approves code, not
 effects (see the governed Blender tools below).
 
-A review is stored in the owner registry with a SHA-256 fingerprint of everything the server said
-about the tool: name, title, description, input and output schemas and annotations. When any of it
+A review is stored in the owner registry with a SHA-256 fingerprint of the tool's name, title,
+description, input and output schemas and annotations (not its icons or `_meta`). When any of it
 changes, the review stops applying and the tool asks every time until it is reviewed again.
+
+A review covers what the server says about a tool, not what the tool does: a server can keep the
+same definition and behave differently. A `read_only` tool also sends its arguments to the server
+without asking, so review tools as `read_only` only on servers you trust with that data.
+
 Reviews never grant the `external-mcp:<slug>` scope, and imported tools are still not eligible for
 session permissions.
 
@@ -124,7 +145,7 @@ oversized registries are rejected.
 The registry contains **definitions and tool reviews only**. It cannot change `policy.allow`. For
 example, adding `playwright` does not grant `external-mcp:playwright`; that scope must still be
 granted separately in daemon policy (`semwright mcp connect` offers to do it, as a separate
-question).
+question, and `semwright mcp upstream grant` does it later).
 
 Typical lifecycle:
 

@@ -1071,7 +1071,7 @@ fn remote_view(upstream: &RemoteUpstreamConfig) -> serde_json::Value {
         "slug":upstream.slug,
         "transport":"streamable_http",
         "enabled":upstream.enabled,
-        "url":upstream.url,
+        "url":remote::display_url(&upstream.url),
         "auth":upstream.auth,
         "expected_name":upstream.expected_name,
         "expected_version":upstream.expected_version,
@@ -1190,17 +1190,21 @@ fn print_review(slug: &str, review: &UpstreamReview) {
             note,
             changed
         );
+        if !tool.description.is_empty() {
+            println!("      {}", escape_terminal_text(&tool.description));
+        }
     }
 }
 
+/// Ask on the terminal. Only an explicit yes counts; Enter means no.
 fn ask_yes(question: &str) -> Result<bool> {
     use std::io::{BufRead, Write};
-    eprint!("{question} [Y/n] ");
+    eprint!("{question} [y/N] ");
     std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
     let answer = answer.trim().to_ascii_lowercase();
-    Ok(answer.is_empty() || answer == "y" || answer == "yes")
+    Ok(answer == "y" || answer == "yes")
 }
 
 fn daemon_config_path() -> Result<PathBuf> {
@@ -1214,11 +1218,26 @@ struct RemoteServer {
     token: Option<zeroize::Zeroizing<String>>,
 }
 
+/// The definition that `connect --replace` would update without a new token: same URL, and
+/// the same name when one was given. `None` when that is not a single definition.
+fn replaced_remote<'a>(
+    registry: &'a UpstreamRegistry,
+    name: Option<&str>,
+    url: &str,
+) -> Option<&'a RemoteUpstreamConfig> {
+    let mut rows = registry
+        .remote
+        .iter()
+        .filter(|row| row.url == url && name.is_none_or(|name| row.slug == name));
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
 async fn connect_remote_server(
     cli: &Cli,
     path: &Path,
     registry: &mut UpstreamRegistry,
-    server: RemoteServer,
+    mut server: RemoteServer,
     options: &McpConnectOptions,
     interactive: bool,
 ) -> Result<Value> {
@@ -1229,6 +1248,14 @@ async fn connect_remote_server(
         return Err(Error::invalid(
             "Names use lowercase letters, digits and dashes, and start with a letter",
         ));
+    }
+    // A stored token goes only to the exact URL it was stored for.
+    if options.replace
+        && server.token.is_none()
+        && let Some(existing) = replaced_remote(registry, server.name.as_deref(), &url)
+    {
+        server.token = remote_token(path, existing)?;
+        server.name = Some(existing.slug.clone());
     }
     let auth = if server.token.is_some() {
         RemoteAuth::Bearer
@@ -1260,13 +1287,13 @@ async fn connect_remote_server(
         return Err(Error::new(
             ErrorCode::Conflict,
             format!(
-                "An MCP server named {slug:?} is already connected; pick another --name or pass --replace"
+                "An MCP server named {slug:?} is already connected; pick another --name or pass --replace. To let Semwright use the one you have, run `semwright mcp upstream grant {slug}`"
             ),
         ));
     }
     upstream.slug = slug.clone();
-    // Pin the identity the server reported now, so another server answering at the same
-    // address later is refused instead of inheriting these reviews and this grant.
+    // Remember the name the server reported, so a different application that later uses the
+    // same address is noticed. This catches mistakes; it is not proof of who answers.
     upstream.expected_name = Some(review.server_name.clone());
     if !cli.json {
         print_review(&slug, &review);
@@ -1289,21 +1316,37 @@ async fn connect_remote_server(
             })
         })
         .collect();
-    let accept = options.accept_suggested
-        || (interactive
-            && !suggestions.is_empty()
-            && ask_yes(&format!(
-                "Use the suggested risk for {} of {} tool(s)? Read-only tools will then run without asking; the rest keep asking.",
-                suggestions.len(),
-                review.tools.len()
-            ))?);
-    if accept {
-        review::apply_decisions(&mut upstream.tools, &review.tools, &suggestions)?;
-    }
     let scope = format!("external-mcp:{slug}");
     let config = daemon_config_path()?;
+    let mut with_suggestions = upstream.tools.clone();
+    review::apply_decisions(&mut with_suggestions, &review.tools, &suggestions)?;
+    let accept = options.accept_suggested
+        || (interactive && !suggestions.is_empty() && {
+            let confirm = mcp_connect::confirm_mutations_in(&config)?;
+            let outcome: Vec<_> = review
+                .tools
+                .iter()
+                .map(|tool| {
+                    with_suggestions
+                        .iter()
+                        .find(|row| row.tool == tool.tool && row.fingerprint == tool.fingerprint)
+                        .map(|row| row.risk)
+                })
+                .collect();
+            ask_yes(&mcp_connect::suggestion_question(
+                suggestions.len(),
+                &outcome,
+                confirm,
+                &config,
+            ))?
+        });
+    if accept {
+        upstream.tools = with_suggestions;
+    }
+    let already_granted = mcp_connect::scope_granted_in(&config, &scope)?;
     let grant = options.grant
         || (interactive
+            && !already_granted
             && ask_yes(&format!(
                 "Let Semwright use {slug}? This adds {scope} to policy.allow in {}.",
                 config.display()
@@ -1325,7 +1368,7 @@ async fn connect_remote_server(
     let reviewed = upstream.tools.len();
     Ok(json!({
         "slug":slug,
-        "url":url,
+        "url":remote::display_url(&url),
         "server_name":review.server_name,
         "server_version":review.server_version,
         "tools":review.tools.len(),
@@ -1333,7 +1376,7 @@ async fn connect_remote_server(
         "read_only_tools":upstream.tools.iter().filter(|row| row.risk == ReviewedRisk::ReadOnly).count(),
         "token_stored":server.token.is_some() && !cli.dry_run,
         "policy_scope":scope,
-        "policy_granted":grant,
+        "policy_granted":grant || already_granted,
         "policy_grants_changed":granted,
         "saved":!cli.dry_run,
         "dry_run":cli.dry_run,
@@ -1353,7 +1396,7 @@ fn print_connected(result: &Value) {
     }
     if result["policy_granted"] != true {
         println!(
-            "  Semwright may not use it yet. Run `semwright mcp connect` again with --grant, or add \"{}\" to policy.allow.",
+            "  Semwright may not use it yet. Run `semwright mcp upstream grant {slug}`, or add \"{}\" to policy.allow.",
             result["policy_scope"].as_str().unwrap_or_default()
         );
     }
@@ -1434,7 +1477,8 @@ async fn connect_mcp(cli: &Cli, command: &Mcp) -> Result<()> {
                             match (&candidate.skipped, &candidate.url) {
                                 (Some(reason), _) =>
                                     format!("cannot import: {}", escape_terminal_text(reason)),
-                                (None, Some(url)) => escape_terminal_text(url),
+                                (None, Some(url)) =>
+                                    escape_terminal_text(&remote::display_url(url)),
                                 (None, None) => String::new(),
                             }
                         );
@@ -1562,8 +1606,12 @@ async fn manage_upstream(cli: &Cli, command: &McpUpstream) -> Result<()> {
             registry.add_remote(upstream, *replace)?;
             if !cli.dry_run {
                 save_upstream_registry(&path, &registry)?;
-                if let Some(token) = &token {
-                    remote::save_token(&path, slug, token)?;
+                match &token {
+                    Some(token) => remote::save_token(&path, slug, token)?,
+                    None => {
+                        // A replaced definition must not leave its token behind.
+                        remote::remove_token(&path, slug)?;
+                    }
                 }
             }
             json!({
@@ -1601,6 +1649,18 @@ async fn manage_upstream(cli: &Cli, command: &McpUpstream) -> Result<()> {
             json!({
                 "registry":path,"slug":slug,"token_stored":!*remove,"dry_run":cli.dry_run,
                 "saved":!cli.dry_run,"policy_grants_changed":false,"restart_required":!cli.dry_run
+            })
+        }
+        McpUpstream::Grant { slug } => {
+            if !registry.contains(slug) {
+                return Err(Error::new(ErrorCode::NotFound, "MCP upstream not found"));
+            }
+            let scope = format!("external-mcp:{slug}");
+            let config = daemon_config_path()?;
+            let changed = !cli.dry_run && mcp_connect::grant_scope_in(&config, &scope)?;
+            json!({
+                "registry":path,"slug":slug,"policy_scope":scope,"config":config,
+                "policy_grants_changed":changed,"dry_run":cli.dry_run,"restart_required":changed
             })
         }
         McpUpstream::Tools { slug } => {
@@ -3093,5 +3153,47 @@ mod setup_tests {
             value["mcpServers"]["semwright"]["command"],
             "/opt/semwright/bin/semwright-mcp"
         );
+    }
+}
+
+#[cfg(test)]
+mod mcp_replace_tests {
+    use super::*;
+
+    fn row(slug: &str, url: &str) -> RemoteUpstreamConfig {
+        RemoteUpstreamConfig {
+            slug: slug.into(),
+            url: url.into(),
+            auth: RemoteAuth::Bearer,
+            expected_name: None,
+            expected_version: None,
+            request_timeout_ms: 30_000,
+            enabled: true,
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn a_stored_token_is_reused_only_for_the_same_url_and_one_definition() {
+        let mut registry = UpstreamRegistry::default();
+        registry
+            .add_remote(row("figma", "http://127.0.0.1:1/mcp"), false)
+            .unwrap();
+        let slug = |registry: &UpstreamRegistry, name, url| {
+            replaced_remote(registry, name, url).map(|row| row.slug.clone())
+        };
+        let url = "http://127.0.0.1:1/mcp";
+        assert_eq!(slug(&registry, None, url).as_deref(), Some("figma"));
+        assert_eq!(
+            slug(&registry, Some("figma"), url).as_deref(),
+            Some("figma")
+        );
+        assert_eq!(slug(&registry, Some("other"), url), None);
+        assert_eq!(
+            slug(&registry, Some("figma"), "http://127.0.0.1:2/mcp"),
+            None
+        );
+        registry.add_remote(row("figma-two", url), false).unwrap();
+        assert_eq!(slug(&registry, None, url), None);
     }
 }

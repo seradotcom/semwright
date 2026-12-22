@@ -2,7 +2,8 @@
 //!
 //! A remote upstream runs outside Semwright, so there is no executable to pin or sandbox.
 //! What the owner pins instead is the exact endpoint URL and, optionally, the server's
-//! reported name and version. Plain `http` is accepted only for loopback addresses, where
+//! reported name and version. The name guards against mistakes; it does not prove who
+//! answers, because any server can report any name. Plain `http` is accepted only for loopback addresses, where
 //! desktop applications usually expose their own MCP endpoint; everything else must use
 //! `https` with the operating system's certificate store. Redirects to another origin are
 //! never followed, so a bearer token is only ever sent to the configured origin.
@@ -103,6 +104,30 @@ pub fn validate_remote_url(raw: &str) -> Result<Url> {
         }
     }
     Ok(url)
+}
+
+/// The endpoint as shown to people: query values may be keys, so they are hidden.
+pub fn display_url(raw: &str) -> String {
+    let Ok(mut url) = Url::parse(raw) else {
+        return "(invalid URL)".into();
+    };
+    if url.query().is_some() {
+        let names: Vec<String> = url
+            .query_pairs()
+            .map(|(name, value)| {
+                // A bare `?key` may be a secret itself.
+                if value.is_empty() {
+                    "hidden".into()
+                } else {
+                    name.into_owned()
+                }
+            })
+            .collect();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(names.iter().map(|name| (name, "hidden")));
+    }
+    url.to_string()
 }
 
 /// `scheme://host:port` of an endpoint, used as the provider origin in provenance.
@@ -207,6 +232,11 @@ pub fn remove_token(registry: &Path, slug: &str) -> Result<bool> {
 /// Read the stored token for `slug`.
 pub fn load_token(registry: &Path, slug: &str) -> Result<Zeroizing<String>> {
     let path = token_path(registry, slug)?;
+    let directory = secret_directory(registry)?;
+    if directory.exists() {
+        // Checks the owner and access of the folder, on Windows as well.
+        private_directory(&directory)?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -275,6 +305,19 @@ mod tests {
         ] {
             assert!(validate_remote_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn shown_urls_hide_query_values() {
+        assert_eq!(
+            display_url("https://mcp.example.com/mcp?api_key=s3cret&team=a"),
+            "https://mcp.example.com/mcp?api_key=hidden&team=hidden"
+        );
+        assert!(!display_url("https://mcp.example.com/mcp?s3cret").contains("s3cret"));
+        assert_eq!(
+            display_url("http://127.0.0.1:3845/mcp"),
+            "http://127.0.0.1:3845/mcp"
+        );
     }
 
     #[test]

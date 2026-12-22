@@ -9,12 +9,14 @@
 - Remote MCP servers over Streamable HTTP: `https` anywhere, plain `http` only on this computer.
   Bearer tokens live in their own owner-only file, are sent only to the configured origin (no
   redirects are followed) and never appear in output. The broker connects in the background and
-  reconnects when the app restarts, so a closed app never blocks it.
+  reconnects when the app restarts, so a closed app never blocks it. Semwright checks a remote
+  server's tool list right before each call, and sends nothing when the tool has changed.
 - Imported MCP tools can be reviewed per tool (`semwright mcp upstream review`). A tool reviewed as
   `read_only` runs without an approval prompt; ordinary changes follow `confirm_mutations` like
   driver operations; destructive and code-running tools still ask every time. A review is pinned to
-  everything the server said about the tool, so a changed tool asks every time again. Server
-  annotations only produce suggestions and never lower risk on their own.
+  the tool's name, title, description, schemas and annotations, so a tool whose definition changes
+  asks every time again. Server annotations only produce suggestions and never lower risk on their
+  own.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
