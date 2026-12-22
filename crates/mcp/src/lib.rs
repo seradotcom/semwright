@@ -38,6 +38,9 @@ const MAPPINGS: [(&str, &str); 10] = [
 /// How often a quiet server calls in, so the broker keeps its session: a third of the time after
 /// which the broker takes a client for gone and closes the applications open in its session.
 const PRESENCE: Duration = Duration::from_secs(600);
+/// How long a server that ends waits for the broker to hear it. Clients give a server about two
+/// seconds before they stop it.
+const LEAVE: Duration = Duration::from_millis(1_500);
 
 #[derive(Clone)]
 pub struct Server {
@@ -132,6 +135,25 @@ impl Server {
             ));
         });
         Ok(client)
+    }
+    /// Tell the broker that this server ends, so that it closes the applications open in its
+    /// session now. A session in a ticket file stays: another server may return to it.
+    pub async fn leave(&self) {
+        if self.ticket.is_some() {
+            return;
+        }
+        // Without an answer the broker ends the session after its idle time.
+        let _ = tokio::time::timeout(LEAVE, async {
+            let ticket = self.session.lock().await.take();
+            if let Some(ticket) = ticket {
+                Client::connect(&self.socket, Some(ticket))
+                    .await?
+                    .leave()
+                    .await?;
+            }
+            Result::Ok(())
+        })
+        .await;
     }
     async fn forward(&self, request: ExecuteRequest, ct: CancellationToken) -> Envelope {
         self.forward_asking(request, ct, None).await
@@ -822,6 +844,45 @@ mod tests {
             .await
             .expect("it stops with its server")
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_ends_gives_up_its_own_session_only() {
+        use super::*;
+        use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("broker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let ticket = unique_id();
+        let broker = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let ClientMessage::Hello { version, session } = read_frame(&mut stream).await.unwrap()
+            else {
+                panic!("expected a handshake");
+            };
+            let welcome = ServerMessage::Welcome {
+                version,
+                session: session.clone().unwrap(),
+                approval_questions: false,
+            };
+            write_frame(&mut stream, &welcome).await.unwrap();
+            let last: ClientMessage = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(last, ClientMessage::Leave {}));
+            session
+        };
+        // Without a session, and with one that other servers can return to, there is nothing to say.
+        let shared = Server::new(socket.clone(), Some(directory.path().join("ticket"))).unwrap();
+        *shared.session.lock().await = Some(unique_id());
+        shared.leave().await;
+        let own = Server::new(socket.clone(), None).unwrap();
+        own.leave().await;
+        *own.session.lock().await = Some(ticket.clone());
+        let (heard, ()) = tokio::join!(broker, own.leave());
+        assert_eq!(heard, Some(ticket));
+        assert!(own.session.lock().await.is_none());
     }
 
     #[tokio::test]

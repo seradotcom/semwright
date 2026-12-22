@@ -9,10 +9,11 @@
   texture outside the workspace is refused in both cases.
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
-- Blender stays open for as long as the client that uses it is connected. Before, Semwright closed
-  it, and lost the changes that were not saved, after 30 quiet minutes, after an hour, or after five
-  minutes of processor time, which a few renders can take. Up to 16 clients can have their own
-  Blender at once, and the same number their own LibreOffice; the limit was two.
+- Blender stays open for as long as the client that uses it is connected, and closes when that client
+  ends. Before, Semwright closed it, and lost the changes that were not saved, after 30 quiet
+  minutes, after an hour, or after five minutes of processor time, which a few renders can take. Up
+  to 16 clients can have their own Blender at once, and the same number their own LibreOffice; the
+  limit was two.
 - Blender: when a command is cancelled or takes too long, Blender finishes it and stays open with its
   document. Before, one Blender that did not answer closed the Blender of every client. An answer
   over 256 KiB no longer closes it either, and when Blender did close, the next answer says so.
