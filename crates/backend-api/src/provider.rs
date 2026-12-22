@@ -148,6 +148,15 @@ pub trait Provider: Send + Sync {
     ) -> Result<Option<crate::UiActionTarget>> {
         Ok(None)
     }
+    /// See [`Backend::existing_file`].
+    async fn existing_file(
+        &self,
+        _ctx: &Context,
+        _command: &str,
+        _args: &Value,
+    ) -> Result<Option<crate::ExistingFile>> {
+        Ok(None)
+    }
     async fn is_focused(&self, _target: &NativeTarget) -> Result<bool> {
         Ok(false)
     }
@@ -256,6 +265,14 @@ impl Provider for NativeProvider {
         target: &NativeTarget,
     ) -> Result<Option<crate::UiActionTarget>> {
         self.backend.ui_action_target(target).await
+    }
+    async fn existing_file(
+        &self,
+        ctx: &Context,
+        command: &str,
+        args: &Value,
+    ) -> Result<Option<crate::ExistingFile>> {
+        self.backend.existing_file(ctx, command, args).await
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         self.backend.is_focused(target).await
