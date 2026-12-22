@@ -37,6 +37,9 @@ and not only the part before it ran out. Reads and the `run.*` commands keep wor
 
 While a run is active a second `run.start` is a question like any other, so it is deferred.
 
+A run belongs to the whole broker, not to the session that asked for it. While it is active, a
+question from any session on that broker is deferred, and any session can call `run.stop`.
+
 ## What the agent receives
 
 A deferred operation fails with `ConsentRequired`, `execution.policy_decision` is `deferred`,
@@ -70,7 +73,8 @@ The audit record of a deferred operation has the decision `deferred`.
 Session permissions the owner gave before leaving keep working during the run, inside their own
 limits. While a run is active their idle limit (`idle_seconds`) is not applied, so a long render
 or export does not end them; their absolute end (`ttl_seconds`), operation budget and rate still
-apply. When the run ends, each permission's idle clock starts again from that moment. To cover a
+apply. This is the one thing a run extends, and the `run.start` question says so in words. When
+the run ends, each permission's idle clock starts again from that moment. To cover a
 whole night, raise `ttl_seconds` (up to 28,800 seconds, 8 hours) in the owner configuration.
 
 ## Locked screen
@@ -80,6 +84,8 @@ On Windows, while the input desktop is locked (screen lock, a secure prompt), ch
 `desktop_locked` instead of running blind: keystrokes would go nowhere and captures would be
 blank. Driver operations (Blender, Godot, MLT, Motion, LibreOffice) do not depend on the desktop
 and keep running. Reads are not deferred; they may return little while the screen is locked.
+Clipboard changes are deferred too, although the clipboard itself works on a locked desktop; this
+costs only a deferral and keeps the rule simple.
 Other hosts do not report a locked desktop yet, so there the desktop is treated as available.
 This behaviour has not yet been checked on a real locked Windows machine.
 
@@ -87,7 +93,9 @@ This behaviour has not yet been checked on a real locked Windows machine.
 
 `run.report` returns the report, and the broker keeps it as `report.json` and `report.md` in a
 private directory under its state directory (`unattended/<run>/`). It lists what was done, what
-is pending and why, what failed and whether its outcome is known.
+is pending and why, what failed and whether its outcome is known. While the run collects
+deferrals, refusals and failures, the files are rewritten at most every two seconds; a start, an
+end, a stop, a close, every `run.report` and a broker shutdown write them at once.
 
 Only operations that went through Semwright are in the report. Anything the agent did with other
 tools, such as its own shell or other MCP servers, is not governed or recorded by Semwright.
