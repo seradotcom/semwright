@@ -277,7 +277,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `audit.tail`
 
-Return recent metadata-only audit records.
+Return recent metadata-only audit records. With changes:true, only finished operations that may have changed something or that a person was asked about; other requests cannot push those out of view.
 
 Idempotency: `read_only`. Dry run: `true`.
 
@@ -289,6 +289,9 @@ Idempotency: `read_only`. Dry run: `true`.
       "type": "integer",
       "minimum": 1,
       "maximum": 500
+    },
+    "changes": {
+      "type": "boolean"
     }
   },
   "required": [],

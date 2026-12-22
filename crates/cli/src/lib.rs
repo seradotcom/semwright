@@ -937,6 +937,9 @@ pub enum Audit {
     Tail {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Only operations that may have changed something or that a person was asked about.
+        #[arg(long)]
+        changes: bool,
     },
 }
 
@@ -1583,8 +1586,15 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
             Plugin::Scaffold { .. } => return Ok(None),
         },
         Command::Audit {
-            command: Audit::Tail { limit },
-        } => ("audit.tail".into(), json!({"limit":limit})),
+            command: Audit::Tail { limit, changes },
+        } => (
+            "audit.tail".into(),
+            if *changes {
+                json!({"limit":limit,"changes":true})
+            } else {
+                json!({"limit":limit})
+            },
+        ),
         Command::Setup { .. }
         | Command::Connect { .. }
         | Command::Blender { .. }
@@ -1690,6 +1700,22 @@ mod tests {
             .unwrap()
             .validate_input(&r.command, &r.args)
             .unwrap();
+    }
+    #[test]
+    fn audit_tail_asks_for_changes_only_when_told_to() {
+        for (flags, args) in [
+            (&[][..], json!({"limit": 20})),
+            (&["--changes"][..], json!({"limit": 20, "changes": true})),
+        ] {
+            let c =
+                Cli::try_parse_from(["semwright", "audit", "tail"].iter().chain(flags)).unwrap();
+            let r = request(&c).unwrap().unwrap();
+            assert_eq!((r.command.as_str(), &r.args), ("audit.tail", &args));
+            semwright_registry::Registry::builtin()
+                .unwrap()
+                .validate_input(&r.command, &r.args)
+                .unwrap();
+        }
     }
     #[test]
     fn read_elements_takes_a_window_reference() {
