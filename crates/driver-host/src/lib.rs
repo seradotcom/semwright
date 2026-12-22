@@ -993,6 +993,7 @@ impl HostToolExecutor for HostToolBroker {
 
 /// Apply a tool's declared workload. The memory it can write stays at the
 /// driver's own bound, and only the reservation around it grows.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn apply_tool_workload(
     limits: Option<&mut ResourceLimits>,
     contract: &DriverToolMount,
@@ -1028,6 +1029,7 @@ fn apply_tool_workload(
 /// CPU seconds for one tool process. A declared workload keeps its own bound,
 /// because parallel encoders spend more CPU than wall time and the deadline
 /// still ends the whole process tree.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn tool_cpu_seconds(limits: &ResourceLimits, deadline: u64) -> u64 {
     if limits.writable_memory_bytes.is_some() {
         limits.cpu_seconds
@@ -6123,6 +6125,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn tool_workload_reserves_more_without_writing_more() {
         let driver = ResourceLimits {
