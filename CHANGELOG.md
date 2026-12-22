@@ -7,6 +7,19 @@
   every unsaved change in it was lost.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
+- Godot: edits to existing projects no longer get lost or land in the wrong place.
+  - `scene.open` fails when Godot could not open the scene. Before, it reported success and the
+    next edit went to the scene that was open before.
+  - Changes that Godot does not save, inside instanced scenes or to the structure of inherited
+    ones, are refused and name the scene to open instead.
+  - Renaming or moving a node updates the animation tracks and node paths stored in the scene.
+    Renaming, moving or removing a node is refused when it would break paths that cannot be
+    updated, such as those in scripts.
+  - Changing an animation, curve or navigation mesh kept in its own file writes that file.
+  - `scene.save` lists every file Godot wrote.
+  - These refusals reach the client through the broker with their message, the affected names as
+    `candidates` and a known outcome, like the shared-data refusal in Blender.
+  See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
 - Blender stays open for as long as the client that uses it is connected, and closes when that client
@@ -41,6 +54,14 @@
 - An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
   while a question is open, a late approval is refused with that rule's reason. An operation that
   waited behind the question also follows the rules in force when it runs.
+- One answer can cover working in one application: looking at it, acting on its named controls and
+  typing into it, or only looking, until it closes or the session ends. It is available to
+  approval windows through `Approval::application` and `ApprovalAnswer::Application`, on
+  backends that report `app_run` (Windows). See
+  [One answer for an application](docs/permissions.md#one-answer-for-an-application).
+- An approval question now carries what it is about as the broker found it, never as the client
+  described it: the program behind the window or control, and the control's name
+  (`Approval::subject`).
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
@@ -95,7 +116,9 @@
   it before it could be read.
 - The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
   look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
-  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  broker does not show it yet, and it has not been tested by a person at a real Mac. It comes with
+  a status icon to pause and stop agent work, and on Linux it follows dark mode, notices a person
+  on GNOME and can ask Wayland desktops for the stop shortcut. See
   [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
