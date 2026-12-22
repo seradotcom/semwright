@@ -566,6 +566,11 @@ impl Broker {
         let projects = self.projects()?;
         projects.active(session)?;
         let backend = self.provider(&reference.backend)?;
+        let generation = backend.generation;
+        if let Some(app) = projects.named_target(&reference.backend, generation, &reference.target)
+        {
+            return Some(app);
+        }
         let identity = tokio::time::timeout(
             Duration::from_secs(3),
             backend.app_identity(&reference.target),
@@ -573,7 +578,9 @@ impl Broker {
         .await
         .ok()?
         .ok()??;
-        projects.program_app(&identity)
+        let app = projects.program_app(&identity)?;
+        projects.name_target(&reference.backend, generation, &reference.target, &app);
+        Some(app)
     }
     /// Check a project's confirmed policy against the folder and the integrations present now,
     /// before a session starts working under it. A moved folder puts the policy on hold and
@@ -2253,6 +2260,12 @@ impl Broker {
                 let summary = if request.command == "plugin.install" {
                     let m = &request.args["manifest"];
                     json!({"plugin":m["name"],"sha256":m["sha256"],"executable":m["executable"],"mounts":m["mounts"],"network":m["network"]}).to_string()
+                } else if request.command == "run.start" {
+                    format!(
+                        "{} {}",
+                        unattended::START_NOTICE,
+                        confirmation_summary(&request.command, &request.args)
+                    )
                 } else {
                     confirmation_summary(&request.command, &request.args)
                 };
@@ -3000,6 +3013,10 @@ impl Broker {
         let _ = tokio::time::timeout(Duration::from_secs(3), self.provider_tasks.wait()).await;
         for backend in self.providers() {
             let _ = tokio::time::timeout(Duration::from_secs(5), backend.shutdown()).await;
+        }
+        // Operations have drained: write what an active run collected since its last report.
+        if let Ok(mut runs) = self.runs() {
+            runs.flush();
         }
     }
 }

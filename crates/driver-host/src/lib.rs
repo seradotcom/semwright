@@ -5302,6 +5302,17 @@ impl DriverProvider {
                     "driver failure before redaction: code={:?} message={}",
                     error.code, error.message
                 );
+                // A typed shared-data refusal happens before the driver changes anything, so
+                // its outcome is known. The message is rebuilt here from bounded names; the
+                // driver's own text still does not cross.
+                if error.code == ErrorCode::Conflict
+                    && error.outcome_known
+                    && let Some(mut refusal) =
+                        error.shared_data.and_then(|detail| detail.into_error())
+                {
+                    refusal.shared_data = None;
+                    return Err(refusal);
+                }
                 // Retain existing text redaction. Only a fixed typed, bounded
                 // compatibility field crosses this boundary; it grants no authority.
                 let mut public = Error::new(
@@ -5903,6 +5914,61 @@ mod tests {
             resources: semwright_driver_sdk::DriverResources::default(),
             request_timeout_ms: 1000,
             interfaces: semwright_driver_sdk::DriverInterfaces::default(),
+        }
+    }
+
+    #[test]
+    fn driver_failures_are_redacted_except_a_typed_shared_data_refusal() {
+        let failure = |error: Error| {
+            DriverProvider::execution_result(
+                Response::Failure {
+                    id: "1".into(),
+                    error,
+                },
+                "1",
+            )
+            .unwrap_err()
+        };
+        let refusal = semwright_types::SharedDataRefusal {
+            rna_type: "Material".into(),
+            name: "Wood".into(),
+            objects: vec!["Chair.001".into(), "Chair.002".into()],
+            count: 2,
+            complete: true,
+            hint: semwright_types::SharedDataHint::Copy,
+        };
+
+        // The message is rebuilt from the typed detail, not copied from the driver.
+        let mut sent = refusal.clone().into_error().unwrap();
+        let expected = sent.message.clone();
+        sent.message = "driver text".into();
+        sent.candidates = vec!["driver candidate".into()];
+        let public = failure(sent.clone());
+        assert_eq!(public.code, ErrorCode::Conflict);
+        assert_eq!(public.message, expected);
+        assert_eq!(public.candidates, ["Chair.001", "Chair.002"]);
+        assert!(public.outcome_known);
+        assert!(public.shared_data.is_none());
+
+        // Everything else stays redacted with an uncertain outcome.
+        let mut other_code = sent.clone();
+        other_code.code = ErrorCode::BackendFailed;
+        let mut out_of_bounds = sent.clone();
+        out_of_bounds.shared_data.as_mut().unwrap().count = 5000;
+        for error in [
+            Error::new(ErrorCode::Conflict, "driver text"),
+            other_code,
+            out_of_bounds,
+            sent.uncertain(),
+        ] {
+            let public = failure(error);
+            assert_eq!(
+                public.message,
+                "Driver reported an error; untrusted payload was redacted"
+            );
+            assert!(public.candidates.is_empty());
+            assert!(!public.outcome_known);
+            assert!(public.shared_data.is_none());
         }
     }
 
