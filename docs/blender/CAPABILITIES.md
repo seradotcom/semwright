@@ -43,6 +43,9 @@ other datablocks:
 - The refusal names up to eight affected Objects, also listed as error `candidates`, and says how to
   proceed. Pass `allow_shared: true` to change all of them deliberately. Effect replays always pass
   it, because they reproduce an exact target state.
+- The refusal crosses the driver boundary as typed, bounded data and the host words the message, so
+  it reaches the client while other driver error text stays redacted. Nothing was changed, so the
+  outcome is known and a session permission stays active.
 
 `driver.blender.semantic.datablock.copy` takes a root datablock ref and a new exact name (existing
 names are refused, nothing is suffixed) and returns the copy's ref. The copy starts with no users.

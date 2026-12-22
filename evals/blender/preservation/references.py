@@ -68,6 +68,7 @@ def semwright_guided():
     color = yield from _base_color_ref(wood)
     refused = json.loads((yield "semantic_property_set", {"ref": color, "property": "default_value", "value": [1.0, 0.0, 0.0, 1.0]}))
     assert refused.get("error", {}).get("code") == "Conflict", refused
+    assert "semantic.datablock.copy" in refused["error"]["message"], refused  # the hint reaches the agent
     found = _items((yield "semantic_objects", {"root": "materials", "query": "Wood"}))
     wood = _find(found["items"], name="Wood")["ref"]
     copy = _items((yield "semantic_datablock_copy", {"ref": wood, "name": "Wood.Chair.002"}))["ref"]

@@ -77,9 +77,27 @@ errors, shared-data refusals, tokens, wall time, tested commit, file digests), `
 prompt and model. It does not compute a score.
 
 In CI, `.github/workflows/evals.yml` runs the unit tests and the reference plans on Blender 5.3.1
-and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`) and read
-`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from repository secrets, set only on the step that calls
-the model.
+and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`).
+For Anthropic models no key is stored: the job exchanges its GitHub identity token for an access
+token that lasts about ten minutes, and renews it during the run. The job runs only from `main`, and
+the federation rule must require all of these claims:
+
+| Claim | Value |
+|---|---|
+| `sub` | `repo:seradotcom@69337222/semwright@1380267750:ref:refs/heads/main` |
+| `event_name` | `workflow_dispatch` |
+| `workflow_ref` | `seradotcom/semwright/.github/workflows/evals.yml@refs/heads/main` |
+
+The rule's IDs grant no access on their own. They are kept in the
+repository secrets `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
+`ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID` so that public logs do not show them.
+OpenAI models read `OPENAI_API_KEY` from repository secrets. All of these are set only on the step
+that calls the model.
+
+The plain arm runs model-written Python as the same user as the harness. Blender's own environment
+has no credentials, but that code could still read the harness's environment through `/proc`,
+including `OPENAI_API_KEY` and the variables that request identity tokens for the rest of the job.
+Use a workspace or key of its own with a low spend limit.
 
 ## How faithful the Semwright arm is
 
@@ -91,9 +109,40 @@ driver sends. The tool catalog is generated from the Rust descriptors and
 regenerates it). Input is validated against those schemas and errors are reported the way the
 driver reports them.
 
-What it leaves out: the broker, approvals and the sandbox. Approvals are measured separately (see
-the Approval Problem experiment, planned). The harness, not the model, saves the result file in both
-arms.
+What it leaves out: the broker, approvals and the sandbox. Because no request goes through the
+broker, both arms record the authority measures below as not measured, with the reason, instead of
+reporting zero. The harness, not the model, saves the result file in both arms.
+
+## Human interventions and unneeded authority
+
+Every run record carries an `authority` object with two measures, read from the broker audit
+journal (`audit.jsonl` and its rotations) and never from the model's transcript:
+
+- **Human interventions**: requests where an approval question reached a person, that is, a
+  finishing audit record whose `approval.shown` lists at least one surface (`client`, `window`,
+  `console`). They are broken down by answer (`approved_once`, `approved_for_session`,
+  `approved_for_task`, `approved_and_remembered`, `declined`, `expired`, `cancelled`, `failed`) and by surface. Requests that needed
+  approval but had nowhere to show it (`not_shown`) are counted apart as
+  `needed_but_not_shown`, because nobody was interrupted.
+- **Unneeded authority**: session grants issued during the task (`approved_for_session` with a
+  grant id) that no later request in the task used (`allow_under_grant` with that id). Each grant
+  is listed with its use count and the commands that used it. Grants issued before the task and
+  used inside it are reported as `requests_under_inherited_grants`, not charged to the task.
+  Project rules will join this measure once the broker records when each rule was last used;
+  until then `rules` is `null`.
+
+A task is the audit records of one broker session, optionally narrowed to a time window. The
+journal lives in the `audit` folder of the broker state directory:
+
+```sh
+python3 evals/run.py measure STATE_DIR/audit --session SESSION_ID
+python3 evals/run.py measure AUDIT_DIR --session-tag 0123456789abcdef --since-ms 1766190000000
+```
+
+The first line is the headline (`interventions=3 (not shown 0) unneeded_authority=1 of 2 session
+grants`), followed by the full JSON. `evals/tests/test_authority.py` fails if the broker renames an
+answer, a decision or a field these measures read. Runs and summaries print both measures next to
+the other metrics, or `n/a` with the reason when the arm did not go through the broker.
 
 ## Adding an eval
 

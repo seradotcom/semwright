@@ -5,6 +5,8 @@
 //! generation, one resolved application and a risk ceiling, and it is consumed by a bounded
 //! number of operations. Sensitive risk classes are never grantable, with one narrow
 //! exception: looking again at one already-approved window (see [`WINDOW_VIEW_COMMANDS`]).
+//! Acting on the controls of one running app through its accessibility tree (see
+//! [`UI_ACTION_COMMANDS`]) is grantable only when pinned to that app's process.
 //! Nothing in the wire protocol can create, extend or inspect a grant.
 use semwright_types::{Error, Result, Risk, unique_id};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,149 @@ pub fn is_window_view(command: &str) -> bool {
     WINDOW_VIEW_COMMANDS.contains(&command)
 }
 
+/// Accessibility actions on one control that a session permission may cover, pinned to the
+/// process the control belongs to. Each acts on one element the broker resolved, through a
+/// typed pattern (invoke, toggle, expand, select, a numeric value). Free text (`ui.set_text`)
+/// and raw input stay one approval per operation, because what they do depends on whatever
+/// receives the text.
+pub const UI_ACTION_COMMANDS: [&str; 5] = [
+    "ui.invoke",
+    "ui.toggle",
+    "ui.expand",
+    "ui.select",
+    "ui.set_value",
+];
+
+/// Whether `command` is an accessibility action a per-app session permission may cover.
+pub fn is_ui_action(command: &str) -> bool {
+    UI_ACTION_COMMANDS.contains(&command)
+}
+
+/// Why a control's accessible name calls for a fresh approval, if it does.
+///
+/// The name comes from the app, so it can only add a question, never remove one: a control
+/// that hides what it does still runs under the permission the person gave for that app, and
+/// one whose name sounds risky is asked about even under that permission. Matching is by
+/// whole word, ignoring case, in English and Spanish only: an app in another language gets no
+/// caution from its names. A control with no name (an icon button, for example) always asks,
+/// because nothing says what it does.
+pub fn control_caution(name: &str) -> Option<&'static str> {
+    const GROUPS: [(&str, &[&str]); 6] = [
+        (
+            "the control may delete or discard something",
+            &[
+                "delete",
+                "remove",
+                "erase",
+                "discard",
+                "clear",
+                "uninstall",
+                "format",
+                "reset",
+                "trash",
+                "eliminar",
+                "borrar",
+                "quitar",
+                "descartar",
+                "desinstalar",
+                "restablecer",
+                "papelera",
+            ],
+        ),
+        (
+            "the control may overwrite something",
+            &[
+                "overwrite",
+                "replace",
+                "sobrescribir",
+                "reemplazar",
+                "don't save",
+                "dont save",
+                "no guardar",
+            ],
+        ),
+        (
+            "the control may send or publish something",
+            &[
+                "send",
+                "submit",
+                "publish",
+                "post",
+                "share",
+                "upload",
+                "reply",
+                "forward",
+                "enviar",
+                "publicar",
+                "compartir",
+                "subir",
+                "responder",
+                "reenviar",
+            ],
+        ),
+        (
+            "the control may spend money",
+            &[
+                "pay",
+                "purchase",
+                "buy",
+                "checkout",
+                "order",
+                "donate",
+                "transfer",
+                "subscribe",
+                "pagar",
+                "comprar",
+                "pedido",
+                "donar",
+                "transferir",
+                "suscribirse",
+            ],
+        ),
+        (
+            "the control may run code or install something",
+            &[
+                "run", "execute", "install", "debug", "terminal", "ejecutar", "instalar", "depurar",
+            ],
+        ),
+        (
+            "the control may change an account or security setting",
+            &[
+                "password",
+                "sign out",
+                "log out",
+                "sign in",
+                "log in",
+                "permission",
+                "permissions",
+                "contraseña",
+                "cerrar sesión",
+                "iniciar sesión",
+                "permiso",
+                "permisos",
+            ],
+        ),
+    ];
+    if !name.chars().any(char::is_alphanumeric) {
+        return Some("the control has no name, so what it does is unknown");
+    }
+    let words: Vec<String> = name
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let contains = |phrase: &str| {
+        let phrase: Vec<&str> = phrase.split(' ').collect();
+        words
+            .windows(phrase.len())
+            .any(|window| window.iter().zip(&phrase).all(|(a, b)| a == b))
+    };
+    GROUPS
+        .iter()
+        .find(|(_, phrases)| phrases.iter().any(|phrase| contains(phrase)))
+        .map(|(reason, _)| *reason)
+}
+
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_GRANTS: usize = 64;
 
@@ -50,6 +195,41 @@ fn default_max_consecutive_failures() -> u32 {
 fn default_max_items_per_operation() -> u32 {
     25
 }
+fn default_idle_seconds() -> u64 {
+    600
+}
+
+/// Limits for a window permission. Looking at one window is many small, read-only steps, so it
+/// gets a longer life and a larger budget than a permission to change things, and it ends sooner
+/// when nobody uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowGrantLimits {
+    #[serde(default = "default_window_ttl_seconds")]
+    pub ttl_seconds: u64,
+    #[serde(default = "default_window_max_operations")]
+    pub max_operations: u32,
+    #[serde(default = "default_window_idle_seconds")]
+    pub idle_seconds: u64,
+}
+fn default_window_ttl_seconds() -> u64 {
+    7_200
+}
+fn default_window_max_operations() -> u32 {
+    1_000
+}
+fn default_window_idle_seconds() -> u64 {
+    900
+}
+impl Default for WindowGrantLimits {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: default_window_ttl_seconds(),
+            max_operations: default_window_max_operations(),
+            idle_seconds: default_window_idle_seconds(),
+        }
+    }
+}
 
 /// Owner limits for session grants. `enabled = false` restores one prompt per operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +248,12 @@ pub struct SessionGrantConfig {
     /// Largest collection one covered operation may carry in its arguments.
     #[serde(default = "default_max_items_per_operation")]
     pub max_items_per_operation: u32,
+    /// A permission nobody used for this long ends, whatever its remaining time.
+    #[serde(default = "default_idle_seconds")]
+    pub idle_seconds: u64,
+    /// Limits for window permissions (`screen.capture_window`, `screen.read_elements`).
+    #[serde(default)]
+    pub window: WindowGrantLimits,
 }
 impl Default for SessionGrantConfig {
     fn default() -> Self {
@@ -78,6 +264,8 @@ impl Default for SessionGrantConfig {
             max_operations_per_minute: default_max_operations_per_minute(),
             max_consecutive_failures: default_max_consecutive_failures(),
             max_items_per_operation: default_max_items_per_operation(),
+            idle_seconds: default_idle_seconds(),
+            window: WindowGrantLimits::default(),
         }
     }
 }
@@ -88,6 +276,10 @@ impl SessionGrantConfig {
             || !(1..=600).contains(&self.max_operations_per_minute)
             || !(1..=100).contains(&self.max_consecutive_failures)
             || !(1..=10_000).contains(&self.max_items_per_operation)
+            || !(1..=28_800).contains(&self.idle_seconds)
+            || !(1..=28_800).contains(&self.window.ttl_seconds)
+            || !(1..=10_000).contains(&self.window.max_operations)
+            || !(1..=28_800).contains(&self.window.idle_seconds)
         {
             return Err(Error::invalid(
                 "Session grant limits are outside the supported range",
@@ -99,11 +291,14 @@ impl SessionGrantConfig {
     pub fn grantable(&self, risk: Risk) -> bool {
         self.enabled && risk.mutates() && !risk.sensitive()
     }
-    /// Whether this exact operation may be covered: an ordinary mutation, or a capture of one
-    /// broker-resolved window.
+    /// Whether this exact operation may be covered: an ordinary mutation, a capture of one
+    /// broker-resolved window, or an accessibility action pinned to one app process.
     pub fn grantable_request(&self, request: &GrantRequest<'_>) -> bool {
         if is_window_view(request.command) {
             return self.enabled && request.risk == Risk::SecretAccess && request.target.is_some();
+        }
+        if is_ui_action(request.command) {
+            return request.target.is_some() && self.grantable(request.risk);
         }
         request.target.is_none() && self.grantable(request.risk)
     }
@@ -131,8 +326,17 @@ pub struct GrantRequest<'a> {
     pub risk: Risk,
     /// Size of the largest collection in the validated arguments; see [`argument_items`].
     pub items: usize,
-    /// Broker-resolved target the grant is pinned to. Only [`WINDOW_VIEW_COMMANDS`] set it.
+    /// Broker-resolved target the grant is pinned to: a window reference for
+    /// [`WINDOW_VIEW_COMMANDS`], an app process instance for [`UI_ACTION_COMMANDS`]. Nothing
+    /// else sets it.
     pub target: Option<&'a str>,
+    /// The operation hands the window's image to the agent, instead of only letting Semwright
+    /// look at it (to find controls by their text, for example). Looking and handing over are
+    /// approved separately.
+    pub discloses: bool,
+    /// Why this operation must be asked about even under a permission that covers it (see
+    /// [`control_caution`]). It never makes an operation grantable or covered.
+    pub caution: Option<&'static str>,
 }
 
 /// Size of the largest array or nested object anywhere in `args`. A typed operation names
@@ -173,6 +377,14 @@ pub struct GrantOffer {
     /// The permission covers looking at the approved window only: capturing it and reading
     /// its text.
     pub window_capture: bool,
+    /// The approved operation sends the window's image to the agent, and so would the ones the
+    /// permission covers.
+    pub discloses_image: bool,
+    /// The permission ends after this long without use.
+    pub idle_seconds: u64,
+    /// The permission covers the typed accessibility actions ([`UI_ACTION_COMMANDS`]) on
+    /// controls of this one run of the app, whichever of them was approved.
+    pub app_actions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,8 +409,11 @@ struct Grant {
     app: Option<String>,
     command: Option<String>,
     target: Option<String>,
+    discloses: bool,
     ceiling: Risk,
     expires: Instant,
+    idle: Duration,
+    last_used: Instant,
     remaining: u32,
     window: VecDeque<Instant>,
     failures: u32,
@@ -214,11 +429,22 @@ impl Grant {
                 .as_deref()
                 .is_none_or(|command| command == request.command)
             && self.target.as_deref() == request.target
-            && if self.target.is_some() {
-                is_window_view(request.command) && request.risk == self.ceiling
+            && if self.target.is_some() && is_window_view(request.command) {
+                request.risk == self.ceiling && (self.discloses || !request.discloses)
+            } else if self.target.is_some() {
+                is_ui_action(request.command)
+                    && rank(request.risk).is_some_and(|risk| Some(risk) <= rank(self.ceiling))
             } else {
                 rank(request.risk).is_some_and(|risk| Some(risk) <= rank(self.ceiling))
             }
+    }
+}
+impl Grant {
+    /// Neither past its absolute end nor unused for longer than its idle limit. `idle_held`
+    /// keeps the absolute end and drops only the idle limit.
+    fn live(&self, now: Instant, idle_held: bool) -> bool {
+        self.expires > now
+            && (idle_held || now.saturating_duration_since(self.last_used) < self.idle)
     }
 }
 fn rank(risk: Risk) -> Option<u8> {
@@ -232,24 +458,61 @@ fn rank(risk: Risk) -> Option<u8> {
 pub struct GrantStore {
     config: SessionGrantConfig,
     grants: Vec<Grant>,
+    idle_held: bool,
 }
 impl GrantStore {
     pub fn new(config: SessionGrantConfig) -> Self {
         Self {
             config,
             grants: Vec::new(),
+            idle_held: false,
+        }
+    }
+    /// While an owner-started unattended run is active, a long step (a render, an export)
+    /// must not end the permissions the owner gave before leaving. Holding drops only the
+    /// idle limit: every grant keeps its absolute end, budgets and rate. Releasing restarts
+    /// each grant's idle clock at `now`, so none ends the moment the run does.
+    pub fn hold_idle(&mut self, held: bool, now: Instant) {
+        if self.idle_held && !held {
+            for grant in &mut self.grants {
+                grant.last_used = now;
+            }
+        }
+        self.idle_held = held;
+    }
+    /// Time, budget and idle limits for a permission issued on `request`.
+    fn limits(&self, request: &GrantRequest<'_>) -> (u64, u32, u64) {
+        if request.target.is_some() && is_window_view(request.command) {
+            let window = &self.config.window;
+            (
+                window.ttl_seconds,
+                window.max_operations,
+                window.idle_seconds,
+            )
+        } else {
+            (
+                self.config.ttl_seconds,
+                self.config.max_operations,
+                self.config.idle_seconds,
+            )
         }
     }
     pub fn offer(&self, request: &GrantRequest<'_>) -> Option<GrantOffer> {
+        let (ttl_seconds, max_operations, idle_seconds) = self.limits(request);
         self.config.grantable_request(request).then(|| GrantOffer {
             provider: request.provider.into(),
             app: request.app.map(String::from),
             risk: request.risk,
-            ttl_seconds: self.config.ttl_seconds,
-            max_operations: self.config.max_operations,
+            ttl_seconds,
+            max_operations,
             max_operations_per_minute: self.config.max_operations_per_minute,
             max_items_per_operation: self.config.max_items_per_operation,
-            window_capture: request.target.is_some(),
+            window_capture: request.target.is_some() && is_window_view(request.command),
+            discloses_image: request.target.is_some()
+                && is_window_view(request.command)
+                && request.discloses,
+            idle_seconds,
+            app_actions: request.target.is_some() && is_ui_action(request.command),
         })
     }
     /// Decide whether an existing grant covers `request`, consuming budget when it does.
@@ -257,7 +520,8 @@ impl GrantStore {
         if !self.config.grantable_request(request) {
             return Authorization::NotCovered;
         }
-        self.grants.retain(|grant| grant.expires > now);
+        let idle_held = self.idle_held;
+        self.grants.retain(|grant| grant.live(now, idle_held));
         let Some(index) = self.grants.iter().position(|grant| grant.covers(request)) else {
             return Authorization::NotCovered;
         };
@@ -269,6 +533,13 @@ impl GrantStore {
             return Authorization::Escalated {
                 grant: grant.id.clone(),
                 reason: "operation changes more items at once than a session permission covers",
+                ended: false,
+            };
+        }
+        if let Some(reason) = request.caution {
+            return Authorization::Escalated {
+                grant: grant.id.clone(),
+                reason,
                 ended: false,
             };
         }
@@ -296,6 +567,7 @@ impl GrantStore {
         }
         grant.remaining -= 1;
         grant.window.push_back(now);
+        grant.last_used = now;
         Authorization::Covered(grant.id.clone())
     }
     /// Record an operator decision. The approved operation is the grant's first use.
@@ -309,14 +581,18 @@ impl GrantStore {
             return None;
         }
         // A window permission never widens to a provider: whatever scope the operator picked,
-        // it covers only looking at this one window (capture and text recognition).
-        let window = request.target.is_some();
-        let scope = if window { GrantScope::Command } else { scope };
+        // it covers only looking at this one window (capture and text recognition). An app
+        // permission (accessibility actions pinned to one process) is about the app, not the
+        // command: it covers every typed action on that app's controls up to the approved risk.
+        let pinned = request.target.is_some();
+        let scope = if pinned { GrantScope::Command } else { scope };
+        let idle_held = self.idle_held;
         self.grants
-            .retain(|grant| grant.expires > now && !grant.covers(request));
+            .retain(|grant| grant.live(now, idle_held) && !grant.covers(request));
         if self.grants.len() >= MAX_ACTIVE_GRANTS {
             self.grants.remove(0);
         }
+        let (ttl_seconds, max_operations, idle_seconds) = self.limits(request);
         let id = unique_id()[..16].to_owned();
         self.grants.push(Grant {
             id: id.clone(),
@@ -324,11 +600,14 @@ impl GrantStore {
             provider: request.provider.into(),
             generation: request.generation,
             app: request.app.map(String::from),
-            command: (scope == GrantScope::Command && !window).then(|| request.command.into()),
+            command: (scope == GrantScope::Command && !pinned).then(|| request.command.into()),
             target: request.target.map(String::from),
+            discloses: request.discloses,
             ceiling: request.risk,
-            expires: now + Duration::from_secs(self.config.ttl_seconds),
-            remaining: self.config.max_operations - 1,
+            expires: now + Duration::from_secs(ttl_seconds),
+            idle: Duration::from_secs(idle_seconds),
+            last_used: now,
+            remaining: max_operations - 1,
             window: VecDeque::from([now]),
             failures: 0,
         });
@@ -388,6 +667,8 @@ mod tests {
             risk,
             items: 1,
             target: None,
+            discloses: false,
+            caution: None,
         }
     }
     fn store() -> GrantStore {
@@ -532,6 +813,111 @@ mod tests {
             let other = GrantRequest { command, ..read };
             assert!(!covered(&mut store, &other, now), "{command}");
         }
+    }
+
+    #[test]
+    fn looking_at_a_window_does_not_cover_handing_its_image_to_the_agent() {
+        let mut store = store();
+        let now = Instant::now();
+        let look = GrantRequest {
+            command: WINDOW_CAPTURE,
+            risk: Risk::SecretAccess,
+            target: Some("windows:win:aa#1"),
+            ..request(WINDOW_CAPTURE, Risk::SecretAccess)
+        };
+        let hand_over = GrantRequest {
+            discloses: true,
+            ..look
+        };
+        assert!(!store.offer(&look).unwrap().discloses_image);
+        assert!(store.offer(&hand_over).unwrap().discloses_image);
+        store.issue(&look, GrantScope::Command, now).unwrap();
+        assert!(covered(&mut store, &look, now));
+        assert!(!covered(&mut store, &hand_over, now));
+        // Approving the hand-over covers looking too.
+        let mut store = self::store();
+        store.issue(&hand_over, GrantScope::Command, now).unwrap();
+        assert!(covered(&mut store, &hand_over, now));
+        assert!(covered(&mut store, &look, now));
+    }
+
+    #[test]
+    fn unused_permissions_end_after_their_idle_limit() {
+        let mut store = store();
+        let now = Instant::now();
+        let change = request("node.fill.set", Risk::MutatingReversible);
+        store.issue(&change, GrantScope::Command, now).unwrap();
+        let idle = Duration::from_secs(SessionGrantConfig::default().idle_seconds);
+        // Use keeps it alive past one idle period...
+        assert!(covered(&mut store, &change, now + idle / 2));
+        assert!(covered(&mut store, &change, now + idle));
+        // ...but a full idle period without use ends it.
+        assert!(!covered(
+            &mut store,
+            &change,
+            now + idle * 2 + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn an_unattended_run_holds_only_the_idle_limit() {
+        let mut store = store();
+        let now = Instant::now();
+        let change = request("node.fill.set", Risk::MutatingReversible);
+        store.issue(&change, GrantScope::Command, now).unwrap();
+        let config = SessionGrantConfig::default();
+        let idle = Duration::from_secs(config.idle_seconds);
+        store.hold_idle(true, now);
+        // A long render: no use for two idle periods, the permission stays.
+        let later = now + idle * 2;
+        assert!(covered(&mut store, &change, later));
+        // Releasing restarts the idle clock instead of ending the permission at once.
+        let released = later + Duration::from_secs(60);
+        store.hold_idle(false, released);
+        assert!(covered(&mut store, &change, released + idle / 2));
+        // The absolute end is never held.
+        let mut store = self::store();
+        store.issue(&change, GrantScope::Command, now).unwrap();
+        store.hold_idle(true, now);
+        assert!(!covered(
+            &mut store,
+            &change,
+            now + Duration::from_secs(config.ttl_seconds + 1)
+        ));
+    }
+
+    #[test]
+    fn window_permissions_use_their_own_limits() {
+        let store = store();
+        let limits = WindowGrantLimits::default();
+        let look = GrantRequest {
+            command: WINDOW_READ_ELEMENTS,
+            risk: Risk::SecretAccess,
+            target: Some("windows:win:aa#1"),
+            ..request(WINDOW_READ_ELEMENTS, Risk::SecretAccess)
+        };
+        let offer = store.offer(&look).unwrap();
+        assert_eq!(offer.ttl_seconds, limits.ttl_seconds);
+        assert_eq!(offer.max_operations, limits.max_operations);
+        assert_eq!(offer.idle_seconds, limits.idle_seconds);
+        let change = store
+            .offer(&request("node.fill.set", Risk::MutatingReversible))
+            .unwrap();
+        assert_eq!(
+            change.ttl_seconds,
+            SessionGrantConfig::default().ttl_seconds
+        );
+        assert!(
+            SessionGrantConfig {
+                window: WindowGrantLimits {
+                    idle_seconds: 0,
+                    ..limits
+                },
+                ..SessionGrantConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -832,6 +1218,165 @@ mod tests {
             },
         ] {
             assert!(config.validate().is_err());
+        }
+    }
+
+    fn ui_action(command: &'static str, risk: Risk) -> GrantRequest<'static> {
+        GrantRequest {
+            provider: "windows",
+            generation: None,
+            app: Some("pid:42"),
+            target: Some("windows:proc:42@1000"),
+            ..request(command, risk)
+        }
+    }
+
+    #[test]
+    fn an_app_permission_covers_typed_actions_in_that_process_only() {
+        let mut store = store();
+        let now = Instant::now();
+        let invoke = ui_action("ui.invoke", Risk::Mutating);
+        assert!(
+            store
+                .offer(&invoke)
+                .is_some_and(|offer| !offer.window_capture)
+        );
+        assert!(store.issue(&invoke, GrantScope::Provider, now).is_some());
+        for command in UI_ACTION_COMMANDS {
+            assert!(
+                covered(&mut store, &ui_action(command, Risk::Mutating), now),
+                "{command}"
+            );
+        }
+        // Not free text, raw input or any other command, even in the same process.
+        for command in [
+            "ui.set_text",
+            "input.key",
+            "pointer.click_at",
+            "window.close",
+        ] {
+            assert!(
+                !covered(&mut store, &ui_action(command, Risk::Mutating), now),
+                "{command}"
+            );
+        }
+        // Not another process, a restarted one with the same id, or no pinned process.
+        for target in [
+            Some("windows:proc:43@1000"),
+            Some("windows:proc:42@2000"),
+            None,
+        ] {
+            let other = GrantRequest { target, ..invoke };
+            assert!(!covered(&mut store, &other, now), "{target:?}");
+        }
+        // Not above the approved risk, and never a sensitive one.
+        let reversible = ui_action("ui.set_value", Risk::MutatingReversible);
+        let mut narrow = self::store();
+        narrow.issue(&reversible, GrantScope::Provider, now);
+        assert!(covered(&mut narrow, &reversible, now));
+        assert!(!covered(&mut narrow, &invoke, now));
+        let destructive = ui_action("ui.invoke", Risk::Destructive);
+        assert!(store.offer(&destructive).is_none());
+        assert!(!covered(&mut store, &destructive, now));
+    }
+
+    #[test]
+    fn an_untargeted_ui_action_is_never_grantable() {
+        let mut store = store();
+        let now = Instant::now();
+        let loose = GrantRequest {
+            target: None,
+            ..ui_action("ui.invoke", Risk::Mutating)
+        };
+        assert!(store.offer(&loose).is_none());
+        assert!(store.issue(&loose, GrantScope::Provider, now).is_none());
+    }
+
+    #[test]
+    fn an_app_permission_is_for_the_app_whatever_scope_was_picked() {
+        let mut store = store();
+        let now = Instant::now();
+        let toggle = ui_action("ui.toggle", Risk::Mutating);
+        assert!(store.offer(&toggle).is_some_and(|offer| offer.app_actions));
+        store.issue(&toggle, GrantScope::Command, now);
+        assert!(covered(&mut store, &toggle, now));
+        assert!(covered(
+            &mut store,
+            &ui_action("ui.invoke", Risk::Mutating),
+            now
+        ));
+        assert!(!covered(
+            &mut store,
+            &ui_action("ui.set_text", Risk::Mutating),
+            now
+        ));
+        // A window permission is not an app permission.
+        let capture = GrantRequest {
+            target: Some("windows:win:aa#1"),
+            ..request(WINDOW_CAPTURE, Risk::SecretAccess)
+        };
+        assert!(
+            store
+                .offer(&capture)
+                .is_some_and(|offer| !offer.app_actions)
+        );
+    }
+
+    #[test]
+    fn a_risky_control_name_asks_again_and_keeps_the_permission() {
+        let mut store = store();
+        let now = Instant::now();
+        let invoke = ui_action("ui.invoke", Risk::Mutating);
+        store.issue(&invoke, GrantScope::Provider, now);
+        let delete = GrantRequest {
+            caution: control_caution("Delete layer"),
+            ..invoke
+        };
+        assert!(matches!(
+            store.authorize(&delete, now),
+            Authorization::Escalated { ended: false, .. }
+        ));
+        assert!(covered(&mut store, &invoke, now));
+        // Caution never creates coverage on its own.
+        let mut empty = self::store();
+        assert_eq!(empty.authorize(&delete, now), Authorization::NotCovered);
+    }
+
+    #[test]
+    fn control_caution_matches_whole_words_in_english_and_spanish() {
+        for name in [
+            "Delete",
+            "Move to Trash",
+            "Send",
+            "Publicar ahora",
+            "Pay $20",
+            "Run",
+            "Don't Save",
+            "Sign out",
+            "Cerrar sesión",
+            "Contraseña",
+            "Reemplazar todo",
+        ] {
+            assert!(control_caution(name).is_some(), "{name}");
+        }
+        for name in [
+            "Edit",
+            "Save",
+            "Bold",
+            "Brush",
+            "Sender name",
+            "Running total",
+            "Ordered list",
+            "Reposting rules",
+            // A dialog's confirmation buttons run under the permission: the action that opened
+            // the dialog was the one to ask about.
+            "Yes",
+            "OK",
+        ] {
+            assert_eq!(control_caution(name), None, "{name}");
+        }
+        for unnamed in ["", "   ", "…", "\u{e713}"] {
+            assert!(control_caution(unnamed).is_some(), "{unnamed:?}");
         }
     }
 }
