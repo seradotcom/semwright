@@ -103,6 +103,32 @@ def main():
         denied(calls, "script-shader.glb")
         results.append("script_shader_denied")
 
+        # A texture outside the workspace is never embedded, whether the material is held by the
+        # Mesh or by the Object itself.
+        with tempfile.TemporaryDirectory(prefix="semwright-outside-") as elsewhere:
+            for link in ("DATA", "OBJECT"):
+                reset()
+                collection, obj = fixture()
+                obj.data.uv_layers.new()
+                image = bpy.data.images.new("Private", 8, 8)
+                image.filepath_raw = str(Path(elsewhere, "private.png"))
+                image.file_format = "PNG"
+                image.save()
+                assert image.source == "FILE" and not image.packed_file
+                material = bpy.data.materials.new("OutsideTexture")
+                ensure_nodes(material)
+                nodes = material.node_tree.nodes
+                texture = nodes.new("ShaderNodeTexImage")
+                texture.image = image
+                shader = next(node for node in nodes if node.bl_idname == "ShaderNodeBsdfPrincipled")
+                material.node_tree.links.new(texture.outputs["Color"], shader.inputs["Base Color"])
+                obj.data.materials.append(None)
+                obj.material_slots[0].link = link
+                obj.material_slots[0].material = material
+                calls = Commands(bpy, work)
+                denied(calls, f"outside-texture-{link.lower()}.glb")
+                results.append(f"outside_texture_{link.lower()}_slot_denied")
+
         # Collection instancers can expand effective membership outside selection.
         reset()
         collection, obj = fixture()
@@ -163,7 +189,7 @@ def main():
                 "setup": "direct disposable Blender hostile injection",
                 "product_under_test": "existing GLB exporter plus E dependency preflight",
                 "results": results,
-                "passed": len(results) == 9,
+                "passed": len(results) == 11,
             },
             sort_keys=True,
         )
