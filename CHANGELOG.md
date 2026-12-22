@@ -53,6 +53,9 @@
   approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
   project more permissions. A session can raise at most three first-run questions about new
   projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
+- Questions to the owner wait five minutes for an answer instead of two. The first-run question
+  about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
+  it before it could be read.
 - The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
   look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
   broker does not show it yet, and it has not been tested by a person at a real Mac. See
