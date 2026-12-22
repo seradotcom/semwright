@@ -128,7 +128,7 @@ async fn real_libreoffice_driver_runs_inside_sandbox() {
                 dependencies: vec!["soffice-bin".into(), "python3".into()],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "libreoffice-soffice-tool".into(),
@@ -139,7 +139,7 @@ async fn real_libreoffice_driver_runs_inside_sandbox() {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "libreoffice-python-tool".into(),
@@ -150,7 +150,7 @@ async fn real_libreoffice_driver_runs_inside_sandbox() {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             },
         ],
         network: false,

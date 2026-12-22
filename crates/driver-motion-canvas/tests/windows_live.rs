@@ -7,7 +7,7 @@ use semwright_backend_api::{Context, Provider};
 use semwright_driver_host::DriverProvider;
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
-    Transport, WindowsToolCapability,
+    Transport, WindowsLpacCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -95,11 +95,11 @@ fn manifest(executable: PathBuf, node_sha256: String) -> Manifest {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
-            // Node aborts at startup without Winsock's registry reads, and the browser it
-            // hosts needs system COM activation.
-            windows_capabilities: vec![
-                WindowsToolCapability::RegistryRead,
-                WindowsToolCapability::LpacCom,
+            // Node initializes Winsock at startup; the Chromium headless shell activates
+            // system COM servers. Both are declared here, for this tool only.
+            windows_lpac: vec![
+                WindowsLpacCapability::RegistryRead,
+                WindowsLpacCapability::ComActivation,
             ],
         }],
         network: false,

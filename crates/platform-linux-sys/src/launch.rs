@@ -3,10 +3,10 @@ use semwright_platform_api::launch::WorkspaceMountBinding;
 use semwright_platform_api::launch::{
     ExecutableVerifier, MaterializedMount, MaterializedTool, Mount, MountClass,
     SANDBOX_HOST_TOOL_CHILD_ENV, SANDBOX_HOST_TOOL_CWD_ENV, SANDBOX_HOST_TOOL_TYPED_ARGS_ENV,
-    SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV, SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV,
-    SandboxChildControl, SandboxKind, SandboxLauncher, SandboxProcess, SandboxSpec,
-    SandboxStderrObserver, SandboxStderrTerminal, SandboxStdin, SandboxStdout, SealedToolSource,
-    encode_materialized_mounts, encode_materialized_tools, resolve_host_tool_args,
+    SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV, SandboxChildControl, SandboxKind, SandboxLauncher,
+    SandboxProcess, SandboxSpec, SandboxStderrObserver, SandboxStderrTerminal, SandboxStdin,
+    SandboxStdout, SealedToolSource, encode_materialized_mounts, encode_materialized_tools,
+    resolve_host_tool_args,
 };
 use semwright_types::{Error, ErrorCode, Result};
 use sha2::{Digest, Sha256};
@@ -953,7 +953,6 @@ impl SandboxLauncher for LinuxSandbox {
                 SANDBOX_HOST_TOOL_CHILD_ENV
                     | SANDBOX_HOST_TOOL_CWD_ENV
                     | SANDBOX_HOST_TOOL_TYPED_ARGS_ENV
-                    | SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV
                     | SANDBOX_BWRAP_INFO_FD_ENV
             ) {
                 continue;

@@ -7,11 +7,11 @@ pub use operation_permit::{OperationPermit, OperationPermitGuard};
 use operation_permit::{
     PermitChannel, PermitChannelCloseGuard, PermitInvocation, PermitInvocationCloseGuard,
 };
-pub use semwright_platform_api::launch::NVIDIA_BLENDER_EXECUTABLE;
 use semwright_platform_api::launch::{
     HOST_TOOL_ARG_PREFIX, MountClass, SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV,
     decode_materialized_mounts, decode_materialized_tools,
 };
+pub use semwright_platform_api::launch::{NVIDIA_BLENDER_EXECUTABLE, WindowsLpacCapability};
 use semwright_protocol::{read_frame, write_frame};
 use semwright_types::provider::canonical_slug;
 use semwright_types::{
@@ -493,35 +493,19 @@ pub struct DriverToolMount {
     /// equal the enclosing driver resources; the driver keeps its own limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<DriverResources>,
-    /// Windows LPAC capabilities this Host-mediated tool needs. Empty grants none; other
-    /// platforms ignore the list. Declared per tool so that media tools parsing untrusted
-    /// files do not inherit capabilities that only a runtime or browser host needs.
+    /// Windows LPAC capabilities this tool needs. Each is granted only to this tool's child,
+    /// and only when it is declared here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub windows_capabilities: Vec<WindowsToolCapability>,
-}
-
-/// A documented LPAC capability a typed Host-tool child may request on Windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowsToolCapability {
-    /// `registryRead`: read-only system registry, needed by Winsock initialization.
-    RegistryRead,
-    /// `lpacCom`: activation of system COM servers, needed by browser engines.
-    LpacCom,
-    /// `lpacAppExperience`: lets a tool create a window, needed by engines that record one.
-    LpacAppExperience,
-}
-impl WindowsToolCapability {
-    pub const fn capability_name(self) -> &'static str {
-        match self {
-            Self::RegistryRead => "registryRead",
-            Self::LpacCom => "lpacCom",
-            Self::LpacAppExperience => "lpacAppExperience",
-        }
-    }
+    pub windows_lpac: Vec<WindowsLpacCapability>,
 }
 impl DriverToolMount {
     fn validate(&self) -> Result<()> {
+        let unique_lpac = self.windows_lpac.iter().collect::<BTreeSet<_>>();
+        if unique_lpac.len() != self.windows_lpac.len() {
+            return Err(Error::invalid(
+                "Driver tool repeats a Windows LPAC capability",
+            ));
+        }
         if let Some(resources) = &self.resources {
             if !self.nvidia_gpu || self.name != "blender-session-runner" {
                 return Err(Error::new(
@@ -553,13 +537,6 @@ impl DriverToolMount {
                 .any(|root| !canonical_slug(root) || root.starts_with("semwright-internal-"))
             || self.dependencies.len() > 8
             || unique_dependencies.len() != self.dependencies.len()
-            || self.windows_capabilities.len() > 3
-            || self
-                .windows_capabilities
-                .iter()
-                .collect::<BTreeSet<_>>()
-                .len()
-                != self.windows_capabilities.len()
             || self.dependencies.iter().any(|dependency| {
                 !valid_tool_name(dependency)
                     || dependency == &self.name
@@ -567,7 +544,7 @@ impl DriverToolMount {
             })
         {
             return Err(Error::invalid(
-                "Driver tools require canonical grant/name/mounts/system-config/dependencies/capabilities and SHA-256 digest",
+                "Driver tools require canonical grant/name/mounts/system-config/dependencies and SHA-256 digest",
             ));
         }
         Ok(())
@@ -914,14 +891,6 @@ impl Manifest {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     "Per-tool system-config mounts require Driver Protocol v8 Host mediation",
-                ));
-            }
-            if !tool.windows_capabilities.is_empty()
-                && (self.protocol < 7 || !self.interfaces.host_tools)
-            {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "Per-tool Windows capabilities require Driver Protocol v7 typed Host tools",
                 ));
             }
             if !tool.dependencies.is_empty() && (self.protocol < 7 || !self.interfaces.host_tools) {
@@ -3334,7 +3303,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: None,
-            windows_capabilities: vec![],
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
         let mut denied = candidate.clone();
@@ -3372,7 +3341,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(native),
-            windows_capabilities: vec![],
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
         let encoded = serde_json::to_value(&candidate).unwrap();
@@ -3557,7 +3526,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
-            windows_capabilities: vec![],
+            windows_lpac: Vec::new(),
         }];
         valid.validate().unwrap();
 
@@ -3580,7 +3549,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "tool-b".into(),
@@ -3591,7 +3560,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             },
         ];
         assert!(duplicate_name.validate().is_err());
@@ -3606,7 +3575,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
-            windows_capabilities: vec![],
+            windows_lpac: Vec::new(),
         }];
         assert!(bad_digest.validate().is_err());
     }
@@ -3630,7 +3599,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
-            windows_capabilities: vec![],
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -3680,7 +3649,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
-            windows_capabilities: vec![],
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -3815,7 +3784,7 @@ mod tests {
                 dependencies: vec!["helper".into()],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "helper-root".into(),
@@ -3826,7 +3795,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             },
         ];
         candidate.validate().unwrap();
@@ -4331,7 +4300,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
-            windows_capabilities: vec![],
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -4351,56 +4320,6 @@ mod tests {
 
         let encoded = serde_json::to_value(&candidate).unwrap();
         assert_eq!(encoded["tools"][0]["system_config"][0], "font-config");
-    }
-
-    #[test]
-    fn windows_tool_capabilities_are_declared_unique_and_version_gated() {
-        let mut candidate = manifest();
-        candidate.protocol = 7;
-        candidate.interfaces.host_tools = true;
-        candidate.tools = vec![DriverToolMount {
-            root: "tool-root".into(),
-            name: "probe".into(),
-            sha256: "a".repeat(64),
-            mounts: vec![],
-            system_config: vec![],
-            dependencies: vec![],
-            nvidia_gpu: false,
-            resources: None,
-            windows_capabilities: vec![
-                WindowsToolCapability::RegistryRead,
-                WindowsToolCapability::LpacCom,
-                WindowsToolCapability::LpacAppExperience,
-            ],
-        }];
-        candidate.validate().unwrap();
-        let encoded = serde_json::to_value(&candidate).unwrap();
-        assert_eq!(
-            encoded["tools"][0]["windows_capabilities"],
-            serde_json::json!(["registry_read", "lpac_com", "lpac_app_experience"])
-        );
-
-        let mut v6 = candidate.clone();
-        v6.protocol = 6;
-        assert!(matches!(
-            v6.validate(),
-            Err(error) if error.code == ErrorCode::Unsupported
-        ));
-
-        let mut duplicate = candidate.clone();
-        duplicate.tools[0].windows_capabilities = vec![
-            WindowsToolCapability::LpacCom,
-            WindowsToolCapability::LpacCom,
-        ];
-        assert!(duplicate.validate().is_err());
-
-        let mut none = candidate.clone();
-        none.tools[0].windows_capabilities.clear();
-        let encoded = serde_json::to_value(&none).unwrap();
-        assert!(encoded["tools"][0].get("windows_capabilities").is_none());
-        let mut unknown = serde_json::to_value(&candidate).unwrap();
-        unknown["tools"][0]["windows_capabilities"] = serde_json::json!(["internet_client"]);
-        assert!(serde_json::from_value::<Manifest>(unknown).is_err());
     }
 
     #[test]

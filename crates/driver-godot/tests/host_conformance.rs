@@ -88,7 +88,7 @@ fn manifest(
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
-                windows_capabilities: vec![],
+                windows_lpac: Vec::new(),
             })
             .into_iter()
             .collect(),
