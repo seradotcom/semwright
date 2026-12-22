@@ -24,6 +24,7 @@ wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
 x11rb = { workspace = true, features = ["randr", "xinput"] }
+zbus = { workspace = true, features = ["blocking-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2.workspace = true
@@ -40,6 +41,7 @@ png.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 # AppKit needs the main thread, which the usual test harness does not give.
 [[test]]

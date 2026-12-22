@@ -3327,10 +3327,12 @@ dependencies = [
  "swash",
  "tempfile",
  "tiny-skia",
+ "tokio",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]
