@@ -15,19 +15,30 @@ card opens where the person left the last one. On Linux it reads the installed f
 
 | | Tells a person's click from a program's | Stop shortcut | Notices a person at the computer |
 | --- | --- | --- | --- |
-| Linux, X11 | Yes: clicks sent through the X test interface or posted to the window are refused. A virtual device created with system privileges still looks real | Yes | Yes |
+| Linux, X11 | Yes, for which device made the click: clicks sent through the X test interface or posted to the window are refused. A virtual device created with system privileges still looks real | Yes | Yes |
 | Linux, Wayland with layer shell (Sway, KDE Plasma and others) | No: Wayland does not say where a click came from | Not yet: it needs the desktop's shortcut portal | Yes, where the desktop has idle notifications |
 | Linux, GNOME on Wayland (card shown through XWayland) | No | Not yet | Not yet |
 | macOS | Clicks other programs post are refused, by a record macOS keeps in each event. Apple does not promise that the record cannot be changed | Yes | Yes |
 
-Where the system does not tell them apart, the broker must keep Semwright's own pointer control
-off while a card is open. A different program that already controls the pointer could still press
-a button there. `Desktop::click_proof` reports which case applies.
+`Desktop::click_proof` reports which case applies. Where the system does not tell clicks apart, a
+different program that already controls the pointer could press a button.
+
+Limits that hold even where it does:
+
+- **Semwright's own pointer must stay still on every system while a card is open.** Moving the
+  pointer under a person's click needs no forged click. The broker has to ensure this before it
+  uses the card.
+- **X11 does not isolate programs.** Any program in the session can move the card, draw over it, or
+  move the pointer as the person clicks.
+- **Something can cover the card and let clicks through.** On X11 a window that ignores the mouse
+  can do this. macOS probably does not report such a window to the card either; step 10 below
+  checks it.
 
 ## What has been tested
 
 - **X11:** automated tests on a real X server, with real and forged clicks.
 - **Wayland:** automated tests on Sway without a screen. KDE Plasma and GNOME: not tested.
+- **X11 inside Wayland:** automated tests that the card claims no proof there.
 - **macOS:** compiled and tested in CI on Apple silicon and Intel, where the card opens and closes
   without taking the focus. **Not yet tested by a person at a real Mac.** Use the steps below
   before relying on it.
@@ -59,6 +70,9 @@ On a Mac, also check:
 9. Forged clicks: run it again with `-- --forge`, allow the terminal under **System Settings >
    Privacy & Security > Accessibility**, start it again, and rest the pointer on a button. Every
    three seconds it prints `forged click`; the card must not answer. Then click for real: it must.
-10. No Dock icon and no change of the menu bar while a card is open.
+10. A cover that ignores the mouse: open a program that draws over the whole screen and lets clicks
+    through, such as a screen annotation tool, draw over a button, and click it. Record whether the
+    card answers.
+11. No Dock icon and no change of the menu bar while a card is open.
 
 Record the system version, the processor, the screens and their scale, and the result of each step.

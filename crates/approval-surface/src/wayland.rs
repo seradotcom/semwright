@@ -369,6 +369,14 @@ impl State {
         }
     }
 
+    /// Show the open card again after the desktop took it down, if there is a screen for it.
+    fn bring_back(&mut self) {
+        if self.shown.is_none() && self.model.visible() && !self.screens.is_empty() {
+            let outcome = self.place();
+            self.check(outcome);
+        }
+    }
+
     fn screen(&self) -> Option<&Screen> {
         let on = self.shown.as_ref().and_then(|shown| shown.screen.as_ref());
         on.and_then(|output| self.screens.iter().find(|screen| screen.output == *output))
@@ -828,11 +836,14 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                     state.check(outcome);
                 }
             }
-            // The desktop took the card down, for example with its screen. Show it again.
+            // The desktop took the card down, for example with its screen. Show it again, unless
+            // it was refused before it ever appeared: then only another screen can help.
             zwlr_layer_surface_v1::Event::Closed if ours => {
+                let appeared = state.shown.as_ref().is_some_and(|shown| shown.configured);
                 state.take_down();
-                let outcome = state.place();
-                state.check(outcome);
+                if appeared {
+                    state.bring_back();
+                }
             }
             _ => {}
         }
@@ -931,13 +942,19 @@ impl Dispatch<WlOutput, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Scale { factor } = event
-            && let Some(screen) = state
-                .screens
-                .iter_mut()
-                .find(|screen| screen.output == *output)
-        {
-            screen.scale = factor.max(1);
+        match event {
+            wl_output::Event::Scale { factor } => {
+                if let Some(screen) = state
+                    .screens
+                    .iter_mut()
+                    .find(|screen| screen.output == *output)
+                {
+                    screen.scale = factor.max(1);
+                }
+            }
+            // A screen is ready, perhaps the first one after the card lost its own.
+            wl_output::Event::Done => state.bring_back(),
+            _ => {}
         }
     }
 }

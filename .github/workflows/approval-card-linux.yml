@@ -42,7 +42,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb xserver-xephyr sway foot grim fonts-dejavu-core
+            xvfb xserver-xephyr xwayland weston sway foot grim fonts-dejavu-core
       - name: Build
         run: cargo test --locked -p semwright-approval-surface --no-run
       - name: X11
@@ -54,4 +54,9 @@ jobs:
         run: >-
           timeout --signal=TERM --kill-after=5s 120s
           cargo test --locked -p semwright-approval-surface --test wayland_display
+          -- --ignored --nocapture --test-threads=1
+      - name: X11 inside Wayland
+        run: >-
+          timeout --signal=TERM --kill-after=5s 120s
+          cargo test --locked -p semwright-approval-surface --test xwayland_display
           -- --ignored --nocapture --test-threads=1
