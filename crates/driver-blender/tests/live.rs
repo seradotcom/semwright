@@ -158,6 +158,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
                 nvidia_gpu: false,
                 resources: None,
                 sha256: digest(&session_runner),
+                windows_capabilities: vec![],
             },
             DriverToolMount {
                 root: "blender-executable".into(),
@@ -168,6 +169,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
                 nvidia_gpu: false,
                 resources: None,
                 sha256: digest(&blender_tool),
+                windows_capabilities: vec![],
             },
         ],
         network: false,

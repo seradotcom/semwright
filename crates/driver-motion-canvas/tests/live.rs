@@ -130,6 +130,7 @@ fn manifest(executable: PathBuf, node_sha256: String) -> Manifest {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_capabilities: vec![],
         }],
         network: false,
         nvidia_gpu: false,

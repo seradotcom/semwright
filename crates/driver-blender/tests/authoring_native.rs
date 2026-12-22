@@ -154,6 +154,7 @@ impl NativeFixture {
                     dependencies: vec!["blender".into()],
                     nvidia_gpu: false,
                     resources: None,
+                    windows_capabilities: vec![],
                 },
                 DriverToolMount {
                     name: "blender".into(),
@@ -165,6 +166,7 @@ impl NativeFixture {
                     dependencies: vec![],
                     nvidia_gpu: false,
                     resources: None,
+                    windows_capabilities: vec![],
                 },
             ],
             secrets: vec![],
