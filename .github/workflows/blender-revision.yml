@@ -1,0 +1,32 @@
+name: Blender revision baseline
+on:
+  push:
+    branches: [eval/blender-revision-baseline]
+    paths:
+      - "evals/blender/revision/**"
+      - ".github/workflows/blender-revision.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Blender and BlenDiff
+        run: |
+          bash scripts/ci/fetch-blender.sh Blender4.5/blender-4.5.17-linux-x64.tar.xz \
+            b7d09d1aa7c346fed1e56390e815dbf1589d47324734fbad9e2007fe75ca0b8d "$RUNNER_TEMP/blender.tar.xz"
+          tar -xf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP"
+          echo 'blendiff==0.9.0 --hash=sha256:380e9580132a3e4d03f15460b7f502af0c839891fbc531320cf38caa6ad810f8' > "$RUNNER_TEMP/pins.txt"
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes \
+            -r "$RUNNER_TEMP/pins.txt" --target "$RUNNER_TEMP/packages"
+      - name: Check synthetic revisions on disposable files
+        run: |
+          "$RUNNER_TEMP/blender-4.5.17-linux-x64/blender" -b --factory-startup -noaudio \
+            --disable-autoexec --python-exit-code 1 --python evals/blender/revision/probe.py
