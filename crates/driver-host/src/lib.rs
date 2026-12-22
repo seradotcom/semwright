@@ -5047,6 +5047,8 @@ impl DriverProvider {
             context: request_context,
         };
 
+        // The outer error means that the driver is broken and has to stop. The inner one ends this
+        // request only: the driver answered, and other sessions keep their applications.
         let response_future = async {
             match &self.io {
                 ProtocolIo::V1(io) => {
@@ -5060,7 +5062,7 @@ impl DriverProvider {
                                 "Driver v1 execution cancelled by terminating its isolated process",
                             ).uncertain())
                         }
-                        response = request(&mut io, &execute, timeout) => response
+                        response = request(&mut io, &execute, timeout) => response.map(Ok)
                     }
                 }
                 ProtocolIo::V2(io) => {
@@ -5074,7 +5076,7 @@ impl DriverProvider {
                         )
                         .await?;
                     let answered = |answer: std::result::Result<Response, _>| {
-                        answer.map_err(|_: oneshot::error::RecvError| {
+                        answer.map(Ok).map_err(|_: oneshot::error::RecvError| {
                             Error::unavailable("Driver response channel closed")
                         })
                     };
@@ -5129,7 +5131,7 @@ impl DriverProvider {
                     }
                     match tokio::time::timeout(Duration::from_secs(3), &mut receiver).await {
                         Ok(Ok(Response::Failure { .. })) if stopped.code == ErrorCode::Timeout => {
-                            Err(stopped)
+                            Ok(Err(stopped))
                         }
                         Ok(answer) => answered(answer),
                         Err(_) => {
@@ -5184,12 +5186,19 @@ impl DriverProvider {
         };
 
         match response {
-            Ok(response) => {
+            Ok(Err(stopped)) => Err(stopped.uncertain()),
+            Ok(Ok(response)) => {
+                let nothing_done = matches!(
+                    &response,
+                    Response::Failure { error, .. } if error.outcome_known
+                );
                 let value = match Self::execution_result(response, &id) {
                     Ok(value) => value,
                     Err(error) => {
                         let refusal = match &self.io {
-                            ProtocolIo::V2(io) => io.tool_sessions.take_refusal(&id, error.code),
+                            ProtocolIo::V2(io) => {
+                                io.tool_sessions.take_refusal(&id, error.code, nothing_done)
+                            }
                             ProtocolIo::V1(_) => None,
                         };
                         return Err(refusal.unwrap_or(error));

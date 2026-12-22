@@ -679,6 +679,11 @@ impl GrantStore {
         self.grants = kept;
         ended.into_iter().map(|grant| grant.id).collect()
     }
+    /// The task is over and its client is still there. Grants have an idle limit of their own; what
+    /// the owner allowed in an application has none.
+    pub fn end_task(&mut self, session: &str) -> usize {
+        self.apps.revoke_session(session)
+    }
     pub fn revoke_session(&mut self, session: &str) -> usize {
         let before = self.grants.len();
         self.grants.retain(|grant| grant.session != session);

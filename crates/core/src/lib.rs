@@ -553,10 +553,14 @@ impl Broker {
         }
     }
     /// `session` asked for nothing for a long time, although its client is still there. Rules the
-    /// owner allowed for the task end; its applications and its project stay.
+    /// owner allowed for the task end, and so does the answer for one application; its open
+    /// applications and its project stay.
     pub fn end_session_task(&self, session: &str) {
         if let Some(projects) = self.projects() {
             projects.end_task(session);
+        }
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.end_task(session);
         }
     }
     /// Trusted host initialization: keep project permission policies in `directory`, which

@@ -853,7 +853,7 @@ impl Driver for Fixture {
                         .runtime_tool_session_request(
                             &session,
                             payload.as_bytes().to_vec(),
-                            std::time::Duration::from_secs(2),
+                            std::time::Duration::from_secs(if payload == "slow" { 10 } else { 2 }),
                         )
                         .await?;
                     let response = String::from_utf8(response).map_err(|_| {

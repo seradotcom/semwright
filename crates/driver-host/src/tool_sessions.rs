@@ -111,7 +111,7 @@ impl Sessions {
     /// The driver gets `error`. What it answers is redacted, so the caller of `request` later gets
     /// the same words from [`Sessions::take_refusal`].
     fn refuse(&self, request: &str, error: Error) -> Error {
-        self.explain(request, error.clone());
+        self.explain(request, error.clone().uncertain());
         error
     }
 
@@ -131,16 +131,24 @@ impl Sessions {
             Error::new(
                 ErrorCode::Unavailable,
                 "This application is no longer open, so changes that were not saved are lost. The next command opens it again, empty",
-            ),
+            )
+            .uncertain(),
         );
         gone()
     }
 
-    pub fn take_refusal(&self, request: &str, code: ErrorCode) -> Option<Error> {
-        lock(&self.refused)
+    /// `nothing_done` is the driver's word that the request changed nothing before it was refused.
+    pub fn take_refusal(
+        &self,
+        request: &str,
+        code: ErrorCode,
+        nothing_done: bool,
+    ) -> Option<Error> {
+        let mut refusal = lock(&self.refused)
             .remove(request)
-            .filter(|refusal| refusal.code == code)
-            .map(Error::uncertain)
+            .filter(|refusal| refusal.code == code)?;
+        refusal.outcome_known &= nothing_done;
+        Some(refusal)
     }
 
     /// Whether one more session has a place, or the answer for `request` when it does not.
@@ -148,15 +156,15 @@ impl Sessions {
         if lock(&self.entries).len() < MAX_SESSIONS {
             return Ok(());
         }
-        Err(self.refuse(
-            request,
-            Error::new(
-                ErrorCode::ResourceExhausted,
-                format!(
-                    "{MAX_SESSIONS} sessions already have this application open, the most it allows at once. Close a client that no longer needs it; its place is free within 30 minutes"
-                ),
+        let full = Error::new(
+            ErrorCode::ResourceExhausted,
+            format!(
+                "{MAX_SESSIONS} sessions already have this application open, the most it allows at once. Close a client that no longer needs it; its place is free within 30 minutes"
             ),
-        ))
+        );
+        // Nothing was started, so this outcome is known.
+        self.explain(request, full.clone());
+        Err(full)
     }
 
     /// Keep a started process, or stop it again when there is no place left.
