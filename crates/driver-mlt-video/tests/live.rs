@@ -2473,6 +2473,7 @@ fn motion_live_manifest(executable: PathBuf, node_sha256: String) -> Manifest {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }],
         network: false,
         nvidia_gpu: false,
@@ -3685,6 +3686,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec!["melt".into(), "ffprobe".into(), "ffmpeg".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "melt-root".into(),
@@ -3695,6 +3697,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "ffprobe-root".into(),
@@ -3705,6 +3708,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "ffmpeg-root".into(),
@@ -3715,6 +3719,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ],
         network: false,

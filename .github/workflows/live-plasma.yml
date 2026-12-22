@@ -32,7 +32,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   # Immutable KDE neon User amd64 manifest, verified in the upstream registry.
-  KDE_NEON_IMAGE: invent-registry.kde.org/neon/docker-images/plasma@sha256:ae20f39f4f27c463fc2db0cb47f33703408afdd59641ce9b1337dec3319eee28
+  KDE_NEON_IMAGE: invent-registry.kde.org/neon/docker-images/plasma@sha256:4f7fe31fa7f26bed4ed7ac6ac492638b1a6fb3dd975fc42cee0a0ac057cc8272
 
 jobs:
   plasma-wayland:
@@ -121,7 +121,7 @@ jobs:
         run: |
           docker pull "$KDE_NEON_IMAGE"
           docker image inspect "$KDE_NEON_IMAGE"             --format '{{json .RepoDigests}}'             | tee verification/live-plasma-ci/container-image.log
-          grep -q 'sha256:ae20f39f4f27c463fc2db0cb47f33703408afdd59641ce9b1337dec3319eee28'             verification/live-plasma-ci/container-image.log
+          grep -q 'sha256:4f7fe31fa7f26bed4ed7ac6ac492638b1a6fb3dd975fc42cee0a0ac057cc8272'             verification/live-plasma-ci/container-image.log
 
       - name: Real KWin 6 virtual Wayland bridge lifecycle
         run: |

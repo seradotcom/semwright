@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub const COMPILER_EXTENSION_VERSION: u32 = 3;
+pub const COMPILER_EXTENSION_VERSION: u32 = 4;
 fn contract(e: impl std::fmt::Display) -> Error {
     Error::invalid(e.to_string())
 }
@@ -258,6 +258,9 @@ fn native_projection(s: &a::Subject) -> Result<(&'static str, Value)> {
     props["opacity"] = json!(if s.initially_visible { 1.0 } else { 0.0 });
     if !s.blend_mode.is_normal() {
         props["semantic"]["composite_operation"] = json!(composite_operation(s.blend_mode));
+    }
+    if !s.pixel_effects.is_empty() {
+        props["pixel_effects"] = json!(s.pixel_effects);
     }
     Ok((kind, props))
 }
