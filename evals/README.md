@@ -77,9 +77,27 @@ errors, shared-data refusals, tokens, wall time, tested commit, file digests), `
 prompt and model. It does not compute a score.
 
 In CI, `.github/workflows/evals.yml` runs the unit tests and the reference plans on Blender 5.3.1
-and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`) and read
-`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from repository secrets, set only on the step that calls
-the model.
+and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`).
+For Anthropic models no key is stored: the job exchanges its GitHub identity token for an access
+token that lasts about ten minutes, and renews it during the run. The job runs only from `main`, and
+the federation rule must require all of these claims:
+
+| Claim | Value |
+|---|---|
+| `sub` | `repo:seradotcom@69337222/semwright@1380267750:ref:refs/heads/main` |
+| `event_name` | `workflow_dispatch` |
+| `workflow_ref` | `seradotcom/semwright/.github/workflows/evals.yml@refs/heads/main` |
+
+The rule's IDs grant no access on their own. They are kept in the
+repository secrets `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
+`ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID` so that public logs do not show them.
+OpenAI models read `OPENAI_API_KEY` from repository secrets. All of these are set only on the step
+that calls the model.
+
+The plain arm runs model-written Python as the same user as the harness. Blender's own environment
+has no credentials, but that code could still read the harness's environment through `/proc`,
+including `OPENAI_API_KEY` and the variables that request identity tokens for the rest of the job.
+Use a workspace or key of its own with a low spend limit.
 
 ## How faithful the Semwright arm is
 
