@@ -246,6 +246,26 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
     }
     lines
 }
+/// A project denial explains itself; a global one keeps its own reason.
+fn denied_by_rules(decision: &project_policy::ProjectDecision, reason: &str) -> Error {
+    let message = match (&decision.global, &decision.project) {
+        (Decision::Deny(_), _) | (_, None) => reason.to_string(),
+        (_, Some(outcome)) => outcome.reason.clone(),
+    };
+    Error::new(ErrorCode::PolicyDenied, message)
+}
+/// Whether an operation that already passed its rules may still run under the rules as they are
+/// now. `asked` says that the earlier rules already asked about it.
+fn still_allowed(decision: &project_policy::ProjectDecision, asked: bool) -> Result<()> {
+    match &decision.combined {
+        Decision::Deny(reason) => Err(denied_by_rules(decision, reason)),
+        Decision::RequireConfirmation if !asked => Err(Error::new(
+            ErrorCode::ConsentRequired,
+            "The rule that allowed this changed while it waited; nothing ran. Ask again",
+        )),
+        _ => Ok(()),
+    }
+}
 pub struct NoApprover;
 #[async_trait]
 impl Approver for NoApprover {
@@ -1809,17 +1829,21 @@ impl Broker {
         let program = self
             .project_application(session, &capability.metadata, reference.as_ref())
             .await;
-        let decision = self.decide_as(
-            session,
-            descriptor,
-            &capability.metadata,
-            &request.args,
-            self.application(request, reference.as_ref(), &capability.metadata),
-            program.as_deref(),
-            dynamic_provider
-                .as_ref()
-                .map(|provider| provider.identity.id.as_str()),
-        );
+        let rule_provider = dynamic_provider
+            .as_ref()
+            .map(|provider| provider.identity.id.clone());
+        let decide = |reference: Option<&Reference>| {
+            self.decide_as(
+                session,
+                descriptor,
+                &capability.metadata,
+                &request.args,
+                self.application(request, reference, &capability.metadata),
+                program.as_deref(),
+                rule_provider.as_deref(),
+            )
+        };
+        let decision = decide(reference.as_ref());
         if let Some(trace) = decision.trace() {
             audit.project(trace);
         }
@@ -1828,12 +1852,7 @@ impl Broker {
             Decision::RequireConfirmation => true,
             Decision::Deny(reason) => {
                 audit.decision("deny");
-                // A project denial explains itself; a global one keeps its own reason.
-                let message = match (&decision.global, &decision.project) {
-                    (Decision::Deny(_), _) | (_, None) => (*reason).to_string(),
-                    (_, Some(outcome)) => outcome.reason.clone(),
-                };
-                return Err(Error::new(ErrorCode::PolicyDenied, message));
+                return Err(denied_by_rules(&decision, reason));
             }
         };
         // The project policy removed a question the global policy would have asked.
@@ -1850,6 +1869,7 @@ impl Broker {
             });
         // Stopping an unattended run only removes what the run allowed, so it never waits for
         // a person, even under `confirm_mutations`.
+        let rules_asked = needs_confirmation;
         let needs_confirmation = needs_confirmation && request.command != "run.stop";
         audit.decision(if needs_confirmation {
             "require_confirmation"
@@ -1988,6 +2008,8 @@ impl Broker {
                             ));
                         }
                         audit.decision("allow_after_confirmation");
+                        still_allowed(&decide(reference.as_ref()), true)
+                            .inspect_err(|_| audit.decision("deny"))?;
                     }
                     governed
                         .adopt(&executor, session, &request.args, cancellation)
@@ -2394,6 +2416,11 @@ impl Broker {
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
         )?;
+        // The owner can change the project's rules while a question is open or while this
+        // operation waits behind one. An answer given for the earlier rules does not outlive
+        // a rule that now refuses the operation.
+        still_allowed(&decide(reference.as_ref()), rules_asked)
+            .inspect_err(|_| audit.decision("deny"))?;
         let context = Context {
             session: session.into(),
             request_id: request_id.into(),
