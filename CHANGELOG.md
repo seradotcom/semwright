@@ -94,7 +94,9 @@
   it before it could be read.
 - The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
   look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
-  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  broker does not show it yet, and it has not been tested by a person at a real Mac. It comes with
+  a status icon to pause and stop agent work, and on Linux it follows dark mode, notices a person
+  on GNOME and can ask Wayland desktops for the stop shortcut. See
   [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never

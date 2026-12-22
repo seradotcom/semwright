@@ -3313,6 +3313,7 @@ version = "1.1.0"
 dependencies = [
  "dispatch2",
  "fontique",
+ "futures-util",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -3327,10 +3328,12 @@ dependencies = [
  "swash",
  "tempfile",
  "tiny-skia",
+ "tokio",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

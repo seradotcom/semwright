@@ -7,7 +7,7 @@
 //! the way another program would. Those clicks must not answer.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod check {
-    use semwright_approval_surface::{CardContent, Desktop, DesktopEvent, STOP_SHORTCUT};
+    use semwright_approval_surface::{CardContent, Desktop, DesktopEvent, Indicator};
     use std::{
         sync::mpsc::{Receiver, RecvTimeoutError},
         time::{Duration, Instant},
@@ -52,14 +52,23 @@ mod check {
 
     pub fn run(desktop: &Desktop, events: &Receiver<DesktopEvent>) {
         println!("click proof: {:?}", desktop.click_proof());
-        println!(
-            "stop shortcut {STOP_SHORTCUT}: {}",
-            if desktop.shortcut_registered() {
-                "ready"
+        // On Wayland this may open a window of the desktop's own.
+        desktop.request_shortcut();
+        if desktop.shortcut().is_none() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        println!("stop shortcut: {:?}", desktop.shortcut());
+        println!("status icon: {}", desktop.status_icon_placed());
+        let mut paused = false;
+        let status = |paused: bool, waiting: usize| {
+            let (state, indicator) = if paused {
+                ("Paused", Indicator::Paused)
             } else {
-                "not available"
-            }
-        );
+                ("Agent working", Indicator::Waiting)
+            };
+            let summary = format!("Semwright: {state}, {waiting} approvals waiting");
+            desktop.set_status(&summary, indicator, paused);
+        };
         println!("notices a person: {}", desktop.reports_person_input());
         let questions = questions();
         let last = questions.len() - 1;
@@ -69,6 +78,7 @@ mod check {
             question.expires_in = Some(OPEN_FOR);
             println!("card {id}: shown");
             desktop.show_card(id, question, last - index);
+            status(paused, last - index + 1);
             let ends = Instant::now() + OPEN_FOR;
             loop {
                 match events.recv_timeout(ends.saturating_duration_since(Instant::now())) {
@@ -77,7 +87,12 @@ mod check {
                         break;
                     }
                     Ok(DesktopEvent::Pressed { .. }) => {}
-                    Ok(DesktopEvent::Stop) => println!("stop shortcut pressed"),
+                    Ok(DesktopEvent::Stop) => println!("stop pressed"),
+                    Ok(DesktopEvent::TogglePause) => {
+                        paused = !paused;
+                        println!("{}", if paused { "paused" } else { "resumed" });
+                        status(paused, last - index + 1);
+                    }
                     Ok(DesktopEvent::PersonInput) => println!("a person used the computer"),
                     Err(RecvTimeoutError::Timeout) => {
                         println!("card {id}: no answer");
