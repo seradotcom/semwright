@@ -9,7 +9,6 @@ extends RefCounted
 # names and paths only (crates/types/src/scene_refusal.rs).
 
 const AdoptionOps = preload("res://addons/semwright/ops/adoption_ops.gd")
-const MAX_NODES := 20000
 const MAX_NAMED := 8
 const MAX_NAME_CHARS := 256
 const MAX_FILES := 20000
@@ -171,10 +170,8 @@ static func references(root: Node, node: Node, op: String) -> Dictionary:
     if node == root:
         return result
     var pending: Array[Node] = [root]
-    var visited := 0
-    while not pending.is_empty() and visited < MAX_NODES:
+    while not pending.is_empty():
         var holder: Node = pending.pop_back()
-        visited += 1
         for child in holder.get_children():
             pending.append(child)
         if not unsaved(root, holder).is_empty():
