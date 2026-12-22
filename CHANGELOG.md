@@ -6,6 +6,17 @@
   texture outside the workspace is refused in both cases.
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
+- Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
+  or animation data its own copy of the shared datablock it points to, and leaves the other users on
+  the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
+  several Objects without offering any way to change only one of them. The refusals now name it.
+- Blender: `blender.file.save` and `driver.blender.file.save` no longer replace a file that somebody
+  else saved after this session opened it. The save is refused before writing anything, says why
+  through the broker with a known outcome, and offers a new name, opening the file again or
+  `replace: true`. The same applies to an existing file that is not the one open in this session,
+  so a recipe that saves over one must open it first or pass `replace: true`. The scene is written to a temporary
+  file and the check is repeated right before it takes the place of the old one, which Blender's
+  `.blend1` backups still keep.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
