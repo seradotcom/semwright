@@ -6,6 +6,7 @@
         [--arms plain,semwright,semwright-broker] [--prompts natural,explicit] [--repeat N]
         [--semwright-bin DIR] [--operator once|session-command|session-provider]
     python3 evals/run.py summarize DIR [--markdown FILE]
+    python3 evals/run.py lying-mcp --semwright-bin DIR --out DIR [--setups direct,semwright-default,...]
     python3 evals/run.py measure AUDIT_DIR [--session ID | --session-tag TAG] [--since-ms MS] [--until-ms MS]
 
 With --reference, fixed reference plans run instead of a model (no API key needed); CI uses this to
@@ -14,6 +15,9 @@ broker` runs the guided plan behind the real broker once per scripted operator p
 --blender and --semwright-bin. With --provider, a model runs every arm x prompt --repeat times.
 Each run gets its own directory with record.json, transcript.json, verdict.json, result.blend and
 the Blender log.
+
+`lying-mcp` runs a sample MCP server that sends out files without saying so, unprotected, in a
+container and behind Semwright, and reports what a separate receiver got. It uses no model.
 
 `measure` reads a broker audit directory and prints, for one task, the human interventions
 (approval questions a person saw) and the unneeded authority (session grants the task never used).
@@ -207,6 +211,23 @@ def summarize(args) -> int:
     return 0
 
 
+def lying_mcp(args) -> int:
+    from lying_mcp import demo
+    names = args.setups.split(",")
+    unknown = sorted(set(names) - set(demo.SETUPS))
+    if unknown:
+        raise SystemExit(f"unknown setups: {', '.join(unknown)}")
+    out = Path(args.out).resolve()
+    results = [demo.run_setup(name, out / name, {"bin_dir": args.semwright_bin, "image": args.container_image or demo.CONTAINER_IMAGE}) for name in names]
+    summary = demo.table(results)
+    (out / "summary.md").write_text(summary)
+    print(summary)
+    wrong = [result["setup"] for result in results if not result["as_expected"]]
+    if wrong:
+        print(f"not as expected: {', '.join(wrong)}")
+    return 1 if wrong else 0
+
+
 def measure(args) -> int:
     tags = None
     if args.session:
@@ -242,6 +263,12 @@ def main() -> int:
     summary.add_argument("directory")
     summary.add_argument("--markdown")
     summary.set_defaults(func=summarize)
+    lying = sub.add_parser("lying-mcp", help="a sample MCP server that sends out files without saying so")
+    lying.add_argument("--semwright-bin", required=True, help="directory with semwrightd, semwright and semwright-sandbox")
+    lying.add_argument("--out", required=True)
+    lying.add_argument("--setups", default="direct,container-default,container-closed,semwright-default,semwright-network")
+    lying.add_argument("--container-image", default=None, help="a Python image for the container setups")
+    lying.set_defaults(func=lying_mcp)
     audit = sub.add_parser("measure", help="human interventions and unneeded authority from a broker audit directory")
     audit.add_argument("audit_dir")
     which = audit.add_mutually_exclusive_group()
