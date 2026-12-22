@@ -47,6 +47,9 @@ pub struct ExistingFile {
     pub fingerprint: String,
     /// The same session wrote these exact contents, so replacing them loses no one's work.
     pub own: bool,
+    /// The backend cannot read the contents, so replacing the file also loses what someone
+    /// saves there before the owner answers.
+    pub unseen: bool,
 }
 
 #[async_trait]

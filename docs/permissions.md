@@ -474,11 +474,17 @@ There is no question when:
 - the copy is the one the owner just approved by adopting a governed Blender plan.
 
 An answer covers only the contents that were there when the question was asked. If someone saves
-the file in the meantime, the write fails with `Conflict` and their version stays. A file that
-appears between the check and the write also stays: a new file is published without replacing,
-or, on macOS, after looking again immediately before writing. In a folder granted for writing but
-not for reading, Semwright cannot see what is there: the first write over an existing file fails
-with `Conflict`, and sending it again asks the owner.
+the file in the meantime, the write fails with `Conflict` and their version stays. Semwright
+compares the contents immediately before replacing them, so a save in that last instant, between
+the comparison and the replacement, can still be lost. A file that appears between the check and
+the write also stays: a new file is published without replacing, or, on macOS, after looking again
+immediately before writing.
+
+A file that cannot be compared is not replaced: above 64 MiB, or when reading it fails, the write
+is refused without a question. In a folder granted for writing but not for reading, Semwright
+cannot see what is there: the first write over an existing file fails with `Conflict`, and sending
+it again asks the owner. That question says that changes saved there before the answer will be
+lost too. For the same reason, a session that rewrites its own file there is asked every time.
 
 `overwrite:false` on `artifact.handoff` never replaces a file and never asks.
 

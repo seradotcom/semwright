@@ -113,6 +113,8 @@ pub struct Approval {
 /// Opens the question about a write that would replace a file the agent did not write.
 const REPLACE_NOTICE: &str =
     "This replaces a file that already exists. Its current contents will be lost.";
+/// Follows [`REPLACE_NOTICE`] when nothing can tell whether the file changes meanwhile.
+const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
 /// Builtin commands that can only stop something or give up authority. They run also when the
 /// record of changes is full: refusing them would leave more going on, not less.
 const STOPPING_COMMANDS: [&str; 8] = [
@@ -2450,9 +2452,14 @@ impl Broker {
                         unattended::START_NOTICE,
                         confirmation_summary(&request.command, &request.args)
                     )
-                } else if replaces {
+                } else if let Some(file) = existing.as_ref().filter(|file| !file.own) {
+                    let unseen = if file.unseen {
+                        format!(" {UNSEEN_NOTICE}")
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "{REPLACE_NOTICE} {}",
+                        "{REPLACE_NOTICE}{unseen} {}",
                         confirmation_summary(&request.command, &request.args)
                     )
                 } else {
@@ -2486,6 +2493,12 @@ impl Broker {
                     None => None,
                 };
                 let offered = grant_offer.is_some();
+                // A rule kept now would not answer the next replacement, so none is offered.
+                let remember = if replaces {
+                    None
+                } else {
+                    decision.remember.clone()
+                };
                 let shown = ApprovalShown::default();
                 let answer = self
                     .approver
@@ -2500,7 +2513,7 @@ impl Broker {
                             grant_offer,
                             escalation,
                             pairing: None,
-                            remember: decision.remember.clone(),
+                            remember: remember.clone(),
                             shown: shown.clone(),
                         },
                         cancellation.clone(),
@@ -2512,8 +2525,7 @@ impl Broker {
                     ApprovalAnswer::Task | ApprovalAnswer::Remember => {
                         // The rule kept is the one the broker offered, never one that came
                         // back with the answer. Failing to keep it leaves this approval once.
-                        if let (Some(offer), Some(projects)) = (&decision.remember, self.projects())
-                        {
+                        if let (Some(offer), Some(projects)) = (&remember, self.projects()) {
                             let saved = answer == ApprovalAnswer::Remember;
                             let kept = if saved {
                                 projects.remember(&offer.project, offer.rule.clone())

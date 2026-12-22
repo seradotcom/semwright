@@ -243,6 +243,29 @@ async fn a_folder_that_cannot_be_read_refuses_and_then_asks() {
     );
     assert!(f.write("theirs.txt", "agreed").await.ok);
     assert_eq!((f.text("theirs.txt").as_str(), f.asked()), ("agreed", 1));
+    // Nobody can notice a change there, so the owner is told before answering.
+    let asked = f.operator.asked.lock().unwrap();
+    assert!(
+        asked[0]
+            .summary
+            .contains("changes saved there before you answer will be lost too"),
+        "{}",
+        asked[0].summary
+    );
+}
+
+#[tokio::test]
+async fn a_file_too_large_to_compare_is_refused_without_a_question() {
+    let f = Fixture::new(ApprovalAnswer::Once, true);
+    let path = f.work.join("theirs.txt");
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    assert_eq!(
+        code(f.write("theirs.txt", "gone").await),
+        ErrorCode::Conflict
+    );
+    assert_eq!(f.asked(), 0);
+    assert_eq!(file.metadata().unwrap().len(), 64 * 1024 * 1024 + 1);
 }
 
 #[tokio::test]
@@ -296,4 +319,5 @@ async fn a_project_asks_once_and_says_that_the_file_will_be_lost() {
     let asked = f.operator.asked.lock().unwrap();
     assert_eq!(asked[0].risk, Risk::Destructive);
     assert!(asked[0].summary.starts_with("This replaces a file"));
+    assert!(!asked[0].summary.contains("before you answer"));
 }
