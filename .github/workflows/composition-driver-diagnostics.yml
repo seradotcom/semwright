@@ -141,6 +141,7 @@ jobs:
         working-directory: integrations/motion-canvas/runtime
         run: |
           cp ../../composition/motion/native.ts native-authoring-check.ts
+          cp ../../composition/motion/semwright-motion-library.ts .
           ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --strict --skipLibCheck --allowSyntheticDefaultImports native-authoring-check.ts
       - name: Renderer syntax
         run: node --check integrations/motion-canvas/runtime/render.mjs

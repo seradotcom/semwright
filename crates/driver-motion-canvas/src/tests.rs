@@ -765,3 +765,192 @@ fn text_pixel_profile_binds_ordered_authoring_samples_and_area() {
     profile.scale = RenderScale::Double;
     assert!(validate::render_plan(&project, &profile).is_err());
 }
+
+fn library_fixture() -> Project {
+    validate::parse(include_bytes!(
+        "../../../fixtures/motion-canvas/motion-library/semwright-motion.json"
+    ))
+    .unwrap()
+}
+const MOTION_LIBRARY: &str = "src/semwright-motion-library.ts";
+
+#[test]
+fn motion_library_fixture_roundtrips_and_compiles_to_closed_calls() {
+    let project = library_fixture();
+    let encoded = serde_json::to_vec(&project).unwrap();
+    assert_eq!(validate::parse(&encoded).unwrap(), project);
+    let generated = compiler::compile(&project).unwrap();
+    assert_eq!(generated.files, compiler::compile(&project).unwrap().files);
+    assert!(generated.files.contains_key(MOTION_LIBRARY));
+    let source = generated
+        .files
+        .iter()
+        .filter(|(path, _)| path.ends_with(".tsx"))
+        .map(|(_, bytes)| std::str::from_utf8(bytes).unwrap())
+        .collect::<String>();
+    for call in [
+        "installPixelEffects(",
+        "pixelEffectParameter(",
+        "cubicBezier(0.7,0.0,0.2,1.0)",
+        "spring(0.35)",
+    ] {
+        assert!(source.contains(call), "missing {call} in {source}");
+    }
+}
+
+#[test]
+fn projects_without_library_features_do_not_carry_it() {
+    let mut project = fixture();
+    project.scenes[0].animations.push(Animation {
+        id: "fade".into(),
+        target: "title".into(),
+        property: AnimatedProperty::Opacity,
+        from: Some(AnimatedValue::Number(0.0)),
+        to: AnimatedValue::Number(1.0),
+        at: TimeAnchor {
+            cue: None,
+            offset_ms: 0,
+        },
+        duration_ms: 400,
+        duration_cue: None,
+        easing: Easing::EaseOutCubic,
+    });
+    let plain = compiler::compile(&project).unwrap();
+    assert!(!plain.files.contains_key(MOTION_LIBRARY));
+    assert!(plain.files.values().all(|bytes| {
+        !bytes
+            .windows(b"motion-library".len())
+            .any(|window| window == b"motion-library")
+    }));
+    assert!(
+        serde_json::to_value(&project.scenes[0].nodes[0].properties)
+            .unwrap()
+            .get("pixel_effects")
+            .is_none()
+    );
+    project.scenes[0].animations[0].easing = Easing::Spring(Spring { bounce: 0.2 });
+    assert!(
+        compiler::compile(&project)
+            .unwrap()
+            .files
+            .contains_key(MOTION_LIBRARY)
+    );
+}
+
+#[test]
+fn custom_easing_wire_shape_is_closed() {
+    assert_eq!(
+        serde_json::to_value(Easing::EaseOutCubic).unwrap(),
+        json!("ease_out_cubic")
+    );
+    for easing in [
+        json!({"cubic_bezier":{"x1":0.34,"y1":1.56,"x2":0.64,"y2":1.0}}),
+        json!({"spring":{"bounce":0.4}}),
+    ] {
+        let decoded: Easing = serde_json::from_value(easing.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), easing);
+    }
+    for easing in [
+        json!({"cubic_bezier":{"x1":0.0,"y1":0.0,"x2":1.0}}),
+        json!({"spring":{"bounce":0.4,"stiffness":100}}),
+        json!({"spring":{"bounce":"0.4"}}),
+        json!({"function":"t => t"}),
+        json!("spring"),
+    ] {
+        assert!(
+            serde_json::from_value::<Easing>(easing.clone()).is_err(),
+            "{easing}"
+        );
+    }
+}
+
+fn library_with(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Project> {
+    let mut value = serde_json::to_value(library_fixture()).unwrap();
+    edit(&mut value["scenes"][0]);
+    validate::parse(&serde_json::to_vec(&value).unwrap())
+}
+
+#[test]
+fn motion_library_rejects_values_outside_its_bounds() {
+    let mut accepted = Vec::new();
+    for easing in [
+        json!({"cubic_bezier":{"x1":-0.1,"y1":0,"x2":1,"y2":1}}),
+        json!({"cubic_bezier":{"x1":0,"y1":0,"x2":1.01,"y2":1}}),
+        json!({"cubic_bezier":{"x1":0,"y1":3.1,"x2":1,"y2":1}}),
+        json!({"spring":{"bounce":0.95}}),
+        json!({"spring":{"bounce":-0.1}}),
+    ] {
+        if library_with(|scene| scene["animations"][0]["easing"] = easing.clone()).is_ok() {
+            accepted.push(easing);
+        }
+    }
+    let effect = |effects: serde_json::Value| {
+        library_with(|scene| {
+            let node = scene["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|node| node["id"] == "stage")
+                .unwrap();
+            node["properties"]["pixel_effects"] = effects;
+        })
+    };
+    effect(json!([{"id":"cells","kind":"pixelate"}])).unwrap();
+    for effects in [
+        json!([{"id":"cells","kind":"custom_shader"}]),
+        json!([{"id":"cells","kind":"pixelate","glsl":"void main(){}"}]),
+        json!([{"id":"cells","kind":"pixelate","parameters":{"offset":4}}]),
+        json!([{"id":"cells","kind":"pixelate","parameters":{"cell":0}}]),
+        json!([{"id":"cells","kind":"pixelate","parameters":{"cell":513}}]),
+        json!([{"id":"cells","kind":"pixelate","parameters":{"cell":"8"}}]),
+        json!([{"id":"dust","kind":"block_dissolve","parameters":{"seed":1.5}}]),
+        json!([{"id":"cells","kind":"pixelate"},{"id":"cells","kind":"wave"}]),
+        json!([{"id":"a","kind":"wave"},{"id":"b","kind":"wave"},{"id":"c","kind":"wave"},
+               {"id":"d","kind":"wave"},{"id":"e","kind":"wave"}]),
+        json!([{"id":"no'quotes","kind":"wave"}]),
+    ] {
+        if effect(effects.clone()).is_ok() {
+            accepted.push(effects);
+        }
+    }
+    let animation = |target: &str, effect: &str, parameter: &str, to: f64| {
+        library_with(|scene| {
+            scene["animations"] = json!([{
+                "id":"tune","target":target,
+                "property":{"pixel_effect":{"effect":effect,"parameter":parameter}},
+                "to":to,"at":{"cue":null,"offset_ms":0},"duration_ms":500,"easing":"linear"
+            }]);
+        })
+    };
+    animation("vanish", "blocks", "progress", 1.0).unwrap();
+    for (target, name, parameter, to) in [
+        ("vanish", "blocks", "seed", 2.0),
+        ("vanish", "blocks", "progress", 1.5),
+        ("vanish", "blocks", "offset", 1.0),
+        ("vanish", "missing", "progress", 1.0),
+        ("stage", "blocks", "progress", 1.0),
+    ] {
+        if animation(target, name, parameter, to).is_ok() {
+            accepted.push(json!([target, name, parameter, to]));
+        }
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:#?}");
+}
+
+#[test]
+fn effect_parameters_are_independent_animation_channels() {
+    let two = |second: &str| {
+        library_with(|scene| {
+            let tune = |id: &str, parameter: &str| {
+                json!({
+                    "id":id,"target":"glass",
+                    "property":{"pixel_effect":{"effect":"lens","parameter":parameter}},
+                    "to":1,"at":{"cue":null,"offset_ms":0},"duration_ms":500,"easing":"linear"
+                })
+            };
+            scene["animations"] = json!([tune("a", "tint"), tune("b", second)]);
+        })
+    };
+    two("frost").unwrap();
+    assert!(two("tint").is_err());
+}

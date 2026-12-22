@@ -92,6 +92,12 @@ pub trait Backend: Send + Sync {
     ) -> Result<Option<semwright_types::AppIdentity>> {
         Ok(None)
     }
+    /// The running program an `app` argument names, for reads that are scoped to one
+    /// application without a reference. `None` (the default) when the backend cannot tell
+    /// which program that is; the read then counts as one that may reach every application.
+    async fn app_named(&self, _app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
     /// The app process and name of the control behind a UI reference, so that a per-app
     /// session permission can be pinned to that process. `None` (the default) keeps one
     /// approval per operation.

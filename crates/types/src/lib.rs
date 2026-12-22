@@ -27,6 +27,10 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const PROTOCOL_VERSION: u32 = 1;
+/// How long an approval question stays open. Anything that waits for the person's answer on the
+/// other side of a connection has to wait longer than this, or it gives up on an answer that
+/// can still arrive.
+pub const APPROVAL_WAIT_SECONDS: u64 = 300;
 pub const MAX_FRAME: usize = 1_048_576;
 pub const MAX_NODES: usize = 2_000;
 
