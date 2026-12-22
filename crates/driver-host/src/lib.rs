@@ -5233,16 +5233,18 @@ impl DriverProvider {
                 // A typed refusal happens before the driver changes anything, so its outcome is
                 // known. The message is rebuilt here from bounded names or a fixed reason; the
                 // driver's own text still does not cross.
-                if error.code == ErrorCode::Conflict && error.outcome_known {
-                    let refusal = match error.file_refusal {
-                        Some(reason) => Some(reason.into_error()),
-                        None => error.shared_data.and_then(|detail| detail.into_error()),
-                    };
-                    if let Some(mut refusal) = refusal {
-                        refusal.shared_data = None;
-                        refusal.file_refusal = None;
-                        return Err(refusal);
-                    }
+                if error.outcome_known
+                    && let Some(mut refusal) = error
+                        .file_refusal
+                        .map(|reason| reason.into_error())
+                        .or_else(|| error.shared_data.and_then(|detail| detail.into_error()))
+                        .or_else(|| error.scene_refusal.and_then(|detail| detail.into_error()))
+                    && refusal.code == error.code
+                {
+                    refusal.shared_data = None;
+                    refusal.file_refusal = None;
+                    refusal.scene_refusal = None;
+                    return Err(refusal);
                 }
                 // Retain existing text redaction. Only a fixed typed, bounded
                 // compatibility field crosses this boundary; it grants no authority.
@@ -5847,7 +5849,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_failures_are_redacted_except_a_typed_shared_data_refusal() {
+    fn driver_failures_are_redacted_except_a_typed_refusal() {
         let failure = |error: Error| {
             DriverProvider::execution_result(
                 Response::Failure {
@@ -5890,6 +5892,25 @@ mod tests {
         assert!(public.file_refusal.is_none());
         let mut file_other_code = sent_file.clone();
         file_other_code.code = ErrorCode::BackendFailed;
+        let scene = semwright_types::SceneRefusal {
+            reason: semwright_types::SceneRefusalReason::InheritedNode,
+            subject: "Body/Lamp".into(),
+            file: Some("res://car.tscn".into()),
+            names: vec![],
+            count: 0,
+        };
+        let mut sent_scene = scene.into_error().unwrap();
+        let expected = sent_scene.message.clone();
+        sent_scene.message = "driver text".into();
+        let public = failure(sent_scene.clone());
+        assert_eq!(public.code, ErrorCode::PermissionDenied);
+        assert_eq!(public.message, expected);
+        assert!(public.outcome_known);
+        assert!(public.scene_refusal.is_none());
+        let mut scene_other_code = sent_scene.clone();
+        scene_other_code.code = ErrorCode::BackendFailed;
+        let mut scene_out_of_bounds = sent_scene.clone();
+        scene_out_of_bounds.scene_refusal.as_mut().unwrap().file = None;
 
         // Everything else stays redacted with an uncertain outcome.
         let mut other_code = sent.clone();
@@ -5903,6 +5924,9 @@ mod tests {
             sent.uncertain(),
             file_other_code,
             sent_file.uncertain(),
+            scene_other_code,
+            scene_out_of_bounds,
+            sent_scene.uncertain(),
         ] {
             let public = failure(error);
             assert_eq!(
@@ -5912,6 +5936,7 @@ mod tests {
             assert!(public.candidates.is_empty());
             assert!(!public.outcome_known);
             assert!(public.shared_data.is_none());
+            assert!(public.scene_refusal.is_none());
         }
     }
 
