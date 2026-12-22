@@ -25,6 +25,7 @@ struct State {
     fail_next: bool,
     consent: bool,
     program: Option<AppIdentity>,
+    identity_queries: u64,
     /// Which run of the fixture app is open; see [`FakeDesktop::restart_app`].
     run: u64,
 }
@@ -58,6 +59,7 @@ impl FakeDesktop {
                 fail_next: false,
                 consent: false,
                 program: None,
+                identity_queries: 0,
                 run: 1,
                 nodes: vec![
                     node("root", "frame", "Fixture Editor", vec![], None),
@@ -131,6 +133,10 @@ impl FakeDesktop {
     }
     pub fn invocations(&self) -> u64 {
         self.state.lock().map(|s| s.invocations).unwrap_or(0)
+    }
+    /// How often the program behind a reference was asked for.
+    pub fn identity_queries(&self) -> u64 {
+        self.state.lock().map(|s| s.identity_queries).unwrap_or(0)
     }
     pub fn candidate_queries(&self) -> u64 {
         self.state.lock().map(|s| s.candidate_queries).unwrap_or(0)
@@ -583,7 +589,10 @@ impl Backend for FakeDesktop {
     }
     async fn app_identity(&self, target: &NativeTarget) -> Result<Option<AppIdentity>> {
         self.validate(target).await?;
-        Ok(self.state.lock().ok().and_then(|s| s.program.clone()))
+        Ok(self.state.lock().ok().and_then(|mut s| {
+            s.identity_queries += 1;
+            s.program.clone()
+        }))
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         Ok(target.identity == "window"

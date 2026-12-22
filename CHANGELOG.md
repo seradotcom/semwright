@@ -5,6 +5,8 @@
 - When a driver refuses a call because a reference is out of date, the error now says to look the
   item up again and use the new reference. Before, it only said that the operation was rejected or
   that the driver reported an error. The driver's own text is still redacted.
+- Windows: when a configuration or data folder is refused because other accounts can change it,
+  the error names that folder and says what kind of folder to choose.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
@@ -14,7 +16,8 @@
   the process behind a window or UI element reference, so the owner can allow looking at one
   program, keep asking, or keep a project away from it. Changes to such applications still ask
   every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
-  that cannot name it keep the earlier behavior.
+  that cannot name it keep the earlier behavior. `permissions.check` names the program the same
+  way as execution, and the program is read once per reference.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,
@@ -48,6 +51,9 @@
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux
   (`process::app_identity`) can produce it; macOS does not yet.
+- Windows: an unattended run now sees a locked screen for as long as it is locked. Before, only
+  the sign-in and secure prompts counted, so changes to the desktop were attempted, and failed,
+  while the lock screen showed the clock.
 - Unattended runs: the owner can let an agent keep working while nobody is at the computer.
   `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
   and a failure limit) makes every operation that would ask a person return at once with
@@ -67,6 +73,12 @@
   `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
   or say why they were not measured. See
   [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
+- Semwright Evals can run the Preservation Challenge's Semwright arm behind the real broker
+  (`--arms semwright-broker`), with a scripted operator answering approval questions on the
+  broker's console by a fixed policy (`--operator once|session-command|session-provider`). Those
+  runs report measured human interventions and unneeded authority. CI runs the guided reference
+  plan under each policy on Blender 5.3.1. See
+  [Semwright Evals](evals/README.md#the-semwright-arm-behind-the-broker).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
