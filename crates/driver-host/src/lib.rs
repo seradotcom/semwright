@@ -654,6 +654,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -785,12 +786,15 @@ impl HostToolExecutor for HostToolBroker {
             let captured_stderr = stderr.finish().await?;
             #[cfg(feature = "tool-failure-diagnostics")]
             if exit_code != 0 {
-                let tail = &captured_stderr[captured_stderr.len().saturating_sub(4096)..];
+                let tail = |bytes: &[u8]| {
+                    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]).into_owned()
+                };
                 eprintln!(
-                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stderr_tail=\n{}",
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stdout_tail=\n{}\nstderr_tail=\n{}",
                     exit_code as u32,
                     stdout.len(),
-                    String::from_utf8_lossy(tail)
+                    tail(&stdout),
+                    tail(&captured_stderr)
                 );
             }
             let output = ToolExecutionOutput {
@@ -937,6 +941,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -3809,6 +3814,7 @@ fn sandbox_spec(
         sealed_tools: sealed_tools.iter().map(SealedTool::sandbox_mount).collect(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -3936,6 +3942,7 @@ fn sandbox_spec_windows(
         sealed_tools: Vec::new(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -5277,16 +5284,18 @@ impl DriverProvider {
                     error.code, error.message
                 );
                 // A typed refusal happens before the driver changes anything, so its outcome is
-                // known. The message is rebuilt here from bounded names; the driver's own text
-                // still does not cross.
+                // known. The message is rebuilt here from bounded names or a fixed reason; the
+                // driver's own text still does not cross.
                 if error.outcome_known
                     && let Some(mut refusal) = error
-                        .shared_data
-                        .and_then(|detail| detail.into_error())
+                        .file_refusal
+                        .map(|reason| reason.into_error())
+                        .or_else(|| error.shared_data.and_then(|detail| detail.into_error()))
                         .or_else(|| error.scene_refusal.and_then(|detail| detail.into_error()))
                     && refusal.code == error.code
                 {
                     refusal.shared_data = None;
+                    refusal.file_refusal = None;
                     refusal.scene_refusal = None;
                     return Err(refusal);
                 }
@@ -5927,6 +5936,17 @@ mod tests {
         assert!(public.outcome_known);
         assert!(public.shared_data.is_none());
 
+        // A refused save says why, also without the driver's text.
+        let reason = semwright_types::FileRefusal::ChangedOnDisk;
+        let mut sent_file = reason.into_error();
+        sent_file.message = "driver text".into();
+        let public = failure(sent_file.clone());
+        assert_eq!(public.code, ErrorCode::Conflict);
+        assert_eq!(public.message, reason.into_error().message);
+        assert!(public.outcome_known);
+        assert!(public.file_refusal.is_none());
+        let mut file_other_code = sent_file.clone();
+        file_other_code.code = ErrorCode::BackendFailed;
         let scene = semwright_types::SceneRefusal {
             reason: semwright_types::SceneRefusalReason::InheritedNode,
             subject: "Body/Lamp".into(),
@@ -5957,6 +5977,8 @@ mod tests {
             other_code,
             out_of_bounds,
             sent.uncertain(),
+            file_other_code,
+            sent_file.uncertain(),
             scene_other_code,
             scene_out_of_bounds,
             sent_scene.uncertain(),
@@ -6054,6 +6076,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(resources),
+            windows_lpac: Vec::new(),
         };
         assert!(apply_linux_gpu_tool_resources(&mut spec, &contract).is_err());
         assert_eq!(
