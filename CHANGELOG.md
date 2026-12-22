@@ -14,6 +14,8 @@
     updated, such as those in scripts.
   - Changing an animation, curve or navigation mesh kept in its own file writes that file.
   - `scene.save` lists every file Godot wrote.
+  - These refusals reach the client through the broker with their message, the affected names as
+    `candidates` and a known outcome, like the shared-data refusal in Blender.
   See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.

@@ -5,7 +5,7 @@ use semwright_driver_sdk::{
     DriverChildEvent,
     continuity::{ConnectionState, ContinuityStamp},
 };
-use semwright_types::{Error, ErrorCode, Result};
+use semwright_types::{Error, ErrorCode, Result, SceneRefusal};
 use serde_json::{Value, json};
 use sha2::Sha256;
 #[cfg(unix)]
@@ -692,15 +692,7 @@ where
                             )
                         })
                     } else {
-                        let code = response
-                            .get("code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("backend_failed");
-                        let message = response
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Godot operation failed");
-                        Err(Error::new(map_code(code), bounded_message(message)))
+                        Err(response_error(&response))
                     };
                     let _ = call.reply.send(result);
                 }
@@ -820,6 +812,27 @@ fn forward_event(
             payload: wrapped,
         })
         .map_err(|_| Error::unavailable("Godot driver event receiver is closed"))
+}
+
+/// The error an editor response reports. A refusal that carries its typed detail is worded from it,
+/// so it stays readable past the driver host, which redacts free text.
+fn response_error(response: &Value) -> Error {
+    if let Some(refusal) = response
+        .get("refusal")
+        .and_then(|detail| serde_json::from_value::<SceneRefusal>(detail.clone()).ok())
+        .and_then(SceneRefusal::into_error)
+    {
+        return refusal;
+    }
+    let code = response
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("backend_failed");
+    let message = response
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Godot operation failed");
+    Error::new(map_code(code), bounded_message(message))
 }
 
 fn map_code(code: &str) -> ErrorCode {
@@ -948,4 +961,31 @@ fn protocol<E: std::fmt::Display>(_: E) -> Error {
         ErrorCode::ProtocolMismatch,
         "Godot bridge WebSocket protocol failure",
     )
+}
+
+#[cfg(test)]
+mod response_error_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_typed_refusal_words_the_error_and_a_malformed_one_falls_back() {
+        let mut response = json!({
+            "ok": false, "code": "permission_denied", "message": "the change was refused",
+            "refusal": {
+                "reason": "broken_references", "subject": "Door", "count": 1,
+                "names": ["remote_path of Follow"],
+            },
+        });
+        let error = response_error(&response);
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("remote_path of Follow"));
+        assert!(error.scene_refusal.is_some());
+
+        response["refusal"]["count"] = json!(3);
+        let error = response_error(&response);
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(error.message, "the change was refused");
+        assert!(error.scene_refusal.is_none());
+    }
 }

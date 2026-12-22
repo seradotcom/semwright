@@ -304,12 +304,15 @@ func _handle_request(message: Dictionary) -> void:
             else:
                 result = _error("backend_failed", "the change was made but %s could not be written" % ", ".join(stored))
     if result.has("_error"):
-        _send_error(id, str(result.get("_code", "backend_failed")), str(result["_error"]))
+        _send_error(id, str(result.get("_code", "backend_failed")), str(result["_error"]), result.get("_refusal", {}))
     else:
         _send({"type":"response","id":id,"ok":true,"value":result})
 
-func _send_error(id: String, code: String, message: String) -> void:
-    _send({"type":"response","id":id,"ok":false,"code":code,"message":message.left(512)})
+func _send_error(id: String, code: String, message: String, refusal := {}) -> void:
+    var response := {"type":"response","id":id,"ok":false,"code":code,"message":message.left(512)}
+    if not refusal.is_empty():
+        response["refusal"] = refusal
+    _send(response)
 
 func _dispatch(op: String, args: Dictionary) -> Dictionary:
     match op:
@@ -667,8 +670,7 @@ func _scene_open(args: Dictionary) -> Dictionary:
     # Godot reports a scene it could not open only to the person at the editor. Without this check
     # the next edit would land in whichever scene was open before.
     if not _is_edited_scene(path):
-        var failure := PersistenceOps.open_failure(path)
-        return _error(failure.code, failure.message)
+        return PersistenceOps.open_failure(path)
     _revision += 1
     return _mutation_result(true, [path], "Open scene")
 
@@ -788,7 +790,7 @@ func _node_remove(args: Dictionary) -> Dictionary:
         return _error("permission_denied", "Semwright does not delete %s because it is a %s node from a native extension it cannot verify" % [str(root.get_path_to(protected)), protected.get_class()])
     var broken: PackedStringArray = PersistenceOps.references(root, node, "node.remove").blocking
     if not broken.is_empty():
-        return _error("conflict", PersistenceOps.blocking_message(node, "node.remove", broken))
+        return PersistenceOps.broken_references(root, node, broken)
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(args.get("target", ""))], "dry-run")
     var path := str(root.get_path_to(node))

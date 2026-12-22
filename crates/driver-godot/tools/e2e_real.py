@@ -451,7 +451,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             refused, _ = execute_failure(driver, caps, name, dict(
                 extra, session=sid, expect=st, dry_run=False,
             ), f"adopted-{name}-{code}")
-            assert refused["code"] == code, (name, refused)
+            assert refused["code"] == code and refused["scene_refusal"]["count"] <= 1, (name, refused)
         # The export step below packs the whole project, so the broken scene leaves with its test.
         (project / "adopted" / "lost.tscn").unlink()
         renamed = call("driver.godot.node.rename", {

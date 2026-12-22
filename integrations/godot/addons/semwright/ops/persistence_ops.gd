@@ -4,10 +4,14 @@ extends RefCounted
 # the open scene's file, or when it would leave paths in animations, properties or scripts pointing
 # at a node that is no longer there. Projects started without Semwright rely on instanced and
 # inherited scenes, where both happen silently.
+#
+# A refusal is {reason, subject, file, names}. The driver words the message from it, so it holds
+# names and paths only (crates/types/src/scene_refusal.rs).
 
 const AdoptionOps = preload("res://addons/semwright/ops/adoption_ops.gd")
 const MAX_NODES := 20000
-const MAX_NAMED := 4
+const MAX_NAMED := 8
+const MAX_NAME_CHARS := 256
 const MAX_FILES := 20000
 const MAX_REPORTED := 255
 const STRUCTURE_OPS := ["node.remove", "node.rename", "node.reparent"]
@@ -28,17 +32,28 @@ static func guard(ctx, op: String, args: Dictionary) -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
     if root == null:
         return {}
-    var reason := refusal(root, op, args, ctx._resolve_node)
-    return {} if reason.is_empty() else ctx._error("permission_denied", reason)
+    var refused := refusal(root, op, args, ctx._resolve_node)
+    return {} if refused.is_empty() else as_error(refused)
 
-static func refusal(root: Node, op: String, args: Dictionary, resolve: Callable) -> String:
-    var scene := root.scene_file_path
+# The error response for a refusal. The code and the message are for a driver that cannot read it.
+static func as_error(refused: Dictionary) -> Dictionary:
+    var names: Array = refused.get("names", [])
+    var detail := {
+        "reason": refused.reason,
+        "subject": str(refused.subject).left(MAX_NAME_CHARS),
+        "names": names.slice(0, MAX_NAMED).map(func(name): return str(name).left(MAX_NAME_CHARS)),
+        "count": names.size(),
+    }
+    if refused.has("file"):
+        detail["file"] = str(refused.file).left(MAX_NAME_CHARS)
+    return {"_error": "the change was refused: %s" % refused.reason, "_code": "permission_denied", "_refusal": detail}
+
+static func refusal(root: Node, op: String, args: Dictionary, resolve: Callable) -> Dictionary:
     if op in PARENT_OPS:
         var parent: Node = resolve.call(str(args.get("parent", ".")))
-        if parent != null:
-            var reason := unsaved_reason(root, parent)
-            if not reason.is_empty():
-                return "Semwright does not add nodes under %s because %s" % [root.get_path_to(parent), reason]
+        var refused := {} if parent == null else unsaved(root, parent)
+        if not refused.is_empty():
+            return refused
     # A connection is stored with its source; its target may live anywhere below the root.
     var keys: Array = ["source"] if op.begins_with("signal.") else ["target", "tree", "player"]
     if op == "node.create" or op == "scene.instantiate":
@@ -49,17 +64,16 @@ static func refusal(root: Node, op: String, args: Dictionary, resolve: Callable)
         var node: Node = resolve.call(str(args[key]))
         if node == null or node == root and op in STRUCTURE_OPS:
             continue
-        var path := str(root.get_path_to(node))
-        var reason := unsaved_reason(root, node)
-        if reason.is_empty() and op in STRUCTURE_OPS:
-            reason = fixed_structure_reason(root, node)
-        if not reason.is_empty():
-            return "Semwright does not change %s because %s" % [path, reason]
+        var refused := unsaved(root, node)
+        if refused.is_empty() and op in STRUCTURE_OPS:
+            refused = fixed_structure(root, node)
+        if not refused.is_empty():
+            return refused
         for resource in _held_resources(op, node, args):
-            var home := foreign_home(resource, scene)
+            var home := foreign_home(resource, root.scene_file_path)
             if not home.is_empty() and not _writable_home(home):
-                return "Semwright does not change this %s of %s because it is stored in %s, which it cannot write; make it unique to this scene first" % [resource.get_class(), path, home]
-    return ""
+                return {"reason": "stored_elsewhere", "subject": root.get_path_to(node), "file": home}
+    return {}
 
 # Files outside the open scene that store what this request changes. They are written right after
 # the change, as Semwright does for every other resource kept in a file of its own.
@@ -87,28 +101,26 @@ static func save_files(files: Array[String]) -> bool:
 static func _writable_home(home: String) -> bool:
     return home.get_extension().to_lower() in ["tres", "res"] and AdoptionOps.protected_reason(home).is_empty()
 
-# Why Godot leaves changes to this node out of the open scene's file, or "" when it writes them.
-static func unsaved_reason(root: Node, node: Node) -> String:
+# Why Godot leaves changes to this node out of the open scene's file, or {} when it writes them.
+static func unsaved(root: Node, node: Node) -> Dictionary:
     var current := node
     while current != null and current != root:
         var owner := current.owner
-        var subject := "it" if current == node else str(root.get_path_to(current))
         if owner == null:
-            return "%s was created by code or by the engine, so Godot does not save it" % subject
+            return {"reason": "generated_node", "subject": root.get_path_to(current)}
         if owner != root and not root.is_editable_instance(owner):
-            return "%s belongs to the instanced scene %s, so the change would be lost when this scene is saved; open that scene to change it everywhere, or have a person turn on Editable Children for %s" % [
-                subject, owner.scene_file_path, root.get_path_to(owner)]
+            return {"reason": "instanced_scene", "subject": root.get_path_to(current), "file": owner.scene_file_path, "names": [root.get_path_to(owner)]}
         current = current.get_parent()
-    return ""
+    return {}
 
-# Why a node cannot be removed, renamed or moved from the open scene, or "" when it can.
-static func fixed_structure_reason(root: Node, node: Node) -> String:
+# Why a node cannot be removed, renamed or moved from the open scene, or {} when it can.
+static func fixed_structure(root: Node, node: Node) -> Dictionary:
     if node.owner != root:
-        return "it belongs to the instanced scene %s; its nodes are only removed, renamed or moved there" % node.owner.scene_file_path
+        return {"reason": "instanced_structure", "subject": root.get_path_to(node), "file": node.owner.scene_file_path}
     var base := inherited_from(root, node)
     if not base.is_empty():
-        return "it is inherited from %s; its nodes are only removed, renamed or moved there" % base
-    return ""
+        return {"reason": "inherited_node", "subject": root.get_path_to(node), "file": base}
+    return {}
 
 # The base scene that defines this node when the open scene inherits it, else "".
 static func inherited_from(root: Node, node: Node) -> String:
@@ -165,7 +177,7 @@ static func references(root: Node, node: Node, op: String) -> Dictionary:
         visited += 1
         for child in holder.get_children():
             pending.append(child)
-        if not unsaved_reason(root, holder).is_empty():
+        if not unsaved(root, holder).is_empty():
             continue
         var label := "the scene root" if holder == root else str(root.get_path_to(holder))
         _property_references(result, node, op, holder, label)
@@ -299,16 +311,12 @@ static func apply_references(root: Node, fixable: Array) -> Array:
         updated[str(root.get_path_to(entry.holder))] = true
     return updated.keys().filter(func(path): return path.length() <= 240).slice(0, MAX_REPORTED)
 
-static func blocking_message(node: Node, op: String, blocking: PackedStringArray) -> String:
-    var verb: String = {"node.remove": "removing", "node.rename": "renaming", "node.reparent": "moving"}[op]
-    var named := ", ".join(blocking.slice(0, MAX_NAMED))
-    if blocking.size() > MAX_NAMED:
-        named += " and %d more" % (blocking.size() - MAX_NAMED)
-    return "%s %s would break %s; update those references first" % [verb, node.name, named]
+static func broken_references(root: Node, node: Node, blocking: PackedStringArray) -> Dictionary:
+    return as_error({"reason": "broken_references", "subject": root.get_path_to(node), "names": Array(blocking)})
 
-# What stopped Godot from opening a scene, as {code, message} a person can act on.
+# What stopped Godot from opening a scene, as an error response a person can act on.
 static func open_failure(path: String) -> Dictionary:
-    var missing := PackedStringArray()
+    var missing := []
     var seen := {}
     var pending: Array[String] = [path]
     while not pending.is_empty() and seen.size() < 512:
@@ -319,17 +327,14 @@ static func open_failure(path: String) -> Dictionary:
         for dependency in ResourceLoader.get_dependencies(current):
             var file := dependency_path(dependency)
             if file.ends_with(".cs") and not ClassDB.class_exists("CSharpScript"):
-                return {"code": "unsupported", "message": "Godot did not open %s: it uses C# scripts, so it needs the .NET edition of Godot" % path}
+                return as_error({"reason": "needs_dotnet", "subject": path})
             if not FileAccess.file_exists(file):
                 if file not in missing: missing.append(file)
             elif file.get_extension() in ["tscn", "tres"]:
                 pending.append(file)
     if missing.is_empty():
-        return {"code": "backend_failed", "message": "Godot did not open %s; its Output panel says why" % path}
-    var named := ", ".join(missing.slice(0, MAX_NAMED))
-    if missing.size() > MAX_NAMED:
-        named += " and %d more" % (missing.size() - MAX_NAMED)
-    return {"code": "not_found", "message": "Godot did not open %s: missing files %s" % [path, named]}
+        return {"_error": "Godot did not open %s; its Output panel says why" % path, "_code": "backend_failed"}
+    return as_error({"reason": "missing_files", "subject": path, "names": missing})
 
 # get_dependencies() returns "path" or "uid::type::fallback path".
 static func dependency_path(dependency: String) -> String:
