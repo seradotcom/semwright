@@ -2631,18 +2631,23 @@ async fn only_look_refuses_changes_without_asking_again() {
 }
 
 #[tokio::test]
-async fn shared_programs_and_typing_into_a_terminal_keep_asking() {
+async fn shared_programs_and_programs_that_run_input_keep_asking() {
     let approver = AppApprover::new(semwright_core::ApprovedAccess::Work);
     let f = Fixture::with_approver(asking(), approver.clone());
-    let export = f.find("Export").await;
-    let press = json!({"ref":export["nodes"][0]["ref"]});
+    let button = async || json!({"ref":f.find("Export").await["nodes"][0]["ref"]});
     f.desktop.set_app_kind(true, false);
-    assert!(!f.call("ui.invoke", press.clone()).await.ok);
+    assert!(!f.call("ui.invoke", button().await).await.ok);
     assert_eq!(approver.asked(), vec![None]);
 
+    // Expanding an item is covered; opening it, like typing, can run something.
     f.desktop.set_app_kind(false, true);
-    assert!(f.call("ui.invoke", press).await.ok);
+    let expanded = f.call("ui.expand", button().await).await;
+    assert!(expanded.ok, "{expanded:?}");
     assert!(approver.asked()[0].as_ref().unwrap().typing_asks);
+    assert!(f.call("ui.expand", button().await).await.ok);
+    assert!(approver.asked().is_empty());
+    assert!(!f.call("ui.invoke", button().await).await.ok);
+    assert_eq!(approver.asked(), vec![None]);
     let name = f.find("Filename").await;
     let typing = json!({"ref":name["nodes"][0]["ref"],"text":"rm -rf"});
     assert!(!f.call("ui.set_text", typing).await.ok);

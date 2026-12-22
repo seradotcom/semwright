@@ -206,13 +206,14 @@ The answer lasts until the application closes or the session ends, and never mor
 hours. It is pinned to one run of the program, like the permission above. Changes stay within
 `max_operations_per_minute`, and repeated failures or an uncertain result end it.
 
-These still ask every time: controls without a name or with a risky one, typing into a program
-that runs what is typed (terminals, File Explorer, the Registry Editor, management consoles),
-handing the image of a window to the client, and keyboard or pointer input. Browsers,
-applications built on a web engine, and system processes that host windows of other programs
+These still ask every time: controls without a name or with a risky one, typing or
+pressing a control in a program that runs what is typed or opened there (terminals, File Explorer,
+the Registry Editor, management consoles), handing the image of a window to the client, and keyboard or pointer input. Browsers,
+applications that are built on a web engine or embed a web view, and system processes that host windows of other programs
 never get this offer. A project that denies the application, or an effect the project asks about,
 is not affected by the answer. A terminal inside another program, such as a code editor's, is not
-recognized.
+recognized, and neither is a web view that draws without a window of its own (WebView2 visual
+hosting, off-screen CEF); controls inside such a view still ask when an action names them.
 
 The broker returns to the operator, with a fresh prompt, when any of these happens:
 
