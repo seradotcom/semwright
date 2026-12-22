@@ -1106,7 +1106,9 @@ while True:
             if refusal is not None:
                 failure["file"] = refusal
             write_frame(connection, {"ok": False, "error": failure})
-        except (ValueError, TypeError, EOFError, OSError):
+        except Exception:
+            # Blender raises RuntimeError when it cannot read or write a file, and the open scene is
+            # still there. Whatever went wrong, ending this loop would close Blender and lose it.
             try:
                 write_frame(connection, {"ok": False, "error": {"code": "BackendFailed"}})
             except Exception:
