@@ -1177,6 +1177,79 @@ class SemanticStore:
             "generation": self.generation,
         }
 
+    def _root_of(self, datablock):
+        for root in ROOTS:
+            collection = getattr(self.bpy.data, root, None)
+            if collection is not None and collection.get(getattr(datablock, "name", "")) == datablock:
+                return root
+        raise SemanticError("Unsupported", "Datablock is outside the semantic RNA roots")
+
+    def relation_single_user(self, reference, property_id, name, allow_shared=False):
+        """Give one user its own copy of the datablock it points to (Blender's Make Single User).
+
+        The other users keep the original. The user is whatever holds the pointer: an Object
+        (`data`), a material slot (`material`), a group node (`node_tree`) or animation data
+        (`action`).
+        """
+        root, owner_name, path, item = self._resolve(reference)
+        rna = getattr(item, "bl_rna", None)
+        prop = rna.properties.get(property_id) if rna is not None else None
+        if prop is None:
+            raise SemanticError("NotFound", "RNA pointer property does not exist")
+        status, reason = _property_status(prop)
+        if status != "relation" or str(getattr(prop, "type", "")) != "POINTER" or bool(getattr(prop, "is_readonly", False)):
+            raise SemanticError("Unsupported", reason or "RNA pointer is not generically mutable")
+        source = getattr(item, property_id)
+        if not _is_id(source) or source.is_embedded_data:
+            raise SemanticError("InvalidArgument", "The property does not point to a datablock that can be copied")
+        if not isinstance(allow_shared, bool):
+            raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
+        source_root = self._root_of(source)
+        # A material slot can hold its material itself, so a slot of Object data that other Objects
+        # share, or that belongs to another .blend file, needs no change to that data. Any other
+        # pointer inside shared data would change all of its users.
+        slot_type = getattr(self.bpy.types, "MaterialSlot", None)
+        shared_slot = linked_slot = False
+        if property_id == "material" and slot_type is not None and isinstance(item, slot_type) and item.link == "DATA":
+            data = item.id_data.data
+            shared_slot = data.users - int(bool(data.use_fake_user)) > 1
+            linked_slot = data.library is not None
+        move_slot = shared_slot or linked_slot
+        if not allow_shared and not move_slot:
+            _require_unshared(self, reference, property_id)
+        if not shared_slot and source.users - int(bool(source.use_fake_user)) < 2:
+            return {"ref": self._ref(source_root, source.name), "root": source_root, "name": _text(source.name, MAX_NAME), "rna_type": _text(source.bl_rna.identifier, 256), "copied": False, "generation": self.generation}
+        action_slot = getattr(item, "action_slot", None) if property_id == "action" else None
+        slot = getattr(action_slot, "identifier", None)
+        held = None  # what a DATA-linked slot holds for the Object itself, normally unseen
+        copy = self.datablock_copy(self._ref(source_root, source.name), name)
+        copied = self._root(source_root).get(copy["name"])
+        try:
+            if move_slot:
+                item.link = "OBJECT"
+                held = item.material
+            setattr(item, property_id, copied)
+            if slot is not None and getattr(item.action_slot, "identifier", None) != slot:
+                item.action_slot = next(entry for entry in copied.slots if entry.identifier == slot)
+            if getattr(item, property_id) != copied:
+                raise RuntimeError("Blender did not keep the assignment")
+        except Exception as error:
+            try:
+                if move_slot:
+                    if item.link == "OBJECT":
+                        item.material = held
+                        item.link = "DATA"
+                else:
+                    setattr(item, property_id, source)
+                    if action_slot is not None:
+                        item.action_slot = action_slot
+                self._root(source_root).remove(copied)
+            except Exception:
+                raise SemanticError("BackendFailed", "Blender rejected the copy and the previous state could not be restored") from error
+            raise SemanticError("InvalidArgument", "Blender rejected the copied datablock for this property") from error
+        self.changed()
+        return {"ref": self._ref(source_root, copy["name"]), "root": source_root, "name": copy["name"], "rna_type": copy["rna_type"], "copied": True, "generation": self.generation}
+
     def _require_object(self, reference):
         root, name, path, item = self._resolve(reference)
         if _text(getattr(getattr(item, "bl_rna", None), "identifier", ""), 256) != "Object":
@@ -4177,7 +4250,7 @@ SemanticStore.adoption = _store_adoption
 # against every SemanticStore method that changes state.
 WRITE_TARGET_METHODS = (
     "rename", "custom_set", "custom_remove", "datablock_copy", "datablock_remove", "relation_link",
-    "relation_unlink", "relation_set", "armature_bone_add", "armature_bone_remove",
+    "relation_unlink", "relation_set", "relation_single_user", "armature_bone_add", "armature_bone_remove",
     "armature_bone_parent_set", "pose_constraint_add", "pose_constraint_remove",
     "bone_collection_add", "bone_collection_remove", "bone_collection_assign",
     "node_interface_socket_add", "node_interface_panel_add", "node_interface_item_remove",
@@ -4218,9 +4291,9 @@ SHARED_MAX_DEPTH = 8
 SHARED_MAX_VISITED = 4096
 SHARED_NAMED_OBJECTS = 8
 SHARED_HINTS = {
-    "copy": "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them.",
-    "object_data": "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them.",
-    "slot_link": "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them.",
+    "copy": "To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them.",
+    "object_data": "To change one Object only, give it its own copy with driver.blender.semantic.relation.single_user on the Object and property 'data', or pass allow_shared: true to change all of them.",
+    "slot_link": "To give one Object its own material, call driver.blender.semantic.relation.single_user on this slot and property 'material', or set the slot's link to 'OBJECT' first. Pass allow_shared: true to change all of them.",
 }
 
 # Generic writes into the content of the ID that their first ref resolves into.

@@ -276,6 +276,29 @@
           }
         },
         {
+          "id": "bleed",
+          "name": "bleed",
+          "kind": "rect",
+          "properties": {
+            "position": [
+              -640,
+              230
+            ],
+            "width": 120,
+            "height": 40,
+            "fill": "#ffffff",
+            "pixel_effects": [
+              {
+                "id": "split",
+                "kind": "rgb_split",
+                "parameters": {
+                  "offset": 20
+                }
+              }
+            ]
+          }
+        },
+        {
           "id": "ball-spring",
           "name": "ball-spring",
           "kind": "circle",

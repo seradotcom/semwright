@@ -7,11 +7,11 @@ pub use operation_permit::{OperationPermit, OperationPermitGuard};
 use operation_permit::{
     PermitChannel, PermitChannelCloseGuard, PermitInvocation, PermitInvocationCloseGuard,
 };
-pub use semwright_platform_api::launch::NVIDIA_BLENDER_EXECUTABLE;
 use semwright_platform_api::launch::{
     HOST_TOOL_ARG_PREFIX, MountClass, SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV,
     decode_materialized_mounts, decode_materialized_tools,
 };
+pub use semwright_platform_api::launch::{NVIDIA_BLENDER_EXECUTABLE, WindowsLpacCapability};
 use semwright_protocol::{read_frame, write_frame};
 use semwright_types::provider::canonical_slug;
 use semwright_types::{
@@ -493,9 +493,19 @@ pub struct DriverToolMount {
     /// equal the enclosing driver resources; the driver keeps its own limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<DriverResources>,
+    /// Windows LPAC capabilities this tool needs. Each is granted only to this tool's child,
+    /// and only when it is declared here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows_lpac: Vec<WindowsLpacCapability>,
 }
 impl DriverToolMount {
     fn validate(&self) -> Result<()> {
+        let unique_lpac = self.windows_lpac.iter().collect::<BTreeSet<_>>();
+        if unique_lpac.len() != self.windows_lpac.len() {
+            return Err(Error::invalid(
+                "Driver tool repeats a Windows LPAC capability",
+            ));
+        }
         if let Some(resources) = &self.resources {
             if !self.nvidia_gpu || self.name != "blender-session-runner" {
                 return Err(Error::new(
@@ -3293,6 +3303,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
         let mut denied = candidate.clone();
@@ -3330,6 +3341,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(native),
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
         let encoded = serde_json::to_value(&candidate).unwrap();
@@ -3514,6 +3526,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         valid.validate().unwrap();
 
@@ -3536,6 +3549,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "tool-b".into(),
@@ -3546,6 +3560,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ];
         assert!(duplicate_name.validate().is_err());
@@ -3560,6 +3575,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         assert!(bad_digest.validate().is_err());
     }
@@ -3583,6 +3599,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -3632,6 +3649,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -3766,6 +3784,7 @@ mod tests {
                 dependencies: vec!["helper".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "helper-root".into(),
@@ -3776,6 +3795,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ];
         candidate.validate().unwrap();
@@ -4280,6 +4300,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 

@@ -232,6 +232,7 @@ fn manifest(executable: PathBuf, runtime_sha256: String) -> Manifest {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "godot-export-runtime".into(),
@@ -242,6 +243,7 @@ fn manifest(executable: PathBuf, runtime_sha256: String) -> Manifest {
                 dependencies: vec!["godot".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ],
         network: false,
