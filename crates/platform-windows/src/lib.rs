@@ -612,7 +612,14 @@ impl Backend for Windows {
                         app: Some(app.to_string()),
                         ..Selector::default()
                     };
-                    return self.uia.find_candidates(selector, max_nodes, max_depth);
+                    let found = self.uia.find_candidates(selector, max_nodes, max_depth)?;
+                    // The search also reports how it was done, which the published snapshot
+                    // output does not have.
+                    return Ok(json!({
+                        "nodes": found["nodes"],
+                        "revision": found["revision"],
+                        "partial": found["partial"],
+                    }));
                 }
                 match scoped {
                     Some(reference) if reference.identity.starts_with("win:") => {

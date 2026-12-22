@@ -369,8 +369,11 @@ In a project such a read follows the look setting for applications that are not 
 the project keeps away from an application, by a look setting of Deny or by a negative rule
 about it, the read is refused and the reason names that application; reading one application or
 window still works. On Windows, `ui.snapshot` and `ui.find` limited to `pid:N` follow the row
-of that process's program. `window.list` and `app.list` stay available, because they give the
-references that name one application, so the titles of open windows remain visible to the client.
+of that process's program. On Linux and macOS the broker cannot tell which program a window
+belongs to, so a Deny row for a program without a driver is enforced only on Windows. On the
+other systems, a read that names such a program follows the look setting for applications that
+are not listed. `window.list` and `app.list` stay available, because they give the references
+that name one application, so the titles of open windows remain visible to the client.
 
 ### Task limits
 
