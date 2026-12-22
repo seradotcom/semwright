@@ -288,6 +288,9 @@
   A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
   operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
   other risk.
+- The approval window states that **Approve for this session** covers every conversation that
+  shares the requesting app's connection. Some clients, such as Claude Desktop, use one
+  connection for all of their conversations, and MCP does not identify conversations.
 
 ## 1.1.0
 
