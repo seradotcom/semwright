@@ -460,6 +460,31 @@ rules and ends every session permission issued under them; adding, resuming or w
 is the owner's decision in a Semwright window. A policy the owner has not confirmed is never
 used by these reports.
 
+## Replacing a file that already exists
+
+Creating a file and losing one are different decisions, so `filesystem.write` and
+`artifact.handoff` ask before they replace a file, also when `confirm_mutations=false`. The
+question says that the current contents will be lost, has the risk class `destructive` and is
+never covered by a session permission. `permissions.check` and a dry run report it in advance.
+
+There is no question when:
+
+- nothing exists at that path;
+- the same session wrote the file and its contents have not changed since;
+- the copy is the one the owner just approved by adopting a governed Blender plan.
+
+An answer covers only the contents that were there when the question was asked. If someone saves
+the file in the meantime, the write fails with `Conflict` and their version stays. A file that
+appears between the check and the write also stays: a new file is published without replacing,
+or, on macOS, after looking again immediately before writing. In a folder granted for writing but
+not for reading, Semwright cannot see what is there: the first write over an existing file fails
+with `Conflict`, and sending it again asks the owner.
+
+`overwrite:false` on `artifact.handoff` never replaces a file and never asks.
+
+Files that an application driver writes, such as a Blender render, follow the rules of that
+driver's own commands.
+
 ## Cross-root artifact transfer
 
 `artifact.handoff` never accepts host absolute paths. It requires two parameterized filesystem

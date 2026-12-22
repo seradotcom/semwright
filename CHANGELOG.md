@@ -20,6 +20,12 @@
   every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
   that cannot name it keep the earlier behavior. `permissions.check` names the program the same
   way as execution, and the program is read once per reference.
+- `filesystem.write` and `artifact.handoff` ask before replacing a file that already exists, also
+  when `confirm_mutations=false`. The question says that the current contents will be lost.
+  Creating a file and rewriting one the same session wrote stay as they were. An approval covers
+  only the contents that were there when it was asked: a file saved in the meantime is kept. See
+  [Replacing a file that already exists](docs/permissions.md#replacing-a-file-that-already-exists).
+  Automation that overwrites files made elsewhere now needs an answer, or a new file name.
 - A project that keeps away from an application (look set to Deny, or a negative rule about it)
   now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
   `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without

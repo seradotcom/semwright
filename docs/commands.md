@@ -1942,7 +1942,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `filesystem.write`
 
-Descriptor-relative, no-symlink write under an explicitly configured root.
+Descriptor-relative, no-symlink write under an explicitly configured root. Replacing a file this session did not write asks the owner.
 
 Idempotency: `idempotent`. Dry run: `true`.
 
@@ -1975,7 +1975,7 @@ Idempotency: `idempotent`. Dry run: `true`.
 
 ## `artifact.handoff`
 
-Copy a bounded binary artifact between explicitly granted roots. Explicit overwrite:false requires atomic no-replace support; omitted or true preserves replacement behavior.
+Copy a bounded binary artifact between explicitly granted roots. Explicit overwrite:false requires atomic no-replace support; otherwise replacing a file this session did not write asks the owner.
 
 Idempotency: `idempotent`. Dry run: `true`.
 

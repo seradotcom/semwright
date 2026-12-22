@@ -110,6 +110,34 @@ pub struct Approval {
     /// Filled by the approver with the surfaces it showed the question on.
     pub shown: ApprovalShown,
 }
+/// Opens the question about a write that would replace a file the agent did not write.
+const REPLACE_NOTICE: &str =
+    "This replaces a file that already exists. Its current contents will be lost.";
+/// Lets one exact file copy replace its destination while it is held.
+struct ApprovedHandoff<'a> {
+    broker: &'a Broker,
+    entry: (String, Value),
+}
+impl<'a> ApprovedHandoff<'a> {
+    fn new(broker: &'a Broker, session: &str, args: Value) -> Result<Self> {
+        let entry = (session.to_owned(), args);
+        broker
+            .approved_handoffs
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Approved handoff lock poisoned"))?
+            .push(entry.clone());
+        Ok(Self { broker, entry })
+    }
+}
+impl Drop for ApprovedHandoff<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut approved) = self.broker.approved_handoffs.lock()
+            && let Some(index) = approved.iter().position(|entry| *entry == self.entry)
+        {
+            approved.remove(index);
+        }
+    }
+}
 /// The name under which plugin pairing questions are asked and audited. It is not a command
 /// in any catalog, so no agent can invoke or answer it.
 pub const PAIRING_COMMAND: &str = "provider.pairing";
@@ -377,6 +405,8 @@ pub struct Broker {
     /// the owner about new projects.
     first_run_questions: StdMutex<BTreeMap<String, usize>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
+    /// The exact file copies the owner approved by adopting a governed plan, by session.
+    approved_handoffs: StdMutex<Vec<(String, Value)>>,
     unattended: StdMutex<unattended::Unattended>,
     /// Reports whether the interactive input desktop is locked; `None` where unknown.
     desktop_locked: StdRwLock<Option<DesktopProbe>>,
@@ -447,6 +477,7 @@ impl Broker {
             project_setup: StdRwLock::new(None),
             first_run_questions: StdMutex::new(BTreeMap::new()),
             governed_blender: StdRwLock::new(None),
+            approved_handoffs: StdMutex::default(),
             unattended: StdMutex::new(unattended::Unattended::default()),
             desktop_locked: StdRwLock::new(None),
             events: StdMutex::new(Events {
@@ -1356,6 +1387,36 @@ impl Broker {
         (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
             .then(|| (reference.backend.clone(), target))
     }
+    /// The file `request` would replace if it ran now. A backend that cannot answer in time
+    /// fails the request, because running it unasked could lose a file.
+    async fn existing_file(
+        &self,
+        provider: &ProviderLease,
+        context: &Context,
+        request: &ExecuteRequest,
+    ) -> Result<Option<semwright_backend_api::ExistingFile>> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.existing_file(context, &request.command, &request.args),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Timeout,
+                "Checking whether the file already exists timed out; nothing was written",
+            )
+        })?
+    }
+    /// Whether the owner already approved this exact copy over an existing file, by adopting the
+    /// plan it belongs to.
+    fn handoff_is_approved(&self, session: &str, request: &ExecuteRequest) -> bool {
+        request.command == governed::HANDOFF
+            && self.approved_handoffs.lock().is_ok_and(|approved| {
+                approved
+                    .iter()
+                    .any(|(owner, args)| owner == session && *args == request.args)
+            })
+    }
     fn application<'a>(
         &self,
         request: &'a ExecuteRequest,
@@ -2049,9 +2110,15 @@ impl Broker {
                         still_allowed(&decide(reference.as_ref(), program.as_deref()), true)
                             .inspect_err(|_| audit.decision("deny"))?;
                     }
-                    governed
+                    // The person just agreed to replace this file with these contents, so the
+                    // copy that does it is not asked about again.
+                    let handoff = governed.adoption_handoff(session, &request.args)?;
+                    let approved = ApprovedHandoff::new(self, session, handoff)?;
+                    let adopted = governed
                         .adopt(&executor, session, &request.args, cancellation)
-                        .await?
+                        .await;
+                    drop(approved);
+                    adopted?
                 }
                 "governed.blender.discard" => governed.discard(session, &request.args)?,
                 _ => {
@@ -2208,6 +2275,30 @@ impl Broker {
         if let Some(bound) = &bound {
             self.check_bound_provider(session, bound, selected_provider.as_ref())?;
         }
+        // Creating a file and losing one are different decisions, and only the disk tells them
+        // apart. Looked up while the gate keeps every other operation of this broker out.
+        let existing = match &selected_provider {
+            Some(provider) if descriptor.risk.mutates() => {
+                let context = Context {
+                    session: session.into(),
+                    request_id: request_id.into(),
+                    cancellation: cancellation.child_token(),
+                };
+                self.existing_file(provider, &context, request).await?
+            }
+            _ => None,
+        };
+        let replaces = existing.as_ref().is_some_and(|file| !file.own);
+        let needs_confirmation =
+            needs_confirmation || (replaces && !self.handoff_is_approved(session, request));
+        let asked_risk = if replaces {
+            Risk::Destructive
+        } else {
+            descriptor.risk
+        };
+        if needs_confirmation {
+            audit.decision("require_confirmation");
+        }
         if request.dry_run {
             if !descriptor.dry_run {
                 return Err(Error::new(
@@ -2326,6 +2417,11 @@ impl Broker {
                         unattended::START_NOTICE,
                         confirmation_summary(&request.command, &request.args)
                     )
+                } else if replaces {
+                    format!(
+                        "{REPLACE_NOTICE} {}",
+                        confirmation_summary(&request.command, &request.args)
+                    )
                 } else {
                     confirmation_summary(&request.command, &request.args)
                 };
@@ -2343,7 +2439,7 @@ impl Broker {
                         session,
                         request_id,
                         &request.command,
-                        descriptor.risk,
+                        asked_risk,
                         "approval_required",
                         &summary,
                         std::time::SystemTime::now(),
@@ -2367,7 +2463,7 @@ impl Broker {
                             command: request.command.clone(),
                             summary,
                             backend: selected.clone(),
-                            risk: descriptor.risk,
+                            risk: asked_risk,
                             grant_offer,
                             escalation,
                             pairing: None,
@@ -2486,6 +2582,9 @@ impl Broker {
             .map(native_reads::NativeReadAdmission::closing)
             .unwrap_or_default();
         let mut args = request.args.clone();
+        if let Some(file) = &existing {
+            args["_replace"] = json!(file.fingerprint);
+        }
         let is_input =
             request.command.starts_with("input.") || request.command.starts_with("pointer.");
         if let Some(reference) = &reference {
