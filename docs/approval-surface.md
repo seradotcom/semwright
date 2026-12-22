@@ -8,7 +8,8 @@ does, macOS and Linux keep the approval window described in
 On every system the card never takes the keyboard focus, offers no button another program could
 press through the accessibility interface, waits 0.7 seconds before its buttons work, and counts
 an answer only when press and release are on the same button. It can be dragged, and the next
-card opens where the person left the last one.
+card opens where the person left the last one. On Linux it reads the installed fonts through
+`libfontconfig`, which desktops include; without fonts there is no card.
 
 ## What each system lets the card guarantee
 
