@@ -44,4 +44,5 @@ there. The pause for those runs is described in [main CI pause](ci-main-pause.md
 A workflow with a `pull_request` trigger lists the `ready_for_review` type, adds `[draft]` to the
 name of draft runs, skips its jobs on drafts and cancels superseded runs.
 `tests/python/test_ci_iteration_policy.py` checks this. The short documentary, governance and
-secret checks also run on drafts.
+secret checks also run on drafts. They do not start when the pull request is marked ready, so
+after a change of base they need a new push.

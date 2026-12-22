@@ -1,4 +1,5 @@
 name: Approval card on Linux displays
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -9,6 +10,7 @@ on:
       - 'crates/approval-surface/**'
       - '.github/workflows/approval-card-linux.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/approval-surface/**'
       - '.github/workflows/approval-card-linux.yml'
@@ -25,7 +27,7 @@ env:
 
 jobs:
   displays:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
