@@ -489,7 +489,7 @@ pub fn select_newest(installations: &[Installation]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-fn sorted_children(directory: &Path) -> Vec<PathBuf> {
+pub(crate) fn sorted_children(directory: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return vec![];
     };
@@ -629,7 +629,7 @@ fn candidate_locations(os: HostOs, env: &UserEnv) -> (Vec<(PathBuf, &'static str
     (out, searched)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -808,7 +808,7 @@ pub enum Existing {
     Different,
 }
 
-fn reject_link(path: &Path) -> Result<Option<std::fs::Metadata>> {
+pub(crate) fn reject_link(path: &Path) -> Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::new(
             ErrorCode::PermissionDenied,
@@ -857,7 +857,7 @@ pub fn compare_installed(target: &Path) -> Result<Existing> {
     })
 }
 
-fn timestamp() -> u64 {
+pub(crate) fn timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -870,7 +870,7 @@ fn backup_location(addons: &Path) -> PathBuf {
     parent.join(format!("{ADDON_MODULE}.semwright-backup-{}", timestamp()))
 }
 
-fn write_new_file(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn write_new_file(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1021,7 +1021,7 @@ fn addon_json_document(workspace: &str) -> Result<String> {
     Ok(serde_json::to_string(&json!({"version": 1, "workspace": workspace}))? + "\n")
 }
 
-fn read_small(path: &Path, max: u64) -> Result<Option<String>> {
+pub(crate) fn read_small(path: &Path, max: u64) -> Result<Option<String>> {
     let Some(metadata) = reject_link(path)? else {
         return Ok(None);
     };
@@ -1050,7 +1050,7 @@ fn read_small(path: &Path, max: u64) -> Result<Option<String>> {
 }
 
 /// Replace a small private file atomically (temporary file in the same directory + rename).
-fn replace_private_file(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn replace_private_file(path: &Path, content: &str) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::invalid("File has no parent directory"))?;
@@ -1189,16 +1189,16 @@ pub fn merge_broker_config(existing: Option<&str>, grant_path: &str) -> Result<O
             "Could not serialize the broker configuration",
         )
     })?;
-    let text = config_header(existing) + "\n" + &body;
+    let text = config_header(existing, PRESET_MARKER) + "\n" + &body;
     validate_policy(&text)?;
     Ok(Some(text))
 }
 
 const PRESET_MARKER: &str = "# blender-first-task preset (semwright blender setup): allows blender.observe and blender.modify and grants the Blender workspace. Destructive Blender actions still need approval.";
 
-/// Leading comment block of the existing file, plus the preset marker. Comments elsewhere
+/// Leading comment block of the existing file, plus the comment that names the preset. Comments elsewhere
 /// cannot be kept by a structural rewrite; the caller keeps a backup of the previous file.
-fn config_header(existing: Option<&str>) -> String {
+pub(crate) fn config_header(existing: Option<&str>, marker: &str) -> String {
     let mut header = String::new();
     match existing {
         Some(text) => {
@@ -1216,8 +1216,8 @@ fn config_header(existing: Option<&str>) -> String {
             "# Owner-controlled broker configuration; agents cannot expand this policy.\n",
         ),
     }
-    if !header.contains(PRESET_MARKER) {
-        header.push_str(PRESET_MARKER);
+    if !header.contains(marker) {
+        header.push_str(marker);
         header.push('\n');
     }
     header
@@ -1229,13 +1229,13 @@ struct PolicyOnly {
     policy: semwright_policy::PolicyConfig,
 }
 
-fn validate_policy(text: &str) -> Result<()> {
+pub(crate) fn validate_policy(text: &str) -> Result<()> {
     let parsed: PolicyOnly = toml::from_str(text)
         .map_err(|_| Error::invalid("The merged broker policy does not match its schema"))?;
     semwright_policy::Policy::new(parsed.policy).map(|_| ())
 }
 
-fn overlaps(a: &Path, b: &Path) -> bool {
+pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
@@ -1562,7 +1562,7 @@ pub async fn run_local(
     Ok(true)
 }
 
-fn text_at(value: &Value, pointer: &str) -> String {
+pub(crate) fn text_at(value: &Value, pointer: &str) -> String {
     escape_terminal_text(
         value
             .pointer(pointer)

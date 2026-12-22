@@ -1508,6 +1508,15 @@ async fn local(cli: &Cli) -> Result<bool> {
             )
             .await;
         }
+        Command::Godot { command } => {
+            godot::run(
+                command,
+                default_setup_config_directory,
+                cli.json,
+                cli.dry_run,
+            )
+            .await?;
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 *shell,

@@ -8,6 +8,7 @@ use std::{
 };
 pub mod blender;
 pub mod connect;
+pub mod godot;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -77,6 +78,11 @@ pub enum Command {
     Blender {
         #[command(subcommand)]
         command: blender::BlenderCommand,
+    },
+    /// Connect an existing Godot 4 project with one command, open it, check it or disconnect it.
+    Godot {
+        #[command(subcommand)]
+        command: godot::GodotCommand,
     },
     Doctor,
     #[command(visible_alias = "capability")]
@@ -1588,6 +1594,7 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
         Command::Setup { .. }
         | Command::Connect { .. }
         | Command::Blender { .. }
+        | Command::Godot { .. }
         | Command::Watch { .. }
         | Command::Driver { .. }
         | Command::Mcp { .. }

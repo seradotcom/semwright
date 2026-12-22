@@ -49,6 +49,9 @@ Managed script writing rejects `@tool` and is path-confined to the configured pr
 
 ## Installation
 
+`semwright godot connect <project folder>` does all of this for a project you already have; see
+[Godot](../../docs/godot.md). The rest of this section describes the parts for a setup by hand.
+
 Driver Package v2 can carry the Rust driver together with the reviewed EditorPlugin companion tree:
 
 ```sh

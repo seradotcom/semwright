@@ -27,6 +27,9 @@ the next page starts, and passing it back as `offset` continues the scan.
 
 ## Godot
 
+`semwright godot connect <project folder>` connects a project you already have and runs this scan; see
+[Godot](godot.md).
+
 `driver.godot.adoption.scan` takes the paired project's logical name and reads the project
 folder directly. The editor does not need to be open.
 
