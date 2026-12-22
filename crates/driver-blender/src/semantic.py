@@ -71,7 +71,20 @@ EXECUTABLE_IDENTIFIERS = {
 }
 SENSITIVE_RELATIONS = {"driver", "drivers", "library", "script", "text"}
 RUNTIME_RELATIONS = {"id_data", "original", "override_library", "library_weak_reference", "user"}
+# Flags of every datablock that only exist while Blender runs. They are not saved, so they would
+# differ between a file and its reload. Setting `is_runtime_data` also leaves the datablock itself
+# out of the saved file: its users lose it, and Blender can crash when the file is opened.
+VOLATILE_IDENTIFIERS = {"tag", "is_runtime_data", "use_extra_user"}
 DOMAIN_SPECIFIC_POINTERS = {("Object", "data")}
+# How Blender puts meshes and curves together. Blender trusts these numbers: one that does not fit
+# makes it read memory that is not the geometry, and a file saved like that can close Blender when
+# it is opened. The geometry commands write them as a whole and check them.
+GEOMETRY_STRUCTURE = {
+    ("MeshEdge", "vertices"), ("MeshLoop", "edge_index"), ("MeshLoop", "vertex_index"),
+    ("MeshPolygon", "loop_start"), ("MeshPolygon", "loop_total"), ("MeshPolygon", "vertices"),
+}
+GEOMETRY_STRUCTURE_ATTRIBUTES = {".corner_edge", ".corner_vert", ".edge_verts"}
+GEOMETRY_STRUCTURE_RELATIONS = {"curve_offset_data", "curve_offsets"}
 UNCOPYABLE_ROOTS = {
     "objects": "Object copies need collection membership; use driver.blender.semantic.object.create",
     "scenes": "Scene copies need dedicated scene semantics",
@@ -138,6 +151,8 @@ def _property_status(prop):
         return "unsupported_by_design", "Executable/external relation requires a dedicated trusted domain"
     if identifier.casefold() in RUNTIME_RELATIONS:
         return "runtime_owned", "Runtime/back-reference relation is not persistent authoring state"
+    if identifier in VOLATILE_IDENTIFIERS:
+        return "runtime_owned", "Blender does not save this flag; it only exists while Blender runs"
     if ptype in {"POINTER", "COLLECTION"}:
         return "relation", "Pointer/collection identity requires a typed domain relation"
     if bool(getattr(prop, "is_readonly", False)):
@@ -3359,6 +3374,7 @@ class SemanticStore:
         return {"ref": self._ref(root, name, path), "property": property_id, "value": value, "descriptor": _property_descriptor(prop, owner_identifier, item, self.bpy)}
 
     def property_set(self, reference, property_id, value):
+        _require_not_geometry_structure(self, reference, property_id)
         root, name, path, item = self._resolve(reference)
         rna = getattr(item, "bl_rna", None)
         prop = rna.properties.get(property_id) if rna is not None else None
@@ -3378,6 +3394,7 @@ class SemanticStore:
         return {"ref": self._ref(root, name, path), "property": property_id, "value": _serialize(getattr(item, property_id), prop), "changed": True, "generation": self.generation}
 
     def property_reset(self, reference, property_id):
+        _require_not_geometry_structure(self, reference, property_id)
         root, name, path, item = self._resolve(reference)
         rna = getattr(item, "bl_rna", None)
         prop = rna.properties.get(property_id) if rna is not None else None
@@ -3437,9 +3454,6 @@ DERIVED_VALUES = {
     ("Object", "matrix_basis"),
     ("Object", "dimensions"),
 }
-
-# Runtime-only flags that are not saved and would differ between a file and its reload.
-VOLATILE_IDENTIFIERS = {"tag", "is_runtime_data"}
 
 # Reading these loads external payloads or evaluated runtime state rather than authored data.
 SKIPPED_PROPERTIES = {("Image", "pixels")}
@@ -4270,6 +4284,8 @@ WRITE_TARGET_METHODS = (
 # Object using the Material; editing a Mesh shared by three Objects changes all three. Writes whose
 # owning ID is used by two or more Objects are refused unless the caller passes allow_shared, so a
 # change meant for one Object never spreads silently. Writes owned by an Object are never guarded.
+# Names and custom properties are guarded when the reference reaches the shared ID through another
+# one, such as an Object; naming or labelling the shared ID itself stays allowed.
 
 SHARED_MAX_DEPTH = 8
 SHARED_MAX_VISITED = 4096
@@ -4285,6 +4301,9 @@ SHARED_GUARD_METHODS = (
     "property_set", "property_reset", "relation_set", "relation_link", "relation_unlink",
     "node_add", "node_remove", "node_link", "node_unlink",
 )
+# Writes guarded only when they land outside the ID that the reference names, with the RNA property
+# that each one changes.
+SHARED_GUARD_THROUGH = {"rename": "name", "custom_set": None, "custom_remove": None}
 
 
 def shared_message(detail):
@@ -4303,27 +4322,72 @@ class SharedDataError(SemanticError):
         self.shared = detail
 
 
-def _write_owner(store, reference, property_id=None):
-    """The persistent ID a write through `reference` changes, and the hint for a refusal.
+# Properties of an Object that Blender keeps in the Object data, which other Objects may share.
+STORED_IN_DATA = {
+    "use_mesh_mirror_x", "use_mesh_mirror_y", "use_mesh_mirror_z", "use_mesh_mirror_vertex_groups",
+}
 
-    Embedded IDs (a Material's node tree) belong to the ID that embeds them; a path that leaves its
-    root through a pointer to another ID (an Object's `data`) writes into that ID instead.
-    """
+
+def _rna_type(store, name):
+    return getattr(store.bpy.types, name, None) or ()
+
+
+def _walk(store, reference):
+    """The named ID, then each (step, value) along the path of `reference`."""
     root, name, path, _item = store._resolve(reference)
     current = store._root(root).get(name)
-    owner = current
+    yield None, current
     for step in path:
         relation = getattr(current, step[1])
         current = relation if step[0] == "p" else relation[step[2]]
-        if _is_id(current) and not current.is_embedded_data:
-            owner = current
-    slot_type = getattr(store.bpy.types, "MaterialSlot", None)
-    if property_id == "material" and slot_type is not None and isinstance(current, slot_type) and _text(getattr(current, "link", ""), 16) == "DATA":
+        yield step, current
+
+
+def _write_owner(store, reference, property_id=None):
+    """The persistent ID a write through `reference` changes, and the hint for a refusal.
+
+    Blender knows which ID holds each struct (`id_data`). A path can end in the struct of another ID
+    without passing through that ID: the pose of an Object points to the bones of its Armature.
+    Embedded IDs (a Material's node tree) belong to the ID that embeds them.
+    """
+    owner = current = None
+    for _step, current in _walk(store, reference):
+        holder = current if _is_id(current) else getattr(current, "id_data", None)
+        if owner is None or (_is_id(holder) and not holder.is_embedded_data):
+            owner = holder
+    if not isinstance(owner, store.bpy.types.Object) or not _is_id(owner.data):
+        return owner, None
+    slot = current if property_id == "material" and isinstance(current, _rna_type(store, "MaterialSlot")) else None
+    if property_id == "active_material" and current == owner:
+        index = owner.active_material_index
+        if index >= len(owner.material_slots):  # Blender adds a slot, to the Object data as well
+            return owner.data, "object_data"
+        slot = owner.material_slots[index]
+    if slot is not None and _text(slot.link, 16) == "DATA":
         # A DATA-linked slot stores its material in the Object data, which other Objects may share.
-        data = getattr(getattr(current, "id_data", None), "data", None)
-        if _is_id(data):
-            return data, "slot_link"
+        return owner.data, "slot_link"
+    if (
+        (property_id in STORED_IN_DATA and current == owner)
+        or isinstance(current, _rna_type(store, "VertexGroup"))
+        or (property_id == "name" and isinstance(current, _rna_type(store, "PoseBone")))
+    ):
+        return owner.data, "object_data"
     return owner, None
+
+
+def _require_not_geometry_structure(store, reference, property_id):
+    """Refuse a raw write to the numbers that hold a mesh or a set of curves together."""
+    item = None
+    structural = False
+    for step, item in _walk(store, reference):
+        if step is not None and (
+            step[1] in GEOMETRY_STRUCTURE_RELATIONS
+            or (step[1] == "attributes" and _text(getattr(item, "name", ""), 64) in GEOMETRY_STRUCTURE_ATTRIBUTES)
+        ):
+            structural = True
+    kind = getattr(getattr(item, "bl_rna", None), "identifier", "")
+    if structural or (kind, property_id) in GEOMETRY_STRUCTURE:
+        raise SemanticError("Unsupported", "The structure of a mesh or of curves changes only through their geometry commands")
 
 
 def _affected_objects(store, owner):
@@ -4357,10 +4421,14 @@ def _affected_objects(store, owner):
     return list(objects.values()), not frontier
 
 
-def _require_unshared(store, reference, property_id=None):
+def _require_unshared(store, reference, property_id=None, through=False):
     owner, hint = _write_owner(store, reference, property_id)
     if isinstance(owner, store.bpy.types.Object):
         return
+    if through:
+        root, name, _path = store._parse_ref(reference)
+        if store._root(root).get(name) == owner:
+            return
     objects, complete = _affected_objects(store, owner)
     if len(objects) < 2 and complete:
         return
@@ -4377,8 +4445,12 @@ def _require_unshared(store, reference, property_id=None):
     })
 
 
-def _guard_shared(method):
-    """Adds the keyword-only `allow_shared` argument to a generic content write."""
+def _guard_shared(method, through=False, changes=None):
+    """Adds the keyword-only `allow_shared` argument to a generic content write.
+
+    `through` guards only writes that land outside the ID the reference names; `changes` is the RNA
+    property that such a method always writes.
+    """
 
     first, second = method.__code__.co_varnames[1:3]
 
@@ -4386,9 +4458,9 @@ def _guard_shared(method):
         if not isinstance(allow_shared, bool):
             raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
         reference = args[0] if args else kwargs.get(first)
-        property_id = args[1] if len(args) > 1 else kwargs.get(second)
+        property_id = changes if through else args[1] if len(args) > 1 else kwargs.get(second)
         if not allow_shared and isinstance(reference, str):
-            _require_unshared(self, reference, property_id if isinstance(property_id, str) else None)
+            _require_unshared(self, reference, property_id if isinstance(property_id, str) else None, through)
         return method(self, *args, **kwargs)
 
     guarded.__name__ = method.__name__
@@ -4399,23 +4471,41 @@ def _guard_shared(method):
 
 for _name in SHARED_GUARD_METHODS:
     setattr(SemanticStore, _name, _guard_shared(getattr(SemanticStore, _name)))
+for _name, _changes in SHARED_GUARD_THROUGH.items():
+    setattr(SemanticStore, _name, _guard_shared(getattr(SemanticStore, _name), through=True, changes=_changes))
 
-def _require_local(store, reference):
+
+
+# Methods whose second argument is the RNA property they change, and methods that take an Object and
+# change its data.
+PROPERTY_METHODS = {"property_set", "property_reset", "relation_set", "relation_link", "relation_unlink", "relation_single_user"}
+OBJECT_DATA_METHODS = {"vertex_group_add", "shape_key_add"}
+
+
+def _require_local(store, reference, property_id=None, object_data=False):
     root, name, _path, item = store._resolve(reference)
-    owner = getattr(item, "id_data", None) or item
-    datablock = store._root(root).get(name)
-    for candidate in (owner, datablock):
+    written, hint = _write_owner(store, reference, property_id)
+    if object_data:
+        written = getattr(item, "data", None)
+    elif hint == "slot_link" and property_id == "material":
+        # Blender refuses an assignment through this slot, and single_user moves the slot to the Object.
+        written = None
+    for candidate in (getattr(item, "id_data", None) or item, store._root(root).get(name), written):
         if getattr(candidate, "library", None) is not None:
             raise SemanticError("PolicyDenied", "Semwright does not change data linked from another .blend file")
 
 
 def _guard_write_target(method):
-    first = getattr(method, "__wrapped__", method).__code__.co_varnames[1]
+    first, second = getattr(method, "__wrapped__", method).__code__.co_varnames[1:3]
+    name = method.__name__
 
     def guarded(self, *args, **kwargs):
         reference = args[0] if args else kwargs.get(first)
         if isinstance(reference, str):
-            _require_local(self, reference)
+            property_id = SHARED_GUARD_THROUGH.get(name)
+            if name in PROPERTY_METHODS:
+                property_id = args[1] if len(args) > 1 else kwargs.get(second)
+            _require_local(self, reference, property_id, name in OBJECT_DATA_METHODS)
         return method(self, *args, **kwargs)
 
     guarded.__name__ = method.__name__
