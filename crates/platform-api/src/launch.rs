@@ -86,15 +86,25 @@ pub const SANDBOX_HOST_TOOL_CWD_ENV: &str = "SEMWRIGHT_HOST_TOOL_CWD";
 /// Internal marker enabling v7 typed argument resolution inside the platform launcher.
 /// The marker and encoded placeholders are Host-generated and never forwarded to the child.
 pub const SANDBOX_HOST_TOOL_TYPED_ARGS_ENV: &str = "SEMWRIGHT_HOST_TOOL_TYPED_ARGS";
-/// Internal marker listing the Windows LPAC capabilities a typed Host-tool child declared,
-/// as a comma-separated, sorted subset of [`HOST_TOOL_WINDOWS_CAPABILITIES`]. Host-generated
-/// from the tool's manifest contract and never forwarded to the child.
-pub const SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV: &str =
-    "SEMWRIGHT_HOST_TOOL_WINDOWS_CAPABILITIES";
-/// Windows LPAC capability names a typed Host-tool child may declare, in canonical order.
-pub const HOST_TOOL_WINDOWS_CAPABILITIES: [&str; 3] =
-    ["lpacAppExperience", "lpacCom", "registryRead"];
 pub const HOST_TOOL_ARG_PREFIX: &str = "__SEMWRIGHT_INTERNAL_TOOL_ARG_V1__";
+
+/// A Windows LPAC capability that a Host-mediated tool declares in its owner-pinned driver
+/// manifest. LPAC withholds all of them by default; a tool receives only what it declares, so a media
+/// tool that parses untrusted files does not inherit what a browser-hosting renderer needs.
+/// Other platforms ignore the declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsLpacCapability {
+    /// Read-only system registry access. Winsock initialization reads networking
+    /// configuration from it, even in a process that never opens a socket.
+    RegistryRead,
+    /// Activation of the system COM servers ordinary AppContainers reach. Chromium needs it to
+    /// start.
+    ComActivation,
+    /// Creating a window. Windows ends an LPAC process that opens its first window without it,
+    /// which a game engine recording a movie does.
+    WindowCreation,
+}
 const MAX_MATERIALIZED_MOUNTS: usize = 32;
 const MAX_MOUNT_ENV_BYTES: usize = 16 * 1024;
 
@@ -455,6 +465,8 @@ pub struct SandboxSpec {
     pub network: bool,
     /// Host-owned Linux NVIDIA compute grant. Application runner children only.
     pub nvidia_gpu: bool,
+    /// LPAC capabilities the selected Host tool declared. Host-tool children only.
+    pub windows_lpac: Vec<WindowsLpacCapability>,
     pub limits: Option<ResourceLimits>,
 }
 impl SandboxSpec {
@@ -534,6 +546,22 @@ impl SandboxSpec {
                 ));
             }
         }
+        if !self.windows_lpac.is_empty() {
+            if self.kind != SandboxKind::Driver || host_tool_child != Some("1") {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "Windows LPAC capabilities are granted only to a declaring Host-tool child",
+                ));
+            }
+            let mut declared = std::collections::BTreeSet::new();
+            if !self
+                .windows_lpac
+                .iter()
+                .all(|capability| declared.insert(*capability))
+            {
+                return Err(Error::invalid("Duplicate Windows LPAC capability"));
+            }
+        }
         if let Some(limits) = &self.limits {
             let maximum = if self.nvidia_gpu {
                 8_589_934_592
@@ -584,24 +612,6 @@ impl SandboxSpec {
                 ErrorCode::PolicyDenied,
                 "Typed Host-tool arguments require a Host-tool child",
             ));
-        }
-        if let Some((_, value)) = self
-            .environment
-            .iter()
-            .find(|(name, _)| name == SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV)
-        {
-            let names = value.split(',').collect::<Vec<_>>();
-            let canonical = !value.is_empty()
-                && names
-                    .iter()
-                    .all(|name| HOST_TOOL_WINDOWS_CAPABILITIES.contains(name))
-                && names.windows(2).all(|pair| pair[0] < pair[1]);
-            if !canonical || typed_args != Some("1") || host_tool_child != Some("1") {
-                return Err(Error::new(
-                    ErrorCode::PolicyDenied,
-                    "Windows Host-tool capabilities require a typed Host-tool child and canonical names",
-                ));
-            }
         }
         if typed_args.is_none()
             && self
@@ -943,6 +953,7 @@ mod tests {
             sealed_tools: vec![],
             network: false,
             nvidia_gpu: false,
+            windows_lpac: Vec::new(),
             limits: None,
         };
         let error = launcher
@@ -1075,73 +1086,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_tool_capability_marker_requires_typed_host_tool_child_and_canonical_names() {
-        #[cfg(windows)]
-        let executable = PathBuf::from(r"C:\Semwright\driver.exe");
-        #[cfg(not(windows))]
-        let executable = PathBuf::from("/tmp/driver");
-        #[cfg(windows)]
-        let helper = PathBuf::from(r"C:\Semwright\sandbox.exe");
-        #[cfg(not(windows))]
-        let helper = PathBuf::from("/tmp/sandbox");
-        let spec = |environment: Vec<(String, String)>| SandboxSpec {
-            kind: SandboxKind::Driver,
-            staged_executable: executable.clone(),
-            helper: helper.clone(),
-            mounts: vec![],
-            args: vec![],
-            environment,
-            sealed_tools: vec![],
-            network: false,
-            nvidia_gpu: false,
-            limits: Some(ResourceLimits {
-                open_files: 32,
-                processes: 8,
-                cpu_seconds: 5,
-                address_space_bytes: 134_217_728,
-                file_size_bytes: 1_048_576,
-            }),
-        };
-        let typed_child = |capabilities: &str| {
-            vec![
-                (SANDBOX_HOST_TOOL_CHILD_ENV.into(), "1".into()),
-                (SANDBOX_HOST_TOOL_TYPED_ARGS_ENV.into(), "1".into()),
-                (
-                    SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV.into(),
-                    capabilities.into(),
-                ),
-            ]
-        };
-        spec(typed_child("lpacCom,registryRead"))
-            .validate()
-            .unwrap();
-        spec(typed_child("registryRead")).validate().unwrap();
-        spec(typed_child("lpacAppExperience,lpacCom,registryRead"))
-            .validate()
-            .unwrap();
-        for invalid in [
-            "",
-            "registryRead,lpacCom",
-            "lpacCom,lpacCom",
-            "internetClient",
-        ] {
-            assert!(spec(typed_child(invalid)).validate().is_err(), "{invalid}");
-        }
-        // A driver process, or a raw-argument tool child, cannot request the capabilities.
-        let mut untyped = typed_child("registryRead");
-        untyped.remove(1);
-        assert!(spec(untyped).validate().is_err());
-        assert!(
-            spec(vec![(
-                SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV.into(),
-                "registryRead".into()
-            )])
-            .validate()
-            .is_err()
-        );
-    }
-
-    #[test]
     fn host_tool_cwd_marker_requires_host_tool_child_marker() {
         #[cfg(windows)]
         let executable = PathBuf::from(r"C:\Semwright\driver.exe");
@@ -1162,6 +1106,7 @@ mod tests {
             sealed_tools: vec![],
             network: false,
             nvidia_gpu: false,
+            windows_lpac: Vec::new(),
             limits: Some(ResourceLimits {
                 open_files: 32,
                 processes: 8,
@@ -1234,6 +1179,7 @@ mod tests {
             sealed_tools: vec![],
             network: false,
             nvidia_gpu: true,
+            windows_lpac: Vec::new(),
             limits: Some(ResourceLimits {
                 open_files: 128,
                 processes: 32,
@@ -1267,6 +1213,52 @@ mod tests {
         spec.nvidia_gpu = false;
         spec.kind = SandboxKind::Driver;
         spec.environment.push((NVIDIA_GPU_ENV.into(), "1".into()));
+        assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn windows_lpac_declarations_belong_only_to_a_host_tool_child() {
+        let mut spec = SandboxSpec {
+            kind: SandboxKind::Driver,
+            staged_executable: PathBuf::from(if cfg!(windows) {
+                r"C:\Semwright\tool.exe"
+            } else {
+                "/tmp/tool"
+            }),
+            helper: PathBuf::from(if cfg!(windows) {
+                r"C:\Semwright\helper.exe"
+            } else {
+                "/tmp/helper"
+            }),
+            mounts: vec![],
+            args: vec![],
+            environment: vec![],
+            sealed_tools: vec![],
+            network: false,
+            nvidia_gpu: false,
+            windows_lpac: vec![WindowsLpacCapability::RegistryRead],
+            limits: Some(ResourceLimits {
+                open_files: 32,
+                processes: 8,
+                cpu_seconds: 5,
+                address_space_bytes: 268_435_456,
+                file_size_bytes: 1_048_576,
+            }),
+        };
+        // A driver process cannot carry a declaration.
+        assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
+        spec.environment
+            .push((SANDBOX_HOST_TOOL_CHILD_ENV.into(), "1".into()));
+        assert!(spec.validate().is_ok());
+        spec.windows_lpac.push(WindowsLpacCapability::ComActivation);
+        assert!(spec.validate().is_ok());
+        spec.windows_lpac
+            .push(WindowsLpacCapability::WindowCreation);
+        assert!(spec.validate().is_ok());
+        spec.windows_lpac.push(WindowsLpacCapability::RegistryRead);
+        assert!(spec.validate().is_err());
+        spec.windows_lpac = vec![WindowsLpacCapability::ComActivation];
+        spec.kind = SandboxKind::Plugin;
         assert_eq!(spec.validate().unwrap_err().code, ErrorCode::PolicyDenied);
     }
 }

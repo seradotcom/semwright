@@ -845,24 +845,31 @@ impl Runner {
                     .await?;
                 let output = context.wait_runtime_tool_job(&job).await?;
                 (output, Some(job))
-            } else if timeout <= Duration::from_secs(30) {
-                let output = context
-                    .execute_runtime_tool_with_cwd("godot", argv.to_vec(), Vec::new(), timeout, cwd)
-                    .await?;
-                (output, None)
-            } else if argv.first().is_some_and(|arg| arg == "--display-driver") {
-                // Windows gives a tool its declared capabilities only through a typed request, and
-                // Godot cannot open the window it records without them.
+            } else if cfg!(windows) {
+                // The Windows tool contract declares LPAC capabilities, which the Host grants only
+                // to typed requests and refuses on raw ones.
                 let args = argv
                     .iter()
                     .cloned()
                     .map(|value| RuntimeToolArg::Literal { value })
                     .collect();
-                let job = context
-                    .start_runtime_tool_job_args("godot", args, Vec::new(), timeout, Some(cwd))
+                if timeout <= Duration::from_secs(30) {
+                    let output = context
+                        .execute_runtime_tool_args("godot", args, Vec::new(), timeout, Some(cwd))
+                        .await?;
+                    (output, None)
+                } else {
+                    let job = context
+                        .start_runtime_tool_job_args("godot", args, Vec::new(), timeout, Some(cwd))
+                        .await?;
+                    let output = context.wait_runtime_tool_job(&job).await?;
+                    (output, Some(job))
+                }
+            } else if timeout <= Duration::from_secs(30) {
+                let output = context
+                    .execute_runtime_tool_with_cwd("godot", argv.to_vec(), Vec::new(), timeout, cwd)
                     .await?;
-                let output = context.wait_runtime_tool_job(&job).await?;
-                (output, Some(job))
+                (output, None)
             } else {
                 let job = context
                     .start_runtime_tool_job("godot", argv.to_vec(), Vec::new(), timeout, Some(cwd))

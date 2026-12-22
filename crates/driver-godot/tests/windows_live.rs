@@ -7,7 +7,7 @@ use semwright_driver_host::{DriverProvider, DriverStartupStderrCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DRIVER_MANIFEST_VERSION, DRIVER_PROTOCOL_VERSION, DriverInterfaces,
     DriverMount, DriverResources, DriverSecretMount, DriverToolMount, Manifest, Transport,
-    WindowsToolCapability,
+    WindowsLpacCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -101,10 +101,10 @@ fn mount(root: &str, read_only: bool) -> DriverMount {
 }
 
 fn tool(root: &str, name: &str, sha256: String, dependencies: &[&str]) -> DriverToolMount {
-    let mut windows_capabilities = vec![WindowsToolCapability::RegistryRead];
+    let mut windows_lpac = vec![WindowsLpacCapability::RegistryRead];
     // Only the engine itself opens a window. The export entry point stays headless.
     if name == "godot" {
-        windows_capabilities.push(WindowsToolCapability::LpacAppExperience);
+        windows_lpac.push(WindowsLpacCapability::WindowCreation);
     }
     DriverToolMount {
         root: root.into(),
@@ -115,7 +115,7 @@ fn tool(root: &str, name: &str, sha256: String, dependencies: &[&str]) -> Driver
         dependencies: dependencies.iter().map(|value| (*value).into()).collect(),
         nvidia_gpu: false,
         resources: None,
-        windows_capabilities,
+        windows_lpac,
     }
 }
 

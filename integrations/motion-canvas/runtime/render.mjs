@@ -721,32 +721,29 @@ async function main() {
     };
     if (process.platform === 'win32') await installWindowsNullFreeSpawn();
     context = engine === 'chromium'
-      ? await chromium.launchPersistentContext(profile, {
-        headless:true,
-        executablePath:browser,
-        viewport:{width:config.width,height:config.height},
-        serviceWorkers:'block',
-        // The Driver Host sandbox is the isolation boundary; the browser's own sandbox
-        // would need child processes the AppContainer forbids.
-        chromiumSandbox:false,
-        args:['--disable-gpu','--enable-features=NetworkServiceInProcess2',
-          // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
-          // treats as fatal; crash reporting has no use inside the render sandbox anyway.
-          '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',
-          '--disable-background-networking','--disable-component-update',
-          // Without a log destination Chrome opens debug.log beside its executable or in
-          // the working directory, which the sandbox denies; send errors to stderr instead.
-          '--enable-logging=stderr','--log-level=2'],
-        env:{...launchEnv,CHROME_HEADLESS:'1'},
-      })
-      : await firefox.launchPersistentContext(profile, {
-        headless:true,
-        executablePath:browser,
-        viewport:{width:config.width,height:config.height},
-        serviceWorkers:'block',
-        firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
-        env:launchEnv,
-      });
+        ? await chromium.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          // The Driver Host sandbox is the isolation boundary; the browser's own sandbox
+          // would need child processes the AppContainer forbids.
+          chromiumSandbox:false,
+          args:['--disable-gpu','--enable-features=NetworkServiceInProcess2',
+            // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
+            // treats as fatal; crash reporting has no use inside the render sandbox anyway.
+            '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',
+            '--disable-background-networking','--disable-component-update'],
+          env:{...launchEnv,CHROME_HEADLESS:'1'},
+        })
+        : await firefox.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
+          env:launchEnv,
+        });
     page = context.pages()[0];
     if (!page) fail('browser persistent context exposed no startup page');
     page.on('pageerror', error => note('pageerror', error));
