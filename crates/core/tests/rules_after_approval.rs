@@ -1,0 +1,196 @@
+//! The owner's rules can change while an approval question is open. The rules in force when an
+//! operation is about to run decide, not the ones the question was asked under.
+use async_trait::async_trait;
+use semwright_backends::fake::FakeDesktop;
+use semwright_core::{Approval, ApprovalAnswer, Approver, Broker, audit::Audit};
+use semwright_policy::{AppAccess, Policy, PolicyConfig, Profile, ProjectPolicy, Setting};
+use semwright_types::{AppIdentity, Envelope, ErrorCode, ExecuteRequest, Result, unique_id};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+/// Approves once, after the test has had time to act while the question is open.
+#[derive(Default)]
+struct Owner {
+    asked: Notify,
+    answer: Notify,
+}
+#[async_trait]
+impl Approver for Owner {
+    async fn approve(&self, _: Approval, _: CancellationToken) -> Result<ApprovalAnswer> {
+        self.asked.notify_one();
+        self.answer.notified().await;
+        Ok(ApprovalAnswer::Once)
+    }
+}
+
+struct Fixture {
+    broker: Arc<Broker>,
+    desktop: Arc<FakeDesktop>,
+    owner: Arc<Owner>,
+    session: String,
+    editor: AppIdentity,
+    _dir: tempfile::TempDir,
+}
+impl Fixture {
+    /// A project that may look at one editor and asks before changing it.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+        let desktop = Arc::new(FakeDesktop::new());
+        let owner = Arc::new(Owner::default());
+        let broker = Broker::new(
+            Policy::new(PolicyConfig {
+                profile: Profile::Desktop,
+                ..Default::default()
+            })
+            .unwrap(),
+            vec![desktop.clone()],
+            audit,
+            owner.clone(),
+            None,
+            json!({"fixture":true}),
+            true,
+        )
+        .unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        broker
+            .configure_project_policies(&dir.path().join("permissions"))
+            .unwrap();
+        let editor = AppIdentity {
+            executable: "/opt/fixture/editor".into(),
+            package: None,
+            pid: 4242,
+            started: 7,
+        };
+        desktop.set_program(Some(editor.clone()));
+        let mut policy = ProjectPolicy::start_working(
+            "demo",
+            "Demo",
+            std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+            Vec::<String>::new(),
+        )
+        .unwrap();
+        policy.apps.insert(
+            editor.app_key(),
+            AppAccess {
+                look: Setting::Allow,
+                edit: Setting::Ask,
+                executable: None,
+            },
+        );
+        let session = unique_id();
+        let projects = broker.projects().unwrap();
+        projects.confirm(&policy).unwrap();
+        projects.bind(&session, "demo", None).unwrap();
+        Self {
+            broker,
+            desktop,
+            owner,
+            session,
+            editor,
+            _dir: dir,
+        }
+    }
+    async fn call(&self, command: &str, args: Value) -> Envelope {
+        self.broker
+            .clone()
+            .execute(
+                self.session.clone(),
+                unique_id(),
+                ExecuteRequest {
+                    command: command.into(),
+                    args,
+                    dry_run: false,
+                    backend: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+    async fn export_button(&self) -> Value {
+        let found = self
+            .call(
+                "ui.find",
+                json!({"selector":{"name":{"op":"exact","value":"Export"}}}),
+            )
+            .await;
+        assert!(found.ok, "{found:?}");
+        json!({"ref":found.data.unwrap()["nodes"][0]["ref"]})
+    }
+    fn set_editor(&self, look: Setting, edit: Setting) {
+        let projects = self.broker.projects().unwrap();
+        let mut policy = (*projects.active(&self.session).unwrap().policy).clone();
+        policy.apps.insert(
+            self.editor.app_key(),
+            AppAccess {
+                look,
+                edit,
+                executable: None,
+            },
+        );
+        projects.confirm(&policy).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_late_approval_does_not_outlive_a_rule_that_now_denies() {
+    let f = Fixture::new();
+    let button = f.export_button().await;
+    let (result, ()) = tokio::join!(f.call("ui.invoke", button.clone()), async {
+        f.owner.asked.notified().await;
+        f.set_editor(Setting::Allow, Setting::Deny);
+        f.owner.answer.notify_one();
+    });
+    let error = result.error.unwrap();
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+    assert_eq!(f.desktop.invocations(), 0);
+
+    // The refusal is the one the rule gives when it is asked first.
+    let again = f.call("ui.invoke", button).await.error.unwrap();
+    assert_eq!(again.message, error.message);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_approval_still_runs_when_the_rules_did_not_take_it_away() {
+    let f = Fixture::new();
+    let button = f.export_button().await;
+    let (result, ()) = tokio::join!(f.call("ui.invoke", button), async {
+        f.owner.asked.notified().await;
+        // Another change to the project is not a reason to lose the answer.
+        f.set_editor(Setting::Ask, Setting::Ask);
+        f.owner.answer.notify_one();
+    });
+    assert!(result.ok, "{result:?}");
+    assert_eq!(f.desktop.invocations(), 1);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_operation_that_waited_behind_a_question_follows_the_rules_of_now() {
+    for (look, code) in [
+        (Setting::Deny, ErrorCode::PolicyDenied),
+        (Setting::Ask, ErrorCode::ConsentRequired),
+    ] {
+        let f = Fixture::new();
+        let button = f.export_button().await;
+        let looking = async {
+            f.owner.asked.notified().await;
+            let look_at = f.call("ui.inspect", button.clone());
+            let owner = async {
+                // Long enough for the read to pass its first check and queue.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                f.set_editor(look, Setting::Ask);
+                f.owner.answer.notify_one();
+            };
+            tokio::join!(look_at, owner).0
+        };
+        let (_, looked) = tokio::join!(f.call("ui.invoke", button.clone()), looking);
+        let error = looked.error.unwrap();
+        assert_eq!(error.code, code, "{error:?}");
+        f.broker.shutdown().await;
+    }
+}
