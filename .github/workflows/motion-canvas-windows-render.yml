@@ -1,7 +1,16 @@
 name: Motion Canvas Windows render
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   workflow_dispatch:
+  # Pull requests can only read caches saved by their own branch or by main, so
+  # main has to build Node once for every branch to reuse it.
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/windows-node/**'
+      - '.github/workflows/motion-canvas-windows-render.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-motion-canvas/**'
       - 'crates/driver-host/**'
@@ -18,6 +27,7 @@ defaults:
 
 jobs:
   windows-node:
+    if: ${{ github.event.pull_request.draft != true }}
     # A source build takes hours; never cancel one that is running, reuse it from cache.
     # Node 22's vcbuild only finds Visual Studio 2022, which windows-2022 provides.
     runs-on: windows-2022
@@ -54,6 +64,7 @@ jobs:
           retention-days: 3
 
   windows-render:
+    if: ${{ github.event_name != 'push' && github.event.pull_request.draft != true }}
     needs: windows-node
     runs-on: windows-2025
     timeout-minutes: 60
