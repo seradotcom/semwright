@@ -627,6 +627,7 @@ impl HostToolExecutor for HostToolBroker {
         let mut spec = self.template.clone();
         spec.staged_executable = tool.staged.0.clone();
         spec.args = prepared_args;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -723,12 +724,11 @@ impl HostToolExecutor for HostToolBroker {
             Some(limit) => ResourceLimits {
                 open_files: limit.open_files,
                 processes: limit.processes,
-                cpu_seconds: limit
-                    .cpu_seconds
-                    .min(timeout_cpu_seconds)
+                cpu_seconds: tool_cpu_seconds(&limit, timeout_cpu_seconds)
                     .min(remaining_operation_cpu.unwrap_or(u64::MAX)),
                 address_space_bytes: limit.address_space_bytes,
                 file_size_bytes: limit.file_size_bytes,
+                writable_memory_bytes: limit.writable_memory_bytes,
             },
             None => ResourceLimits {
                 open_files: 64,
@@ -736,6 +736,7 @@ impl HostToolExecutor for HostToolBroker {
                 cpu_seconds: timeout_cpu_seconds.min(remaining_operation_cpu.unwrap_or(u64::MAX)),
                 address_space_bytes: 512 * 1024 * 1024,
                 file_size_bytes: 16 * 1024 * 1024,
+                writable_memory_bytes: None,
             },
         });
 
@@ -910,6 +911,7 @@ impl HostToolExecutor for HostToolBroker {
         let mut spec = self.template.clone();
         spec.staged_executable = tool.staged.0.clone();
         spec.args = prepared_args;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -989,12 +991,57 @@ impl HostToolExecutor for HostToolBroker {
     }
 }
 
+/// Apply a tool's declared workload. The memory it can write stays at the
+/// driver's own bound, and only the reservation around it grows.
+fn apply_tool_workload(
+    limits: Option<&mut ResourceLimits>,
+    contract: &DriverToolMount,
+) -> Result<()> {
+    let Some(resources) = contract.resources.as_ref().filter(|_| !contract.nvidia_gpu) else {
+        return Ok(());
+    };
+    let limits = limits.ok_or_else(|| {
+        Error::new(
+            ErrorCode::PolicyDenied,
+            "Tool workload requires an existing bounded resource template",
+        )
+    })?;
+    if resources.open_files != limits.open_files
+        || resources.processes != limits.processes
+        || resources.operation_cpu_seconds != 0
+        || resources.cpu_seconds < limits.cpu_seconds
+        || resources.address_space_bytes < limits.address_space_bytes
+        || resources.file_size_bytes < limits.file_size_bytes
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Tool workload may only widen address space, CPU seconds and file size",
+        ));
+    }
+    limits.writable_memory_bytes = Some(limits.address_space_bytes);
+    limits.address_space_bytes = resources.address_space_bytes;
+    limits.cpu_seconds = resources.cpu_seconds;
+    limits.file_size_bytes = resources.file_size_bytes;
+    Ok(())
+}
+
+/// CPU seconds for one tool process. A declared workload keeps its own bound,
+/// because parallel encoders spend more CPU than wall time and the deadline
+/// still ends the whole process tree.
+fn tool_cpu_seconds(limits: &ResourceLimits, deadline: u64) -> u64 {
+    if limits.writable_memory_bytes.is_some() {
+        limits.cpu_seconds
+    } else {
+        limits.cpu_seconds.min(deadline)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn apply_linux_gpu_tool_resources(
     spec: &mut SandboxSpec,
     contract: &DriverToolMount,
 ) -> Result<()> {
-    let Some(resources) = &contract.resources else {
+    let Some(resources) = contract.resources.as_ref().filter(|_| contract.nvidia_gpu) else {
         return Ok(());
     };
     if !spec.nvidia_gpu || !contract.nvidia_gpu || contract.name != "blender-session-runner" {
@@ -1203,6 +1250,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
         spec.args = prepared_args;
         spec.nvidia_gpu = self.nvidia_gpu && contract.nvidia_gpu;
         apply_linux_gpu_tool_resources(&mut spec, contract)?;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let voice_profile = self.voice_profile_scripts.for_tool(name)?;
         let mut selected_mounts = contract
             .mounts
@@ -1289,9 +1337,10 @@ impl HostToolExecutor for LinuxHostToolBroker {
             Some(limit) => ResourceLimits {
                 open_files: limit.open_files,
                 processes: limit.processes,
-                cpu_seconds: limit.cpu_seconds.min(timeout_cpu_seconds),
+                cpu_seconds: tool_cpu_seconds(&limit, timeout_cpu_seconds),
                 address_space_bytes: limit.address_space_bytes,
                 file_size_bytes: limit.file_size_bytes,
+                writable_memory_bytes: limit.writable_memory_bytes,
             },
             None => ResourceLimits {
                 open_files: 64,
@@ -1299,6 +1348,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
                 cpu_seconds: timeout_cpu_seconds,
                 address_space_bytes: 512 * 1024 * 1024,
                 file_size_bytes: 16 * 1024 * 1024,
+                writable_memory_bytes: None,
             },
         });
 
@@ -1433,6 +1483,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
         spec.args = prepared_args;
         spec.nvidia_gpu = self.nvidia_gpu && contract.nvidia_gpu;
         apply_linux_gpu_tool_resources(&mut spec, contract)?;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -3815,6 +3866,7 @@ fn sandbox_spec(
             cpu_seconds: manifest.resources.cpu_seconds,
             address_space_bytes: manifest.resources.address_space_bytes,
             file_size_bytes: manifest.resources.file_size_bytes,
+            writable_memory_bytes: None,
         }),
     })
 }
@@ -3942,6 +3994,7 @@ fn sandbox_spec_windows(
             cpu_seconds: manifest.resources.cpu_seconds,
             address_space_bytes: manifest.resources.address_space_bytes,
             file_size_bytes: manifest.resources.file_size_bytes,
+            writable_memory_bytes: None,
         }),
     })
 }
@@ -6046,7 +6099,7 @@ mod tests {
         for change in 0..4 {
             let mut denied = contract.clone();
             match change {
-                0 => denied.nvidia_gpu = false,
+                0 => denied.resources.as_mut().unwrap().cpu_seconds += 1,
                 1 => denied.name = "mlt-render".into(),
                 2 => denied.resources.as_mut().unwrap().address_space_bytes += 1,
                 _ => denied.resources.as_mut().unwrap().processes += 1,
@@ -6068,6 +6121,51 @@ mod tests {
             child.limits.as_ref().unwrap().address_space_bytes,
             4_294_967_296
         );
+    }
+
+    #[test]
+    fn tool_workload_reserves_more_without_writing_more() {
+        let driver = ResourceLimits {
+            open_files: 256,
+            processes: 128,
+            cpu_seconds: 300,
+            address_space_bytes: 4_294_967_296,
+            file_size_bytes: 1_073_741_824,
+            writable_memory_bytes: None,
+        };
+        let mut contract = DriverToolMount {
+            root: "browser-runner".into(),
+            name: "browser-runner".into(),
+            sha256: "a".repeat(64),
+            mounts: vec![],
+            system_config: vec![],
+            dependencies: vec![],
+            nvidia_gpu: false,
+            resources: Some(semwright_driver_sdk::DriverResources {
+                open_files: 256,
+                processes: 128,
+                cpu_seconds: 7_200,
+                operation_cpu_seconds: 0,
+                address_space_bytes: 274_877_906_944,
+                file_size_bytes: 8_589_934_592,
+            }),
+        };
+        let mut limits = driver.clone();
+        apply_tool_workload(Some(&mut limits), &contract).unwrap();
+        assert_eq!(limits.writable_memory_bytes, Some(4_294_967_296));
+        assert_eq!(limits.address_space_bytes, 274_877_906_944);
+        assert_eq!(limits.file_size_bytes, 8_589_934_592);
+        assert_eq!(tool_cpu_seconds(&limits, 600), 7_200);
+        assert_eq!(tool_cpu_seconds(&driver, 60), 60);
+
+        contract.resources.as_mut().unwrap().processes += 1;
+        assert!(apply_tool_workload(Some(&mut driver.clone()), &contract).is_err());
+        assert!(apply_tool_workload(None, &contract).is_err());
+        contract.resources = None;
+        let mut limits = driver.clone();
+        apply_tool_workload(Some(&mut limits), &contract).unwrap();
+        assert_eq!(limits.writable_memory_bytes, None);
+        assert_eq!(limits.address_space_bytes, driver.address_space_bytes);
     }
 
     #[test]

@@ -916,6 +916,13 @@ impl StderrHostFixture {
     }
 
     async fn connect_with_custody(custody: Option<HostStdinCustody>) -> Self {
+        Self::connect_with(custody, None).await
+    }
+
+    async fn connect_with(
+        custody: Option<HostStdinCustody>,
+        workload: Option<DriverResources>,
+    ) -> Self {
         assert!(Path::new("/usr/bin/bwrap").is_file());
         let binary_dir = tempfile::tempdir().unwrap();
         let driver = binary_dir.path().join("driver");
@@ -948,8 +955,10 @@ impl StderrHostFixture {
         ];
         let state = tempfile::tempdir().unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut manifest = manifest(driver, digest(&tool), 7);
+        manifest.tools[0].resources = workload;
         let provider = DriverProvider::connect_with_gpu_and_stdin_custody(
-            manifest(driver, digest(&tool), 7),
+            manifest,
             state.path(),
             &sandbox_helper(),
             &roots,
@@ -1035,6 +1044,31 @@ impl StderrHostFixture {
 
     async fn shutdown(&self) {
         Provider::shutdown(self.provider.as_ref()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires real Bubblewrap + Landlock support"]
+async fn linux_v7_runtime_tool_workload_reserves_without_writing_more() {
+    let workload = DriverResources {
+        open_files: 128,
+        processes: 16,
+        cpu_seconds: 3_600,
+        operation_cpu_seconds: 0,
+        address_space_bytes: 256 * 1024 * 1024 * 1024,
+        file_size_bytes: 2 * 1024 * 1024 * 1024,
+    };
+    // The driver's own 512 MiB still bounds what the tool can write.
+    for (workload, expected) in [
+        (None, "reserve=0 small=1 large=0"),
+        (Some(workload), "reserve=1 small=1 large=0"),
+    ] {
+        let fixture = StderrHostFixture::connect_with(None, workload).await;
+        let job = fixture.start("memory", false).await;
+        let terminal = fixture.terminal(&job).await;
+        assert_eq!(terminal["state"], "succeeded", "{terminal}");
+        assert_eq!(terminal["stderr"], expected);
+        fixture.shutdown().await;
     }
 }
 

@@ -214,6 +214,10 @@
   A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
   operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
   other risk.
+- Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
+  reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
+  startup than the default limit, so they could not run before. Writable memory, network and
+  file access keep the driver's own bounds.
 
 ## 1.1.0
 

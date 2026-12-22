@@ -152,6 +152,7 @@ mod tests {
                 cpu_seconds: 20,
                 address_space_bytes: 512 * 1024 * 1024,
                 file_size_bytes: 16 * 1024 * 1024,
+                writable_memory_bytes: None,
             }),
         };
         assert!(!MacSandbox.available(Path::new("/tmp/helper")));
