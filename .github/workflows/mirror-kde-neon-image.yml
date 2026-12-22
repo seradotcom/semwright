@@ -1,0 +1,66 @@
+name: Mirror the KDE neon test image
+# KDE removes older images from its registry, which breaks a digest pin within
+# days. This copies one image, unchanged, to this repository's container
+# registry, so the Plasma Wayland live job can keep pinning it.
+#
+# To move to a newer image: run this on main with the new digest, then update
+# the digest in live-plasma.yml.
+defaults:
+  run:
+    shell: bash
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: 'Digest of the linux/amd64 image in the KDE registry (sha256:...)'
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: mirror-kde-neon-image
+  cancel-in-progress: false
+env:
+  SOURCE: invent-registry.kde.org/neon/docker-images/plasma
+  TARGET: ghcr.io/${{ github.repository_owner }}/kde-neon-plasma-ci
+
+jobs:
+  mirror:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    env:
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - name: Check the source image
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::digest must be sha256: followed by 64 lowercase hex digits"
+            exit 1
+          fi
+          platform="$(skopeo inspect --config "docker://$SOURCE@$DIGEST" \
+            | jq -r '.os + "/" + .architecture')"
+          if [[ "$platform" != linux/amd64 ]]; then
+            echo "::error::expected a linux/amd64 image, got $platform"
+            exit 1
+          fi
+
+      - name: Copy the image without changing its digest
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          hex="${DIGEST#sha256:}"
+          tag="user-${hex:0:12}"
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_TOKEN"
+          trap 'skopeo logout ghcr.io' EXIT
+          skopeo copy --preserve-digests --retry-times 3 \
+            "docker://$SOURCE@$DIGEST" "docker://$TARGET:$tag"
+          copied="$(skopeo inspect --format '{{.Digest}}' "docker://$TARGET:$tag")"
+          if [[ "$copied" != "$DIGEST" ]]; then
+            echo "::error::the copy has digest $copied, expected $DIGEST"
+            exit 1
+          fi
+          echo "Copied to \`$TARGET@$DIGEST\` (tag \`$tag\`)." >> "$GITHUB_STEP_SUMMARY"
