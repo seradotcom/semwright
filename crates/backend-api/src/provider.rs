@@ -137,6 +137,10 @@ pub trait Provider: Send + Sync {
     ) -> Result<Option<semwright_types::AppIdentity>> {
         Ok(None)
     }
+    /// See [`Backend::app_named`].
+    async fn app_named(&self, _app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
     /// See [`Backend::ui_action_target`].
     async fn ui_action_target(
         &self,
@@ -243,6 +247,9 @@ impl Provider for NativeProvider {
         target: &NativeTarget,
     ) -> Result<Option<semwright_types::AppIdentity>> {
         self.backend.app_identity(target).await
+    }
+    async fn app_named(&self, app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        self.backend.app_named(app).await
     }
     async fn ui_action_target(
         &self,
