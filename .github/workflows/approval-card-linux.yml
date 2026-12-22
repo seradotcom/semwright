@@ -1,0 +1,57 @@
+name: Approval card on Linux displays
+defaults:
+  run:
+    shell: bash
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/approval-surface/**'
+      - '.github/workflows/approval-card-linux.yml'
+  pull_request:
+    paths:
+      - 'crates/approval-surface/**'
+      - '.github/workflows/approval-card-linux.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: approval-card-linux-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  displays:
+    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: approval-card-linux
+      - name: Install displays without a screen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xserver-xephyr sway foot grim fonts-dejavu-core
+      - name: Build
+        run: cargo test --locked -p semwright-approval-surface --no-run
+      - name: X11
+        run: >-
+          timeout --signal=TERM --kill-after=5s 120s
+          cargo test --locked -p semwright-approval-surface --test x11_display
+          -- --ignored --nocapture --test-threads=1
+      - name: Wayland
+        run: >-
+          timeout --signal=TERM --kill-after=5s 120s
+          cargo test --locked -p semwright-approval-surface --test wayland_display
+          -- --ignored --nocapture --test-threads=1
