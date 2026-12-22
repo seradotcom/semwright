@@ -1,16 +1,19 @@
 //! Draws the card into a picture the window layers copy to the screen.
 use crate::{
+    Indicator,
     card::{
         Card, DETAILS_INSET, ICON, ICON_TILE, LAST_CALL, MARK, PADDING, Part, Press, Rect, STRIPE,
         toggle_label,
     },
     text::{Fonts, Place, Style},
-    theme::{Color, MARK_BLUE, MARK_CREAM, Theme},
+    theme::{
+        BADGE_PAUSED, BADGE_WAITING, BADGE_WORKING, BLACK, Color, MARK_BLUE, MARK_CREAM, Theme,
+    },
 };
 use std::time::Instant;
 use tiny_skia::{
-    FillRule, FilterQuality, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
-    Stroke, Transform,
+    BlendMode, FillRule, FilterQuality, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap,
+    PixmapPaint, Stroke, Transform,
 };
 
 /// A program's icon: `width * height` RGBA pixels, not premultiplied.
@@ -147,6 +150,11 @@ fn draw_mark(pixmap: &mut Pixmap, left: i32, top: i32, size: i32) {
             None,
         );
     }
+    draw_glyph(pixmap, left, top, size, MARK_CREAM);
+}
+
+/// The figure inside the mark.
+fn draw_glyph(pixmap: &mut Pixmap, left: i32, top: i32, size: i32, color: Color) {
     let mut path = PathBuilder::new();
     path.move_to(28.0, 11.0);
     path.line_to(14.0, 11.0);
@@ -169,8 +177,61 @@ fn draw_mark(pixmap: &mut Pixmap, left: i32, top: i32, size: i32) {
         };
         let unit = size as f32 / 40.0;
         let place = Transform::from_scale(unit, unit).post_translate(left as f32, top as f32);
-        pixmap.stroke_path(&path, &paint(MARK_CREAM), &stroke, place, None);
+        pixmap.stroke_path(&path, &paint(color), &stroke, place, None);
     }
+}
+
+/// The status icon, `size` pixels wide: the mark, with a dot while Semwright works, a larger one
+/// while a question waits, and two bars while paused. `plain` is one color on a clear
+/// background, for menu bars that color icons themselves.
+pub(crate) fn status_icon(size: i32, indicator: Indicator, plain: bool) -> Option<Pixmap> {
+    let side = u32::try_from(size).ok()?;
+    let mut icon = Pixmap::new(side, side)?;
+    if plain {
+        draw_glyph(&mut icon, 0, 0, size, BLACK);
+    } else {
+        draw_mark(&mut icon, 0, 0, size);
+    }
+    let unit = size as f32 / 40.0;
+    let identity = Transform::identity();
+    let (radius, color) = match indicator {
+        Indicator::Idle => return Some(icon),
+        Indicator::Working => (7.0, BADGE_WORKING),
+        Indicator::Waiting => (10.0, BADGE_WAITING),
+        Indicator::Paused => (10.0, BADGE_PAUSED),
+    };
+    let center = (39.0 - radius) * unit;
+    let circle = |radius: f32| PathBuilder::from_circle(center, center, radius * unit);
+    // A clear ring keeps the badge apart from the figure behind it.
+    let clear = Paint {
+        blend_mode: BlendMode::Clear,
+        ..paint(BLACK)
+    };
+    icon.fill_path(
+        &circle(radius + 2.0)?,
+        &clear,
+        FillRule::Winding,
+        identity,
+        None,
+    );
+    let color = if plain { BLACK } else { color };
+    icon.fill_path(
+        &circle(radius)?,
+        &paint(color),
+        FillRule::Winding,
+        identity,
+        None,
+    );
+    if indicator == Indicator::Paused {
+        let inside = if plain { clear } else { paint(MARK_CREAM) };
+        for left in [-4.0, 1.0] {
+            let left = center + left * unit;
+            let bar =
+                tiny_skia::Rect::from_xywh(left, center - 5.0 * unit, 3.0 * unit, 10.0 * unit)?;
+            icon.fill_rect(bar, &inside, identity, None);
+        }
+    }
+    Some(icon)
 }
 
 /// The small arrow after "Details", down when it opens and up when it closes.
