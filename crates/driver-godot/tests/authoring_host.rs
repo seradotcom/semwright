@@ -79,9 +79,12 @@ fn fixture() -> Fixture {
             .unwrap();
     let runtime_sha256 = digest(&runtime);
     if let Some(templates) = std::env::var_os("SEMWRIGHT_TEST_GODOT_EXPORT_TEMPLATES") {
+        // The templates archive names the version Godot looks them up under.
+        let version = std::fs::read_to_string(Path::new(&templates).join("version.txt")).unwrap();
         let destination = artifacts
             .path()
-            .join(".semwright-home/data/godot/export_templates/4.7.2.stable");
+            .join(".semwright-home/data/godot/export_templates")
+            .join(version.trim());
         copy_tree(&PathBuf::from(templates), &destination);
     }
     std::fs::write(
