@@ -5,7 +5,7 @@ use semwright_driver_sdk::{
     DriverChildEvent,
     continuity::{ConnectionState, ContinuityStamp},
 };
-use semwright_types::{Error, ErrorCode, FileRefusal, Result};
+use semwright_types::{Error, ErrorCode, FileRefusal, Result, SceneRefusal};
 use serde_json::{Value, json};
 use sha2::Sha256;
 #[cfg(unix)]
@@ -692,15 +692,7 @@ where
                             )
                         })
                     } else {
-                        let code = response
-                            .get("code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("backend_failed");
-                        let message = response
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Godot operation failed");
-                        Err(refused(code, message))
+                        Err(response_error(&response))
                     };
                     let _ = call.reply.send(result);
                 }
@@ -826,7 +818,24 @@ fn forward_event(
 /// that nothing was changed.
 const STAMP_IS_OLD: &str = "Godot editor state changed";
 
-fn refused(code: &str, message: &str) -> Error {
+/// The error an editor response reports. A refusal that carries its typed detail is worded from it,
+/// so it stays readable past the driver host, which redacts free text.
+fn response_error(response: &Value) -> Error {
+    if let Some(refusal) = response
+        .get("refusal")
+        .and_then(|detail| serde_json::from_value::<SceneRefusal>(detail.clone()).ok())
+        .and_then(SceneRefusal::into_error)
+    {
+        return refusal;
+    }
+    let code = response
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("backend_failed");
+    let message = response
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Godot operation failed");
     if code == "conflict" && message == STAMP_IS_OLD {
         return FileRefusal::SceneChanged.into_error();
     }
@@ -964,15 +973,40 @@ fn protocol<E: std::fmt::Display>(_: E) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_typed_refusal_words_the_error_and_a_malformed_one_falls_back() {
+        let mut response = json!({
+            "ok": false, "code": "permission_denied", "message": "the change was refused",
+            "refusal": {
+                "reason": "broken_references", "subject": "Door", "count": 1,
+                "names": ["remote_path of Follow"],
+            },
+        });
+        let error = response_error(&response);
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("remote_path of Follow"));
+        assert!(error.scene_refusal.is_some());
+
+        response["refusal"]["count"] = json!(3);
+        let error = response_error(&response);
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(error.message, "the change was refused");
+        assert!(error.scene_refusal.is_none());
+    }
 
     #[test]
     fn an_old_stamp_says_that_nothing_was_changed() {
-        let error = refused("conflict", STAMP_IS_OLD);
+        let conflict = |message: &str| {
+            response_error(&json!({"ok": false, "code": "conflict", "message": message}))
+        };
+        let error = conflict(STAMP_IS_OLD);
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(error.file_refusal, Some(FileRefusal::SceneChanged));
         assert!(error.outcome_known);
         // Other conflicts can come after something was done, so they stay as the add-on sent them.
-        let error = refused("conflict", "group is already set");
+        let error = conflict("group is already set");
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(error.file_refusal.is_none());
         let addon = include_str!("../../../integrations/godot/addons/semwright/plugin.gd");
