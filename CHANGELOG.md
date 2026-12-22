@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Blender: asking for something that does not exist, such as a mistyped property, object or file name,
+  no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
+  every unsaved change in it was lost.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Godot 4.8 is certified on Linux next to 4.7.2.
@@ -67,6 +70,12 @@
   web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
   or Run still ask. See
   [App permissions](docs/permissions.md#app-permissions-windows).
+- Blender: the first command of a session waits up to 60 seconds for Blender to start, and only then
+  does its own time begin. Before, the wait counted against the command, so a slow first start, which
+  is common on Windows, ended in a timeout and closed the Blender that was about to answer.
+- Blender sessions run inside the Windows Driver Host sandbox, as they do on Linux: objects, Cycles
+  renders, images from the workspace and saving. Setup is in
+  [Blender on Windows](crates/driver-blender/README.md#windows).
 - Windows: a UI reference no longer goes stale because another application's windows changed.
   An approved action failed with `StaleReference` when anything on the desktop moved while the
   person read the question, including Semwright's own window. References still end when their
@@ -95,7 +104,9 @@
   it before it could be read.
 - The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
   look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
-  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  broker does not show it yet, and it has not been tested by a person at a real Mac. It comes with
+  a status icon to pause and stop agent work, and on Linux it follows dark mode, notices a person
+  on GNOME and can ask Wayland desktops for the stop shortcut. See
   [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never

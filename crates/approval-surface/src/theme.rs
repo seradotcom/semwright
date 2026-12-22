@@ -42,6 +42,10 @@ pub(crate) struct Theme {
 
 pub(crate) const MARK_BLUE: Color = rgb(0x23, 0x4e, 0xa2);
 pub(crate) const MARK_CREAM: Color = rgb(0xfa, 0xf7, 0xef);
+pub(crate) const BLACK: Color = rgb(0, 0, 0);
+pub(crate) const BADGE_WORKING: Color = rgb(0x2e, 0xa0, 0x5b);
+pub(crate) const BADGE_WAITING: Color = rgb(0xf0, 0x9a, 0x1a);
+pub(crate) const BADGE_PAUSED: Color = rgb(0x6b, 0x72, 0x80);
 
 const LIGHT: Theme = Theme {
     background: rgb(255, 254, 250),
