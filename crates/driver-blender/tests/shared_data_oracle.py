@@ -32,8 +32,12 @@ def load(name):
 
 semantic = load("semantic")
 sys.path.insert(0, str(SOURCE.parents[2] / "adapters" / "blender"))
+from semwright_blender import validation  # noqa: E402
 from semwright_blender.commands import Commands  # noqa: E402
 from semwright_blender.validation import CommandError  # noqa: E402
+
+sys.modules["semwright_blender_runtime.validation"] = validation
+authoring_native = load("authoring_native")
 
 workspace = Path(tempfile.mkdtemp(prefix="semwright-shared-")).resolve(strict=True)
 store = semantic.SemanticStore(bpy, workspace)
@@ -495,6 +499,73 @@ def test_material_assign_changes_one_object_only():
     print("material assign changes one object only: ok")
 
 
+def test_managed_objects_check_materials_held_by_the_object():
+    """The managed authoring profile accepts only its own materials, whichever side of a slot holds them."""
+    calls = Commands(bpy, workspace)
+    runtime = authoring_native.AuthoringRuntime(bpy, calls, store)
+    transform = {"translation": [0, 0, 0], "rotation": [0, 0, 0], "scale": [1, 1, 1]}
+
+    def material(name):
+        return {"kind": "material", "island": "room", "material": {
+            "id": name, "base_color": RED, "opacity": 1.0, "roughness": 0.5, "metallic": 0.0,
+            "emission_color": RED, "emission_strength": 0.0}}
+
+    def entity(name, shape, materials=("wood",)):
+        return {"kind": "entity", "island": "room", "meters_per_unit": 1.0, "entity": {
+            "id": name, "name": name, "shape": shape, "transform": transform, "materials": list(materials), "modifiers": []}}
+
+    def managed():
+        reset()
+        for root in (bpy.data.collections, bpy.data.curves):
+            for item in list(root):
+                root.remove(item)
+        rail = {"kind": "curve", "points": [[0, 0, 0], [1, 0, 0]], "cyclic": False, "extrude": 0.0, "bevel_depth": 0.1, "bevel_resolution": 1}
+        for operation in (
+            {"kind": "collection", "island": "room", "name": "Room"}, material("wood"), material("paint"),
+            entity("chair", {"kind": "box", "size": [1, 1, 1]}),
+            entity("twin", {"kind": "mesh_instance", "source": "chair"}, ()),
+            entity("table", {"kind": "box", "size": [2, 1, 1]}), entity("rail", rail),
+        ):
+            runtime.apply(operation)
+        bpy.data.materials.new("Foreign").use_nodes = True
+        runtime._closed("room")
+
+    def hold(name, held):
+        slot = runtime.entity("room", name).material_slots[0]
+        slot.link = "OBJECT"
+        slot.material = held
+
+    def refused(name):
+        try:
+            runtime._closed("room")
+        except CommandError as error:
+            assert error.code == "PolicyDenied" and "material dependency" in str(error), (name, error.code, str(error))
+            return
+        raise AssertionError(f"a foreign material held by {name} was accepted")
+
+    managed()
+    calls("blender.material.assign", {"object": runtime.entity("room", "twin").name, "material": "Foreign"})
+    assert runtime.entity("room", "twin").material_slots[0].link == "OBJECT"
+    refused("twin")
+    for name in ("table", "rail"):
+        for held in (bpy.data.materials["Foreign"], None):
+            managed()
+            hold(name, bpy.data.materials["Foreign"] if held else None)
+            refused(name)
+
+    # A managed material held by the Object is a visible change, and new slots replace it.
+    managed()
+    before = runtime.snapshot("room")["fingerprint"]
+    hold("table", runtime.material("room", "paint"))
+    runtime._closed("room")
+    assert runtime.snapshot("room")["fingerprint"] != before, "a material held by the Object went unnoticed"
+    runtime.apply({"kind": "material_slots", "island": "room", "entity": "table", "materials": ["wood"]})
+    slot = runtime.entity("room", "table").material_slots[0]
+    assert (slot.link, slot.material) == ("DATA", runtime.material("room", "wood")), (slot.link, slot.material)
+    assert runtime.snapshot("room")["fingerprint"] == before
+    print("managed objects check materials held by the object: ok")
+
+
 test_shared_material_refused_with_names()
 test_allow_shared_changes_all()
 test_copy_and_object_slot_changes_one_object()
@@ -507,4 +578,5 @@ test_message_truncates_names()
 test_failed_single_user_restores_everything()
 test_linked_mesh_is_never_written()
 test_material_assign_changes_one_object_only()
+test_managed_objects_check_materials_held_by_the_object()
 print("blender shared data oracle: ok")
