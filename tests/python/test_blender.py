@@ -29,7 +29,7 @@ from semwright_blender.host import (Server, Job, MAX_FRAME, read_frame, write_fr
                                     client_proof, endpoint_directory, endpoint_directory_warning, server_proof)
 import semwright_blender.host as bridge_host
 from semwright_blender.validation import CommandError, validate
-from semwright_blender.commands import Commands, Workspace, SCHEMAS
+from semwright_blender.commands import Commands, FileRefusal, Workspace, SCHEMAS
 
 class FramingTests(unittest.TestCase):
     def frame(self, raw):
@@ -249,6 +249,8 @@ class HostTests(unittest.TestCase):
             raise RuntimeError("SECRET must not escape via traceback")
         if command == "denied":
             raise CommandError("PolicyDenied", "SECRET details")
+        if command == "changed":
+            raise FileRefusal("changed_on_disk")
         return {"echo": args}
 
     def client(self, command="echo", args=None, identifier="a" * 32):
@@ -298,6 +300,13 @@ class HostTests(unittest.TestCase):
             result = read_frame(client)
         self.assertEqual(result["error"], {"code": "BackendFailed"})
         self.assertNotIn("SECRET", json.dumps(result))
+
+    def test_a_refused_save_sends_only_its_fixed_reason(self):
+        with self.client("changed") as client:
+            self.wait_queue()
+            self.server.drain()
+            result = read_frame(client)
+        self.assertEqual(result["error"], {"code": "Conflict", "file": "changed_on_disk"})
 
     def test_declared_error_payload_redacted(self):
         with self.client("denied") as client:
@@ -810,6 +819,100 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "Conflict")
         self.assertEqual((self.root / "task.blend").read_bytes(), b"other writer")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
+
+    def writer(self, before_finish=None):
+        """A fake Blender whose saves write a new version; `before_finish` runs during the write."""
+        versions = iter(range(100))
+        def save(**kwargs):
+            Path(kwargs["filepath"]).write_bytes(b"ours %d" % next(versions))
+            if before_finish:
+                before_finish()
+            return {"FINISHED"}
+        self.bpy.ops.wm = types.SimpleNamespace(save_as_mainfile=save, open_mainfile=lambda **_: {"FINISHED"})
+
+    def other_person_saves(self, name="scene.blend"):
+        """Blender writes a new file and renames it over the old one."""
+        (self.root / "other.tmp").write_bytes(b"someone else's work")
+        os.replace(self.root / "other.tmp", self.root / name)
+
+    def refused(self, args):
+        with self.assertRaises(CommandError) as caught:
+            self.commands("blender.file.save", args)
+        self.assertEqual(caught.exception.code, "Conflict")
+        return caught.exception.file_refusal
+
+    def test_save_refuses_a_file_someone_else_changed(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.assertEqual(scene.read_bytes(), b"ours 1")
+        self.other_person_saves()
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
+        self.assertEqual(self.refused({"path": "scene.blend", "replace": False}), "changed_on_disk")
+        self.assertEqual(scene.read_bytes(), b"someone else's work")
+        # Reading their version, or an explicit replace, makes the next save possible.
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.other_person_saves()
+        self.commands("blender.file.save", {"path": "scene.blend", "replace": True})
+        self.assertTrue(scene.read_bytes().startswith(b"ours"))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["scene.blend"])
+
+    def test_save_notices_a_change_that_lands_while_it_writes(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.writer(before_finish=self.other_person_saves)
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
+        self.assertEqual(scene.read_bytes(), b"someone else's work")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["scene.blend"])
+
+    def test_save_refuses_a_file_this_session_never_opened(self):
+        (self.root / "scene.blend").write_bytes(b"keep")
+        self.writer()
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.assertEqual((self.root / "scene.blend").read_bytes(), b"keep")
+        self.commands("blender.file.save_new", {"path": "mine.blend"})
+        self.commands("blender.file.save", {"path": "mine.blend"})
+
+    def test_save_keeps_the_previous_versions_like_blender(self):
+        self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(save_version=2))
+        self.writer()
+        for _ in range(4):
+            self.commands("blender.file.save", {"path": "scene.blend"})
+        contents = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        self.assertEqual(contents, {"scene.blend": b"ours 3", "scene.blend1": b"ours 2", "scene.blend2": b"ours 1"})
+
+    def test_files_opened_or_saved_from_the_interface_count_as_seen(self):
+        hooks = types.SimpleNamespace(load_pre=[], load_post=[], save_post=[], persistent=lambda function: function)
+        self.bpy.app.handlers = hooks
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.commands = Commands(self.bpy, self.temp.name)
+        self.writer()
+        hooks.load_pre[0](str(scene), None)
+        self.other_person_saves()  # lands while Blender reads the file
+        hooks.load_post[0](str(scene), None)
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
+        hooks.save_post[0](str(scene), None)  # the user saved it from Blender
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.commands.seen.close()
+        self.assertEqual((hooks.load_pre, hooks.load_post, hooks.save_post), ([], [], []))
+
+    def test_the_file_open_at_startup_counts_as_seen(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        # Blender hides bpy.data while it enables an add-on; the first command notes the file.
+        self.commands("blender.status", {})
+        self.bpy.data.filepath = str(scene)
+        self.commands("blender.status", {})
+        self.writer()
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.other_person_saves()
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
 
     def test_inspect_lists_names_without_opening(self):
         (self.root / "task.blend").write_bytes(b"BLENDER-fixture")

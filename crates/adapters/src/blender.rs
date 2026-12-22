@@ -550,6 +550,16 @@ where
             .pointer("/error/code")
             .and_then(Value::as_str)
             .unwrap_or("BackendFailed");
+        // A save refused before writing anything carries one fixed reason and a known outcome.
+        if code == "Conflict"
+            && let Some(refusal) = response
+                .pointer("/error/file")
+                .and_then(|reason| serde_json::from_value::<FileRefusal>(reason.clone()).ok())
+        {
+            let mut refusal = refusal.into_error();
+            refusal.file_refusal = None;
+            return Err(refusal);
+        }
         let error = match code {
             "NotFound" => ErrorCode::NotFound,
             "Conflict" => ErrorCode::Conflict,

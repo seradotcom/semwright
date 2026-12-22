@@ -1939,6 +1939,18 @@ fn shared_data_conflict(value: &Value) -> Result<Error> {
         })
 }
 
+/// A save refused because the file on disk is not the one this session last read.
+fn file_refusal(value: &Value) -> Result<Error> {
+    serde_json::from_value::<semwright_types::FileRefusal>(value.clone())
+        .map(semwright_types::FileRefusal::into_error)
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Blender file refusal exceeds its fixed schema",
+            )
+        })
+}
+
 fn bridge_error_code(value: &str) -> ErrorCode {
     match value {
         "NotFound" => ErrorCode::NotFound,
@@ -2073,6 +2085,12 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
                 && let Some(shared) = error.get("shared")
             {
                 return Err(shared_data_conflict(shared)?);
+            }
+            if code == "Conflict"
+                && error.len() == 2
+                && let Some(reason) = error.get("file")
+            {
+                return Err(file_refusal(reason)?);
             }
             if error.len() != 1 {
                 return Err(Error::new(
@@ -3365,6 +3383,25 @@ mod tests {
         ] {
             let error = decode_bridge_response(malformed).unwrap_err();
             assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_save_says_why_and_what_to_do() {
+        let failure = |error: Value| {
+            let reply = json!({"ok": false, "error": error});
+            decode_bridge_response(&serde_json::to_vec(&reply).unwrap()).unwrap_err()
+        };
+        let changed = failure(json!({"code":"Conflict","file":"changed_on_disk"}));
+        assert_eq!(changed.code, ErrorCode::Conflict);
+        assert!(changed.outcome_known);
+        assert!(changed.message.contains("changed on disk"));
+        for malformed in [
+            json!({"code":"NotFound","file":"changed_on_disk"}),
+            json!({"code":"Conflict","file":"any other text"}),
+            json!({"code":"Conflict","file":"changed_on_disk","message":"leak"}),
+        ] {
+            assert_eq!(failure(malformed).code, ErrorCode::ProtocolMismatch);
         }
     }
 
