@@ -16,6 +16,7 @@
 - Blender: when a command is cancelled or takes too long, Blender finishes it and stays open with its
   document. Before, one Blender that did not answer closed the Blender of every client. An answer
   over 256 KiB no longer closes it either, and when Blender did close, the next answer says so.
+- LibreOffice: asking for a sheet or cell that does not exist no longer makes LibreOffice start again.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by

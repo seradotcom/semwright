@@ -433,6 +433,15 @@ fn decode_uno_response(bytes: &[u8]) -> Result<Value> {
     ))
 }
 
+/// The host no longer knows the session. LibreOffice also answers `NotFound`, for a sheet or cell
+/// that does not exist, and that is no reason to start it again.
+fn session_gone(mut error: Error) -> Error {
+    if error.code == ErrorCode::NotFound {
+        error.code = ErrorCode::Unavailable;
+    }
+    error
+}
+
 /// Whether LibreOffice starts again for the next command. Every command opens, saves and closes its
 /// own document, so nothing is lost with it.
 fn starts_again(code: ErrorCode) -> bool {
@@ -443,7 +452,6 @@ fn starts_again(code: ErrorCode) -> bool {
             | ErrorCode::PluginProtocolError
             | ErrorCode::Timeout
             | ErrorCode::Cancelled
-            | ErrorCode::NotFound
     )
 }
 
@@ -499,7 +507,8 @@ impl LibreOffice {
                 payload,
                 Duration::from_millis(timeout_ms.max(1)),
             )
-            .await?;
+            .await
+            .map_err(session_gone)?;
         decode_uno_response(&response)
     }
 
