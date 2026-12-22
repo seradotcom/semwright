@@ -263,6 +263,16 @@ a compositor's chooser; approving a chooser does not grant every command in the 
 Do not give a model direct access to the operator terminal or a separate unrestricted
 shell and then expect this boundary to contain it.
 
+## When you keep declining
+
+After you decline three questions of a session in a row, its questions rest for one minute. Each
+further refusal doubles the rest, up to 30 minutes. Meanwhile, whatever would ask is refused without
+opening a window, and the answer tells the agent how long to wait and to talk to you. Everything that
+needs no question goes on, and so do the questions of other sessions. One approval starts the count
+again; a question that expires does not count.
+
+The audit log records those requests with the decision `deny` and no `approval`.
+
 ## Project permissions
 
 A project policy is the owner's standing answer for one project folder: which applications an
