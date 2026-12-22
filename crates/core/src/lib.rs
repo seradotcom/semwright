@@ -308,16 +308,26 @@ fn denied_by_rules(decision: &project_policy::ProjectDecision, reason: &str) -> 
     Error::new(ErrorCode::PolicyDenied, message)
 }
 /// Whether an operation that already passed its rules may still run under the rules as they are
-/// now. `asked` says that the earlier rules already asked about it, for the same program.
-fn still_allowed(decision: &project_policy::ProjectDecision, asked: bool) -> Result<()> {
-    match &decision.combined {
-        Decision::Deny(reason) => Err(denied_by_rules(decision, reason)),
-        Decision::RequireConfirmation if !asked => Err(Error::new(
+/// now. `asked` says that the earlier rules already asked about it, for the same program. A
+/// refusal is audited with the rule that caused it, not the earlier one.
+fn still_allowed(
+    audit: &mut audit::Scope,
+    decision: &project_policy::ProjectDecision,
+    asked: bool,
+) -> Result<()> {
+    let refusal = match &decision.combined {
+        Decision::Deny(reason) => denied_by_rules(decision, reason),
+        Decision::RequireConfirmation if !asked => Error::new(
             ErrorCode::ConsentRequired,
             "The program this is about, or its rule, changed while this waited; nothing ran. Ask again",
-        )),
-        _ => Ok(()),
+        ),
+        _ => return Ok(()),
+    };
+    audit.decision("deny");
+    if let Some(trace) = decision.trace() {
+        audit.project(trace);
     }
+    Err(refusal)
 }
 pub struct NoApprover;
 #[async_trait]
@@ -2220,8 +2230,11 @@ impl Broker {
                             ));
                         }
                         audit.decision("allow_after_confirmation");
-                        still_allowed(&decide(reference.as_ref(), program.as_deref()), true)
-                            .inspect_err(|_| audit.decision("deny"))?;
+                        still_allowed(
+                            audit,
+                            &decide(reference.as_ref(), program.as_deref()),
+                            true,
+                        )?;
                     }
                     governed
                         .adopt(&executor, session, &request.args, cancellation)
@@ -2610,6 +2623,14 @@ impl Broker {
                     .await;
                 audit.approval(shown.trace(&answer));
                 let answer = answer?;
+                if answer != ApprovalAnswer::Declined {
+                    // Before anything lasting is kept from the answer.
+                    still_allowed(
+                        audit,
+                        &decide(reference.as_ref(), program.as_deref()),
+                        rules_asked,
+                    )?;
+                }
                 match answer {
                     ApprovalAnswer::Task | ApprovalAnswer::Remember => {
                         // The rule kept is the one the broker offered, never one that came
@@ -2722,10 +2743,10 @@ impl Broker {
             .project_application(session, &capability.metadata, request, reference.as_ref())
             .await;
         still_allowed(
+            audit,
             &decide(reference.as_ref(), program_now.as_deref()),
             rules_asked && program_now == program,
-        )
-        .inspect_err(|_| audit.decision("deny"))?;
+        )?;
         let context = Context {
             session: session.into(),
             request_id: request_id.into(),
