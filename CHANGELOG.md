@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- On Windows, approval questions appear as a card in the corner of the screen that never takes
-  focus. Questions wait in a queue (the card shows how many) instead of opening several windows,
+- On Windows, approval questions appear as a card in the center of the screen, movable with the
+  mouse, that never takes focus. Questions wait in a queue (the card shows how many) instead of
+  opening several windows,
   and only a real mouse click can answer: synthetic input, posted messages and accessibility
   Invoke cannot. A notification area icon shows whether the agent is working, waiting or paused,
   with **Pause agent** and **Stop all agent work**; **Ctrl+Alt+Shift+S** also stops. Stop

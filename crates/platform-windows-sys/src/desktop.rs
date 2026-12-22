@@ -26,18 +26,23 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER,
         DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-        DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetTextExtentPoint32W, HDC, HFONT,
-        HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject,
-        SetBkMode, SetTextColor, TRANSPARENT,
+        DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
+        HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromRect, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+        SetTextColor, TRANSPARENT, UpdateWindow,
     },
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
+    System::{
+        LibraryLoader::GetModuleHandleW, SystemServices::MK_LBUTTON, Threading::GetCurrentProcessId,
+    },
     UI::{
+        Controls::WM_MOUSELEAVE,
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetThreadDpiAwarenessContext, SystemParametersInfoForDpi,
         },
         Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture,
+            SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
         },
         Shell::{
             NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
@@ -53,15 +58,15 @@ use windows_sys::Win32::{
             LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LoadCursorW, LoadIconW, MA_NOACTIVATE,
             MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, NONCLIENTMETRICSW,
             PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-            SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-            SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-            SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-            WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
-            WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
-            WM_XBUTTONDOWN, WNDCLASSEXW, WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
+            SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos,
+            SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+            WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+            WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
         },
     },
 };
@@ -112,7 +117,6 @@ const PADDING: i32 = 16;
 const GAP: i32 = 8;
 const BUTTON_HEIGHT: i32 = 32;
 const BUTTON_PADDING: i32 = 14;
-const MARGIN: i32 = 16;
 /// The one-pixel WS_BORDER frame between the card's placement and its client area.
 const BORDER: i32 = 1;
 const WHEEL_STEP: i32 = 48;
@@ -127,6 +131,9 @@ const DISABLED_TEXT: COLORREF = rgb(160, 160, 160);
 const DISABLED_EDGE: COLORREF = rgb(216, 216, 216);
 const BUTTON_FILL: COLORREF = rgb(255, 255, 255);
 const BUTTON_EDGE: COLORREF = rgb(160, 160, 160);
+const HOVER_FILL: COLORREF = rgb(232, 240, 250);
+const PRESSED_FILL: COLORREF = rgb(0, 95, 184);
+const PRESSED_TEXT: COLORREF = rgb(255, 255, 255);
 
 enum Command {
     Show {
@@ -220,8 +227,8 @@ impl Desktop {
         unsafe { PostMessageW(self.host as HWND, WM_COMMANDS, 0, 0) };
     }
 
-    /// Show a card in the corner of the primary work area without activating it, replacing
-    /// any card shown. `waiting` is how many more questions are queued behind it.
+    /// Show a card in the center of the primary work area, or where the person last dragged
+    /// one, without activating it, replacing any card shown. `waiting` is how many more questions are queued behind it.
     pub fn show_card(&self, id: u64, heading: &str, body: &str, buttons: &[&str], waiting: usize) {
         self.send(Command::Show {
             id,
@@ -327,6 +334,10 @@ struct Card {
     visible_since: Option<Instant>,
     /// The button under a real press, until release.
     pressed: Option<usize>,
+    /// The button under the mouse, only for how it looks.
+    hover: Option<usize>,
+    /// While the person drags the card: where on it they hold it, from its top-left corner.
+    grip: Option<POINT>,
 }
 
 impl Card {
@@ -338,12 +349,16 @@ impl Card {
     /// The button a person's click is on. The point comes from the low-level hook and is tested
     /// against where the card was placed; what a window message says is never used.
     fn button_under(&self, click: HookClick) -> Option<usize> {
-        if !contains(&self.screen_rect, click.point) {
+        self.button_at(click.point)
+    }
+
+    fn button_at(&self, screen: POINT) -> Option<usize> {
+        if !contains(&self.screen_rect, screen) {
             return None;
         }
         let point = POINT {
-            x: click.point.x - self.screen_rect.left - BORDER,
-            y: click.point.y - self.screen_rect.top - BORDER,
+            x: screen.x - self.screen_rect.left - BORDER,
+            y: screen.y - self.screen_rect.top - BORDER,
         };
         self.button_rects
             .iter()
@@ -356,6 +371,30 @@ impl Card {
         self.pressed = down
             .filter(|click| self.armed(click.at))
             .and_then(|click| self.button_under(click));
+        // A press anywhere but on a button, working or not yet, takes hold of the card.
+        self.grip = down
+            .filter(|click| {
+                contains(&self.screen_rect, click.point) && self.button_under(*click).is_none()
+            })
+            .map(|click| POINT {
+                x: click.point.x - self.screen_rect.left,
+                y: click.point.y - self.screen_rect.top,
+            });
+    }
+
+    /// Follow the mouse while the person holds the card. Returns the new top-left corner if it
+    /// changed.
+    fn drag_to(&mut self, cursor: POINT) -> Option<POINT> {
+        let grip = self.grip?;
+        let origin = POINT {
+            x: cursor.x - grip.x,
+            y: cursor.y - grip.y,
+        };
+        if (origin.x, origin.y) == (self.screen_rect.left, self.screen_rect.top) {
+            return None;
+        }
+        self.screen_rect = moved(self.screen_rect, origin);
+        Some(origin)
     }
 
     /// The press ends: the button, if the release is on the same one.
@@ -371,6 +410,8 @@ struct Ui {
     host: HWND,
     card_window: HWND,
     card: Option<Card>,
+    /// Where the person last dragged a card, for the next ones. Kept until the broker ends.
+    moved_to: Option<POINT>,
     fonts: Option<Fonts>,
     tooltip: String,
     indicator: Indicator,
@@ -563,6 +604,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             host,
             card_window,
             card: None,
+            moved_to: None,
             fonts: None,
             tooltip: "Semwright: Idle".into(),
             indicator: Indicator::Idle,
@@ -693,6 +735,8 @@ fn drain_commands() {
                         scroll: 0,
                         visible_since: None,
                         pressed: None,
+                        hover: None,
+                        grip: None,
                     })
                 });
                 place_card();
@@ -766,8 +810,145 @@ fn text_rect(dc: HDC, font: HFONT, text: &[u16], width: i32, flags: u32) -> RECT
     rect
 }
 
+/// `rect` with its top-left corner at `origin`.
+fn moved(rect: RECT, origin: POINT) -> RECT {
+    RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + rect.right - rect.left,
+        bottom: origin.y + rect.bottom - rect.top,
+    }
+}
+
+/// `rect` in the center of `work`.
+fn centered(rect: RECT, work: RECT) -> RECT {
+    let x = work.left + (work.right - work.left - (rect.right - rect.left)) / 2;
+    let y = work.top + (work.bottom - work.top - (rect.bottom - rect.top)) / 2;
+    inside(moved(rect, POINT { x, y }), work)
+}
+
+/// `rect` moved by the least that puts it inside `work`; the top-left corner wins if it does
+/// not fit.
+fn inside(rect: RECT, work: RECT) -> RECT {
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let x = rect.left.min(work.right - width).max(work.left);
+    let y = rect.top.min(work.bottom - height).max(work.top);
+    moved(rect, POINT { x, y })
+}
+
+fn primary_work_area() -> RECT {
+    let mut work = RECT::default();
+    // SAFETY: `work` is a RECT the call fills.
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) };
+    work
+}
+
+/// The work area of the monitor that holds most of `rect`, or the nearest one.
+fn work_area_at(rect: RECT) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a valid RECT, and a MONITORINFO whose size is set.
+    let found =
+        unsafe { GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut info) };
+    if found == 0 {
+        primary_work_area()
+    } else {
+        info.rcWork
+    }
+}
+
+/// Move the card with the mouse while the person holds it. The position comes from the cursor,
+/// not from the message, and only a real press can have started the drag.
+fn drag_card(window: HWND) {
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a POINT the call fills.
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return;
+    }
+    let origin = with_ui(|ui| {
+        let origin = ui.card.as_mut()?.drag_to(cursor)?;
+        ui.moved_to = Some(origin);
+        Some(origin)
+    })
+    .flatten();
+    if let Some(origin) = origin {
+        // SAFETY: the card window owned by this thread; the flags keep focus, size and order.
+        unsafe {
+            SetWindowPos(
+                window,
+                std::ptr::null_mut(),
+                origin.x,
+                origin.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        };
+    }
+}
+
+/// Highlight the button under the mouse. It only changes how the button looks.
+fn hover(window: HWND, inside: bool) {
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a POINT the call fills.
+    let known = inside && unsafe { GetCursorPos(&mut cursor) } != 0;
+    let changed = with_ui(|ui| {
+        let card = ui.card.as_mut()?;
+        let button = known.then(|| card.button_at(cursor)).flatten();
+        (card.hover != button).then(|| card.hover = button)
+    })
+    .flatten()
+    .is_some();
+    if changed {
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: window,
+            dwHoverTime: 0,
+        };
+        // SAFETY: this window and a structure whose size is set.
+        unsafe {
+            if inside {
+                TrackMouseEvent(&mut track);
+            }
+            InvalidateRect(window, std::ptr::null(), 0);
+        }
+    }
+}
+
+/// The person let go of the card. If it ended partly off the screen, or on a monitor with
+/// another scale, place it again there; that also makes its buttons wait again.
+fn drop_card(window: HWND) {
+    // SAFETY: a plain query on the card window this thread owns.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let dropped = with_ui(|ui| {
+        let card = ui.card.as_mut()?;
+        // A press that lost the mouse without a release answers nothing.
+        card.pressed = None;
+        card.grip.take()?;
+        let same_scale = ui.fonts.as_ref().is_some_and(|fonts| fonts.dpi == dpi);
+        Some((card.screen_rect, same_scale))
+    })
+    .flatten();
+    if let Some((rect, same_scale)) = dropped {
+        let fits = inside(rect, work_area_at(rect));
+        if !same_scale || (fits.left, fits.top) != (rect.left, rect.top) {
+            with_ui(|ui| {
+                ui.moved_to = Some(POINT {
+                    x: fits.left,
+                    y: fits.top,
+                })
+            });
+            place_card();
+        }
+    }
+}
+
 /// Lay the card out for its window's DPI, size it to its content (at most 70% of the work
-/// area), and show it in the bottom-right corner without activating it.
+/// area), and show it without activating it: in the center of the primary work area, or where
+/// the person last dragged a card, moved as needed to be fully on that screen.
 fn place_card() {
     let Some(window) = with_ui(|ui| ui.card_window) else {
         return;
@@ -777,9 +958,20 @@ fn place_card() {
         0 => 96,
         dpi => dpi,
     };
-    let mut work = RECT::default();
-    // SAFETY: `work` is a RECT the call fills.
-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) };
+    let moved_to = with_ui(|ui| ui.moved_to).flatten();
+    let work = match moved_to {
+        // A point just inside the corner, so the monitor is the one the card is mostly read on.
+        Some(origin) => work_area_at(moved(
+            RECT {
+                left: 0,
+                top: 0,
+                right: scale(CARD_WIDTH, dpi),
+                bottom: scale(BUTTON_HEIGHT, dpi),
+            },
+            origin,
+        )),
+        None => primary_work_area(),
+    };
     let geometry = with_ui(|ui| {
         if ui.fonts.as_ref().is_none_or(|fonts| fonts.dpi != dpi) {
             ui.fonts = Some(Fonts::new(dpi));
@@ -849,6 +1041,8 @@ fn place_card() {
         card.scroll = 0;
         card.visible_since = None;
         card.pressed = None;
+        card.hover = None;
+        card.grip = None;
         // Buttons right-aligned, in order, wrapping is not needed for the fixed labels.
         let top = height - padding - button_height;
         let mut right = width - padding;
@@ -863,14 +1057,17 @@ fn place_card() {
             right -= button_width + gap;
         }
         card.button_rects = rects;
-        let margin = scale(MARGIN, dpi);
-        let (x, y) = (work.right - width - margin, work.bottom - height - margin);
-        card.screen_rect = RECT {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
+        let size = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
         };
+        card.screen_rect = match moved_to {
+            Some(origin) => inside(moved(size, origin), work),
+            None => centered(size, work),
+        };
+        let (x, y) = (card.screen_rect.left, card.screen_rect.top);
         Some((x, y, width, height))
     })
     .flatten();
@@ -1016,18 +1213,25 @@ fn paint(window: HWND) {
                 SetTextColor(dc, TEXT);
             }
 
-            let fill = CreateSolidBrush(BUTTON_FILL);
             let (edge_color, label_color) = if armed {
                 (BUTTON_EDGE, TEXT)
             } else {
                 (DISABLED_EDGE, DISABLED_TEXT)
             };
-            SetTextColor(dc, label_color);
             let edge = CreatePen(PS_SOLID, 1, edge_color);
-            let previous_brush = SelectObject(dc, fill as HGDIOBJ);
             let previous_pen = SelectObject(dc, edge as HGDIOBJ);
             let corner = scale(6, dpi);
-            for (rect, label) in card.button_rects.iter().zip(&card.buttons) {
+            for (index, (rect, label)) in card.button_rects.iter().zip(&card.buttons).enumerate() {
+                let (fill_color, text_color) = if card.pressed == Some(index) {
+                    (PRESSED_FILL, PRESSED_TEXT)
+                } else if armed && card.hover == Some(index) {
+                    (HOVER_FILL, label_color)
+                } else {
+                    (BUTTON_FILL, label_color)
+                };
+                SetTextColor(dc, text_color);
+                let fill = CreateSolidBrush(fill_color);
+                let previous_brush = SelectObject(dc, fill as HGDIOBJ);
                 RoundRect(
                     dc,
                     rect.left,
@@ -1045,10 +1249,10 @@ fn paint(window: HWND) {
                     &mut text,
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER,
                 );
+                SelectObject(dc, previous_brush);
+                DeleteObject(fill as HGDIOBJ);
             }
-            SelectObject(dc, previous_brush);
             SelectObject(dc, previous_pen);
-            DeleteObject(fill as HGDIOBJ);
             DeleteObject(edge as HGDIOBJ);
             SelectObject(dc, previous);
         }
@@ -1079,11 +1283,39 @@ unsafe extern "system" fn card_procedure(
             let click = with_ui(|ui| real_click(ui.last_down.take()))
                 .flatten()
                 .filter(|click| uncovered(window, *click));
-            with_ui(|ui| {
-                if let Some(card) = ui.card.as_mut() {
+            let held = with_ui(|ui| {
+                ui.card.as_mut().is_some_and(|card| {
                     card.press(click);
+                    card.pressed.is_some() || card.grip.is_some()
+                })
+            })
+            .unwrap_or(false);
+            if held {
+                // SAFETY: this window; the capture ends with the release. Painting now shows
+                // the button pressed even for a quick click.
+                unsafe {
+                    SetCapture(window);
+                    InvalidateRect(window, std::ptr::null(), 0);
+                    UpdateWindow(window);
                 }
-            });
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            if wparam & MK_LBUTTON as usize == 0 {
+                drop_card(window);
+            } else {
+                drag_card(window);
+            }
+            hover(window, true);
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            hover(window, false);
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            drop_card(window);
             return 0;
         }
         WM_LBUTTONUP => {
@@ -1095,6 +1327,12 @@ unsafe extern "system" fn card_procedure(
                 card.release(click).map(|button| (card.id, button))
             })
             .flatten();
+            // SAFETY: this window, and this thread's own capture, if any; ending it drops the
+            // card.
+            unsafe {
+                ReleaseCapture();
+                InvalidateRect(window, std::ptr::null(), 0);
+            }
             if let Some((card, button)) = pressed {
                 emit(DesktopEvent::Pressed { card, button });
             }
@@ -1125,6 +1363,9 @@ unsafe extern "system" fn card_procedure(
             }
             return 0;
         }
+        // While the person drags the card to a monitor with another scale it keeps its size;
+        // letting go places it again.
+        WM_DPICHANGED if with_ui(|ui| ui.card.as_ref()?.grip).flatten().is_some() => return 0,
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             place_card();
             return 0;
@@ -1344,6 +1585,8 @@ mod tests {
             scroll: 0,
             visible_since,
             pressed: None,
+            hover: None,
+            grip: None,
         }
     }
     const APPROVE: POINT = POINT { x: 1140, y: 615 };
@@ -1404,6 +1647,71 @@ mod tests {
             card.press(click(ready, down));
             assert_eq!(card.release(click(ready, APPROVE)), None);
         }
+    }
+
+    #[test]
+    fn a_press_off_the_buttons_drags_the_card() {
+        let shown = Instant::now();
+        let ready = shown + ARMING_DELAY;
+        let mut card = card(Some(shown));
+        card.press(click(ready, POINT { x: 1010, y: 510 }));
+        assert!(card.drag_to(POINT { x: 1010, y: 510 }).is_none());
+        let origin = card.drag_to(POINT { x: 710, y: 410 }).unwrap();
+        assert_eq!((origin.x, origin.y), (700, 400));
+        assert_eq!(
+            (card.screen_rect.right, card.screen_rect.bottom),
+            (1160, 600)
+        );
+        // Letting go answers nothing, even over a button.
+        assert_eq!(card.release(click(ready, POINT { x: 840, y: 515 })), None);
+        // The buttons moved with the card.
+        card.press(click(ready, POINT { x: 840, y: 515 }));
+        assert!(card.grip.is_none());
+        assert_eq!(
+            card.release(click(ready, POINT { x: 840, y: 515 })),
+            Some(0)
+        );
+
+        // A button never drags, also while it is disabled, and neither does a click the hook
+        // did not see or one outside the card.
+        card.visible_since = None;
+        for down in [
+            click(ready, POINT { x: 840, y: 515 }),
+            click(ready, POINT { x: 10, y: 10 }),
+            None,
+        ] {
+            card.press(down);
+            assert!(card.drag_to(POINT { x: 0, y: 0 }).is_none());
+        }
+    }
+
+    #[test]
+    fn cards_are_centered_and_stay_on_the_screen() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let size = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 200,
+        };
+        let at = |rect: RECT| (rect.left, rect.top, rect.right, rect.bottom);
+        assert_eq!(at(centered(size, work)), (-1160, 420, -760, 620));
+        let kept = moved(size, POINT { x: -1000, y: 10 });
+        assert_eq!(at(inside(kept, work)), at(kept));
+        for (x, y, fits) in [(-100, 1000, (-400, 840)), (-3000, -50, (-1920, 0))] {
+            let rect = inside(moved(size, POINT { x, y }), work);
+            assert_eq!((rect.left, rect.top), fits);
+        }
+        let tall = RECT {
+            bottom: 2000,
+            ..size
+        };
+        assert_eq!(centered(tall, work).top, 0);
     }
 
     #[test]

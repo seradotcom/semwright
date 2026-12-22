@@ -72,9 +72,10 @@ systemd user service has no approval console and returns `ConsentRequired`.
 
 ### The approval card (Windows)
 
-On Windows, `--approval-dialog` shows each question as a card in the bottom-right corner of the
-primary screen. The card never takes keyboard focus, so typing in another app is never
-interrupted and a keystroke can never answer it. A quiet notification also announces it.
+On Windows, `--approval-dialog` shows each question as a card in the center of the primary
+screen. Drag it by any part that is not a button to move it; the next cards appear where you
+left it, until the broker restarts. The card never takes keyboard focus, so typing in another
+app is never interrupted and a keystroke can never answer it. A quiet notification also announces it.
 
 - **One card at a time.** Questions wait in arrival order; the card shows how many more are
   waiting. A shown card waits four minutes for an answer, then declines (the broker ends every
@@ -84,8 +85,8 @@ interrupted and a keystroke can never answer it. A quiet notification also annou
   release over it, with no other window covering it. The button is taken from where that click
   happened, never from a window message. Synthetic input from any program (`SendInput`, Semwright's own included),
   posted window messages and accessibility Invoke calls cannot press it: the card has no
-  invokable child controls. Buttons stay disabled for 0.7 seconds each time a card appears or
-  moves, so a double-click never answers the next question. This closes the gap the task dialog has with other desktop tools.
+  invokable child controls. Buttons stay disabled for 0.7 seconds each time a card
+  appears, so a double-click never answers the next question. This closes the gap the task dialog has with other desktop tools.
 - **Notification area icon.** It shows whether Semwright is idle, working, waiting for an
   approval or paused, and its menu offers **Pause agent** / **Resume agent** and
   **Stop all agent work**.
@@ -100,7 +101,8 @@ interrupted and a keystroke can never answer it. A quiet notification also annou
   `pointer.*`, `window.*` and `ui.*` commands that change something) wait instead of running, so
   the agent never types or clicks over you. Reads and driver operations (for example Blender or
   Figma edits through their drivers) keep running. A desktop action approved on a card waits
-  again after the answer, so it does not run while you type or after you pause. Only real input
+  again after the answer, so it does not run while you type or after you pause; until it runs
+  or ends, every other request waits behind it, reads and driver operations included. Only real input
   counts; the broker records that input happened, never which key or where you typed.
 - **Recipes and workflows that are already running are not paused.** The pause is checked when a
   request starts and after an approval on the card. The steps of `recipe.run`, `workflow.replay`
