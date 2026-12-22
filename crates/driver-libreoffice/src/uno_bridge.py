@@ -173,18 +173,24 @@ try:
         else:
             doc = load(desktop, path, False)
             try:
-                cell = doc.Sheets.getByIndex(0).getCellRangeByName(args["cell"])
-                value = args["value"]
-                if isinstance(value, (int, float)) and not isinstance(
-                    value, bool
-                ):
-                    cell.Value = float(value)
-                else:
-                    cell.String = str(value)
-                doc.store()
+                # LibreOffice opens a document that somebody else has open for reading only.
+                in_use = doc.isReadonly()
+                if not in_use:
+                    cell = doc.Sheets.getByIndex(0).getCellRangeByName(args["cell"])
+                    value = args["value"]
+                    if isinstance(value, (int, float)) and not isinstance(
+                        value, bool
+                    ):
+                        cell.Value = float(value)
+                    else:
+                        cell.String = str(value)
+                    doc.store()
             finally:
                 doc.close(True)
-            reply({"updated": True})
+            if in_use:
+                fail("InUse")
+            else:
+                reply({"updated": True})
 
     elif operation == "export_pdf":
         source = args["path"]

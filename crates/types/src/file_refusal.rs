@@ -1,6 +1,7 @@
-//! A save a driver or add-on refused before writing anything, because the file on disk is not the
-//! one its session last read. The reason is one of the words below and the message is written
-//! here, so nothing from the file or the application crosses with it.
+//! A change a driver or add-on refused before making it, because somebody else got there first:
+//! the file or the open scene is not as its session last saw it. The reason is one of the words
+//! below and the message is written here, so nothing from the file or the application crosses with
+//! it.
 use crate::{Error, ErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,10 @@ pub enum FileRefusal {
     ChangedOnDisk,
     /// The file exists and the open scene did not come from it.
     NotOpened,
+    /// Another program holds the document open for writing.
+    InUse,
+    /// The scene open in the editor changed after the session looked at it.
+    SceneChanged,
 }
 
 impl FileRefusal {
@@ -23,10 +28,16 @@ impl FileRefusal {
             Self::NotOpened => {
                 "Nothing was saved: a file with this name already exists and it is not the one open in this session. Choose a new name, or open that file first. Pass replace: true only if the user agrees to lose what is on disk"
             }
+            Self::InUse => {
+                "Nothing was changed: the document is open in another program, which may hold changes that are not saved yet. Try again in a moment. If it stays open, tell the user"
+            }
+            Self::SceneChanged => {
+                "Nothing was changed: the open scene changed after this session looked at it, by the user or another session. Inspect it again, check that the change still makes sense, and send it with the new stamp"
+            }
         }
     }
 
-    /// The `Conflict` this refusal reports. The outcome is known: nothing was written.
+    /// The `Conflict` this refusal reports. The outcome is known: nothing was changed.
     pub fn into_error(self) -> Error {
         let mut error = Error::new(ErrorCode::Conflict, self.text());
         error.file_refusal = Some(self);
@@ -43,6 +54,8 @@ mod tests {
         for (word, reason) in [
             ("changed_on_disk", FileRefusal::ChangedOnDisk),
             ("not_opened", FileRefusal::NotOpened),
+            ("in_use", FileRefusal::InUse),
+            ("scene_changed", FileRefusal::SceneChanged),
         ] {
             assert_eq!(
                 serde_json::from_value::<FileRefusal>(word.into()).unwrap(),
@@ -51,7 +64,7 @@ mod tests {
             let error = reason.into_error();
             assert_eq!(error.code, ErrorCode::Conflict);
             assert!(error.outcome_known);
-            assert!(error.message.starts_with("Nothing was saved"));
+            assert!(error.message.starts_with("Nothing was "));
         }
         assert!(serde_json::from_value::<FileRefusal>("anything else".into()).is_err());
     }
