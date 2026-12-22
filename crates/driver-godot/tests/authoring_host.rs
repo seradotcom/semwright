@@ -507,9 +507,10 @@ async fn hosted_authoring(test_name: &str) -> HostedAuthoring {
     }
 }
 
+// Removing the provider is the authenticated shutdown. A second one is refused, because a closed
+// driver cannot acknowledge it.
 async fn shutdown_hosted(host: HostedAuthoring) {
     host.broker.remove_provider("driver:godot").await.unwrap();
-    Provider::shutdown(host.provider.as_ref()).await.unwrap();
 }
 
 #[tokio::test]
@@ -1125,7 +1126,6 @@ async fn empty_project_authoring_flows_through_broker_driver_host_and_provider()
     );
 
     broker.remove_provider("driver:godot").await.unwrap();
-    Provider::shutdown(provider.as_ref()).await.unwrap();
 }
 
 #[tokio::test]
