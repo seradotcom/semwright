@@ -7,7 +7,7 @@ use semwright_backend_api::{Context, Provider};
 use semwright_driver_host::DriverProvider;
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
-    Transport,
+    Transport, WindowsLpacCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -95,6 +95,12 @@ fn manifest(executable: PathBuf, node_sha256: String) -> Manifest {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            // Node initializes Winsock at startup; the Chromium headless shell activates
+            // system COM servers. Both are declared here, for this tool only.
+            windows_lpac: vec![
+                WindowsLpacCapability::RegistryRead,
+                WindowsLpacCapability::ComActivation,
+            ],
         }],
         network: false,
         nvidia_gpu: false,
@@ -284,4 +290,47 @@ async fn real_motion_canvas_render_runs_inside_windows_sandbox() {
         std::fs::copy(&first, evidence.join("windows-first.png")).unwrap();
         std::fs::copy(&last, evidence.join("windows-last.png")).unwrap();
     }
+
+    // The motion library's effects read pixels back, which the first render never does.
+    std::fs::write(
+        project.path().join("semwright-motion.json"),
+        include_bytes!("../../../fixtures/motion-canvas/motion-library/semwright-motion.json"),
+    )
+    .unwrap();
+    let inspected = call(
+        provider.as_ref(),
+        &caps,
+        "driver.motion-canvas.project.inspect",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let rendered = call(
+        provider.as_ref(),
+        &caps,
+        "driver.motion-canvas.render.execute",
+        json!({"expected_fingerprint":inspected["fingerprint"],"profile":{"first_frame":50,"end_frame_exclusive":60,"scale":"full","transparent":false,"timeout_ms":240000}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rendered["state"], "succeeded", "library: {rendered:#}");
+    let frame = output
+        .path()
+        .join(rendered["artifact"]["directory"].as_str().unwrap())
+        .join("frames/000059.png");
+    if let Some(evidence) = std::env::var_os("SEMWRIGHT_TEST_MOTION_EVIDENCE").map(PathBuf::from) {
+        std::fs::copy(&frame, evidence.join("windows-motion-library.png")).unwrap();
+    }
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&frame).unwrap(),
+    ));
+    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    // Split channels leave pure red and pure blue, which no colour in the document has.
+    let count = |accept: fn(&[u8]) -> bool| pixels.chunks_exact(4).filter(|p| accept(p)).count();
+    let red = count(|p| p[0] > 200 && p[1] < 60 && p[2] < 90);
+    let blue = count(|p| p[2] > 200 && p[0] < 60 && p[1] < 60);
+    assert!(red > 100 && blue > 100, "red {red}, blue {blue}");
 }

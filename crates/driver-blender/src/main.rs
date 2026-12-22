@@ -18,7 +18,7 @@ use std::{
 
 mod authoring_runtime;
 
-use semwright_driver_blender::effect;
+use semwright_driver_blender::{BLENDER_STARTUP_LIMIT, effect};
 
 const DRIVER_ID: &str = "blender";
 const DRIVER_SCOPE: &str = "driver:blender";
@@ -30,7 +30,7 @@ const BLENDER_TOOL: &str = "blender";
 const SESSION_RUNNER_TOOL: &str = "blender-session-runner";
 const MAX_DRIVER_SESSIONS: usize = 2;
 /// Blender release series this sandboxed driver verifies end to end in CI. The driver runs on Linux
-/// only; macOS and Windows evidence for these series comes from the add-on bridge, not this driver.
+/// and Windows; `docs/blender/SEMANTIC_COMPLETENESS.md` says which evidence each system has.
 const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
 /// Oldest Blender the driver starts against. Newer uncertified versions start too, with operation
 /// families gated by the runtime feature probe instead of a fixed version list.
@@ -645,6 +645,14 @@ fn semantic_capabilities() -> Vec<Capability> {
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
+        ),
+        semantic_descriptor(
+            "driver.blender.semantic.relation.single_user",
+            "Give one user its own copy of the shared datablock it points to, leaving the other users on the original: an Object (property data), a material slot (material), a group node (node_tree) or animation data (action)",
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"name":{"type":"string","minLength":1,"maxLength":128,"description":"New exact name for the copy"},"allow_shared":allow_shared.clone()},"required":["ref","property","name"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"root":semantic_root_schema(),"name":{"type":"string","maxLength":256},"rna_type":{"type":"string","maxLength":256},"copied":{"type":"boolean","description":"False when it already had only this user"},"generation":{"type":"integer","minimum":1}},"required":["ref","root","name","rna_type","copied","generation"],"additionalProperties":false}),
+            Risk::MutatingReversible,
+            Idempotency::NonIdempotent,
         ),
         semantic_descriptor(
             "driver.blender.armature.bone.add",
@@ -1916,7 +1924,34 @@ fn capabilities() -> Result<Vec<Capability>> {
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
     values.push(adoption_capability());
+    for value in &mut values {
+        allow_session_start(&mut value.descriptor);
+    }
     Ok(values)
+}
+
+/// The first command of a session also waits for Blender to start. The runner gives Blender up to
+/// `BLENDER_STARTUP_LIMIT`; the seconds on top let its answer, or its reason, arrive.
+const SESSION_START_MS: u64 = BLENDER_STARTUP_LIMIT.as_millis() as u64 + 5_000;
+/// The longest a driver command may run.
+const MAX_COMMAND_MS: u64 = 300_000;
+
+/// The Broker and the Host stop a command when its descriptor says so, whichever part of it is
+/// slow, so the descriptor has to include the start of Blender. Managed authoring keeps the
+/// single budget that its plan is bound to.
+fn allow_session_start(descriptor: &mut CommandDescriptor) {
+    if !authoring_runtime::handles(&descriptor.name) {
+        descriptor.timeout_ms = (descriptor.timeout_ms + SESSION_START_MS).min(MAX_COMMAND_MS);
+    }
+}
+
+/// The time a command has once Blender is running, without the start it may have waited for.
+fn work_ms(descriptor: &CommandDescriptor) -> u64 {
+    if descriptor.timeout_ms < MAX_COMMAND_MS {
+        descriptor.timeout_ms - SESSION_START_MS
+    } else {
+        MAX_COMMAND_MS
+    }
 }
 
 fn capability(command: &str) -> Result<Capability> {
@@ -1939,6 +1974,18 @@ fn shared_data_conflict(value: &Value) -> Result<Error> {
         })
 }
 
+/// A save refused because the file on disk is not the one this session last read.
+fn file_refusal(value: &Value) -> Result<Error> {
+    serde_json::from_value::<semwright_types::FileRefusal>(value.clone())
+        .map(semwright_types::FileRefusal::into_error)
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Blender file refusal exceeds its fixed schema",
+            )
+        })
+}
+
 fn bridge_error_code(value: &str) -> ErrorCode {
     match value {
         "NotFound" => ErrorCode::NotFound,
@@ -1951,6 +1998,27 @@ fn bridge_error_code(value: &str) -> ErrorCode {
         "Unavailable" => ErrorCode::Unavailable,
         _ => ErrorCode::BackendFailed,
     }
+}
+
+/// The host no longer knows the session. Blender also answers `NotFound`, for a name that does not
+/// exist, so the two must not share a code: one ends the session and the other must not.
+fn session_gone(mut error: Error) -> Error {
+    if error.code == ErrorCode::NotFound {
+        error.code = ErrorCode::Unavailable;
+    }
+    error
+}
+
+/// Whether this failure means the Blender process can no longer be used. Closing it discards every
+/// change the person or the agent has not saved, so an ordinary refusal never does.
+fn ends_session(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Unavailable
+            | ErrorCode::ProtocolMismatch
+            | ErrorCode::Timeout
+            | ErrorCode::Cancelled
+    )
 }
 
 fn session_arguments() -> Vec<RuntimeToolArg> {
@@ -2073,6 +2141,12 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
                 && let Some(shared) = error.get("shared")
             {
                 return Err(shared_data_conflict(shared)?);
+            }
+            if code == "Conflict"
+                && error.len() == 2
+                && let Some(reason) = error.get("file")
+            {
+                return Err(file_refusal(reason)?);
             }
             if error.len() != 1 {
                 return Err(Error::new(
@@ -2438,6 +2512,7 @@ impl BlenderDriver {
                 Duration::from_millis(timeout_ms.max(1)),
             )
             .await
+            .map_err(session_gone)
     }
 
     async fn ensure_session(
@@ -2468,8 +2543,8 @@ impl BlenderDriver {
 
         let summary = match async {
             let timeout_ms = match deadline {
-                Some(deadline) => deadline.timeout_ms(20_000)?,
-                None => 20_000,
+                Some(deadline) => deadline.timeout_ms(SESSION_START_MS)?,
+                None => SESSION_START_MS,
             };
             Self::exchange(
                 context,
@@ -2654,22 +2729,13 @@ impl Driver for BlenderDriver {
                 &session,
                 command,
                 args,
-                capability.descriptor.timeout_ms,
+                work_ms(&capability.descriptor),
             )
             .await
         };
         let value = match result {
             Ok(value) => value,
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::Unavailable
-                        | ErrorCode::ProtocolMismatch
-                        | ErrorCode::Timeout
-                        | ErrorCode::Cancelled
-                        | ErrorCode::NotFound
-                ) =>
-            {
+            Err(error) if ends_session(error.code) => {
                 self.sessions.remove(context.session());
                 self.runtimes.remove(context.session());
                 let _ = context.close_runtime_tool_session(&session).await;
@@ -2721,6 +2787,34 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_does_not_exist_keeps_the_session_and_a_lost_session_ends_it() {
+        for code in [
+            "NotFound",
+            "Conflict",
+            "InvalidArgument",
+            "PolicyDenied",
+            "Unsupported",
+        ] {
+            let reply = serde_json::to_vec(&json!({"ok":false,"error":{"code":code}})).unwrap();
+            let error = decode_bridge_response(&reply).unwrap_err();
+            assert_eq!(format!("{:?}", error.code), code);
+            assert!(!ends_session(error.code), "{code} must not close Blender");
+        }
+        let gone = session_gone(Error::new(ErrorCode::NotFound, "unknown session"));
+        assert_eq!(gone.code, ErrorCode::Unavailable);
+        assert!(ends_session(gone.code));
+        for code in [
+            ErrorCode::Timeout,
+            ErrorCode::Cancelled,
+            ErrorCode::ProtocolMismatch,
+        ] {
+            assert!(ends_session(
+                session_gone(Error::new(code, "transport")).code
+            ));
+        }
+    }
 
     fn summary_for(version: [u64; 3], missing: &[&str]) -> Value {
         let features: serde_json::Map<String, Value> = RUNTIME_FEATURES
@@ -2907,6 +3001,43 @@ mod tests {
             assert_eq!(capability.descriptor.requires, [DRIVER_SCOPE]);
             assert_eq!(capability.descriptor.backends, [DRIVER_SCOPE]);
         }
+    }
+
+    #[test]
+    fn the_first_command_can_wait_for_blender_to_start() {
+        // Before this the Broker stopped a first read after ten seconds, while Blender was starting.
+        assert!(u128::from(SESSION_START_MS) > BLENDER_STARTUP_LIMIT.as_millis());
+        for capability in capabilities().unwrap() {
+            let descriptor = &capability.descriptor;
+            assert!(
+                descriptor.timeout_ms <= MAX_COMMAND_MS,
+                "{}",
+                descriptor.name
+            );
+            if authoring_runtime::handles(&descriptor.name) {
+                continue;
+            }
+            assert!(
+                descriptor.timeout_ms >= SESSION_START_MS + 10_000,
+                "{} leaves no time to start Blender",
+                descriptor.name
+            );
+            // Waiting for the start does not give the command itself more time.
+            assert!(
+                work_ms(descriptor) + SESSION_START_MS == descriptor.timeout_ms
+                    || descriptor.timeout_ms == MAX_COMMAND_MS,
+                "{}",
+                descriptor.name
+            );
+        }
+        let read = capability("driver.blender.introspect.summary")
+            .unwrap()
+            .descriptor;
+        assert_eq!(work_ms(&read), 10_000);
+        let bake = capability("driver.blender.effect.apply")
+            .unwrap()
+            .descriptor;
+        assert_eq!(work_ms(&bake), MAX_COMMAND_MS);
     }
 
     #[test]
@@ -3333,7 +3464,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(
             error.message,
-            "Material 'Wood' is shared by 3 objects (Chair.001, Chair.002, Chair.003). Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+            "Material 'Wood' is shared by 3 objects (Chair.001, Chair.002, Chair.003). To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them."
         );
         assert_eq!(error.candidates, ["Chair.001", "Chair.002", "Chair.003"]);
 
@@ -3348,7 +3479,7 @@ mod tests {
         assert!(
             error
                 .message
-                .starts_with("Mesh 'Seat?Mesh' is shared by 12 objects (S.0, S.1, S.2, S.3, S.4, S.5, S.6, S.7, ...). Generic semantics"),
+                .starts_with("Mesh 'Seat?Mesh' is shared by 12 objects (S.0, S.1, S.2, S.3, S.4, S.5, S.6, S.7, ...). To change one Object only, give it its own copy with driver.blender.semantic."),
             "{}",
             error.message
         );
@@ -3365,6 +3496,25 @@ mod tests {
         ] {
             let error = decode_bridge_response(malformed).unwrap_err();
             assert_eq!(error.code, ErrorCode::ProtocolMismatch, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_save_says_why_and_what_to_do() {
+        let failure = |error: Value| {
+            let reply = json!({"ok": false, "error": error});
+            decode_bridge_response(&serde_json::to_vec(&reply).unwrap()).unwrap_err()
+        };
+        let changed = failure(json!({"code":"Conflict","file":"changed_on_disk"}));
+        assert_eq!(changed.code, ErrorCode::Conflict);
+        assert!(changed.outcome_known);
+        assert!(changed.message.contains("changed on disk"));
+        for malformed in [
+            json!({"code":"NotFound","file":"changed_on_disk"}),
+            json!({"code":"Conflict","file":"any other text"}),
+            json!({"code":"Conflict","file":"changed_on_disk","message":"leak"}),
+        ] {
+            assert_eq!(failure(malformed).code, ErrorCode::ProtocolMismatch);
         }
     }
 

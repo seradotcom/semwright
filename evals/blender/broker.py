@@ -241,6 +241,20 @@ class BrokerProcess:
         root, executable, version = blender_root(blender)
         # Unix socket paths are short: keep the broker's directories under a short temp root.
         self.root = Path(tempfile.mkdtemp(prefix="sw-eval-"))
+        try:
+            self._start(bin_path, root, executable, version, start, policy, startup_timeout)
+        except BaseException:
+            shutil.rmtree(self.root, ignore_errors=True)
+            raise
+        try:
+            opened = self.call("driver.blender.file.open", {"path": "start.blend"}, timeout=300)
+            if not opened.get("ok"):
+                raise RuntimeError(f"opening the start file through the broker failed: {opened.get('error')}")
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, bin_path: Path, root: Path, executable: Path, version: str, start: Path, policy: str, startup_timeout: float) -> None:
         os.chmod(self.root, 0o700)
         runtime, state, home = (_private(self.root / name) for name in ("runtime", "state", "home"))
         self.workspace = _private(self.root / "workspace")
@@ -261,14 +275,7 @@ class BrokerProcess:
         self.task_done = False
         self.pid, self.operator = start_broker(
             [str(bin_path / "semwrightd"), "--config", str(config), "--socket", str(self.socket), "--approval-console"],
-            self.env, run_dir / "semwrightd.log", self.socket, policy, startup_timeout)
-        try:
-            opened = self.call("driver.blender.file.open", {"path": "start.blend"}, timeout=300)
-            if not opened.get("ok"):
-                raise RuntimeError(f"opening the start file through the broker failed: {opened.get('error')}")
-        except BaseException:
-            self.close()
-            raise
+            self.env, self.run_dir / "semwrightd.log", self.socket, policy, startup_timeout)
 
     def call(self, command: str, args: dict, timeout: float = 300) -> dict:
         result = subprocess.run(

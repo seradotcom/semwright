@@ -1,5 +1,6 @@
 """Unit tests for the eval harness that need neither Blender nor a model API."""
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -48,14 +49,29 @@ class ToolsetTests(unittest.TestCase):
         self.assertIn("driver.blender.semantic.datablock.copy", tools)
         self.assertIn("allow_shared", tools["driver.blender.semantic.property.set"].input_schema["properties"])
 
+    def test_every_tool_a_refusal_names_is_offered(self):
+        commands = {tool.command for tool in toolsets.semwright_tools()}
+        for hint in toolsets.SHARED_HINTS.values():
+            named = set(re.findall(r"driver\.blender\.[a-z_]+(?:\.[a-z_]+)*", hint))
+            self.assertTrue(named, hint)
+            self.assertLessEqual(named, commands)
+        # The harness saves the result, so the model cannot get a file refusal unless it can save.
+        if "driver.blender.file.save" in commands:
+            self.assertIn("driver.blender.file.save_new", commands)
+
     def test_shared_hints_match_the_driver(self):
         source = SHARED_DATA_RS.read_text(encoding="utf-8")
         for hint in toolsets.SHARED_HINTS.values():
             self.assertIn(json.dumps(hint), source)
 
+    def test_file_refusals_match_the_product_wording(self):
+        source = (Path(__file__).resolve().parents[2] / "crates/types/src/file_refusal.rs").read_text(encoding="utf-8")
+        for message in toolsets.FILE_REFUSALS.values():
+            self.assertIn(f'"{message}"', source)
+
     def test_shared_message_format(self):
         detail = {"rna_type": "Material", "name": "Wood", "objects": ["A", "B"], "count": 3, "complete": True, "hint": "copy"}
-        self.assertTrue(toolsets.shared_message(detail).startswith("Material 'Wood' is shared by 3 objects (A, B, ...). Copy it"))
+        self.assertTrue(toolsets.shared_message(detail).startswith("Material 'Wood' is shared by 3 objects (A, B, ...). To change only one user"))
 
 
 class FakeProcess:
@@ -206,6 +222,17 @@ class FederatedTokenTests(unittest.TestCase):
             transcript = agent.run_loop(agent.provider_for("anthropic", "m"), "s", "p", [], lambda *_: self.fail("ran a call"))
         self.assertEqual((transcript.stop, transcript.turns, transcript.events), ("max_tokens", 1, []))
 
+    def test_prompt_cache_is_requested_and_counted(self):
+        from unittest import mock
+
+        reply = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}],
+                 "usage": {"input_tokens": 10, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 90, "output_tokens": 5}}
+        with mock.patch.dict(agent.os.environ, {"ANTHROPIC_API_KEY": "k"}), mock.patch.object(agent, "_post", return_value=reply) as post:
+            transcript = agent.run_loop(agent.provider_for("anthropic", "m"), "s", "p", [], lambda *_: None)
+        self.assertEqual(post.call_args.args[2]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual((transcript.input_tokens, transcript.cache_read_tokens, transcript.cache_write_tokens, transcript.output_tokens),
+                         (1000, 900, 90, 5))
+
     def test_missing_configuration_is_named(self):
         from unittest import mock
 
@@ -269,7 +296,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(summary["score"])
         row = summary["rows"][0]
         self.assertEqual((row["runs"], row["passes"], row["runs_with_collateral_damage"]), (2, 1, 1))
-        self.assertIn("| 1/2 | 1/2 |", evidence.markdown(summary))
+        self.assertIn("| 1/2 | 0/2 | 1/2 |", evidence.markdown(summary))
+
+    def test_a_run_the_filter_stopped_is_counted_apart(self):
+        for stop in ("refusal", "content_filter"):
+            self.assertEqual(evidence.outcome("FAIL", stop), "STOPPED")
+            # The file is what counts: a finished task passes even if the last reply was cut off.
+            self.assertEqual(evidence.outcome("PASS", stop), "PASS")
+        for stop in ("end_turn", "max_tokens", "max_turns"):
+            self.assertEqual(evidence.outcome("FAIL", stop), "FAIL")
+        stopped = record(status="STOPPED", stop="refusal", checks={"target_is_red": "FAIL"}, collateral_objects=["Table"])
+        summary = evidence.summarize([evidence.validate_record(item) for item in (record(run_id="r2"), stopped)])
+        row = summary["rows"][0]
+        self.assertEqual((row["runs"], row["passes"], row["stopped_by_filter"], row["errors"], row["runs_with_collateral_damage"]), (2, 1, 1, 0, 1))
+        with self.assertRaises(evidence.InvalidRecord):
+            evidence.validate_record(record(status="STOPPED", stop="end_turn", checks={"target_is_red": "FAIL"}))
 
 
 if __name__ == "__main__":

@@ -142,6 +142,7 @@ async fn hostile_driver_is_confined_and_descendants_die_with_provider() {
             nvidia_gpu: false,
             resources: None,
             sha256: tool_digest,
+            windows_lpac: Vec::new(),
         }],
         network: false,
         nvidia_gpu: false,
