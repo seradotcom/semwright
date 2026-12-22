@@ -7,6 +7,7 @@ use semwright_driver_host::{DriverProvider, DriverStartupStderrCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DRIVER_MANIFEST_VERSION, DRIVER_PROTOCOL_VERSION, DriverInterfaces,
     DriverMount, DriverResources, DriverSecretMount, DriverToolMount, Manifest, Transport,
+    WindowsToolCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -81,18 +82,6 @@ fn harden(path: &Path) {
     assert!(status.success(), "DACL hardening must succeed");
 }
 
-/// Godot enters its project folder with `SetCurrentDirectory`, which needs the traverse right the
-/// Host's read and write grants leave out. This entry covers folders only, so files stay
-/// non-executable, and names the packages that run with the least privileges.
-fn allow_traverse(path: &Path) {
-    let status = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/grant", "*S-1-15-2-2:(CI)(X)"])
-        .status()
-        .expect("run icacls");
-    assert!(status.success(), "the traverse entry must be added");
-}
-
 fn grant(name: &str, path: &Path, write: bool) -> FilesystemGrant {
     FilesystemGrant {
         name: name.into(),
@@ -112,6 +101,14 @@ fn mount(root: &str, read_only: bool) -> DriverMount {
 }
 
 fn tool(root: &str, name: &str, sha256: String, dependencies: &[&str]) -> DriverToolMount {
+    let mut windows_capabilities = vec![
+        WindowsToolCapability::RegistryRead,
+        WindowsToolCapability::LpacCom,
+    ];
+    // Only the engine itself opens a window. The export entry point stays headless.
+    if name == "godot" {
+        windows_capabilities.push(WindowsToolCapability::LpacAppExperience);
+    }
     DriverToolMount {
         root: root.into(),
         name: name.into(),
@@ -121,6 +118,7 @@ fn tool(root: &str, name: &str, sha256: String, dependencies: &[&str]) -> Driver
         dependencies: dependencies.iter().map(|value| (*value).into()).collect(),
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities,
     }
 }
 
@@ -263,8 +261,6 @@ async fn real_godot_records_a_movie_and_exports_inside_windows_sandbox() {
     ] {
         std::fs::write(project.path().join(name), text).unwrap();
     }
-    allow_traverse(project.path());
-    allow_traverse(output.path());
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
         .local_addr()

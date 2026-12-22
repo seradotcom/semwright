@@ -508,12 +508,15 @@ pub enum WindowsToolCapability {
     RegistryRead,
     /// `lpacCom`: activation of system COM servers, needed by browser engines.
     LpacCom,
+    /// `lpacAppExperience`: lets a tool create a window, needed by engines that record one.
+    LpacAppExperience,
 }
 impl WindowsToolCapability {
     pub const fn capability_name(self) -> &'static str {
         match self {
             Self::RegistryRead => "registryRead",
             Self::LpacCom => "lpacCom",
+            Self::LpacAppExperience => "lpacAppExperience",
         }
     }
 }
@@ -550,7 +553,7 @@ impl DriverToolMount {
                 .any(|root| !canonical_slug(root) || root.starts_with("semwright-internal-"))
             || self.dependencies.len() > 8
             || unique_dependencies.len() != self.dependencies.len()
-            || self.windows_capabilities.len() > 2
+            || self.windows_capabilities.len() > 3
             || self
                 .windows_capabilities
                 .iter()
@@ -4367,13 +4370,14 @@ mod tests {
             windows_capabilities: vec![
                 WindowsToolCapability::RegistryRead,
                 WindowsToolCapability::LpacCom,
+                WindowsToolCapability::LpacAppExperience,
             ],
         }];
         candidate.validate().unwrap();
         let encoded = serde_json::to_value(&candidate).unwrap();
         assert_eq!(
             encoded["tools"][0]["windows_capabilities"],
-            serde_json::json!(["registry_read", "lpac_com"])
+            serde_json::json!(["registry_read", "lpac_com", "lpac_app_experience"])
         );
 
         let mut v6 = candidate.clone();

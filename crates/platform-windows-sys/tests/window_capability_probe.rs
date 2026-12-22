@@ -31,25 +31,7 @@ use windows::{
 };
 
 const HOST_TOOL: [&str; 2] = ["registryRead", "lpacCom"];
-const EXTRA: [&str; 17] = [
-    "lpacAppExperience",
-    "lpacAppServices",
-    "lpacClipboard",
-    "lpacCryptoServices",
-    "lpacDeviceAccess",
-    "lpacEnterprisePolicyChangeNotifications",
-    "lpacIdentityServices",
-    "lpacIME",
-    "lpacInstrumentation",
-    "lpacMedia",
-    "lpacPackageManagerOperations",
-    "lpacPayments",
-    "lpacPnPNotifications",
-    "lpacPrinting",
-    "lpacServicesManagement",
-    "lpacSessionManagement",
-    "lpacWebPlatform",
-];
+const WINDOW: &str = "lpacAppExperience";
 
 enum Identity {
     User,
@@ -228,17 +210,15 @@ fn window_program_starts_under_these_identities() {
             "host-tool".to_owned(),
             Identity::LeastPrivilege(HOST_TOOL.to_vec()),
         ),
-        (
-            "host-tool+all".to_owned(),
-            Identity::LeastPrivilege(HOST_TOOL.iter().chain(&EXTRA).copied().collect()),
-        ),
     ];
-    for extra in EXTRA {
-        let names = HOST_TOOL.into_iter().chain([extra]).collect();
-        identities.push((
-            format!("host-tool+{extra}"),
-            Identity::LeastPrivilege(names),
-        ));
+    // Which of the capabilities granted today does the window tool still need?
+    for names in [
+        vec![WINDOW],
+        vec!["registryRead", WINDOW],
+        vec!["lpacCom", WINDOW],
+        vec!["registryRead", "lpacCom", WINDOW],
+    ] {
+        identities.push((names.join("+"), Identity::LeastPrivilege(names)));
     }
     let mut baseline = None;
     for (label, identity) in &identities {
