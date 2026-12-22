@@ -12135,6 +12135,722 @@
     ]
   },
   {
+    "name": "permissions.check",
+    "version": "1.0",
+    "description": "Check, without executing or approving anything, what a task would need under the global and project permission policies. Sorts its steps into needed (required and would ask), optional (an alternative that would ask), forbidden (refused; no approval lets it through), unknown (only decidable when it runs) and allowed, says which steps need a real unlocked desktop, and shows the exact rule the owner could remember for each step that asks. Pass the task's steps, or route.plan arguments. Never widens a policy; execution re-checks.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "steps"
+          ]
+        },
+        {
+          "required": [
+            "plan"
+          ]
+        }
+      ],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "args": {
+                "type": "object"
+              },
+              "optional": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "plan": {
+          "type": "object",
+          "description": "Arguments of route.plan. The selected route is required; every other plannable candidate is an optional alternative."
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "policy",
+        "compatible",
+        "needed",
+        "optional",
+        "forbidden",
+        "unknown",
+        "allowed",
+        "needs_interactive_desktop",
+        "interactive_steps",
+        "steps",
+        "note"
+      ],
+      "properties": {
+        "policy": {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "missing",
+                "confirmed",
+                "pending"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "held": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 512
+            }
+          },
+          "additionalProperties": false
+        },
+        "compatible": {
+          "enum": [
+            "yes",
+            "partially",
+            "no"
+          ]
+        },
+        "needed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxItems": 64
+        },
+        "optional": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxItems": 64
+        },
+        "forbidden": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxItems": 64
+        },
+        "unknown": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxItems": 64
+        },
+        "allowed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxItems": 64
+        },
+        "needs_interactive_desktop": {
+          "type": "boolean"
+        },
+        "interactive_steps": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxItems": 64
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true,
+            "maxProperties": 64
+          },
+          "maxItems": 64
+        },
+        "note": {
+          "type": "string"
+        },
+        "integrated_notice": {
+          "type": "string"
+        },
+        "route_plan": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": true,
+          "maxProperties": 64
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "permissions.explain",
+    "version": "1.0",
+    "description": "Explain, without executing it, why one command with these arguments would be allowed, asked about or refused: the global decision, the project policy row, rule, task limit or 'never' that decided, the smallest owner change that would resolve it, and whether it needs a real unlocked desktop. Only the owner can apply that change, in a Semwright window.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command"
+      ],
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "args": {
+          "type": "object"
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "policy",
+        "decision",
+        "reason",
+        "layers",
+        "interactive_desktop",
+        "note"
+      ],
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "policy": {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "missing",
+                "confirmed",
+                "pending"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "held": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 512
+            }
+          },
+          "additionalProperties": false
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "ask",
+            "deny"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true,
+            "maxProperties": 64
+          },
+          "maxItems": 8
+        },
+        "source": {},
+        "rule": {
+          "type": "string"
+        },
+        "resolve": {
+          "type": "string"
+        },
+        "proposal": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": true,
+          "maxProperties": 64
+        },
+        "guarantee": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": true,
+          "maxProperties": 64
+        },
+        "interactive_desktop": {
+          "type": "boolean"
+        },
+        "route_level": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": "string"
+        },
+        "integrated_notice": {
+          "type": "string"
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "permissions.list",
+    "version": "1.0",
+    "description": "List the permission policy of the current project: application and effect rows, 'never' rules, and every remembered rule with its exact scope, state, last use, number of uses and whether it has gone unused long enough to review.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "policy",
+        "apps",
+        "effects",
+        "never",
+        "rules",
+        "note"
+      ],
+      "properties": {
+        "policy": {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "missing",
+                "confirmed",
+                "pending"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "held": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 512
+            }
+          },
+          "additionalProperties": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "apps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true,
+            "maxProperties": 64
+          },
+          "maxItems": 257
+        },
+        "other_apps": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": true,
+          "maxProperties": 64
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true,
+            "maxProperties": 64
+          },
+          "maxItems": 64
+        },
+        "never": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 256
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true,
+            "maxProperties": 64
+          },
+          "maxItems": 512
+        },
+        "note": {
+          "type": "string"
+        },
+        "integrated_notice": {
+          "type": "string"
+        },
+        "working_file_problem": {
+          "type": "string"
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "permissions.project.use",
+    "version": "1.0",
+    "description": "Work in a project under its owner-confirmed permission policy for the rest of this session. Binding only relaxes operations the broker itself places inside the project; a task limit can only narrow, and binding again cannot widen it. When the project has no policy yet and root is given, Semwright asks the owner the first-run question in its own window; otherwise it says the project needs setup by the owner.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "task_limit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "apps": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "folders": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              }
+            },
+            "read_only": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "needs_setup",
+        "policy"
+      ],
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "needs_setup": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "policy": {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "missing",
+                "confirmed",
+                "pending"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "held": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 512
+            }
+          },
+          "additionalProperties": false
+        },
+        "task_limit": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "permissions.revoke",
+    "version": "1.0",
+    "description": "Remove (revoke) or stop (suspend) remembered rules of the current project, and end every session permission issued under them. Only ever narrows: nothing here can add, resume or widen a rule; that is the owner's decision in a Semwright window.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rules"
+      ],
+      "properties": {
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        },
+        "action": {
+          "enum": [
+            "revoke",
+            "suspend"
+          ]
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "action",
+        "rules",
+        "policy"
+      ],
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "revoke",
+            "suspend"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true,
+            "maxProperties": 64
+          },
+          "maxItems": 64
+        },
+        "policy": {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "missing",
+                "confirmed",
+                "pending"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "held": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 512
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "mutating",
+    "idempotency": "idempotent",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "name": "run.start",
     "version": "1.0",
     "description": "Ask the owner to start an unattended run: for up to max_minutes (at most 12 hours), operations that would ask a person are set aside as pending instead of waiting, and every change counts against max_operations and max_consecutive_failures. A run never adds authority: what needed approval still does not run until the owner approves it in Semwright. Only the owner can start a run, in Semwright's own approval surface; a client can only decline. All limits are required.",

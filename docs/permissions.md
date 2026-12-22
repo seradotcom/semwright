@@ -342,6 +342,27 @@ looks at them. An app whose installer puts every version in its own folder count
 program after an update. Nothing reports the running program to the broker for driver
 applications yet, so their rules rely on the integration version.
 
+### Applications without an integration
+
+A project policy has a row per application. An application with an installed integration is
+named by that integration. An application without one, such as a text editor reached through
+accessibility, is named by its program where the platform backend can read it from the running
+process: `package:<family name>` for a packaged Windows app, otherwise `exe:<path of the
+executable>`. Windows reports this for window and UI element references. On other platforms,
+and for a process that refuses to be identified, the operation stays under the row for
+applications that are not listed.
+
+Such a row decides two things. Its look setting says whether reading that application's
+windows and elements is allowed, asked about or denied. Its edit setting can deny changes or
+keep asking; it cannot allow them, because operations on an application without an
+integration are free-form input and always ask. The name comes from the process the reference
+was issued for, never from the window title or from anything a client sends. A program
+installed in another folder, including a new version of an app whose installer gives every
+version its own folder, is another application and starts under the row for applications that
+are not listed. An `exe:` row names a path, not the file's contents or its signature: whatever
+program is at that path later gets the row. The broker keeps the programs that operations in a project were about since it
+started, so a permissions surface can offer them to the owner by name.
+
 ### Task limits
 
 A session may work under a limit that narrows the project policy for one task: only some
@@ -368,6 +389,61 @@ tools can still use them, and a process running as the same user can rewrite the
 the confirmed copy detects an edited working file, it does not stop that. Keeping an agent to
 Semwright alone, or running it under another account, closes that gap; Semwright does not do
 it for you.
+### Asking about project permissions
+
+These commands answer questions about the permission policies before anything runs. They are
+broker commands, so they work from the CLI and, through `semwright_execute`, from MCP clients;
+an agent may use all of them:
+
+| CLI | Broker command | What it does |
+|---|---|---|
+| `semwright permissions use PROJECT [--read-only]` | `permissions.project.use` | Works in a project under its confirmed policy for this session |
+| `semwright permissions check CMD...`, `--steps-json`, or `--intent` | `permissions.check` | Sorts a task's steps into needed, optional, forbidden, unknown and allowed |
+| `semwright permissions explain CMD --args-json` | `permissions.explain` | Explains one decision layer by layer |
+| `semwright permissions list` | `permissions.list` | Lists rows, "never" rules and remembered rules with their use |
+| `semwright permissions revoke RULE... [--suspend]` | `permissions.revoke` | Removes or stops remembered rules |
+
+`check` and `explain` resolve every step with the same decision `execute` makes (global policy,
+then the project policy and any task limit) and execute, approve and record nothing. A step is:
+
+- **needed** when it is required and would ask the owner. Only these are proposed by default.
+- **optional** when it is an alternative, or marked optional, and would ask.
+- **forbidden** when a policy refuses it. No approval lets it through.
+- **unknown** when what it would touch is only known when it runs, for example a route that
+  still needs a live reference.
+- **allowed** when it runs without a question.
+
+`compatible` is `yes` when every required step is allowed, `no` when a required step is
+forbidden, and `partially` otherwise. `needs_interactive_desktop` says whether some step uses an
+accessibility or pixel route, or moves input, focus, the clipboard or reads the screen, and so
+needs a real unlocked desktop. With `--intent`, the route Semwright would select is the required
+step and the other routes are optional alternatives.
+
+Each step also carries its guarantee level (verified effect, typed operation, visual interaction),
+and every report repeats that Semwright governs only what goes through it: an agent with its
+own terminal or file tools can still act outside it.
+
+For a step that asks, the report shows the exact rule the owner could remember for the project,
+built from the same fields that decide what the rule covers, or says why the step asks every
+time (destructive, secret, code and privilege classes, and deleting, running code, publishing
+and installing). A global denial is never resolvable from a project.
+
+`permissions.project.use` only relaxes operations the broker itself places inside the project.
+A task limit passed with it can only narrow, binding the same project again keeps the limit,
+and a session under a task limit cannot switch to another project. Naming a new project with a
+`--root` folder asks the owner how it starts, at most three times per session; after that a new
+project waits until the owner sets it up. The name a client gives is only its label for the
+project, not an identity: a setup surface shows it as the client's label next to the folder
+the broker resolved, and the folder is what the policy covers.
+
+`permissions.list` shows an agent which operations skip a question in the current project.
+That is the purpose of the report, so give a project only the rules you are comfortable with an
+agent knowing about and using.
+
+None of these commands can give a project more permissions. `revoke` only removes or stops
+rules and ends every session permission issued under them; adding, resuming or widening a rule
+is the owner's decision in a Semwright window. A policy the owner has not confirmed is never
+used by these reports.
 
 ## Cross-root artifact transfer
 
