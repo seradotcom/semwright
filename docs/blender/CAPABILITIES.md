@@ -76,6 +76,10 @@ first, so that data stays as it is; an animated owner keeps its Action slot. It 
 itself lives in shared data, and returns `copied: false` when the datablock already has one user.
 This is the only generic way to reassign `Object.data`.
 
+`driver.blender.material.assign` names one Object, so it needs no `allow_shared`: when other Objects
+use the Object's data, or that data is linked from another file, the Object's first slot holds the
+material itself and the data keeps its own. If shared data has no slot yet, it gains an empty one.
+
 ## High-level authoring overlays
 
 - Object/data creation and collection relationships.

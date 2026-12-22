@@ -31,6 +31,9 @@ def load(name):
 
 
 semantic = load("semantic")
+sys.path.insert(0, str(SOURCE.parents[2] / "adapters" / "blender"))
+from semwright_blender.commands import Commands  # noqa: E402
+from semwright_blender.validation import CommandError  # noqa: E402
 
 workspace = Path(tempfile.mkdtemp(prefix="semwright-shared-")).resolve(strict=True)
 store = semantic.SemanticStore(bpy, workspace)
@@ -429,6 +432,69 @@ def test_linked_mesh_is_never_written():
     print("linked mesh is never written: ok")
 
 
+def test_material_assign_changes_one_object_only():
+    """material.assign names one Object, so Objects sharing its Mesh keep their look."""
+    calls = Commands(bpy, workspace)
+
+    def assign(name):
+        return calls("blender.material.assign", {"object": name, "material": "Red"})
+
+    def looks():
+        return [getattr(bpy.data.objects[name].material_slots[0].material, "name", None) for name in CHAIRS]
+
+    build()
+    bpy.data.materials.new("Red")
+    assign("Chair.002")
+    assert looks() == ["Wood", "Red", "Wood"], looks()
+    assert [item.name for item in bpy.data.meshes["ChairMesh"].materials] == ["Wood"]
+    # The slot now belongs to the Object, and a second assignment still reaches it.
+    bpy.data.materials["Red"].name = "Crimson"
+    bpy.data.materials.new("Red")
+    assign("Chair.002")
+    assert looks() == ["Wood", "Red", "Wood"], looks()
+
+    # A shared Mesh without slots: the others get an empty slot, not the material.
+    build()
+    bpy.data.meshes["ChairMesh"].materials.clear()
+    bpy.data.materials.new("Red")
+    assign("Chair.002")
+    assert looks() == [None, "Red", None], looks()
+
+    # A Mesh used by one Object stores the material itself, as before.
+    build(shared_mesh=False)
+    bpy.data.materials.new("Red")
+    assign("Chair.002")
+    assert looks() == ["Wood", "Red", "Wood"], looks()
+    assert bpy.data.objects["Chair.002"].material_slots[0].link == "DATA"
+
+    # A Mesh linked from another file is left alone, and the Object's material survives a save.
+    build(shared_mesh=False)
+    library = workspace / "assign-library.blend"
+    bpy.data.meshes["Chair.002Mesh"].materials.clear()
+    bpy.data.libraries.write(str(library), {bpy.data.meshes["Chair.001Mesh"], bpy.data.meshes["Chair.002Mesh"]})
+    reset()
+    with bpy.data.libraries.load(str(library), link=True) as (_available, loaded):
+        loaded.meshes = ["Chair.001Mesh", "Chair.002Mesh"]
+    for name, mesh in zip(CHAIRS, loaded.meshes):
+        bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, mesh))
+    bpy.data.materials.new("Red")
+    assign("Chair.001")
+    assert loaded.meshes[0].materials[0].name == "Wood"
+    try:
+        assign("Chair.002")
+    except CommandError as error:
+        assert error.code == "PolicyDenied", error.code
+    else:
+        raise AssertionError("a slot was added to a linked Mesh")
+    assert len(loaded.meshes[1].materials) == 0
+    saved = workspace / "assigned.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(saved), copy=True)
+    bpy.ops.wm.open_mainfile(filepath=str(saved), load_ui=False)
+    store.changed()
+    assert bpy.data.objects["Chair.001"].material_slots[0].material.name == "Red"
+    print("material assign changes one object only: ok")
+
+
 test_shared_material_refused_with_names()
 test_allow_shared_changes_all()
 test_copy_and_object_slot_changes_one_object()
@@ -440,4 +506,5 @@ test_shared_node_group_counts_objects()
 test_message_truncates_names()
 test_failed_single_user_restores_everything()
 test_linked_mesh_is_never_written()
+test_material_assign_changes_one_object_only()
 print("blender shared data oracle: ok")
