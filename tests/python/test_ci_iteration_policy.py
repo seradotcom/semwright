@@ -108,7 +108,7 @@ class PullRequestReadyTests(unittest.TestCase):
         return {
             "id": number,
             "path": f".github/workflows/{name}",
-            "name": name,
+            "name": title,  # GitHub reports the run name here, not the workflow's.
             "display_title": title,
             "head_branch": "topic",
             "status": "completed" if conclusion else "queued",
@@ -134,8 +134,7 @@ class PullRequestReadyTests(unittest.TestCase):
             self.run_of("godot.yml", "skipped", title="[draft] Fix a thing"),
         ]
         problems, _ = self.evaluate(runs)
-        self.assertEqual(len(problems), 2)
-        self.assertTrue(all("from the draft" in problem for problem in problems))
+        self.assertEqual(problems, ["2 workflows last ran from the draft"])
         self.assertIn("it is a draft", self.evaluate(runs, draft=True)[0])
 
     def test_run_after_the_draft_replaces_it(self):

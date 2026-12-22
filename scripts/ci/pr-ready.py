@@ -107,13 +107,16 @@ def evaluate(get, repo: str, number: int) -> tuple[str, list[str], list[str]]:
     required = required_workflows(get, repo, ref, changed_files(get, repo, number))
     for workflow in sorted(required - set(latest)):
         problems.append(f"{workflow} applies to the changed files but has no run on this commit")
-    for run in latest.values():
+    drafts = 0
+    for workflow, run in sorted(latest.items()):
         if (run["display_title"] or "").startswith(DRAFT_RUN):
-            problems.append(f"{run['name']}: its latest run is from the draft")
+            drafts += 1
         elif run["status"] != "completed":
-            running.append(run["name"])
+            running.append(workflow)
         elif run["conclusion"] != "success":
-            problems.append(f"{run['name']}: {run['conclusion']} {run['html_url']}")
+            problems.append(f"{workflow}: {run['conclusion']} {run['html_url']}")
+    if drafts:
+        problems.append(f"{drafts} workflows last ran from the draft")
 
     # Checks reported by anything other than GitHub Actions.
     for check in pages(get, f"repos/{repo}/commits/{sha}/check-runs", "check_runs"):
