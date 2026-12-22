@@ -11,7 +11,8 @@
   `semantic.custom.remove` accept `allow_shared` like the other guarded commands. Data linked from
   another .blend file is protected in the same cases.
 - Blender: generic property writes refuse the values that hold a mesh or curves together and the flags
-  that Blender only uses while it runs. A wrong one could leave a file that Blender cannot open.
+  that Blender only uses while it runs, and numbers of hair curves that Blender cannot use. A wrong
+  one could close Blender or leave a file that it cannot open.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Windows: when a configuration or data folder is refused because other accounts can change it,
