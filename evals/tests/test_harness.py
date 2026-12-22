@@ -1,5 +1,6 @@
 """Unit tests for the eval harness that need neither Blender nor a model API."""
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -47,6 +48,16 @@ class ToolsetTests(unittest.TestCase):
         tools = {tool.command: tool for tool in toolsets.semwright_tools()}
         self.assertIn("driver.blender.semantic.datablock.copy", tools)
         self.assertIn("allow_shared", tools["driver.blender.semantic.property.set"].input_schema["properties"])
+
+    def test_every_tool_a_refusal_names_is_offered(self):
+        commands = {tool.command for tool in toolsets.semwright_tools()}
+        for hint in toolsets.SHARED_HINTS.values():
+            named = set(re.findall(r"driver\.blender\.[a-z_]+(?:\.[a-z_]+)*", hint))
+            self.assertTrue(named, hint)
+            self.assertLessEqual(named, commands)
+        # The harness saves the result, so the model cannot get a file refusal unless it can save.
+        if "driver.blender.file.save" in commands:
+            self.assertIn("driver.blender.file.save_new", commands)
 
     def test_shared_hints_match_the_driver(self):
         source = SHARED_DATA_RS.read_text(encoding="utf-8")
