@@ -104,9 +104,10 @@ Claude Desktop bundles, built from the packages above:
 [Windows ARM64](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-arm64.mcpb).
 
 Each portable bundle contains all five commands (`semwright`, `semwrightd`, `semwright-mcp`,
-`semwright-inspect`, `semwright-sandbox`), required packaged macOS native libraries where applicable,
+`semwright-inspect`, `semwright-sandbox`), the Godot driver that
+[`semwright godot connect`](godot.md) uses, required packaged macOS native libraries where applicable,
 licenses, install/support/security notes, an observe-only example, complete internal checksums and
-install/uninstall helpers. Third-party applications, optional application drivers, models and user
+install/uninstall helpers. Third-party applications, other application drivers, models and user
 data are not bundled or automatically installed. Native system dependencies still apply; a portable
 archive is not a fully static operating-system image.
 
@@ -328,7 +329,7 @@ the lock to make bootstrap pass.
 
 ## Optional full source build and legacy Linux user install
 
-The quickstart builds two binaries. The source installer expects all five, so build in a suitable
+The quickstart builds two binaries. The source installer expects all six, so build in a suitable
 environment with enough storage:
 
 ```sh
@@ -337,7 +338,8 @@ cargo build --locked --release \
   -p semwright-daemon --bin semwrightd \
   -p semwright-mcp --bin semwright-mcp \
   -p semwright-tui --bin semwright-inspect \
-  -p semwright-plugin-host --bin semwright-sandbox
+  -p semwright-plugin-host --bin semwright-sandbox \
+  -p semwright-driver-godot --bin semwright-godot-driver
 python3 packaging/install/install.py --bin-dir target/release
 ```
 

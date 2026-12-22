@@ -59,7 +59,7 @@ printf 'synthetic fixture only\\n'
             self.assertIn('### macOS', quickstart)
             self.assertIn('### Linux', quickstart)
             self.assertFalse((stage / 'packaging/nix').exists())
-            self.assertEqual(set(BINS), {'semwright', 'semwrightd', 'semwright-mcp', 'semwright-inspect', 'semwright-sandbox'})
+            self.assertEqual(set(BINS), {'semwright', 'semwrightd', 'semwright-mcp', 'semwright-inspect', 'semwright-sandbox', 'semwright-godot-driver'})
 
     def test_checksum_tamper_omission_and_duplicate_refused(self):
         with tempfile.TemporaryDirectory() as temp:
