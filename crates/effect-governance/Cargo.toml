@@ -11,6 +11,11 @@ semwright-semantic-composition.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]
 workspace = true

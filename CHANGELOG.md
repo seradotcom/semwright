@@ -4,6 +4,10 @@
 
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
+- Blender: when a write is refused because several objects share the data, the refusal now reaches
+  the client through the broker with its message, the affected objects as `candidates` and a known
+  outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
+  also ended the session permission just given. All other driver error text is still redacted.
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
@@ -48,6 +52,9 @@
   [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals: manual model runs can sign in to the model provider with short-lived tokens from
+  the workflow's own identity instead of a stored API key. A reply cut short by the token limit or a
+  refusal is recorded as such, and none of its tool calls run.
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
   human interventions (approval questions a person actually saw, by answer and surface) and
   unneeded authority (session grants issued during the task that it never used).
