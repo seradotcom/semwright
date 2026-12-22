@@ -255,13 +255,13 @@ fn denied_by_rules(decision: &project_policy::ProjectDecision, reason: &str) -> 
     Error::new(ErrorCode::PolicyDenied, message)
 }
 /// Whether an operation that already passed its rules may still run under the rules as they are
-/// now. `asked` says that the earlier rules already asked about it.
+/// now. `asked` says that the earlier rules already asked about it, for the same program.
 fn still_allowed(decision: &project_policy::ProjectDecision, asked: bool) -> Result<()> {
     match &decision.combined {
         Decision::Deny(reason) => Err(denied_by_rules(decision, reason)),
         Decision::RequireConfirmation if !asked => Err(Error::new(
             ErrorCode::ConsentRequired,
-            "The rule that allowed this changed while it waited; nothing ran. Ask again",
+            "The program this is about, or its rule, changed while this waited; nothing ran. Ask again",
         )),
         _ => Ok(()),
     }
@@ -2458,12 +2458,15 @@ impl Broker {
         // operation waits behind one. An answer given for the earlier rules does not outlive
         // a rule that now refuses the operation.
         // The program is read again too: a process id named in the arguments can have passed to
-        // another program meanwhile.
-        let program = self
+        // another program meanwhile, and an answer about one program does not cover another.
+        let program_now = self
             .project_application(session, &capability.metadata, request, reference.as_ref())
             .await;
-        still_allowed(&decide(reference.as_ref(), program.as_deref()), rules_asked)
-            .inspect_err(|_| audit.decision("deny"))?;
+        still_allowed(
+            &decide(reference.as_ref(), program_now.as_deref()),
+            rules_asked && program_now == program,
+        )
+        .inspect_err(|_| audit.decision("deny"))?;
         let context = Context {
             session: session.into(),
             request_id: request_id.into(),
