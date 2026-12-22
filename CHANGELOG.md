@@ -32,6 +32,9 @@
   `semwright audit tail --changes` shows only those. If they ever fill 1 GiB, Semwright refuses
   further changes until the owner moves them away; reading goes on. Records now name the risk
   class of the operation.
+- Approval questions name the Blender object, material or light that a command changes. Before, a
+  command that works by reference showed only the encoded reference, so nobody could tell what it
+  was about to change.
 - A project that keeps away from an application (look set to Deny, or a negative rule about it)
   now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
   `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without

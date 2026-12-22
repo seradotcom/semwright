@@ -6,6 +6,7 @@ mod guarantee;
 pub mod permissions;
 mod project;
 mod project_store;
+mod reference;
 pub use filesystem::{Root, validate_relative_path};
 pub use grants::{
     Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
@@ -342,6 +343,7 @@ pub fn reject_reserved_arguments(args: &Value) -> Result<()> {
 /// Select metadata suitable for the trusted operator, never the audit sink.
 /// JSON escaping prevents a malicious field from injecting terminal control codes.
 /// Every argument key is shown; only the values of known secret-bearing keys are redacted.
+/// A reference is shown as the thing it names, because nobody can judge its encoded form.
 pub fn confirmation_summary(command: &str, args: &Value) -> String {
     let mut redacted = serde_json::Map::new();
     if let Some(map) = args.as_object() {
@@ -361,7 +363,7 @@ pub fn confirmation_summary(command: &str, args: &Value) -> String {
             {
                 redacted.insert(k.clone(), Value::String("[REDACTED]".into()));
             } else {
-                redacted.insert(k.clone(), v.clone());
+                redacted.insert(k.clone(), reference::readable(v));
             }
         }
     }
@@ -535,6 +537,15 @@ mod tests {
         assert!(!summary.contains("client-list.csv"));
         assert!(!summary.contains("one-time secret"));
         assert_eq!(summary.matches("[REDACTED]").count(), 2);
+    }
+    #[test]
+    fn confirmation_summary_names_the_target_of_a_reference() {
+        let summary = confirmation_summary(
+            "driver.blender.semantic.property.set",
+            &serde_json::json!({"ref":"blender-rna/v1/lights/U3R1ZHkgTGFtcA@7","property":"energy","value":0}),
+        );
+        assert!(summary.contains(r#""name":"Study Lamp""#), "{summary}");
+        assert!(!summary.contains("U3R1ZHkgTGFtcA"), "{summary}");
     }
     #[test]
     fn confirmation_summary_never_hides_underscore_keys() {
