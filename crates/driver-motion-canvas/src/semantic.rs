@@ -22,6 +22,7 @@ pub enum ValueKind {
     Enum,
     PathData,
     FilterList,
+    PixelEffectList,
     LayoutBundle,
     CodeSelection,
     AssetRef,
@@ -195,6 +196,13 @@ const NODE: &[Spec] = &[
         ValueKind::FilterList,
         false,
         "NodeProps",
+    ),
+    e(
+        "pixel_effects",
+        "shaders",
+        ValueKind::PixelEffectList,
+        false,
+        "SemwrightPixelEffects",
     ),
     s("skew", "skew", ValueKind::Vec2, true, "NodeProps"),
     s("z_index", "zIndex", ValueKind::Integer, true, "NodeProps"),
@@ -1138,7 +1146,7 @@ mod coverage_tests {
             .unwrap();
         let represented_easings = Easing::ALL
             .into_iter()
-            .map(crate::compiler::easing)
+            .map(|value| crate::compiler::easing(value).unwrap())
             .collect::<BTreeSet<_>>();
         for name in &represented_easings {
             assert_eq!(

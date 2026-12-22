@@ -123,6 +123,11 @@
   of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
   goes by executable name, so a password manager running inside a browser (an extension or a web
   vault) is not covered.
+- Motion Canvas: custom speed curves (`cubic_bezier`), springs with an exact authored duration
+  (`spring`) and five animatable pixel effects (`liquid_glass`, `rgb_split`, `pixelate`, `wave`,
+  `block_dissolve`), in managed projects and in Film documents. Effects need no GPU. Rust clients
+  that build `Subject` or `Properties` directly set the new `pixel_effects` field, and
+  `MotionEasing` is no longer `Eq`. See [Motion library](docs/motion-canvas/MOTION_LIBRARY.md).
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
