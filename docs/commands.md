@@ -2559,7 +2559,7 @@ Idempotency: `destructive`. Dry run: `true`.
     "replace": {
       "type": "boolean",
       "default": false,
-      "description": "Replace the file even if it changed on disk or was never opened in this session. Work saved there by someone else is lost."
+      "description": "Replace the file even if it changed on disk or is not the one open in this session. Work saved there by someone else is lost."
     }
   },
   "required": [

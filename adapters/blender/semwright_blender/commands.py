@@ -115,10 +115,11 @@ def file_state(path):
 
 
 class SeenFiles:
-    """The state each .blend had when this session last read or wrote it.
+    """The state each .blend had when the open scene was read from it or saved to it.
 
     Another person or program can save the same file while a scene is open here. Comparing this
-    state before a save keeps their work from being replaced unnoticed.
+    state before a save keeps their work from being replaced unnoticed. Opening a file starts over:
+    the new scene holds nothing of the files seen before it, so it must not replace them either.
     """
 
     def __init__(self, bpy):
@@ -140,7 +141,7 @@ class SeenFiles:
                 pending[self.key(path)] = file_state(path)
 
         def after_load(path, *_):
-            self.states.update(pending)
+            self.states = dict(pending)
             pending.clear()
 
         def after_save(path, *_):
@@ -174,6 +175,9 @@ class SeenFiles:
     def note(self, path, state=None):
         self.states[self.key(path)] = state or file_state(path)
 
+    def opened(self, path, state):
+        self.states = {self.key(path): state}
+
     def refusal(self, path):
         """Why saving over `path` would replace work this session has not read, or None."""
         state = file_state(path)
@@ -198,7 +202,7 @@ class FileRefusal(CommandError):
     def __init__(self, reason):
         super().__init__("Conflict", {
             "changed_on_disk": "The file changed on disk after this session read it",
-            "not_opened": "The file exists and this session has not opened it",
+            "not_opened": "The file exists and is not the one open in this session",
         }[reason])
         self.file_refusal = reason
 
@@ -486,7 +490,7 @@ class Commands:
             result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=False, use_scripts=False)
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Open did not finish")
-            self.seen.note(target, state)
+            self.seen.opened(target, state)
             return {"changed": True, "path": args["path"], "use_scripts": False}
         raise CommandError("Unsupported", "Unimplemented host command")
 
