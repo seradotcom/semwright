@@ -116,7 +116,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `permissions.check` | `desktop.observe` | read_only | 10000 ms | core |
 | `permissions.explain` | `desktop.observe` | read_only | 10000 ms | core |
 | `permissions.list` | `desktop.observe` | read_only | 10000 ms | core |
-| `permissions.project.use` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.project.use` | `desktop.observe` | read_only | 330000 ms | core |
 | `permissions.revoke` | `desktop.observe` | mutating | 10000 ms | core |
 | `run.start` | `desktop.observe` | privilege_sensitive | 10000 ms | core |
 | `run.status` | `desktop.observe` | read_only | 10000 ms | core |

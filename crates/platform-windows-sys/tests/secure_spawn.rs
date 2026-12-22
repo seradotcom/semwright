@@ -1,8 +1,9 @@
 #![cfg(target_os = "windows")]
 
 use semwright_platform_api::launch::{
-    Mount, MountClass, ResourceLimits, SandboxKind, SandboxLauncher, SandboxSpec, SealedToolMount,
-    SealedToolSource,
+    Mount, MountClass, ResourceLimits, SANDBOX_HOST_TOOL_CHILD_ENV,
+    SANDBOX_HOST_TOOL_TYPED_ARGS_ENV, SandboxKind, SandboxLauncher, SandboxSpec, SealedToolMount,
+    SealedToolSource, WindowsLpacCapability,
 };
 use semwright_platform_windows_sys::launch::WindowsSandbox;
 use std::time::Duration;
@@ -19,6 +20,7 @@ fn spec(network: bool) -> SandboxSpec {
         sealed_tools: vec![],
         network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: 32,
             processes: 8,
@@ -101,7 +103,10 @@ async fn appcontainer_spawn_roundtrips_only_allowlisted_stdio() {
         .await
         .expect("read fixture stdout");
     process.wait().await.expect("wait for sandbox child");
-    assert_eq!(output, b"native|path=false|network=false|ping");
+    assert_eq!(
+        output,
+        b"native|path=false|network=false|capabilities=0|ping"
+    );
 }
 
 #[tokio::test]
@@ -120,7 +125,8 @@ async fn network_authority_materializes_only_internet_client_capability() {
         .await
         .expect("read fixture stdout");
     process.wait().await.expect("wait for sandbox child");
-    assert_eq!(output, b"native|path=false|network=true|");
+    // internetClient, and the registryRead that Winsock needs once network is granted.
+    assert_eq!(output, b"native|path=false|network=true|capabilities=2|");
 }
 
 #[tokio::test]
@@ -160,4 +166,65 @@ async fn job_cpu_accounting_retains_cpu_after_child_exit() {
         consumed >= Duration::from_millis(100),
         "busy fixture should consume measurable Job CPU, observed {consumed:?}"
     );
+}
+
+fn host_tool_child(windows_lpac: Vec<WindowsLpacCapability>) -> SandboxSpec {
+    let mut candidate = spec(false);
+    candidate.environment = vec![
+        (SANDBOX_HOST_TOOL_CHILD_ENV.into(), "1".into()),
+        (SANDBOX_HOST_TOOL_TYPED_ARGS_ENV.into(), "1".into()),
+    ];
+    candidate.windows_lpac = windows_lpac;
+    candidate
+}
+
+async fn fixture_output(candidate: &SandboxSpec) -> Vec<u8> {
+    let mut process = WindowsSandbox
+        .spawn(candidate)
+        .expect("Host-tool Windows spawn");
+    let mut stdin = process.take_stdin().expect("sandbox stdin");
+    let mut stdout = process.take_stdout().expect("sandbox stdout");
+    stdin.shutdown().await.expect("close fixture stdin");
+    drop(stdin);
+    let mut output = Vec::new();
+    stdout
+        .read_to_end(&mut output)
+        .await
+        .expect("read fixture stdout");
+    process.wait().await.expect("wait for sandbox child");
+    output
+}
+
+#[tokio::test]
+async fn host_tool_receives_only_the_lpac_capabilities_it_declares() {
+    // An undeclared Host tool, such as a media tool parsing untrusted files, gets neither.
+    assert_eq!(
+        fixture_output(&host_tool_child(vec![])).await,
+        b"|path=false|network=false|capabilities=0|"
+    );
+    assert_eq!(
+        fixture_output(&host_tool_child(vec![WindowsLpacCapability::ComActivation])).await,
+        b"|path=false|network=false|capabilities=1|"
+    );
+    assert_eq!(
+        fixture_output(&host_tool_child(vec![
+            WindowsLpacCapability::RegistryRead,
+            WindowsLpacCapability::ComActivation,
+        ]))
+        .await,
+        b"|path=false|network=false|capabilities=2|"
+    );
+}
+
+#[test]
+fn lpac_declarations_are_refused_outside_a_host_tool_child() {
+    let mut candidate = spec(false);
+    candidate.windows_lpac = vec![WindowsLpacCapability::ComActivation];
+    assert!(WindowsSandbox.spawn(&candidate).is_err());
+
+    let mut untyped = host_tool_child(vec![WindowsLpacCapability::RegistryRead]);
+    untyped
+        .environment
+        .retain(|(name, _)| name != SANDBOX_HOST_TOOL_TYPED_ARGS_ENV);
+    assert!(WindowsSandbox.spawn(&untyped).is_err());
 }
