@@ -86,6 +86,13 @@ pub const SANDBOX_HOST_TOOL_CWD_ENV: &str = "SEMWRIGHT_HOST_TOOL_CWD";
 /// Internal marker enabling v7 typed argument resolution inside the platform launcher.
 /// The marker and encoded placeholders are Host-generated and never forwarded to the child.
 pub const SANDBOX_HOST_TOOL_TYPED_ARGS_ENV: &str = "SEMWRIGHT_HOST_TOOL_TYPED_ARGS";
+/// Internal marker listing the Windows LPAC capabilities a typed Host-tool child declared,
+/// as a comma-separated, sorted subset of [`HOST_TOOL_WINDOWS_CAPABILITIES`]. Host-generated
+/// from the tool's manifest contract and never forwarded to the child.
+pub const SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV: &str =
+    "SEMWRIGHT_HOST_TOOL_WINDOWS_CAPABILITIES";
+/// Windows LPAC capability names a typed Host-tool child may declare, in canonical order.
+pub const HOST_TOOL_WINDOWS_CAPABILITIES: [&str; 2] = ["lpacCom", "registryRead"];
 pub const HOST_TOOL_ARG_PREFIX: &str = "__SEMWRIGHT_INTERNAL_TOOL_ARG_V1__";
 const MAX_MATERIALIZED_MOUNTS: usize = 32;
 const MAX_MOUNT_ENV_BYTES: usize = 16 * 1024;
@@ -577,6 +584,24 @@ impl SandboxSpec {
                 "Typed Host-tool arguments require a Host-tool child",
             ));
         }
+        if let Some((_, value)) = self
+            .environment
+            .iter()
+            .find(|(name, _)| name == SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV)
+        {
+            let names = value.split(',').collect::<Vec<_>>();
+            let canonical = !value.is_empty()
+                && names
+                    .iter()
+                    .all(|name| HOST_TOOL_WINDOWS_CAPABILITIES.contains(name))
+                && names.windows(2).all(|pair| pair[0] < pair[1]);
+            if !canonical || typed_args != Some("1") || host_tool_child != Some("1") {
+                return Err(Error::new(
+                    ErrorCode::PolicyDenied,
+                    "Windows Host-tool capabilities require a typed Host-tool child and canonical names",
+                ));
+            }
+        }
         if typed_args.is_none()
             && self
                 .args
@@ -1046,6 +1071,70 @@ mod tests {
             .unwrap(),
         ];
         assert!(resolve_host_tool_args(&missing_tool, &mounts, &tools, true).is_err());
+    }
+
+    #[test]
+    fn windows_tool_capability_marker_requires_typed_host_tool_child_and_canonical_names() {
+        #[cfg(windows)]
+        let executable = PathBuf::from(r"C:\Semwright\driver.exe");
+        #[cfg(not(windows))]
+        let executable = PathBuf::from("/tmp/driver");
+        #[cfg(windows)]
+        let helper = PathBuf::from(r"C:\Semwright\sandbox.exe");
+        #[cfg(not(windows))]
+        let helper = PathBuf::from("/tmp/sandbox");
+        let spec = |environment: Vec<(String, String)>| SandboxSpec {
+            kind: SandboxKind::Driver,
+            staged_executable: executable.clone(),
+            helper: helper.clone(),
+            mounts: vec![],
+            args: vec![],
+            environment,
+            sealed_tools: vec![],
+            network: false,
+            nvidia_gpu: false,
+            limits: Some(ResourceLimits {
+                open_files: 32,
+                processes: 8,
+                cpu_seconds: 5,
+                address_space_bytes: 134_217_728,
+                file_size_bytes: 1_048_576,
+            }),
+        };
+        let typed_child = |capabilities: &str| {
+            vec![
+                (SANDBOX_HOST_TOOL_CHILD_ENV.into(), "1".into()),
+                (SANDBOX_HOST_TOOL_TYPED_ARGS_ENV.into(), "1".into()),
+                (
+                    SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV.into(),
+                    capabilities.into(),
+                ),
+            ]
+        };
+        spec(typed_child("lpacCom,registryRead"))
+            .validate()
+            .unwrap();
+        spec(typed_child("registryRead")).validate().unwrap();
+        for invalid in [
+            "",
+            "registryRead,lpacCom",
+            "lpacCom,lpacCom",
+            "internetClient",
+        ] {
+            assert!(spec(typed_child(invalid)).validate().is_err(), "{invalid}");
+        }
+        // A driver process, or a raw-argument tool child, cannot request the capabilities.
+        let mut untyped = typed_child("registryRead");
+        untyped.remove(1);
+        assert!(spec(untyped).validate().is_err());
+        assert!(
+            spec(vec![(
+                SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV.into(),
+                "registryRead".into()
+            )])
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

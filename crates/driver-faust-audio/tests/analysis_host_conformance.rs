@@ -165,6 +165,7 @@ async fn broker_host_meter_measures_digest_bound_wav_and_rejects_substitution() 
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_capabilities: vec![],
         }],
         network: false,
         nvidia_gpu: false,

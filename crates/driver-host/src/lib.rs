@@ -265,6 +265,25 @@ fn redact_host_tool_error(error: Error, message: &'static str) -> Error {
     redacted
 }
 
+/// Record the Windows LPAC capabilities a typed Host-tool contract declares, in the
+/// canonical order the platform launcher validates. Tools that declare none get no marker.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn push_windows_tool_capabilities(spec: &mut SandboxSpec, contract: &DriverToolMount) {
+    let mut names = contract
+        .windows_capabilities
+        .iter()
+        .map(|capability| capability.capability_name())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    if !names.is_empty() {
+        spec.environment.push((
+            semwright_platform_api::launch::SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV.into(),
+            names.join(","),
+        ));
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn prepare_host_tool_args(
     contract: &DriverToolMount,
@@ -662,6 +681,7 @@ impl HostToolExecutor for HostToolBroker {
         if typed_args {
             spec.environment
                 .push((SANDBOX_HOST_TOOL_TYPED_ARGS_ENV.into(), "1".into()));
+            push_windows_tool_capabilities(&mut spec, contract);
         }
         spec.sealed_tools = dependencies
             .iter()
@@ -947,6 +967,7 @@ impl HostToolExecutor for HostToolBroker {
         ));
         spec.environment
             .push((SANDBOX_HOST_TOOL_TYPED_ARGS_ENV.into(), "1".into()));
+        push_windows_tool_capabilities(&mut spec, contract);
         spec.sealed_tools = dependencies
             .iter()
             .map(|dependency| {
@@ -1248,6 +1269,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
         if typed_args {
             spec.environment
                 .push((SANDBOX_HOST_TOOL_TYPED_ARGS_ENV.into(), "1".into()));
+            push_windows_tool_capabilities(&mut spec, contract);
         }
         let dependency_files = dependencies
             .iter()
@@ -1470,6 +1492,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
         ));
         spec.environment
             .push((SANDBOX_HOST_TOOL_TYPED_ARGS_ENV.into(), "1".into()));
+        push_windows_tool_capabilities(&mut spec, contract);
         let dependency_files = dependencies
             .iter()
             .map(|dependency| {
@@ -5935,6 +5958,47 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn windows_tool_capabilities_follow_the_contract_in_canonical_order() {
+        let candidate = manifest();
+        let mut spec = sandbox_spec(
+            &candidate,
+            Path::new("/tmp/driver"),
+            Path::new("/tmp/helper"),
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        spec.environment.clear();
+        let mut contract = DriverToolMount {
+            root: "motion-node-tool".into(),
+            name: "motion-node".into(),
+            sha256: "a".repeat(64),
+            mounts: vec![],
+            system_config: vec![],
+            dependencies: vec![],
+            nvidia_gpu: false,
+            resources: None,
+            windows_capabilities: vec![],
+        };
+        push_windows_tool_capabilities(&mut spec, &contract);
+        assert!(spec.environment.is_empty());
+        contract.windows_capabilities = vec![
+            semwright_driver_sdk::WindowsToolCapability::RegistryRead,
+            semwright_driver_sdk::WindowsToolCapability::LpacCom,
+        ];
+        push_windows_tool_capabilities(&mut spec, &contract);
+        assert_eq!(
+            spec.environment,
+            vec![(
+                semwright_platform_api::launch::SANDBOX_HOST_TOOL_WINDOWS_CAPABILITIES_ENV.into(),
+                "lpacCom,registryRead".into()
+            )]
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn nvidia_native_tool_resources_preserve_driver_and_other_caps() {
@@ -5964,6 +6028,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(resources),
+            windows_capabilities: vec![],
         };
         assert!(apply_linux_gpu_tool_resources(&mut spec, &contract).is_err());
         assert_eq!(

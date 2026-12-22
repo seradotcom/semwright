@@ -7,7 +7,7 @@ use semwright_backend_api::{Context, ProvidedCapability, Provider};
 use semwright_driver_host::{DriverProvider, DriverStartupStderrCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
-    Transport,
+    Transport, WindowsToolCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -85,6 +85,7 @@ fn tool(
         dependencies: dependencies.iter().map(|value| (*value).into()).collect(),
         nvidia_gpu: false,
         resources: None,
+        windows_capabilities: vec![],
     }
 }
 
@@ -121,13 +122,18 @@ fn manifest(executable: PathBuf, tools: &Tools) -> Manifest {
         system_config: vec![],
         secrets: vec![],
         tools: vec![
-            tool(
-                "mlt-runner-root",
-                "mlt-runner",
-                digest(&tools.runner),
-                &["mlt-runtime", "scratch", "project", "media", "output"],
-                &["melt", "ffprobe", "ffmpeg"],
-            ),
+            // The runner starts the media runtime; creating a process from an
+            // LPAC token needs registryRead. COM is not needed.
+            DriverToolMount {
+                windows_capabilities: vec![WindowsToolCapability::RegistryRead],
+                ..tool(
+                    "mlt-runner-root",
+                    "mlt-runner",
+                    digest(&tools.runner),
+                    &["mlt-runtime", "scratch", "project", "media", "output"],
+                    &["melt", "ffprobe", "ffmpeg"],
+                )
+            },
             tool("melt-root", "melt", digest(&tools.melt), &[], &[]),
             tool("ffprobe-root", "ffprobe", digest(&tools.ffprobe), &[], &[]),
             tool("ffmpeg-root", "ffmpeg", digest(&tools.ffmpeg), &[], &[]),
