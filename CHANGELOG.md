@@ -40,6 +40,14 @@
 - An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
   while a question is open, a late approval is refused with that rule's reason. An operation that
   waited behind the question also follows the rules in force when it runs.
+- One answer can cover working in one application: looking at it, acting on its named controls and
+  typing into it, or only looking, until it closes or the session ends. It is available to
+  approval windows through `Approval::application` and `ApprovalAnswer::Application`, on
+  backends that report `app_run` (Windows). See
+  [One answer for an application](docs/permissions.md#one-answer-for-an-application).
+- An approval question now carries what it is about as the broker found it, never as the client
+  described it: the program behind the window or control, and the control's name
+  (`Approval::subject`).
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
