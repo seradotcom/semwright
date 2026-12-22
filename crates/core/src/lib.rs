@@ -10,6 +10,7 @@ mod native_reads;
 mod operation_permits;
 #[cfg(all(test, target_os = "linux"))]
 mod owner_operation_process_tests;
+mod permissions;
 mod provider_mounts;
 mod providers;
 mod remembered_devices;
@@ -45,6 +46,9 @@ use std::{
 };
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
+
+/// The most first-run questions about new projects one session can raise.
+pub const MAX_FIRST_RUN_QUESTIONS: usize = 3;
 
 /// Where an approval question was actually put in front of someone. Each approver marks the
 /// surface right before it shows the question, so the audit can tell a real prompt from a
@@ -349,6 +353,9 @@ pub struct Broker {
     project_graphs: StdMutex<Option<project_graph::ProjectGraphs>>,
     project_policies: StdRwLock<Option<Arc<project_policy::ProjectPolicies>>>,
     project_setup: StdRwLock<Option<Arc<dyn project_policy::ProjectSetup>>>,
+    /// How many first-run questions each session has caused, so a client cannot keep asking
+    /// the owner about new projects.
+    first_run_questions: StdMutex<BTreeMap<String, usize>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     unattended: StdMutex<unattended::Unattended>,
     /// Reports whether the interactive input desktop is locked; `None` where unknown.
@@ -418,6 +425,7 @@ impl Broker {
             project_graphs: StdMutex::new(None),
             project_policies: StdRwLock::new(None),
             project_setup: StdRwLock::new(None),
+            first_run_questions: StdMutex::new(BTreeMap::new()),
             governed_blender: StdRwLock::new(None),
             unattended: StdMutex::new(unattended::Unattended::default()),
             desktop_locked: StdRwLock::new(None),
@@ -490,6 +498,30 @@ impl Broker {
         application: Option<&str>,
         provider: Option<&str>,
     ) -> project_policy::ProjectDecision {
+        self.decide_as(
+            session,
+            descriptor,
+            metadata,
+            args,
+            application,
+            None,
+            provider,
+        )
+    }
+    /// [`Broker::decide`] for an operation on a program without a driver. The global policy
+    /// keeps `application`; the project policy looks the program up under `program`, the name
+    /// [`Broker::project_application`] gave it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_as(
+        &self,
+        session: &str,
+        descriptor: &CommandDescriptor,
+        metadata: &semwright_registry::Metadata,
+        args: &Value,
+        application: Option<&str>,
+        program: Option<&str>,
+        provider: Option<&str>,
+    ) -> project_policy::ProjectDecision {
         let global = self.policy.check(descriptor, args, application);
         match self.projects() {
             Some(projects) => projects.decide(
@@ -498,7 +530,7 @@ impl Broker {
                 descriptor,
                 metadata,
                 args,
-                application,
+                program.or(application),
                 provider.or(Some(metadata.provider.as_str())),
                 &self.policy.config().filesystem,
             ),
@@ -512,6 +544,43 @@ impl Broker {
                 remember: None,
             },
         }
+    }
+    /// The name a project policy uses for the program behind a window or UI reference, when
+    /// that program has no driver: its package or executable path, read by the platform
+    /// backend from the running process. `None` when the session works in no project, the
+    /// command belongs to a driver, or the backend cannot name the program; the operation
+    /// then falls under the row for applications that are not listed.
+    pub async fn project_application(
+        &self,
+        session: &str,
+        metadata: &semwright_registry::Metadata,
+        reference: Option<&Reference>,
+    ) -> Option<String> {
+        let reference = reference?;
+        if metadata.source != SourceKind::Builtin
+            || metadata.untrusted_metadata
+            || metadata.app.is_some()
+        {
+            return None;
+        }
+        let projects = self.projects()?;
+        projects.active(session)?;
+        let backend = self.provider(&reference.backend)?;
+        let generation = backend.generation;
+        if let Some(app) = projects.named_target(&reference.backend, generation, &reference.target)
+        {
+            return Some(app);
+        }
+        let identity = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.app_identity(&reference.target),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let app = projects.program_app(&identity)?;
+        projects.name_target(&reference.backend, generation, &reference.target, &app);
+        Some(app)
     }
     /// Check a project's confirmed policy against the folder and the integrations present now,
     /// before a session starts working under it. A moved folder puts the policy on hold and
@@ -634,6 +703,24 @@ impl Broker {
         let root = resolved
             .to_str()
             .ok_or_else(|| Error::invalid("The project folder name is not valid text"))?;
+        // A client chooses project ids freely, so each session may raise only a few
+        // questions; past that a new project waits until the owner sets it up.
+        let asked = {
+            let mut questions = self
+                .first_run_questions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = questions.entry(session.to_string()).or_default();
+            *count += 1;
+            *count
+        };
+        if asked > MAX_FIRST_RUN_QUESTIONS {
+            self.event(
+                self.core_event("project_first_run_limited")
+                    .with_attribute("project", json!(project)),
+            );
+            return Ok(bound);
+        }
         let driver_apps = projects.driver_apps_inside(&resolved);
         let name = name.unwrap_or(project);
         let policy = semwright_policy::ProjectPolicy::start_working(
@@ -700,6 +787,10 @@ impl Broker {
             active.request_ids.remove(session);
             active.calls.remove(session).unwrap_or_default()
         };
+        self.first_run_questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session);
         for cancellation in pending.into_values() {
             cancellation.cancel();
         }
@@ -1715,12 +1806,16 @@ impl Broker {
                 .map_err(Error::uncertain)?;
             return Ok(output);
         }
-        let decision = self.decide(
+        let program = self
+            .project_application(session, &capability.metadata, reference.as_ref())
+            .await;
+        let decision = self.decide_as(
             session,
             descriptor,
             &capability.metadata,
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
+            program.as_deref(),
             dynamic_provider
                 .as_ref()
                 .map(|provider| provider.identity.id.as_str()),
@@ -2165,6 +2260,12 @@ impl Broker {
                 let summary = if request.command == "plugin.install" {
                     let m = &request.args["manifest"];
                     json!({"plugin":m["name"],"sha256":m["sha256"],"executable":m["executable"],"mounts":m["mounts"],"network":m["network"]}).to_string()
+                } else if request.command == "run.start" {
+                    format!(
+                        "{} {}",
+                        unattended::START_NOTICE,
+                        confirmation_summary(&request.command, &request.args)
+                    )
                 } else {
                     confirmation_summary(&request.command, &request.args)
                 };
@@ -2674,6 +2775,14 @@ impl Broker {
             }
             "capabilities.describe" => self.catalog_describe(arg_str(args, "name")?).await,
             "route.plan" => self.route_plan(session, args).await,
+            "permissions.check" => self.permissions_check(session, args).await,
+            "permissions.explain" => self.permissions_explain(session, args).await,
+            "permissions.list" => self.permissions_list(session),
+            "permissions.project.use" => {
+                self.permissions_project_use(session, args, context.cancellation.clone())
+                    .await
+            }
+            "permissions.revoke" => self.permissions_revoke(session, args),
             "run.start" | "run.status" | "run.report" | "run.stop" | "run.close" => {
                 self.run_command(command, args)
             }
@@ -2904,6 +3013,10 @@ impl Broker {
         let _ = tokio::time::timeout(Duration::from_secs(3), self.provider_tasks.wait()).await;
         for backend in self.providers() {
             let _ = tokio::time::timeout(Duration::from_secs(5), backend.shutdown()).await;
+        }
+        // Operations have drained: write what an active run collected since its last report.
+        if let Ok(mut runs) = self.runs() {
+            runs.flush();
         }
     }
 }

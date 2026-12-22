@@ -130,6 +130,13 @@ pub trait Provider: Send + Sync {
             "Provider does not validate native references",
         ))
     }
+    /// See [`Backend::app_identity`].
+    async fn app_identity(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
     /// See [`Backend::ui_action_target`].
     async fn ui_action_target(
         &self,
@@ -230,6 +237,12 @@ impl Provider for NativeProvider {
     }
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
         self.backend.validate(target).await
+    }
+    async fn app_identity(
+        &self,
+        target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        self.backend.app_identity(target).await
     }
     async fn ui_action_target(
         &self,

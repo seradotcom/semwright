@@ -1925,86 +1925,18 @@ fn capability(command: &str) -> Result<Capability> {
         .find(|capability| capability.descriptor.name == command)
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "Blender capability is not registered"))
 }
-/// Structured detail of a write refused because the datablock it changes is used by several
-/// Objects. Names are untrusted file content: bounded, control characters replaced.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SharedDataDetail {
-    rna_type: String,
-    name: String,
-    objects: Vec<String>,
-    count: u32,
-    complete: bool,
-    hint: String,
-}
-
-const SHARED_NAMED_OBJECTS: usize = 8;
-
-fn shared_name(value: &str) -> Option<String> {
-    (!value.is_empty() && value.chars().count() <= 256).then(|| {
-        value
-            .chars()
-            .map(|ch| if ch.is_control() { '?' } else { ch })
-            .collect()
-    })
-}
-
+/// A write refused because the datablock it changes is used by several Objects. Names are
+/// untrusted file content; the refusal bounds them and words the message.
 fn shared_data_conflict(value: &Value) -> Result<Error> {
-    let mismatch = || {
-        Error::new(
-            ErrorCode::ProtocolMismatch,
-            "Blender shared-data refusal exceeds its fixed schema",
-        )
-    };
-    let detail: SharedDataDetail = serde_json::from_value(value.clone()).map_err(|_| mismatch())?;
-    let hint = match detail.hint.as_str() {
-        "copy" => {
-            "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
-        }
-        "object_data" => {
-            "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them."
-        }
-        "slot_link" => {
-            "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them."
-        }
-        _ => return Err(mismatch()),
-    };
-    let rna_type = (!detail.rna_type.is_empty()
-        && detail.rna_type.len() <= 64
-        && detail
-            .rna_type
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
-    .then_some(detail.rna_type)
-    .ok_or_else(mismatch)?;
-    let name = shared_name(&detail.name).ok_or_else(mismatch)?;
-    let objects = detail
-        .objects
-        .iter()
-        .map(|object| shared_name(object))
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(mismatch)?;
-    let named = objects.len();
-    let count = usize::try_from(detail.count).map_err(|_| mismatch())?;
-    if named > SHARED_NAMED_OBJECTS
-        || count < named
-        || count > 4096
-        || (named < SHARED_NAMED_OBJECTS.min(count))
-        || (detail.complete && count < 2)
-    {
-        return Err(mismatch());
-    }
-    let mut names = objects.join(", ");
-    if count > named {
-        names.push_str(", ...");
-    }
-    let qualifier = if detail.complete { "" } else { " or more" };
-    let mut error = Error::new(
-        ErrorCode::Conflict,
-        format!("{rna_type} '{name}' is shared by {count}{qualifier} objects ({names}). {hint}"),
-    );
-    error.candidates = objects;
-    Ok(error)
+    serde_json::from_value::<semwright_types::SharedDataRefusal>(value.clone())
+        .ok()
+        .and_then(semwright_types::SharedDataRefusal::into_error)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Blender shared-data refusal exceeds its fixed schema",
+            )
+        })
 }
 
 fn bridge_error_code(value: &str) -> ErrorCode {
