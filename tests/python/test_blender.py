@@ -896,6 +896,28 @@ class DispatcherTests(unittest.TestCase):
         self.commands("blender.file.save_new", {"path": "mine.blend"})
         self.commands("blender.file.save", {"path": "mine.blend"})
 
+    def test_save_refuses_a_file_that_is_no_longer_the_open_one(self):
+        """Opening another file must not leave the way free to put it over the one open before."""
+        for name in ("scene.blend", "other.blend"):
+            (self.root / name).write_bytes(b"keep")
+        hooks = types.SimpleNamespace(load_pre=[], load_post=[], save_post=[], persistent=lambda function: function)
+        self.bpy.app.handlers = hooks
+        self.commands = Commands(self.bpy, self.temp.name)
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.open", {"path": "other.blend"})
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        for hook in (hooks.load_pre, hooks.load_post):  # the user starts an empty scene
+            hook[0]("", None)
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.assertEqual((self.root / "scene.blend").read_bytes(), b"keep")
+        # A scene that was saved under two names is still both of them.
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.save_new", {"path": "copy.blend"})
+        self.commands("blender.file.save", {"path": "copy.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+
     def test_save_keeps_the_previous_versions_like_blender(self):
         self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(save_version=2))
         self.writer()

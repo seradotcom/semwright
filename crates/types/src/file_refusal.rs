@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum FileRefusal {
     /// Someone else saved the file after this session opened or saved it.
     ChangedOnDisk,
-    /// The file exists and this session never opened it.
+    /// The file exists and the open scene did not come from it.
     NotOpened,
 }
 
@@ -21,7 +21,7 @@ impl FileRefusal {
                 "Nothing was saved: the file changed on disk after this session last read it, so saving would erase someone else's work. Tell the user. Save under a new name with file.save_new, or open the file again and repeat the changes on it. Pass replace: true only if the user agrees to lose what is on disk"
             }
             Self::NotOpened => {
-                "Nothing was saved: a file with this name already exists and this session has not opened it. Choose a new name, or open the file first. Pass replace: true only if the user agrees to lose what is on disk"
+                "Nothing was saved: a file with this name already exists and it is not the one open in this session. Choose a new name, or open that file first. Pass replace: true only if the user agrees to lose what is on disk"
             }
         }
     }
