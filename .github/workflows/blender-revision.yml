@@ -26,7 +26,7 @@ jobs:
           echo 'blendiff==0.9.0 --hash=sha256:380e9580132a3e4d03f15460b7f502af0c839891fbc531320cf38caa6ad810f8' > "$RUNNER_TEMP/pins.txt"
           python3 -m pip install --only-binary=:all: --no-deps --require-hashes \
             -r "$RUNNER_TEMP/pins.txt" --target "$RUNNER_TEMP/packages"
-      - name: Check synthetic revisions on disposable files
+      - name: Check narrow replay on disposable files
         run: |
           "$RUNNER_TEMP/blender-4.5.17-linux-x64/blender" -b --factory-startup -noaudio \
-            --disable-autoexec --python-exit-code 1 --python evals/blender/revision/probe.py
+            --disable-autoexec --python-exit-code 1 --python evals/blender/revision/probe.py -- --control
