@@ -87,6 +87,24 @@ pub async fn keeps_applications_open(provider: Arc<DriverProvider>, workspace: &
         assert_eq!(written(), end, "nothing is written after the limit");
         assert!(end < before + 600);
     }
+    // A chat that ends right after the stop does not give the stopped command more time.
+    let gone = client.open("gone-chat").await;
+    let before = written();
+    let stop = CancellationToken::new();
+    let args = json!({"action":"request","session":gone,"payload":"work:600"});
+    let (_, stopped) = tokio::join!(client.run("gone-chat", args, &stop), async {
+        while written() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        client.provider.stop_user_session("gone-chat");
+        client.provider.end_user_session("gone-chat");
+        Instant::now()
+    });
+    tokio::time::sleep_until(stopped + Duration::from_secs(12)).await;
+    let end = written();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(written(), end, "nothing is written after the limit");
     let kept = client.ask("quiet-chat", &idle, "unsaved").await.unwrap();
     assert_eq!(kept, "kept");
     let closed = client.ask("busy-chat", &busy, "unsaved").await.unwrap_err();

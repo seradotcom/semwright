@@ -205,6 +205,23 @@ waits. If Blender still does not answer after five minutes, it is closed.
 
 Commands that change something run one at a time, so a long render makes the other clients wait.
 
+### Copies of unsaved work
+
+When Blender closes because its client ended, or after seven quiet days, and the scene has changes
+that nobody saved, Semwright first saves a copy of it in the `semwright-recovery` folder of the
+workspace, such as `semwright-recovery/scene-20261222-193005Z-4f1c.blend`. The file you were working
+on is never touched. The next `driver.blender.file.open` of a file with that name returns the newest
+copy as `recovery_copy` when it is newer than the file, and `driver.blender.introspect.summary` lists
+the last five as `recovery_copies`.
+
+Semwright never deletes a copy: remove the ones you do not need. Once the folder holds 2 GiB, no more
+copies are written until you do. The folder tells Git to ignore the copies and Godot not to import
+them.
+
+There is no copy when Blender crashes, when it does not answer for five minutes, when the client asks
+to close it, when it is still working ten seconds after the owner stopped all work, or when the broker
+or the computer stops first. Save important work as you go.
+
 ## Isolation
 
 The DriverProvider pins the Rust driver ELF by SHA-256 and launches it through Bubblewrap plus

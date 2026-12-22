@@ -813,7 +813,11 @@ async fn linux_runtime_tool_sessions_last_as_long_as_their_user_sessions() {
     for user in 0..16 {
         let started = run(
             &format!("user-{user}"),
-            serde_json::json!({"action":"start"}),
+            if user == 0 {
+                serde_json::json!({"action":"start","cwd_mount":"tool-workspace","lifecycle_marker":true})
+            } else {
+                serde_json::json!({"action":"start"})
+            },
         )
         .await
         .unwrap_or_else(|error| panic!("session {user}: {error:?}"));
@@ -848,6 +852,15 @@ async fn linux_runtime_tool_sessions_last_as_long_as_their_user_sessions() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(ended, open[0], "the driver hears which session is over");
+    // Nobody stopped it: it could keep what was not saved before it ended.
+    let finished = workspaces.path().join("tool-workspace/finished.marker");
+    for _ in 0..80 {
+        if finished.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(finished.exists(), "the application ends by itself");
     let gone = run("user-0", say(&open[0])).await.unwrap_err();
     assert_eq!(gone.code, ErrorCode::NotFound);
     // A request that comes late from a user session that is over neither keeps an application open

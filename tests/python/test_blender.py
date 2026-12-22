@@ -1186,6 +1186,42 @@ class DispatcherTests(unittest.TestCase):
         self.commands.seen.close()
         self.assertEqual((hooks.load_pre, hooks.load_post, hooks.load_post_fail, hooks.save_post), ([], [], [], []))
 
+    def test_unsaved_work_is_copied_and_no_file_is_replaced_or_removed(self):
+        scene, folder = self.root / "scene.blend", self.root / "semwright-recovery"
+        scene.write_bytes(b"original")
+        self.writer()
+        first = self.commands.keep_unsaved("scene.blend")
+        self.assertRegex(first, r"^semwright-recovery/scene-\d{8}-\d{6}Z-[0-9a-f]{4}\.blend$")
+        self.assertEqual((self.root / first).read_bytes(), b"ours 0")
+        os.utime(self.root / first, (1, 1))
+        # A copy of a copy keeps the name of the scene, and a scene without a file gets one.
+        second = self.commands.keep_unsaved(first)
+        untitled = self.commands.keep_unsaved(None)
+        self.assertRegex(second, r"/scene-\d{8}-\d{6}Z-[0-9a-f]{4}\.blend$")
+        self.assertIn("/untitled-", untitled)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         sorted([".gdignore", ".gitignore", *(Path(p).name for p in (first, second, untitled))]))
+        self.assertEqual(scene.read_bytes(), b"original")
+        # Only a copy that is newer than the file has something the file may lack.
+        os.utime(scene, (2, 2))
+        self.assertEqual(self.commands.recovery_copies("scene.blend"), [second])
+        self.assertEqual(self.commands.recovery_copies()[-1], first)
+        module = sys.modules[Commands.__module__]
+        with mock.patch.object(module, "RECOVERY_BYTES", 1), self.assertRaises(CommandError) as full:
+            self.commands.keep_unsaved("scene.blend")
+        self.assertEqual(full.exception.code, "ResourceExhausted")
+        self.assertEqual(len(self.commands.recovery_copies()), 3)
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_unsaved_work_does_not_follow_a_link(self):
+        with tempfile.TemporaryDirectory() as outside:
+            os.symlink(outside, self.root / "semwright-recovery")
+            self.writer()
+            with self.assertRaises(CommandError) as caught:
+                self.commands.keep_unsaved("scene.blend")
+            self.assertEqual(caught.exception.code, "PolicyDenied")
+            self.assertEqual(os.listdir(outside), [])
+
     def test_the_file_open_at_startup_counts_as_seen(self):
         scene = self.root / "scene.blend"
         scene.write_bytes(b"original")

@@ -128,6 +128,12 @@ fn curated_capabilities() -> Result<Vec<Capability>> {
             "driver.blender.render" => {
                 tags.push(semwright_driver_sdk::artifact_output_tag("image/raster")?)
             }
+            "driver.blender.file.open" => {
+                descriptor.output_schema["properties"]["recovery_copy"] = json!({
+                    "type":"string","maxLength":4096,
+                    "description":"A copy, newer than this file, of changes that an earlier session on a file with this name did not save. Tell the user about it."
+                });
+            }
             _ => {}
         }
         out.push(Capability {
@@ -223,6 +229,10 @@ fn introspection_capabilities() -> Vec<Capability> {
                         },
                         "required":["certified","certified_versions","disabled_features"],
                         "additionalProperties":false
+                    },
+                    "recovery_copies":{
+                        "type":"array","maxItems":5,"items":{"type":"string","maxLength":4096},
+                        "description":"The newest copies of scenes that earlier sessions changed and did not save"
                     },
                     "arbitrary_python":{"const":false},
                     "generic_operator_invoke":{"const":false}
