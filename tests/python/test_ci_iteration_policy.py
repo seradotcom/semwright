@@ -79,13 +79,17 @@ class PullRequestReadyTests(unittest.TestCase):
     def setUp(self):
         self.module = load(ROOT / "scripts/ci/pr-ready.py")
 
-    def evaluate(self, runs, *, draft=False, files=("crates/driver-godot/src/lib.rs",), statuses=()):
+    def evaluate(self, runs, *, draft=False, files=("crates/driver-godot/src/lib.rs",), statuses=(),
+                 base="main", events=()):
         def get(path):
+            if "/issues/1/events" in path:
+                return list(events) if path.endswith("page=1") else []
             if "/pulls/1/files" in path:
                 return [{"filename": name} for name in files] if path.endswith("page=1") else []
             if "/pulls/1" in path:
                 head = {"sha": "abc", "ref": "topic"}
-                return {"state": "open", "draft": draft, "head": head, "merge_commit_sha": "merge"}
+                return {"state": "open", "draft": draft, "head": head, "merge_commit_sha": "merge",
+                        "base": {"ref": base, "repo": {"default_branch": "main"}}}
             if "/contents/" in path:
                 self.assertTrue(path.endswith("?ref=merge"), path)
                 name = path.split("?")[0].rsplit("/", 1)[-1]
@@ -104,13 +108,15 @@ class PullRequestReadyTests(unittest.TestCase):
         return problems, running
 
     @staticmethod
-    def run_of(name, conclusion="success", number=1, title="Fix a thing"):
+    def run_of(name, conclusion="success", number=1, title="Fix a thing",
+               created="2026-01-02T00:00:00Z"):
         return {
             "id": number,
             "path": f".github/workflows/{name}",
             "name": title,  # GitHub reports the run name here, not the workflow's.
             "display_title": title,
             "head_branch": "topic",
+            "created_at": created,
             "status": "completed" if conclusion else "queued",
             "conclusion": conclusion,
             "html_url": "",
@@ -146,6 +152,21 @@ class PullRequestReadyTests(unittest.TestCase):
         ]
         self.assertEqual(self.evaluate(runs), ([], []))
 
+    def test_stacked_pull_request_is_not_ready(self):
+        runs = [self.run_of("ci.yml"), self.run_of("godot.yml")]
+        self.assertEqual(self.evaluate(runs, base="feat/other")[0], ["its base is feat/other, not main"])
+
+    def test_runs_from_before_the_base_changed_do_not_count(self):
+        runs = [self.run_of("ci.yml", created="2026-01-04T00:00:00Z"), self.run_of("godot.yml")]
+        for event in ("base_ref_changed", "automatic_base_change_succeeded"):
+            changed = {"event": event, "created_at": "2026-01-03T00:00:00Z"}
+            problems, _ = self.evaluate(runs, events=[changed])
+            self.assertEqual(len(problems), 1, event)
+            self.assertIn("godot.yml: its latest run is from before the base", problems[0])
+        earlier = {"event": "base_ref_changed", "created_at": "2026-01-01T00:00:00Z"}
+        other = {"event": "labeled", "created_at": "2026-01-05T00:00:00Z"}
+        self.assertEqual(self.evaluate(runs, events=[earlier, other]), ([], []))
+
     def test_unfinished_and_unsuccessful_runs_are_not_ready(self):
         passed = self.run_of("ci.yml")
         for conclusion in ("skipped", "cancelled", "failure", "timed_out", "action_required"):
@@ -164,8 +185,9 @@ class PullRequestReadyTests(unittest.TestCase):
         self.assertTrue(self.module.path_matches("crates/platform-*/**", "crates/platform-linux/src/a.rs"))
         self.assertFalse(self.module.path_matches("scripts/*.py", "scripts/ci/pr-ready.py"))
         self.assertFalse(self.module.path_matches("Cargo.toml", "crates/core/Cargo.toml"))
-        with self.assertRaises(ValueError):
-            self.module.path_matches("!docs/**", "docs/a.md")
+        for unsupported in ("!docs/**", "**/README.md"):
+            with self.assertRaises(ValueError):
+                self.module.path_matches(unsupported, "docs/README.md")
 
     def test_every_pull_request_filter_is_understood(self):
         for path in WORKFLOWS.glob("*.yml"):

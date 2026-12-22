@@ -23,6 +23,7 @@ import yaml
 # Workflows add this to the name of a run started by a draft, which skips the heavy jobs.
 DRAFT_RUN = "[draft] "
 PASSED = {"success", "neutral", "skipped"}
+BASE_CHANGES = {"base_ref_changed", "automatic_base_change_succeeded"}
 
 
 def fetch(path: str):
@@ -41,17 +42,23 @@ def pages(get, path: str, key: str) -> list[dict]:
         page += 1
 
 
-def changed_files(get, repo: str, number: int) -> list[str]:
-    files: list[str] = []
+def listed(get, path: str) -> list[dict]:
+    items: list[dict] = []
     page = 1
-    while batch := get(f"repos/{repo}/pulls/{number}/files?per_page=100&page={page}"):
-        files += [item["filename"] for item in batch]
+    while batch := get(f"{path}?per_page=100&page={page}"):
+        items += batch
         page += 1
-    return files
+    return items
+
+
+def base_changed_at(get, repo: str, number: int) -> str:
+    """When the base branch last changed, or an empty string. The times sort as text."""
+    events = listed(get, f"repos/{repo}/issues/{number}/events")
+    return max((e["created_at"] for e in events if e["event"] in BASE_CHANGES), default="")
 
 
 def path_matches(pattern: str, path: str) -> bool:
-    if re.search(r"[?+\[\]!]", pattern):
+    if re.search(r"[?+\[\]!]|\*\*/", pattern):
         raise ValueError(f"unsupported path filter: {pattern}")
     parts = re.split(r"(\*\*|\*)", pattern)
     regex = "".join({"**": ".*", "*": "[^/]*"}.get(part, re.escape(part)) for part in parts)
@@ -94,6 +101,10 @@ def evaluate(get, repo: str, number: int) -> tuple[str, list[str], list[str]]:
     if pull.get("mergeable") is False:
         problems.append("it conflicts with its base branch")
 
+    main = pull["base"]["repo"]["default_branch"]
+    if pull["base"]["ref"] != main:
+        problems.append(f"its base is {pull['base']['ref']}, not {main}")
+
     latest: dict[str, dict] = {}
     path = f"repos/{repo}/actions/runs?head_sha={sha}&event=pull_request"
     for run in pages(get, path, "workflow_runs"):
@@ -104,13 +115,18 @@ def evaluate(get, repo: str, number: int) -> tuple[str, list[str], list[str]]:
             latest[workflow] = run
     # GitHub runs the workflows of the merge with the base branch, not of the head.
     ref = pull.get("merge_commit_sha") or sha
-    required = required_workflows(get, repo, ref, changed_files(get, repo, number))
+    files = [item["filename"] for item in listed(get, f"repos/{repo}/pulls/{number}/files")]
+    required = required_workflows(get, repo, ref, files)
     for workflow in sorted(required - set(latest)):
         problems.append(f"{workflow} applies to the changed files but has no run on this commit")
+    # Changing the base starts no run, and the earlier results are for another merge.
+    base_changed = base_changed_at(get, repo, number)
     drafts = 0
     for workflow, run in sorted(latest.items()):
         if (run["display_title"] or "").startswith(DRAFT_RUN):
             drafts += 1
+        elif run["created_at"] <= base_changed:
+            problems.append(f"{workflow}: its latest run is from before the base branch changed")
         elif run["status"] != "completed":
             running.append(workflow)
         elif run["conclusion"] != "success":

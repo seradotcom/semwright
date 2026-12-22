@@ -30,6 +30,11 @@ a workflow that applies but has no run are all `NOT READY`. While any is queued 
 answer is `RUNNING`. Runs started by a draft carry `[draft]` in their name, so they are told apart
 from workflows that do not apply to the change, which have no run at all.
 
+A stacked pull request, whose base is another branch, is also `NOT READY`. Change its base to
+`main` first and mark it ready afterwards: changing the base starts no checks, and results from
+before the change do not count. If it was already ready, convert it to a draft and mark it ready
+again.
+
 After a merge, `main` runs its own checks, and a newer merge replaces a run in progress. A pull
 request only needs `main` merged into it when it conflicts or depends on something that changed
 there. The pause for those runs is described in [main CI pause](ci-main-pause.md).
