@@ -342,6 +342,27 @@ looks at them. An app whose installer puts every version in its own folder count
 program after an update. Nothing reports the running program to the broker for driver
 applications yet, so their rules rely on the integration version.
 
+### Applications without an integration
+
+A project policy has a row per application. An application with an installed integration is
+named by that integration. An application without one, such as a text editor reached through
+accessibility, is named by its program where the platform backend can read it from the running
+process: `package:<family name>` for a packaged Windows app, otherwise `exe:<path of the
+executable>`. Windows reports this for window and UI element references. On other platforms,
+and for a process that refuses to be identified, the operation stays under the row for
+applications that are not listed.
+
+Such a row decides two things. Its look setting says whether reading that application's
+windows and elements is allowed, asked about or denied. Its edit setting can deny changes or
+keep asking; it cannot allow them, because operations on an application without an
+integration are free-form input and always ask. The name comes from the process the reference
+was issued for, never from the window title or from anything a client sends. A program
+installed in another folder, including a new version of an app whose installer gives every
+version its own folder, is another application and starts under the row for applications that
+are not listed. An `exe:` row names a path, not the file's contents or its signature: whatever
+program is at that path later gets the row. The broker keeps the programs that operations in a project were about since it
+started, so a permissions surface can offer them to the owner by name.
+
 ### Task limits
 
 A session may work under a limit that narrows the project policy for one task: only some
