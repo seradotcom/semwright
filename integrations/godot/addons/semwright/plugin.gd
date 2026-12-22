@@ -38,6 +38,7 @@ const SceneSaveOps = preload("res://addons/semwright/ops/scene_save_ops.gd")
 const RefOps = preload("res://addons/semwright/ops/ref_ops.gd")
 const VariantCodec = preload("res://addons/semwright/ops/variant_codec.gd")
 const AdoptionOps = preload("res://addons/semwright/ops/adoption_ops.gd")
+const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
 
 var _ws: WebSocketPeer
 var _phase := "disconnected"
@@ -291,15 +292,27 @@ func _handle_request(message: Dictionary) -> void:
         _send_error(id, "invalid_argument", "malformed request")
         return
     var result := _guard_protected_scene(op, args)
+    var stored: Array[String] = []
+    if result.is_empty() and args.has("expect") and op not in SCENE_NEUTRAL_MUTATIONS:
+        result = PersistenceOps.guard(self, op, args)
+        stored = PersistenceOps.stored_files(EditorInterface.get_edited_scene_root(), op, args, _resolve_node)
     if result.is_empty():
         result = _dispatch(op, args)
+        if bool(result.get("applied", false)) and not stored.is_empty():
+            if PersistenceOps.save_files(stored):
+                result["affected"].append_array(stored)
+            else:
+                result = _error("backend_failed", "the change was made but %s could not be written" % ", ".join(stored))
     if result.has("_error"):
-        _send_error(id, str(result.get("_code", "backend_failed")), str(result["_error"]))
+        _send_error(id, str(result.get("_code", "backend_failed")), str(result["_error"]), result.get("_refusal", {}))
     else:
         _send({"type":"response","id":id,"ok":true,"value":result})
 
-func _send_error(id: String, code: String, message: String) -> void:
-    _send({"type":"response","id":id,"ok":false,"code":code,"message":message.left(512)})
+func _send_error(id: String, code: String, message: String, refusal := {}) -> void:
+    var response := {"type":"response","id":id,"ok":false,"code":code,"message":message.left(512)}
+    if not refusal.is_empty():
+        response["refusal"] = refusal
+    _send(response)
 
 func _dispatch(op: String, args: Dictionary) -> Dictionary:
     match op:
@@ -638,6 +651,8 @@ func _scene_create(args: Dictionary) -> Dictionary:
     if err != OK:
         return _error("backend_failed", "failed to save scene")
     EditorInterface.open_scene_from_path(path)
+    if not _is_edited_scene(path):
+        return _error("backend_failed", "the scene was created but Godot did not open it")
     _revision += 1
     return _mutation_result(true, [path], "Create scene")
 
@@ -652,8 +667,16 @@ func _scene_open(args: Dictionary) -> Dictionary:
     if not ResourceLoader.exists(path):
         return _error("not_found", "scene does not exist")
     EditorInterface.open_scene_from_path(path)
+    # Godot reports a scene it could not open only to the person at the editor. Without this check
+    # the next edit would land in whichever scene was open before.
+    if not _is_edited_scene(path):
+        return PersistenceOps.open_failure(path)
     _revision += 1
     return _mutation_result(true, [path], "Open scene")
+
+func _is_edited_scene(path: String) -> bool:
+    var root := EditorInterface.get_edited_scene_root()
+    return root != null and str(root.scene_file_path) == path.simplify_path()
 
 func _scene_save(args: Dictionary) -> Dictionary:
     var conflict := _check_expect(args)
@@ -670,11 +693,15 @@ func _scene_save(args: Dictionary) -> Dictionary:
         return _mutation_result(result.applied, [str(root.scene_file_path)], "Save scene only; external resources not saved")
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(root.scene_file_path)], "dry-run")
+    # Godot also writes external resources it considers edited, including ones it upgraded on load.
+    var before := PersistenceOps.file_times()
     var err := EditorInterface.save_scene()
     if err != OK:
         return _error("backend_failed", "save_scene failed")
     _revision += 1
-    return _mutation_result(true, [str(root.scene_file_path)], "Save scene")
+    var affected := [str(root.scene_file_path)]
+    affected.append_array(PersistenceOps.rewritten_files(before, affected[0]))
+    return _mutation_result(true, affected, "Save scene")
 
 func _node_inspect(args: Dictionary) -> Dictionary:
     var node := _resolve_node(str(args.get("path", "")))
@@ -761,6 +788,9 @@ func _node_remove(args: Dictionary) -> Dictionary:
     var protected := AdoptionOps.first_opaque_in_subtree(node)
     if protected != null:
         return _error("permission_denied", "Semwright does not delete %s because it is a %s node from a native extension it cannot verify" % [str(root.get_path_to(protected)), protected.get_class()])
+    var broken: PackedStringArray = PersistenceOps.references(root, node, "node.remove").blocking
+    if not broken.is_empty():
+        return PersistenceOps.broken_references(root, node, broken)
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(args.get("target", ""))], "dry-run")
     var path := str(root.get_path_to(node))
