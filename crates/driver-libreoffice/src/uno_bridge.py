@@ -170,11 +170,16 @@ try:
         path = args["path"]
         if not os.path.isfile(path):
             fail("NotFound")
+        elif not os.access(path, os.W_OK):
+            fail("ReadOnly")
         else:
             doc = load(desktop, path, False)
+            # While somebody else has the document open, LibreOffice opens it for reading only, or not
+            # at all until it is asked for just that.
+            in_use = doc is None or doc.isReadonly()
+            if doc is None:
+                doc = load(desktop, path, True)
             try:
-                # LibreOffice opens a document that somebody else has open for reading only.
-                in_use = doc.isReadonly()
                 if not in_use:
                     cell = doc.Sheets.getByIndex(0).getCellRangeByName(args["cell"])
                     value = args["value"]

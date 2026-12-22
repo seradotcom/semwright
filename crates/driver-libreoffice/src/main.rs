@@ -422,6 +422,7 @@ fn decode_uno_response(bytes: &[u8]) -> Result<Value> {
     }
     let code = match response.get("code").and_then(Value::as_str) {
         Some("InUse") => return Err(FileRefusal::InUse.into_error()),
+        Some("ReadOnly") => return Err(FileRefusal::ReadOnly.into_error()),
         Some("Exists") => return Err(FileRefusal::Exists.into_error()),
         Some("NotFound") => ErrorCode::NotFound,
         Some("Conflict") => ErrorCode::Conflict,
@@ -775,8 +776,13 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(error.file_refusal, Some(FileRefusal::InUse));
         assert!(error.outcome_known);
-        let error = decode_uno_response(br#"{"ok":false,"code":"Exists"}"#).unwrap_err();
-        assert_eq!(error.file_refusal, Some(FileRefusal::Exists));
+        for (answer, reason) in [
+            (&br#"{"ok":false,"code":"Exists"}"#[..], FileRefusal::Exists),
+            (br#"{"ok":false,"code":"ReadOnly"}"#, FileRefusal::ReadOnly),
+        ] {
+            let error = decode_uno_response(answer).unwrap_err();
+            assert_eq!(error.file_refusal, Some(reason));
+        }
         let error = decode_uno_response(br#"{"ok":false,"code":"Conflict"}"#).unwrap_err();
         assert!(error.file_refusal.is_none());
     }
