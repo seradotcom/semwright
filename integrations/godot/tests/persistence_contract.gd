@@ -17,7 +17,7 @@ func open(file: String) -> Node:
     var scene := packed.instantiate(PackedScene.GEN_EDIT_STATE_MAIN)
     root.add_child(scene)
     return scene
-func refusal(scene: Node, op: String, args: Dictionary) -> String:
+func refusal(scene: Node, op: String, args: Dictionary) -> Dictionary:
     return PersistenceOps.refusal(scene, op, args, func(path: String): return scene if path in ["", "."] else scene.get_node_or_null(NodePath(path)))
 func run() -> void:
     DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(FOLDER))
@@ -84,7 +84,7 @@ libraries = {
 
     var car := open("car.tscn")
     # Nodes inside an instanced scene are not written to this scene's file.
-    check(refusal(car, "node.patch", {"target": "Front/Rim"}).contains("wheel.tscn"), "patch inside an instance is refused and names its scene")
+    check(refusal(car, "node.patch", {"target": "Front/Rim"}) == {"reason": "instanced_scene", "subject": NodePath("Front/Rim"), "file": FOLDER.path_join("wheel.tscn"), "names": [NodePath("Front")]}, "patch inside an instance is refused and names its scene")
     check(not refusal(car, "node.create", {"parent": "Front/Rim"}).is_empty(), "adding a node inside an instance is refused")
     check(not refusal(car, "signal.connect", {"source": "Front/Rim", "target": "Body"}).is_empty(), "a connection from inside an instance is refused")
     check(refusal(car, "signal.connect", {"source": "Body", "target": "Front/Rim"}).is_empty(), "a connection into an instance is saved")
@@ -112,9 +112,9 @@ libraries = {
     var lent: Animation = car.get_node("Anim").get_animation("ride")
     var own_path := lent.resource_path
     lent.take_over_path("res://addons/vendor/moves.tres")
-    check(refusal(car, "animation.keyframe.set", local).contains("vendor"), "an animation stored in an add-on is refused")
+    check(refusal(car, "animation.keyframe.set", local).get("file", "").contains("vendor"), "an animation stored in an add-on is refused")
     lent.take_over_path("res://imported/model.glb::A")
-    check(refusal(car, "animation.keyframe.set", local).contains("model.glb"), "an animation stored in an imported file is refused")
+    check(refusal(car, "animation.keyframe.set", local).get("file", "").contains("model.glb"), "an animation stored in an imported file is refused")
     lent.take_over_path(own_path)
 
     # Renaming and moving rewrite the paths stored in the scene.
@@ -142,7 +142,7 @@ libraries = {
     car.queue_free()
 
     var race_car := open("race_car.tscn")
-    check(refusal(race_car, "node.remove", {"target": "Body/Lamp"}).contains("car.tscn"), "removing an inherited node is refused and names the base scene")
+    check(refusal(race_car, "node.remove", {"target": "Body/Lamp"}).get("file", "").contains("car.tscn"), "removing an inherited node is refused and names the base scene")
     check(not refusal(race_car, "node.rename", {"target": "Body"}).is_empty(), "renaming an inherited node is refused")
     check(refusal(race_car, "node.patch", {"target": "Body/Lamp"}).is_empty(), "changing an inherited node is saved")
     check(refusal(race_car, "node.remove", {"target": "Spoiler"}).is_empty(), "a node added by the inheriting scene can be removed")
@@ -153,7 +153,7 @@ libraries = {
 
     write("lost.tscn", "[gd_scene format=3]\n\n[ext_resource type=\"Texture2D\" path=\"res://gone.png\" id=\"1\"]\n\n[node name=\"Lost\" type=\"Node2D\"]\n")
     var failure := PersistenceOps.open_failure(FOLDER.path_join("lost.tscn"))
-    check(failure.code == "not_found" and failure.message.contains("res://gone.png"), "a missing file is named: %s" % [failure])
+    check(failure._refusal == {"reason": "missing_files", "subject": FOLDER.path_join("lost.tscn"), "names": ["res://gone.png"], "count": 1}, "a missing file is named: %s" % [failure])
 
     var before := PersistenceOps.file_times()
     before[FOLDER.path_join("wheel.tscn")] = 1

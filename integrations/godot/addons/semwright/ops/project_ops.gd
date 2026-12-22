@@ -53,7 +53,7 @@ static func node_rename(ctx, args: Dictionary) -> Dictionary:
     var root = EditorInterface.get_edited_scene_root()
     var references = PersistenceOps.references(root, node, "node.rename")
     if not references.blocking.is_empty():
-        return ctx._error("conflict", PersistenceOps.blocking_message(node, "node.rename", references.blocking))
+        return PersistenceOps.broken_references(root, node, references.blocking)
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [str(args.get("target", ""))], "dry-run")
     node.name = name
@@ -72,7 +72,7 @@ static func node_reparent(ctx, args: Dictionary) -> Dictionary:
         return ctx._error("invalid_argument", "invalid reparent operation")
     var references = PersistenceOps.references(root, node, "node.reparent")
     if not references.blocking.is_empty():
-        return ctx._error("conflict", PersistenceOps.blocking_message(node, "node.reparent", references.blocking))
+        return PersistenceOps.broken_references(root, node, references.blocking)
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [str(args.get("target", ""))], "dry-run")
     node.reparent(parent, bool(args.get("keep_global_transform", true)))
