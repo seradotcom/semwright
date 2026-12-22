@@ -1,10 +1,12 @@
 //! Authoring intent above video-domain and managed Motion Canvas, never an NLE replacement.
 mod grammar;
+mod library;
 mod measurement;
 mod model;
 mod temporal;
 mod validate;
 pub use grammar::*;
+pub use library::*;
 pub use measurement::*;
 pub use model::*;
 use schemars::JsonSchema;

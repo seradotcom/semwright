@@ -2307,11 +2307,12 @@ async fn a_project_row_for_a_program_without_a_driver_applies_to_its_windows() {
     .unwrap();
     policy.apps.insert(editor.app_key(), row(Setting::Allow));
     projects.confirm(&policy).unwrap();
-    projects.bind(&f.session, "demo", None).unwrap();
 
-    // Finding elements names no application yet; inspecting one is about its program.
+    // A search of the whole desktop asks once the session works in a project, so the
+    // references of this test come from before that.
     let found = f.find("Export").await;
     let inspect = json!({"ref":found["nodes"][0]["ref"]});
+    projects.bind(&f.session, "demo", None).unwrap();
 
     // A backend that cannot name the program leaves it under the row for other applications.
     let unnamed = f.call("ui.inspect", inspect.clone()).await;
@@ -2352,10 +2353,16 @@ async fn a_project_row_for_a_program_without_a_driver_applies_to_its_windows() {
     assert!(f.call("ui.inspect", inspect.clone()).await.ok);
     assert_eq!(f.desktop.identity_queries(), asked);
 
+    // Lets the next searches of the whole desktop through without a question.
+    let mut searching = policy.clone();
+    searching.other_apps.look = Setting::Allow;
+
     // A window of another program is not the listed application.
     f.desktop.set_program(Some(program("/tmp/other/editor")));
     f.desktop.disappear("toggle");
+    projects.confirm(&searching).unwrap();
     let found = f.find("Export").await;
+    projects.confirm(&policy).unwrap();
     let inspect = json!({"ref":found["nodes"][0]["ref"]});
     let other = f.call("ui.inspect", inspect.clone()).await;
     assert_eq!(other.error.unwrap().code, ErrorCode::ConsentRequired);
@@ -2364,12 +2371,112 @@ async fn a_project_row_for_a_program_without_a_driver_applies_to_its_windows() {
     // A row can also keep the project away from a program.
     f.desktop.set_program(Some(editor.clone()));
     f.desktop.disappear("save2");
+    projects.confirm(&searching).unwrap();
     let found = f.find("Export").await;
+    projects.confirm(&policy).unwrap();
     let inspect = json!({"ref":found["nodes"][0]["ref"]});
     let mut closed = (*projects.active(&f.session).unwrap().policy).clone();
     closed.apps.insert(editor.app_key(), row(Setting::Deny));
     projects.confirm(&closed).unwrap();
     let denied = f.call("ui.inspect", inspect).await;
     assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_read_of_the_whole_desktop_does_not_go_around_a_project_row() {
+    use semwright_policy::{AppAccess, Never, ProjectPolicy, Setting};
+    use semwright_types::AppIdentity;
+    let f = Fixture::new(Profile::Desktop);
+    let root = f._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    f.broker
+        .configure_project_policies(&f._dir.path().join("permissions"))
+        .unwrap();
+    let projects = f.broker.projects().unwrap();
+    let editor = AppIdentity {
+        executable: "/opt/fixture/editor".into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    };
+    f.desktop.set_program(Some(editor.clone()));
+    let mut policy = ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        Vec::<String>::new(),
+    )
+    .unwrap();
+    projects.confirm(&policy).unwrap();
+    projects.bind(&f.session, "demo", None).unwrap();
+
+    let whole = [
+        ("ui.snapshot", json!({})),
+        (
+            "ui.find",
+            json!({"selector":{"name":{"value":"Export","op":"exact"}}}),
+        ),
+        ("ui.hit_test", json!({"x":1,"y":1})),
+        // A process the backend cannot identify is not a way to name one application.
+        ("ui.snapshot", json!({"app":"pid:1"})),
+    ];
+    let scoped = [
+        ("ui.snapshot", json!({"app":"pid:4242"})),
+        ("ui.find", json!({"selector":{"app":"pid:4242"}})),
+    ];
+    async fn outcomes(f: &Fixture, calls: &[(&str, Value)]) -> Vec<Option<ErrorCode>> {
+        let mut outcomes = Vec::new();
+        for (command, args) in calls {
+            let result = f.call(command, args.clone()).await;
+            outcomes.push(result.error.map(|error| error.code));
+        }
+        outcomes
+    }
+
+    // With no row about the program, both kinds of read ask, as for any unlisted application.
+    let asks = Some(ErrorCode::ConsentRequired);
+    let refused = Some(ErrorCode::PolicyDenied);
+    assert_eq!(outcomes(&f, &whole).await, vec![asks; 4]);
+    assert_eq!(outcomes(&f, &scoped).await, vec![asks; 2]);
+
+    // A listed program is read without a question; the rest of the desktop still asks.
+    let row = |look| AppAccess {
+        look,
+        edit: Setting::Ask,
+        executable: None,
+    };
+    policy.apps.insert(editor.app_key(), row(Setting::Allow));
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &scoped).await, vec![None; 2]);
+    assert_eq!(outcomes(&f, &whole).await, vec![asks; 4]);
+
+    // Keeping the project away from it also refuses the reads that would show it, even when
+    // other applications may be looked at freely.
+    policy.apps.insert(editor.app_key(), row(Setting::Deny));
+    policy.other_apps.look = Setting::Allow;
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &scoped).await, vec![refused; 2]);
+    assert_eq!(outcomes(&f, &whole).await, vec![refused; 4]);
+    let explained = f.call("ui.snapshot", json!({})).await.error.unwrap();
+    assert!(
+        explained.message.contains("editor"),
+        "{}",
+        explained.message
+    );
+
+    // A negative rule about an application does the same.
+    policy.apps.clear();
+    policy.never.insert(Never::App(editor.app_key()));
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &whole).await, vec![refused; 4]);
+
+    // Listing windows stays available: it is how a client names one of them.
+    assert!(f.call("window.list", json!({})).await.ok);
+
+    // Without anything to keep away from, the owner's choice for other applications applies.
+    policy.never.clear();
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &whole).await, vec![None; 4]);
     f.broker.shutdown().await;
 }

@@ -158,6 +158,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
                 nvidia_gpu: false,
                 resources: None,
                 sha256: digest(&session_runner),
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "blender-executable".into(),
@@ -168,6 +169,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
                 nvidia_gpu: false,
                 resources: None,
                 sha256: digest(&blender_tool),
+                windows_lpac: Vec::new(),
             },
         ],
         network: false,
@@ -306,6 +308,66 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         state["ids"], repeated["ids"],
         "an unchanged file must produce an identical snapshot"
     );
+
+    // A mistaken name is an ordinary refusal: Blender stays open and keeps the unsaved work.
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.object.create",
+        json!({"name":"SemwrightUnsaved","primitive":"cube","location":[0,0,0]}),
+    )
+    .await
+    .unwrap();
+    let unsaved = json!({"root":"objects","query":"SemwrightUnsaved"});
+    let found = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.objects",
+        unsaved.clone(),
+    )
+    .await
+    .unwrap();
+    let reference = found["items"][0]["ref"].clone();
+    for (name, args) in [
+        (
+            "driver.blender.semantic.property.set",
+            json!({"ref":reference,"property":"no_such_property","value":1}),
+        ),
+        (
+            "driver.blender.object.transform",
+            json!({"name":"NoSuchObject","location":[1,0,0]}),
+        ),
+        (
+            "driver.blender.file.open",
+            json!({"path":"no-such-file.blend"}),
+        ),
+    ] {
+        let error = call(provider.as_ref(), &capabilities, name, args)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, semwright_types::ErrorCode::NotFound, "{name}");
+        let kept = call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.semantic.objects",
+            unsaved.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kept["items"].as_array().unwrap().len(),
+            1,
+            "{name} lost unsaved work"
+        );
+    }
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.object.delete",
+        json!({"name":"SemwrightUnsaved"}),
+    )
+    .await
+    .unwrap();
 
     for (root, name, kind) in [
         ("brushes", "SemwrightBrush", None),

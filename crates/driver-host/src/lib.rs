@@ -654,6 +654,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -785,12 +786,15 @@ impl HostToolExecutor for HostToolBroker {
             let captured_stderr = stderr.finish().await?;
             #[cfg(feature = "tool-failure-diagnostics")]
             if exit_code != 0 {
-                let tail = &captured_stderr[captured_stderr.len().saturating_sub(4096)..];
+                let tail = |bytes: &[u8]| {
+                    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]).into_owned()
+                };
                 eprintln!(
-                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stderr_tail=\n{}",
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stdout_tail=\n{}\nstderr_tail=\n{}",
                     exit_code as u32,
                     stdout.len(),
-                    String::from_utf8_lossy(tail)
+                    tail(&stdout),
+                    tail(&captured_stderr)
                 );
             }
             let output = ToolExecutionOutput {
@@ -937,6 +941,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -3809,6 +3814,7 @@ fn sandbox_spec(
         sealed_tools: sealed_tools.iter().map(SealedTool::sandbox_mount).collect(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -3936,6 +3942,7 @@ fn sandbox_spec_windows(
         sealed_tools: Vec::new(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -5276,15 +5283,20 @@ impl DriverProvider {
                     "driver failure before redaction: code={:?} message={}",
                     error.code, error.message
                 );
-                // A typed shared-data refusal happens before the driver changes anything, so
-                // its outcome is known. The message is rebuilt here from bounded names; the
+                // A typed refusal happens before the driver changes anything, so its outcome is
+                // known. The message is rebuilt here from bounded names or a fixed reason; the
                 // driver's own text still does not cross.
-                if error.code == ErrorCode::Conflict
-                    && error.outcome_known
-                    && let Some(mut refusal) =
-                        error.shared_data.and_then(|detail| detail.into_error())
+                if error.outcome_known
+                    && let Some(mut refusal) = error
+                        .file_refusal
+                        .map(|reason| reason.into_error())
+                        .or_else(|| error.shared_data.and_then(|detail| detail.into_error()))
+                        .or_else(|| error.scene_refusal.and_then(|detail| detail.into_error()))
+                    && refusal.code == error.code
                 {
                     refusal.shared_data = None;
+                    refusal.file_refusal = None;
+                    refusal.scene_refusal = None;
                     return Err(refusal);
                 }
                 // Retain existing text redaction. Only a fixed typed, bounded
@@ -5892,7 +5904,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_failures_are_redacted_except_a_typed_shared_data_refusal() {
+    fn driver_failures_are_redacted_except_a_typed_refusal() {
         let failure = |error: Error| {
             DriverProvider::execution_result(
                 Response::Failure {
@@ -5924,6 +5936,37 @@ mod tests {
         assert!(public.outcome_known);
         assert!(public.shared_data.is_none());
 
+        // A refused save says why, also without the driver's text.
+        let reason = semwright_types::FileRefusal::ChangedOnDisk;
+        let mut sent_file = reason.into_error();
+        sent_file.message = "driver text".into();
+        let public = failure(sent_file.clone());
+        assert_eq!(public.code, ErrorCode::Conflict);
+        assert_eq!(public.message, reason.into_error().message);
+        assert!(public.outcome_known);
+        assert!(public.file_refusal.is_none());
+        let mut file_other_code = sent_file.clone();
+        file_other_code.code = ErrorCode::BackendFailed;
+        let scene = semwright_types::SceneRefusal {
+            reason: semwright_types::SceneRefusalReason::InheritedNode,
+            subject: "Body/Lamp".into(),
+            file: Some("res://car.tscn".into()),
+            names: vec![],
+            count: 0,
+        };
+        let mut sent_scene = scene.into_error().unwrap();
+        let expected = sent_scene.message.clone();
+        sent_scene.message = "driver text".into();
+        let public = failure(sent_scene.clone());
+        assert_eq!(public.code, ErrorCode::PermissionDenied);
+        assert_eq!(public.message, expected);
+        assert!(public.outcome_known);
+        assert!(public.scene_refusal.is_none());
+        let mut scene_other_code = sent_scene.clone();
+        scene_other_code.code = ErrorCode::BackendFailed;
+        let mut scene_out_of_bounds = sent_scene.clone();
+        scene_out_of_bounds.scene_refusal.as_mut().unwrap().file = None;
+
         // Everything else stays redacted with an uncertain outcome.
         let mut other_code = sent.clone();
         other_code.code = ErrorCode::BackendFailed;
@@ -5934,6 +5977,11 @@ mod tests {
             other_code,
             out_of_bounds,
             sent.uncertain(),
+            file_other_code,
+            sent_file.uncertain(),
+            scene_other_code,
+            scene_out_of_bounds,
+            sent_scene.uncertain(),
         ] {
             let public = failure(error);
             assert_eq!(
@@ -5943,6 +5991,7 @@ mod tests {
             assert!(public.candidates.is_empty());
             assert!(!public.outcome_known);
             assert!(public.shared_data.is_none());
+            assert!(public.scene_refusal.is_none());
         }
     }
 
@@ -6027,6 +6076,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(resources),
+            windows_lpac: Vec::new(),
         };
         assert!(apply_linux_gpu_tool_resources(&mut spec, &contract).is_err());
         assert_eq!(

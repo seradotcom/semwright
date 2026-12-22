@@ -171,13 +171,13 @@ fn bounded(s: String) -> String {
     }
 }
 
+/// The process an application name reported by this backend (`pid:N`) stands for.
+pub fn app_pid(app: &str) -> Option<u32> {
+    app.strip_prefix("pid:")?.parse().ok()
+}
+
 pub fn selector_has_pushdown(selector: &Selector) -> bool {
-    selector
-        .app
-        .as_deref()
-        .and_then(|value| value.strip_prefix("pid:"))
-        .and_then(|value| value.parse::<u32>().ok())
-        .is_some()
+    selector.app.as_deref().and_then(app_pid).is_some()
         || selector.role.is_some()
         || selector
             .name
@@ -199,11 +199,7 @@ pub fn selector_has_pushdown(selector: &Selector) -> bool {
 }
 
 fn possible_selector_match(element: &UIElement, selector: &Selector) -> bool {
-    if let Some(wanted_pid) = selector
-        .app
-        .as_deref()
-        .and_then(|value| value.strip_prefix("pid:"))
-        .and_then(|value| value.parse::<u32>().ok())
+    if let Some(wanted_pid) = selector.app.as_deref().and_then(app_pid)
         && let Ok(actual_pid) = element.get_process_id()
         && actual_pid != wanted_pid
     {
@@ -1027,11 +1023,7 @@ impl State {
     ) -> Result<Value> {
         let max_nodes = max_nodes.clamp(1, MAX_NODES);
         let max_depth = max_depth.min(MAX_DEPTH);
-        let scoped_pid = selector
-            .app
-            .as_deref()
-            .and_then(|value| value.strip_prefix("pid:"))
-            .and_then(|value| value.parse::<u32>().ok());
+        let scoped_pid = selector.app.as_deref().and_then(app_pid);
         let mut queue = VecDeque::new();
         let deadline = match scoped_pid {
             // An app-scoped search starts at that app's top-level windows, so the budget is
