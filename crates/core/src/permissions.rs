@@ -120,7 +120,7 @@ impl Broker {
             backend: None,
         };
         let program = self
-            .project_application(session, &capability.metadata, reference.as_ref())
+            .project_application(session, &capability.metadata, &request, reference.as_ref())
             .await;
         let decision = self.decide_as(
             session,

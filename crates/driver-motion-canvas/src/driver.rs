@@ -1392,7 +1392,11 @@ impl MotionDriver {
                 } else {
                     let value = match input.edit {
                         NodePropertyEdit::Set { value } => value,
-                        NodePropertyEdit::Reset if input.property == "filters" => json!([]),
+                        NodePropertyEdit::Reset
+                            if matches!(input.property.as_str(), "filters" | "pixel_effects") =>
+                        {
+                            json!([])
+                        }
                         NodePropertyEdit::Reset => Value::Null,
                     };
                     patch.insert(input.property.clone(), value);
@@ -1920,6 +1924,79 @@ mod tests {
         );
     }
 
+    /// Recover the catalog as it was before the motion library, rejecting any other shape.
+    fn remove_motion_library_delta(catalog: &mut [Capability]) {
+        let plan = catalog
+            .iter_mut()
+            .find(|cap| cap.descriptor.name == "driver.motion-canvas.composition.plan")
+            .expect("composition plan");
+        assert_eq!(plan.descriptor.version, "1.2");
+        assert_eq!(plan.tags.pop().as_deref(), Some("film-motion-library-v1"));
+        plan.descriptor.version = "1.1".into();
+        let mut owners = Vec::new();
+        for capability in catalog {
+            for (direction, schema) in [
+                ("input", &mut capability.descriptor.input_schema),
+                ("output", &mut capability.descriptor.output_schema),
+            ] {
+                let mut changed = false;
+                if let Some(kinds) = schema
+                    .pointer_mut("/$defs/ValueKind/enum")
+                    .and_then(Value::as_array_mut)
+                {
+                    let before = kinds.len();
+                    kinds.retain(|kind| kind != "pixel_effect_list");
+                    assert_eq!(kinds.len() + 1, before);
+                    changed = true;
+                }
+                if let Some(properties) = schema
+                    .pointer_mut("/$defs/Properties/properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    assert_eq!(
+                        properties.remove("pixel_effects").expect("effect list")["items"],
+                        json!({"$ref": "#/$defs/PixelEffect"})
+                    );
+                    changed = true;
+                }
+                if let Some(targets) = schema
+                    .pointer_mut("/$defs/AnimatedProperty/oneOf")
+                    .and_then(Value::as_array_mut)
+                {
+                    assert_eq!(
+                        targets.pop().expect("effect target")["required"],
+                        json!(["pixel_effect"])
+                    );
+                    changed = true;
+                }
+                if let Some(definitions) = schema.get_mut("$defs").and_then(Value::as_object_mut) {
+                    for name in [
+                        "PixelEffect",
+                        "PixelEffectKind",
+                        "PixelEffectTarget",
+                        "PixelParameter",
+                    ] {
+                        changed |= definitions.remove(name).is_some();
+                    }
+                }
+                if changed {
+                    owners.push(format!("{}:{direction}", capability.descriptor.name));
+                }
+            }
+        }
+        owners.sort_unstable();
+        assert_eq!(
+            owners,
+            [
+                "driver.motion-canvas.animation.list:output",
+                "driver.motion-canvas.node.inspect:output",
+                "driver.motion-canvas.node.property.get:output",
+                "driver.motion-canvas.semantic.describe:output",
+                "driver.motion-canvas.semantic.types:output",
+            ]
+        );
+    }
+
     #[test]
     fn capability_catalog_and_manifest_are_stable_goldens() {
         fn embedded_scalar<T: JsonSchema>() -> Value {
@@ -1945,7 +2022,7 @@ mod tests {
         check_golden(
             "composed catalog",
             composed_digest.clone(),
-            "727a625a9c0417b07185d097b2309fd5993e3f7bdeee2107bcf3f36a84792704",
+            "8e8a48f60db1368c765a5eaba95e3f6e60bb29f0c68d4937cabaec8fdb1a6595",
         );
         let observed_doctor = catalog
             .iter()
@@ -1966,6 +2043,14 @@ mod tests {
         // Host diagnostics and their two definitions. No other schema or
         // permission change can inherit the previous catalog's golden.
         let mut observer_catalog = catalog.clone();
+        // Remove only the reviewed motion library delta: its discovery tag, one property
+        // kind, the optional pixel effect list and the effect animation target.
+        remove_motion_library_delta(&mut observer_catalog);
+        check_golden(
+            "catalog changes beyond the reviewed motion library",
+            semwright_driver_sdk::capabilities_digest(&observer_catalog).unwrap(),
+            "727a625a9c0417b07185d097b2309fd5993e3f7bdeee2107bcf3f36a84792704",
+        );
         // The only admitted capability catalog delta for Film v2 is the
         // composition.plan descriptor version and its explicit discovery tag.
         // Recover the exact reviewed predecessor before applying any of the

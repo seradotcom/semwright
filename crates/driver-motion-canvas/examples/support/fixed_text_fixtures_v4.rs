@@ -288,6 +288,7 @@ impl Builder {
         );
         self.shot().subjects.push(Subject {
             blend_mode: semwright_motion_authoring::SubjectBlendMode::Normal,
+            pixel_effects: Vec::new(),
             id: id.clone(),
             role: role.into(),
             parent: parent.map(str::to_owned),
