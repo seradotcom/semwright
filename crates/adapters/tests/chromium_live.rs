@@ -1044,6 +1044,62 @@ async fn stable_main_document_ref(
     .await?
 }
 
+/// The child frame once its semantic tree holds `text`. A navigation commits, and makes older
+/// references stale, before the new document is parsed, so one snapshot can come too early.
+async fn child_frame_showing(
+    browser: &Chromium,
+    ctx: &Context,
+    tab: &NativeTarget,
+    text: &str,
+) -> TestResult<NativeTarget> {
+    let mut last = String::from("no child frame was listed");
+    let found = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match child_frame_snapshot(browser, ctx, tab).await {
+                Ok(Some((frame, nodes))) => {
+                    if nodes
+                        .as_array()
+                        .is_some_and(|nodes| nodes.iter().any(|row| row["name"] == text))
+                    {
+                        return frame;
+                    }
+                    last = nodes.to_string();
+                }
+                Ok(None) => {}
+                Err(error) => last = error.to_string(),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    found.map_err(|_| format!("child frame never showed {text:?}; last seen: {last}").into())
+}
+
+async fn child_frame_snapshot(
+    browser: &Chromium,
+    ctx: &Context,
+    tab: &NativeTarget,
+) -> TestResult<Option<(NativeTarget, Value)>> {
+    let list = browser
+        .execute(ctx, "browser.frame.list", &json!({"_target":tab}))
+        .await?;
+    let Some(child) = list["frames"].as_array().and_then(|rows| {
+        rows.iter()
+            .find(|row| !row["parent_frame_id"].is_null() && row["allowed_origin"] == true)
+    }) else {
+        return Ok(None);
+    };
+    let frame = target(&child["ref"])?;
+    let mut snapshot = browser
+        .execute(
+            ctx,
+            "browser.semantic.snapshot",
+            &json!({"_target":frame,"depth":8,"max_nodes":64}),
+        )
+        .await?;
+    Ok(Some((frame, snapshot["nodes"].take())))
+}
+
 #[tokio::test]
 #[ignore = "requires SEMWRIGHT_TEST_CHROMIUM pointing to a disposable Chromium-family executable"]
 async fn real_chromium_quota_multiframe_crash_recovery_and_artifact_lifecycle() -> TestResult {
@@ -1085,44 +1141,7 @@ async fn real_chromium_quota_multiframe_crash_recovery_and_artifact_lifecycle() 
         .await?;
 
     let frames_tab = target(&frames["ref"])?;
-    // The iframe may still be committing its first document when the tab opens.
-    let frame_list = tokio::time::timeout(Duration::from_secs(8), async {
-        loop {
-            let list = browser
-                .execute(&ctx, "browser.frame.list", &json!({"_target":frames_tab}))
-                .await?;
-            let committed = list["frames"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| !row["parent_frame_id"].is_null() && row["allowed_origin"] == true)
-            });
-            if committed {
-                return Ok::<Value, semwright_types::Error>(list);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    assert!(frame_list["count"].as_u64().is_some_and(|count| count >= 2));
-    let child = frame_list["frames"]
-        .as_array()
-        .and_then(|rows| {
-            rows.iter()
-                .find(|row| !row["parent_frame_id"].is_null() && row["allowed_origin"] == true)
-        })
-        .ok_or("child frame missing")?;
-    let child_frame = target(&child["ref"])?;
-    let child_semantic = browser
-        .execute(
-            &ctx,
-            "browser.semantic.snapshot",
-            &json!({"_target":child_frame,"depth":8,"max_nodes":64}),
-        )
-        .await?;
-    assert!(
-        child_semantic["nodes"]
-            .as_array()
-            .is_some_and(|nodes| { nodes.iter().any(|row| row["name"] == "Frame A") })
-    );
+    let child_frame = child_frame_showing(&browser, &ctx, &frames_tab, "Frame A").await?;
     let stable = stable_main_document_ref(&browser, &ctx, &frames_tab).await?;
     let next_frame = semantic_query(&browser, &ctx, &child_frame, "link", "Next Frame").await?;
     browser
@@ -1151,26 +1170,7 @@ async fn real_chromium_quota_multiframe_crash_recovery_and_artifact_lifecycle() 
     browser.validate(&stable).await?;
     let refreshed = query(&browser, &ctx, &frames_tab, "#stable").await?;
     browser.validate(&refreshed).await?;
-    let refreshed_frames = browser
-        .execute(&ctx, "browser.frame.list", &json!({"_target":frames_tab}))
-        .await?;
-    let refreshed_child = refreshed_frames["frames"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| !row["parent_frame_id"].is_null()))
-        .ok_or("refreshed child frame missing")?;
-    let refreshed_frame = target(&refreshed_child["ref"])?;
-    let refreshed_semantic = browser
-        .execute(
-            &ctx,
-            "browser.semantic.snapshot",
-            &json!({"_target":refreshed_frame,"depth":8,"max_nodes":64}),
-        )
-        .await?;
-    assert!(
-        refreshed_semantic["nodes"]
-            .as_array()
-            .is_some_and(|nodes| { nodes.iter().any(|row| row["name"] == "Frame B") })
-    );
+    child_frame_showing(&browser, &ctx, &frames_tab, "Frame B").await?;
 
     let page = browser
         .execute(
