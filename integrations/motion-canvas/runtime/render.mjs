@@ -98,14 +98,6 @@ async function windowsSpawnProbe(browser, launchEnv) {
   record('browser_ignore', () => spawnSync(browser, ['--version'], quick));
   record('browser_hidden', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv}));
   record('browser_tmp_cwd', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv, cwd: os.tmpdir()}));
-  // Exit status of a minimal single-process headless page load, to tell a browser crash
-  // (NTSTATUS exit code) from a launch-protocol failure.
-  record('browser_single_process_dump', () => spawnSync(browser, ['--headless', '--single-process', '--no-sandbox',
-    '--disable-gpu', '--in-process-gpu', `--user-data-dir=${path.join(os.tmpdir(), 'semwright-probe-profile')}`,
-    '--dump-dom', 'about:blank'], {...quick, windowsHide: true, env: launchEnv}));
-  record('browser_multi_process_dump', () => spawnSync(browser, ['--headless', '--no-sandbox', '--disable-gpu',
-    `--user-data-dir=${path.join(os.tmpdir(), 'semwright-probe-profile-2')}`, '--dump-dom', 'about:blank'],
-    {...quick, windowsHide: true, env: launchEnv}));
   process.stderr.write(JSON.stringify({phase: 'windows_spawn_probe', ...result}) + '\n');
 }
 function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
@@ -776,8 +768,7 @@ async function main() {
             // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
             // treats as fatal; crash reporting has no use inside the render sandbox anyway.
             '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',
-            '--disable-background-networking','--disable-component-update',
-            '--enable-logging=stderr','--log-level=0'],
+            '--disable-background-networking','--disable-component-update'],
           env:{...launchEnv,CHROME_HEADLESS:'1'},
         })
         : await firefox.launchPersistentContext(profile, {
