@@ -390,6 +390,9 @@ edit that removes authority applies at once; an edit that adds any waits until t
 confirms the listed changes in Semwright. If the project folder is moved, the whole policy is
 put on hold and every operation asks until the owner confirms it again.
 
+The rules in force when an operation is about to run decide. If the owner changes a rule to Deny
+while an approval question is open, the answer to that question does not let the operation run.
+
 The audit log records, for each operation of a session that works in a project, the project,
 the digest of the policy in force, its verdict and the rule that applied. Decisions read
 `allow_under_project_policy` or `allow_under_task_permission` when a question was removed.
