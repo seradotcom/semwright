@@ -9,7 +9,10 @@ use crate::authoring::{
     store::{Snapshot, Store},
     validate,
 };
-use crate::config::{AuthoringConfig, ProjectConfig, RunnerConfig};
+use crate::{
+    config::{AuthoringConfig, ProjectConfig, RunnerConfig},
+    paths::directory_stays_below,
+};
 #[cfg(target_os = "linux")]
 use semwright_driver_sdk::RuntimeToolJob;
 use semwright_driver_sdk::{DriverExecutionContext, RuntimeToolArg, RuntimeToolCwd};
@@ -21,7 +24,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::Read,
-    os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -312,7 +314,7 @@ impl Runner {
                 if self.config.display.is_none() {
                     return Err(Error::new(
                         ErrorCode::Unavailable,
-                        "Godot movie capture requires an owner-configured X11 display",
+                        "Godot movie capture requires an owner-configured display",
                     ));
                 }
                 let output = self.output_path(args, "output", &["avi"])?;
@@ -328,7 +330,7 @@ impl Runner {
                     .clamp(1, 240);
                 let mut argv = vec![
                     "--display-driver".into(),
-                    "x11".into(),
+                    if cfg!(windows) { "windows" } else { "x11" }.into(),
                     "--audio-driver".into(),
                     "Dummy".into(),
                     "--path".into(),
@@ -772,7 +774,9 @@ impl Runner {
                     "Host-managed Godot execution requires an authenticated request context",
                 )
             })?;
-            if self.config.display.is_some() {
+            // An X11 display would need its socket inside the sandbox. A Windows tool reaches the
+            // desktop from its AppContainer, so the owner's display setting is enough there.
+            if self.config.display.is_some() && !cfg!(windows) {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     "Host-managed Godot movie capture requires typed display authority",
@@ -841,6 +845,26 @@ impl Runner {
                     .await?;
                 let output = context.wait_runtime_tool_job(&job).await?;
                 (output, Some(job))
+            } else if cfg!(windows) {
+                // The Windows tool contract declares LPAC capabilities, which the Host grants only
+                // to typed requests and refuses on raw ones.
+                let args = argv
+                    .iter()
+                    .cloned()
+                    .map(|value| RuntimeToolArg::Literal { value })
+                    .collect();
+                if timeout <= Duration::from_secs(30) {
+                    let output = context
+                        .execute_runtime_tool_args("godot", args, Vec::new(), timeout, Some(cwd))
+                        .await?;
+                    (output, None)
+                } else {
+                    let job = context
+                        .start_runtime_tool_job_args("godot", args, Vec::new(), timeout, Some(cwd))
+                        .await?;
+                    let output = context.wait_runtime_tool_job(&job).await?;
+                    (output, Some(job))
+                }
             } else if timeout <= Duration::from_secs(30) {
                 let output = context
                     .execute_runtime_tool_with_cwd("godot", argv.to_vec(), Vec::new(), timeout, cwd)
@@ -920,13 +944,13 @@ impl Runner {
         if let Some(display) = &self.config.display {
             command.env("DISPLAY", display);
         }
-        command.as_std_mut().process_group(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.as_std_mut().process_group(0);
+        }
 
         let mut child = command.spawn()?;
-        let pid = child
-            .id()
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "Godot child has no PID"))?
-            as i32;
         let stdout = child
             .stdout
             .take()
@@ -959,8 +983,7 @@ impl Runner {
         let status = match outcome {
             WaitOutcome::Exited(result) => result?,
             WaitOutcome::Cancelled => {
-                // SAFETY: PID belongs to the process group created for this child above.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                kill_child_tree(&mut child);
                 let _ = child.wait().await;
                 return Err(Error::new(
                     ErrorCode::Cancelled,
@@ -968,8 +991,7 @@ impl Runner {
                 ));
             }
             WaitOutcome::TimedOut => {
-                // SAFETY: PID belongs to the process group created for this child above.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                kill_child_tree(&mut child);
                 let _ = child.wait().await;
                 return Err(Error::new(ErrorCode::Timeout, "Godot runner timed out"));
             }
@@ -1023,7 +1045,7 @@ impl Runner {
         let path = self.config.output_root.join(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
-            if !parent.canonicalize()?.starts_with(&self.config.output_root) {
+            if !directory_stays_below(parent, &self.config.output_root)? {
                 return Err(Error::new(
                     ErrorCode::PermissionDenied,
                     "Godot output escaped its grant",
@@ -1034,6 +1056,21 @@ impl Runner {
     }
 }
 
+/// Stops a direct Godot child. On Unix the whole process group goes; elsewhere the direct
+/// child is killed (Host-managed tools run inside the Host's own job instead).
+fn kill_child_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: the unreaped child leads the process group created for it at spawn.
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn native_probe_has_script_error(output: &ProcessOutput) -> bool {
     output
         .stdout

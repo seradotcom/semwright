@@ -786,12 +786,15 @@ impl HostToolExecutor for HostToolBroker {
             let captured_stderr = stderr.finish().await?;
             #[cfg(feature = "tool-failure-diagnostics")]
             if exit_code != 0 {
-                let tail = &captured_stderr[captured_stderr.len().saturating_sub(4096)..];
+                let tail = |bytes: &[u8]| {
+                    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]).into_owned()
+                };
                 eprintln!(
-                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stderr_tail=\n{}",
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stdout_tail=\n{}\nstderr_tail=\n{}",
                     exit_code as u32,
                     stdout.len(),
-                    String::from_utf8_lossy(tail)
+                    tail(&stdout),
+                    tail(&captured_stderr)
                 );
             }
             let output = ToolExecutionOutput {
