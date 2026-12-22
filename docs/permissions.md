@@ -78,8 +78,9 @@ left it, until the broker restarts. The card never takes keyboard focus, so typi
 app is never interrupted and a keystroke can never answer it.
 
 - **One card at a time.** Questions wait in arrival order; the card shows how many more are
-  waiting. A shown card waits four minutes for an answer, then declines (the broker ends every
-  request after five minutes). A queued question whose request is cancelled leaves the queue
+  waiting. A shown card waits five minutes for an answer, then declines. Time in the queue does
+  not count toward those five minutes, but the broker ends every request ten and a half minutes
+  after it starts. A queued question whose request is cancelled leaves the queue
   without a card. Only a visible card is recorded in `approval.shown`.
 - **Only real clicks answer.** A button counts only when Windows reports a real mouse press and
   release over it, with no other window covering it. The button is taken from where that click
