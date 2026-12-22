@@ -5276,16 +5276,19 @@ impl DriverProvider {
                     "driver failure before redaction: code={:?} message={}",
                     error.code, error.message
                 );
-                // A typed shared-data refusal happens before the driver changes anything, so
-                // its outcome is known. The message is rebuilt here from bounded names; the
+                // A typed refusal happens before the driver changes anything, so its outcome is
+                // known. The message is rebuilt here from bounded names or a fixed reason; the
                 // driver's own text still does not cross.
-                if error.code == ErrorCode::Conflict
-                    && error.outcome_known
-                    && let Some(mut refusal) =
-                        error.shared_data.and_then(|detail| detail.into_error())
-                {
-                    refusal.shared_data = None;
-                    return Err(refusal);
+                if error.code == ErrorCode::Conflict && error.outcome_known {
+                    let refusal = match error.file_refusal {
+                        Some(reason) => Some(reason.into_error()),
+                        None => error.shared_data.and_then(|detail| detail.into_error()),
+                    };
+                    if let Some(mut refusal) = refusal {
+                        refusal.shared_data = None;
+                        refusal.file_refusal = None;
+                        return Err(refusal);
+                    }
                 }
                 // Retain existing text redaction. Only a fixed typed, bounded
                 // compatibility field crosses this boundary; it grants no authority.
@@ -5924,6 +5927,18 @@ mod tests {
         assert!(public.outcome_known);
         assert!(public.shared_data.is_none());
 
+        // A refused save says why, also without the driver's text.
+        let reason = semwright_types::FileRefusal::ChangedOnDisk;
+        let mut sent_file = reason.into_error();
+        sent_file.message = "driver text".into();
+        let public = failure(sent_file.clone());
+        assert_eq!(public.code, ErrorCode::Conflict);
+        assert_eq!(public.message, reason.into_error().message);
+        assert!(public.outcome_known);
+        assert!(public.file_refusal.is_none());
+        let mut file_other_code = sent_file.clone();
+        file_other_code.code = ErrorCode::BackendFailed;
+
         // Everything else stays redacted with an uncertain outcome.
         let mut other_code = sent.clone();
         other_code.code = ErrorCode::BackendFailed;
@@ -5934,6 +5949,8 @@ mod tests {
             other_code,
             out_of_bounds,
             sent.uncertain(),
+            file_other_code,
+            sent_file.uncertain(),
         ] {
             let public = failure(error);
             assert_eq!(

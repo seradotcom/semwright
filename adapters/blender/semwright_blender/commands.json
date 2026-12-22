@@ -303,6 +303,11 @@
       "path": {
         "type": "string",
         "maxLength": 4096
+      },
+      "replace": {
+        "type": "boolean",
+        "default": false,
+        "description": "Replace the file even if it changed on disk or was never opened in this session. Work saved there by someone else is lost."
       }
     },
     "required": [

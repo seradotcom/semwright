@@ -2544,7 +2544,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `blender.file.save`
 
-Save the current scene under the owner-configured workspace.
+Save the current scene under the owner-configured workspace. Refuses with Conflict, writing nothing, when the file on disk is not the one this session last opened or saved.
 
 Idempotency: `destructive`. Dry run: `true`.
 
@@ -2555,6 +2555,11 @@ Idempotency: `destructive`. Dry run: `true`.
     "path": {
       "type": "string",
       "maxLength": 4096
+    },
+    "replace": {
+      "type": "boolean",
+      "default": false,
+      "description": "Replace the file even if it changed on disk or was never opened in this session. Work saved there by someone else is lost."
     }
   },
   "required": [

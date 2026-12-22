@@ -1017,6 +1017,9 @@ while True:
             if isinstance(shared, dict):
                 # Bounded structured detail; the driver validates it and writes the message.
                 failure["shared"] = shared
+            refusal = getattr(error, "file_refusal", None)
+            if refusal is not None:
+                failure["file"] = refusal
             write_frame(connection, {"ok": False, "error": failure})
         except (ValueError, TypeError, EOFError, OSError):
             try:
