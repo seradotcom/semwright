@@ -165,6 +165,85 @@ def test_copy_and_object_slot_changes_one_object():
     print("copy plus object slot changes one object: ok")
 
 
+def test_single_user_gives_one_user_its_own_copy():
+    # A material slot of a shared Mesh: the slot keeps the copy, the Mesh is untouched.
+    build()
+    before = entries()
+    slot = child(ref("objects", "Chair.002"), "material_slots")
+    made = store.relation_single_user(slot, "material", "Wood.Chair002")
+    assert (made["root"], made["name"], made["rna_type"], made["copied"]) == ("materials", "Wood.Chair002", "Material", True), made
+    assert store._resolve(made["ref"])[3] == bpy.data.objects["Chair.002"].material_slots[0].material
+    store.property_set(base_color_ref("Wood.Chair002"), "default_value", RED)
+    assert base_color("Chair.002") == RED
+    assert base_color("Chair.001") == base_color("Chair.003") == [0.8, 0.8, 0.8, 1.0]
+    after = entries()
+    changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    assert changed == {("materials", "Wood.Chair002"), ("objects", "Chair.002")}, sorted(changed)
+
+    # Object data, which relation.set cannot reassign.
+    build()
+    made = store.relation_single_user(ref("objects", "Chair.001"), "data", "ChairMesh.One")
+    assert made["root"] == "meshes" and bpy.data.objects["Chair.001"].data.name == "ChairMesh.One"
+    assert {bpy.data.objects[name].data.name for name in CHAIRS[1:]} == {"ChairMesh"}
+    store.property_set(ref("meshes", "ChairMesh.One"), "use_auto_texspace", False)
+    # Asking again changes nothing: it already has a single user.
+    again = store.relation_single_user(ref("objects", "Chair.001"), "data", "ChairMesh.Two")
+    assert again["copied"] is False and again["name"] == "ChairMesh.One", again
+    assert bpy.data.meshes.get("ChairMesh.Two") is None
+    expect_error("Conflict", store.relation_single_user, ref("objects", "Chair.002"), "data", "ChairMesh.One")
+    assert bpy.data.objects["Chair.002"].data.name == "ChairMesh"
+
+    # A node group inside each chair's own material, and an action shared by two Objects.
+    build(shared_mesh=False)
+    group = bpy.data.node_groups.new("Weathering", "ShaderNodeTree")
+    for name in CHAIRS[:2]:
+        own = bpy.data.materials["Wood"].copy()
+        own.name = "Wood." + name
+        node = own.node_tree.nodes.new("ShaderNodeGroup")
+        node.name, node.node_tree = "Dirt", group
+        bpy.data.objects[name].data.materials[0] = own
+    for name in CHAIRS[:2]:
+        obj = bpy.data.objects[name]
+        if name == CHAIRS[0]:
+            obj.keyframe_insert("location", frame=1)
+            obj.animation_data.action.name = "Slide"
+        else:
+            obj.animation_data_create().action = bpy.data.actions["Slide"]
+            if hasattr(obj.animation_data, "action_slot"):
+                obj.animation_data.action_slot = bpy.data.actions["Slide"].slots[0]
+    store.changed()
+    tree = child(ref("materials", "Wood.Chair.001"), "node_tree")
+    store.relation_single_user(child(tree, "nodes", "Dirt"), "node_tree", "Weathering.One")
+    assert bpy.data.materials["Wood.Chair.001"].node_tree.nodes["Dirt"].node_tree.name == "Weathering.One"
+    assert bpy.data.materials["Wood.Chair.002"].node_tree.nodes["Dirt"].node_tree.name == "Weathering"
+    store.relation_single_user(child(ref("objects", "Chair.002"), "animation_data"), "action", "Slide.Two")
+    first, second = (bpy.data.objects[name].animation_data for name in CHAIRS[:2])
+    assert (first.action.name, second.action.name) == ("Slide", "Slide.Two")
+    if hasattr(second, "action_slot"):
+        assert second.action_slot is not None and second.action_slot.identifier == first.action_slot.identifier
+
+    # A pointer inside data that several Objects share changes all of them, so it is refused.
+    build()
+    group = bpy.data.node_groups.new("Weathering", "ShaderNodeTree")
+    wood = bpy.data.materials["Wood"]
+    for owner in (wood, bpy.data.materials.new("Other")):
+        owner.use_nodes = True
+        node = owner.node_tree.nodes.new("ShaderNodeGroup")
+        node.name, node.node_tree = "Dirt", group
+    store.changed()
+    dirt = child(child(ref("materials", "Wood"), "node_tree"), "nodes", "Dirt")
+    error = expect_error("Conflict", store.relation_single_user, dirt, "node_tree", "Weathering.Wood")
+    assert error.shared["name"] == "Wood" and bpy.data.node_groups.get("Weathering.Wood") is None, error.shared
+    store.relation_single_user(dirt, "node_tree", "Weathering.Wood", allow_shared=True)
+    assert wood.node_tree.nodes["Dirt"].node_tree.name == "Weathering.Wood"
+    # Only pointers to datablocks that can be copied.
+    expect_error("Unsupported", store.relation_single_user, ref("objects", "Chair.001"), "animation_data", "X")
+    expect_error("NotFound", store.relation_single_user, ref("objects", "Chair.001"), "missing", "X")
+    for action in list(bpy.data.actions):
+        bpy.data.actions.remove(action)
+    print("single user copies: ok")
+
+
 def test_copy_validation():
     build()
     expect_error("Conflict", store.datablock_copy, ref("materials", "Wood"), "Wood")
@@ -254,6 +333,7 @@ def test_message_truncates_names():
 test_shared_material_refused_with_names()
 test_allow_shared_changes_all()
 test_copy_and_object_slot_changes_one_object()
+test_single_user_gives_one_user_its_own_copy()
 test_copy_validation()
 test_shared_mesh_refused()
 test_single_user_material_allowed()

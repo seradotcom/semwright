@@ -53,9 +53,14 @@ class ToolsetTests(unittest.TestCase):
         for hint in toolsets.SHARED_HINTS.values():
             self.assertIn(json.dumps(hint), source)
 
+    def test_file_refusals_match_the_product_wording(self):
+        source = (Path(__file__).resolve().parents[2] / "crates/types/src/file_refusal.rs").read_text(encoding="utf-8")
+        for message in toolsets.FILE_REFUSALS.values():
+            self.assertIn(f'"{message}"', source)
+
     def test_shared_message_format(self):
         detail = {"rna_type": "Material", "name": "Wood", "objects": ["A", "B"], "count": 3, "complete": True, "hint": "copy"}
-        self.assertTrue(toolsets.shared_message(detail).startswith("Material 'Wood' is shared by 3 objects (A, B, ...). Copy it"))
+        self.assertTrue(toolsets.shared_message(detail).startswith("Material 'Wood' is shared by 3 objects (A, B, ...). To change only one user"))
 
 
 class FakeProcess:

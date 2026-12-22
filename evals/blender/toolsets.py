@@ -22,9 +22,14 @@ SEMWRIGHT_CATALOG = HERE / "semwright-tools.json"
 PREFIX = "driver.blender."
 # Kept in step with `SharedDataHint` in crates/types/src/shared_data.rs.
 SHARED_HINTS = {
-    "copy": "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them.",
-    "object_data": "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them.",
-    "slot_link": "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them.",
+    "copy": "To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them.",
+    "object_data": "To change one Object only, give it its own copy with driver.blender.semantic.relation.single_user on the Object and property 'data', or pass allow_shared: true to change all of them.",
+    "slot_link": "To give one Object its own material, call driver.blender.semantic.relation.single_user on this slot and property 'material', or set the slot's link to 'OBJECT' first. Pass allow_shared: true to change all of them.",
+}
+# Kept in step with `FileRefusal` in crates/types/src/file_refusal.rs.
+FILE_REFUSALS = {
+    "changed_on_disk": "Nothing was saved: the file changed on disk after this session last read it, so saving would erase someone else's work. Tell the user. Save under a new name with file.save_new, or open the file again and repeat the changes on it. Pass replace: true only if the user agrees to lose what is on disk",
+    "not_opened": "Nothing was saved: a file with this name already exists and this session has not opened it. Choose a new name, or open the file first. Pass replace: true only if the user agrees to lose what is on disk",
 }
 MAX_RESULT = 24_000
 
@@ -104,6 +109,8 @@ def invoke(arm_process, tool: Tool, args: dict) -> ToolOutcome:
         if isinstance(failure.get("shared"), dict):
             message = shared_message(failure["shared"])
             return ToolOutcome(_clip({"error": {"code": "Conflict", "message": message, "candidates": failure["shared"]["objects"]}}), "refused_shared")
+        if failure.get("file") in FILE_REFUSALS:
+            return ToolOutcome(_clip({"error": {"code": "Conflict", "message": FILE_REFUSALS[failure["file"]]}}), "error")
         return ToolOutcome(_clip({"error": {"code": failure.get("code", "BackendFailed"), "message": "Blender rejected the typed operation"}}), "error")
     return ToolOutcome(_clip({"error": failure}), "error")
 
