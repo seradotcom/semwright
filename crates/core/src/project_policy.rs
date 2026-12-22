@@ -10,7 +10,9 @@ use semwright_policy::{
     ProjectRequest, ProjectStore, Rule, Source, Stopped, TaskLimit, Verdict, combine,
 };
 use semwright_registry::Metadata;
-use semwright_types::{AppIdentity, CommandDescriptor, Error, ErrorCode, Result, Risk, SourceKind};
+use semwright_types::{
+    AppIdentity, CommandDescriptor, Error, ErrorCode, NativeTarget, Result, Risk, SourceKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +123,34 @@ pub trait ProjectSetup: Send + Sync {
 /// no opinion on them; the global policy still decides.
 const NARROWING_COMMANDS: [&str; 2] = ["permissions.revoke", "permissions.suspend"];
 
+/// Broker reads that can return the content of any application on the desktop. Listing
+/// applications and windows is not among them: it is how a client gets the reference that
+/// names one, and it reports titles, not content.
+const DESKTOP_READS: [&str; 7] = [
+    "ui.snapshot",
+    "ui.find",
+    "ui.hit_test",
+    "screen.capture",
+    "screen.read_elements",
+    "screen.stream.start",
+    "screen.stream.capture",
+];
+
+/// Whether this read is not tied to one application the broker can name, so its result may
+/// come from every application. A reference ties it; an application named in the arguments
+/// ties it unless it is a process the backend could not identify.
+fn reads_whole_desktop(
+    descriptor: &CommandDescriptor,
+    metadata: &Metadata,
+    args: &Value,
+    application: Option<&str>,
+) -> bool {
+    metadata.source == SourceKind::Builtin
+        && DESKTOP_READS.contains(&descriptor.name.as_str())
+        && args.get("ref").is_none()
+        && application.is_none_or(|app| app.starts_with("pid:"))
+}
+
 /// Most rules one session keeps for its own duration.
 const MAX_TASK_RULES: usize = 64;
 
@@ -191,6 +221,8 @@ struct State {
     /// Programs without a driver that a session working in a project touched, by the name
     /// their row in a project policy has. Kept in memory so the owner can be shown them.
     seen: BTreeMap<String, SeenApp>,
+    /// The program name already read for a reference, by [`target_key`].
+    named_targets: BTreeMap<String, String>,
 }
 
 /// A program without a driver that an operation in a project was about.
@@ -206,6 +238,15 @@ pub struct SeenApp {
 
 /// Most programs remembered for the owner at once; the least recently seen leaves first.
 const MAX_SEEN_APPS: usize = 256;
+/// Most references whose program is remembered; the list starts over when it is full.
+const MAX_NAMED_TARGETS: usize = 1024;
+
+/// Names one issued reference: the provider generation it came from and every field of its
+/// target. A target that was issued again after a change has another revision or fingerprint.
+fn target_key(provider: &str, generation: u64, target: &NativeTarget) -> String {
+    serde_json::json!([provider, generation, target]).to_string()
+}
+
 /// Longest application name a project policy accepts.
 const MAX_APP_NAME: usize = 256;
 
@@ -470,6 +511,38 @@ impl ProjectPolicies {
         Some(app)
     }
 
+    /// The program name already read for this exact reference, so a reference used many times
+    /// asks the platform once. The process behind a reference does not change its program: when
+    /// that process ends the reference is stale, and the backend refuses it before any effect.
+    pub fn named_target(
+        &self,
+        provider: &str,
+        generation: u64,
+        target: &NativeTarget,
+    ) -> Option<String> {
+        let mut state = self.state.lock().ok()?;
+        let app = state
+            .named_targets
+            .get(&target_key(provider, generation, target))?
+            .clone();
+        if let Some(seen) = state.seen.get_mut(&app) {
+            seen.last_seen = now_seconds();
+        }
+        Some(app)
+    }
+
+    /// Remember the program name [`Self::program_app`] gave for this reference.
+    pub fn name_target(&self, provider: &str, generation: u64, target: &NativeTarget, app: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.named_targets.len() >= MAX_NAMED_TARGETS {
+                state.named_targets.clear();
+            }
+            state
+                .named_targets
+                .insert(target_key(provider, generation, target), app.to_string());
+        }
+    }
+
     /// Programs without a driver that operations in a project were about since the broker
     /// started, most recent first.
     pub fn seen_apps(&self) -> Vec<SeenApp> {
@@ -683,6 +756,23 @@ impl ProjectPolicies {
                 resolve: None,
             };
         }
+        // A read of the whole desktop would also show the applications the owner keeps this
+        // project away from, so it cannot run while there is one.
+        let whole_desktop = reads_whole_desktop(descriptor, metadata, args, application);
+        if whole_desktop
+            && outcome.verdict != Verdict::Deny
+            && let Some((app, source)) = active.policy.kept_away()
+        {
+            outcome = Outcome {
+                verdict: Verdict::Deny,
+                source,
+                reason: format!(
+                    "This project keeps away from {}, and this operation may show every application; name one application or window instead",
+                    app_label(app)
+                ),
+                resolve: None,
+            };
+        }
         // Looking that touches no application (the broker's own catalog, plans, status and
         // permission reports) is not what the row for unlisted applications is about.
         // The same holds for the broker's own commands that can only remove authority: asking
@@ -691,6 +781,7 @@ impl ProjectPolicies {
             && NARROWING_COMMANDS.contains(&descriptor.name.as_str());
         if outcome.verdict == Verdict::Ask
             && application.is_none()
+            && !whole_desktop
             && ((outcome.source == Source::OtherApps && descriptor.risk == Risk::ReadOnly)
                 || only_narrows)
         {

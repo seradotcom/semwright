@@ -390,6 +390,7 @@ fn sandbox_spec(
         sealed_tools: vec![],
         network: config.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: config.resources.open_files,
             processes: config.resources.processes,

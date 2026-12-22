@@ -240,7 +240,10 @@ class ContractTests(unittest.TestCase):
             with self.subTest(command=command["name"]):
                 self.assertRegex(command["name"], r"^[a-z0-9_.-]{1,128}$")
                 self.assertTrue(command["requires"])
-                self.assertLessEqual(command["timeout_ms"], 300000)
+                # The setup question waits five minutes for the owner's answer, and the
+                # command has to outlive it.
+                limit = 330000 if command["name"] == "permissions.project.use" else 300000
+                self.assertLessEqual(command["timeout_ms"], limit)
                 self.assertGreater(command["timeout_ms"], 0)
                 self.assertTrue(command["backends"])
                 self.assertIn(command["idempotency"], ("read_only", "idempotent", "non_idempotent", "destructive"))
