@@ -5,6 +5,13 @@
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
+- Blender: the shared data guard now covers every property, name and custom property that Blender
+  keeps in shared data, also when an Object shows it as its own. Before, some of those changes reached
+  the other objects without the refusal. `semantic.rename`, `semantic.custom.set` and
+  `semantic.custom.remove` accept `allow_shared` like the other guarded commands. Data linked from
+  another .blend file is protected in the same cases.
+- Blender: generic property writes refuse the values that hold a mesh or curves together and the flags
+  that Blender only uses while it runs. A wrong one could leave a file that Blender cannot open.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Windows: when a configuration or data folder is refused because other accounts can change it,
