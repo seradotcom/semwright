@@ -1953,6 +1953,27 @@ fn bridge_error_code(value: &str) -> ErrorCode {
     }
 }
 
+/// The host no longer knows the session. Blender also answers `NotFound`, for a name that does not
+/// exist, so the two must not share a code: one ends the session and the other must not.
+fn session_gone(mut error: Error) -> Error {
+    if error.code == ErrorCode::NotFound {
+        error.code = ErrorCode::Unavailable;
+    }
+    error
+}
+
+/// Whether this failure means the Blender process can no longer be used. Closing it discards every
+/// change the person or the agent has not saved, so an ordinary refusal never does.
+fn ends_session(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Unavailable
+            | ErrorCode::ProtocolMismatch
+            | ErrorCode::Timeout
+            | ErrorCode::Cancelled
+    )
+}
+
 fn session_arguments() -> Vec<RuntimeToolArg> {
     vec![
         RuntimeToolArg::Literal {
@@ -2438,6 +2459,7 @@ impl BlenderDriver {
                 Duration::from_millis(timeout_ms.max(1)),
             )
             .await
+            .map_err(session_gone)
     }
 
     async fn ensure_session(
@@ -2660,16 +2682,7 @@ impl Driver for BlenderDriver {
         };
         let value = match result {
             Ok(value) => value,
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::Unavailable
-                        | ErrorCode::ProtocolMismatch
-                        | ErrorCode::Timeout
-                        | ErrorCode::Cancelled
-                        | ErrorCode::NotFound
-                ) =>
-            {
+            Err(error) if ends_session(error.code) => {
                 self.sessions.remove(context.session());
                 self.runtimes.remove(context.session());
                 let _ = context.close_runtime_tool_session(&session).await;
@@ -2721,6 +2734,34 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_does_not_exist_keeps_the_session_and_a_lost_session_ends_it() {
+        for code in [
+            "NotFound",
+            "Conflict",
+            "InvalidArgument",
+            "PolicyDenied",
+            "Unsupported",
+        ] {
+            let reply = serde_json::to_vec(&json!({"ok":false,"error":{"code":code}})).unwrap();
+            let error = decode_bridge_response(&reply).unwrap_err();
+            assert_eq!(format!("{:?}", error.code), code);
+            assert!(!ends_session(error.code), "{code} must not close Blender");
+        }
+        let gone = session_gone(Error::new(ErrorCode::NotFound, "unknown session"));
+        assert_eq!(gone.code, ErrorCode::Unavailable);
+        assert!(ends_session(gone.code));
+        for code in [
+            ErrorCode::Timeout,
+            ErrorCode::Cancelled,
+            ErrorCode::ProtocolMismatch,
+        ] {
+            assert!(ends_session(
+                session_gone(Error::new(code, "transport")).code
+            ));
+        }
+    }
 
     fn summary_for(version: [u64; 3], missing: &[&str]) -> Value {
         let features: serde_json::Map<String, Value> = RUNTIME_FEATURES
