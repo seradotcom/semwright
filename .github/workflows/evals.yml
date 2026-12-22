@@ -9,6 +9,10 @@ on:
       - "crates/types/src/**"
       - "crates/core/src/audit.rs"
       - "crates/core/src/lib.rs"
+      - "crates/daemon/src/**"
+      - "crates/cli/src/**"
+      - "crates/policy/src/**"
+      - "scripts/dev/ci-driver-bwrap-profile.sh"
       - "adapters/blender/**"
       - "scripts/ci/fetch-blender.sh"
       - ".github/workflows/evals.yml"
@@ -78,6 +82,57 @@ jobs:
         with:
           name: evals-preservation-references-${{ matrix.blender }}-${{ github.sha }}
           path: verification/evals/preservation
+          retention-days: 14
+
+  broker:
+    name: Preservation behind the broker on Blender 5.3.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BLENDER: /usr/local/blender-5.3.1-linux-x64/blender
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: evals-broker
+      - name: Install verified Blender and sandbox dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap fontconfig xz-utils libpipewire-0.3-dev
+          bash scripts/ci/fetch-blender.sh "Blender5.3/blender-5.3.1-linux-x64.tar.xz" 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe /tmp/blender.tar.xz
+          sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
+          rm -f /tmp/blender.tar.xz
+          mkdir -p verification/evals/broker
+          bash scripts/dev/ci-driver-bwrap-profile.sh verification/evals/broker/sandbox-setup.log
+      - name: Build the broker and the Blender driver
+        run: |
+          cargo build --locked -p semwright-driver-blender \
+            --bin semwright-blender-driver --bin semwright-blender-session-runner \
+            -p semwright-plugin-host --bin semwright-sandbox \
+            -p semwright-cli --bin semwright \
+            -p semwright-daemon --bin semwrightd
+      - name: Broker lane on the broker's fixtures
+        env:
+          SEMWRIGHT_EVAL_BIN: ${{ github.workspace }}/target/debug
+        run: python3 -m unittest evals/tests/test_broker.py -v
+      - name: Run broker reference plans
+        run: |
+          python3 evals/run.py preservation --blender "$BLENDER" --semwright-bin target/debug --reference broker --out verification/evals/broker/runs
+          python3 evals/run.py summarize verification/evals/broker/runs --markdown verification/evals/broker/summary.md
+          cat verification/evals/broker/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: evals-preservation-broker-${{ github.sha }}
+          path: verification/evals/broker
           retention-days: 14
 
   models:
