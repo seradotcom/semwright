@@ -124,21 +124,27 @@ At startup Semwright verifies that the executable:
 
 Semwright stages the pinned executable and launches it through the same platform sandbox the
 drivers use (`SandboxKind::ExternalMcp`). If the sandbox helper is unavailable the upstream does
-not start: there is no unsandboxed fallback. The child gets:
+not start: there is no unsandboxed fallback. macOS has no such sandbox yet, so upstreams do not
+start there. The child gets:
 
-- an **empty environment** (no daemon secrets, tokens or `HOME`), `/` as working directory and no
-  stderr channel into Semwright logs;
+- **nothing from the daemon's environment** (no secrets, tokens or the user's own `HOME`), and no
+  stderr channel into Semwright logs. The sandbox sets a few fixed values instead. On Linux these
+  are `HOME=/home` (an empty folder), `PATH`, `LANG`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME` and `SEMWRIGHT_MCP_SANDBOX`, and the working directory is a private `/tmp`. On
+  Windows they are `SystemRoot`, `LOCALAPPDATA`, a sandbox marker, and `USERPROFILE`, `APPDATA` and
+  temporary folders that belong to the sandbox;
 - **no network** unless the owner sets both the upstream's `network` flag and the daemon-wide
   `mcp_network` gate; otherwise network is denied;
-- **only the filesystem the owner declared** as `mounts`, each at `/workspace/<name>`, read-only
-  unless marked writable, and never executable. Nothing else of the user's files is visible. On
-  Windows the external-MCP profile currently requires zero mounts.
+- **only the user files the owner declared** as `mounts`, each at `/workspace/<name>`, read-only
+  unless marked writable, and never executable. The operating system's own folders stay readable, so
+  that programs can start: on Linux `/usr`, `/lib` and `/lib64`, read-only. On Windows the
+  external-MCP profile currently requires zero mounts;
 - bounded CPU, memory, open files, processes and output file size.
 
-So a malicious or compromised upstream cannot read files outside its declared mounts (private keys,
-documents, other projects) or reach the network to exfiltrate what it does see. Digest pinning and
-the per-tool policy are a second layer: they decide which imported tools the agent may call, on top
-of the sandbox that confines the process itself.
+So a malicious or compromised upstream cannot read the user's files outside its declared mounts
+(private keys, documents, other projects) or reach the network to exfiltrate what it does see.
+Digest pinning and the per-tool policy are a second layer: they decide which imported tools the
+agent may call, on top of the sandbox that confines the process itself.
 
 **Residual risk.** If the owner grants an upstream network access, it can still send out whatever
 data the agent hands it or that lives in its declared mounts. Semwright limits what else it can
