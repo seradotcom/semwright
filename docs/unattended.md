@@ -87,7 +87,8 @@ and keep running. Reads are not deferred; they may return little while the scree
 Clipboard changes are deferred too, although the clipboard itself works on a locked desktop; this
 costs only a deferral and keeps the rule simple.
 Other hosts do not report a locked desktop yet, so there the desktop is treated as available.
-This behaviour has not yet been checked on a real locked Windows machine.
+Checked on a Windows laptop with the screen locked for over a minute: clipboard changes were
+deferred until it was unlocked, while file writes kept running.
 
 ## The morning report
 
