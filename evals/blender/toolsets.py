@@ -20,7 +20,7 @@ from harness.schema import SchemaError, validate
 HERE = Path(__file__).resolve().parent
 SEMWRIGHT_CATALOG = HERE / "semwright-tools.json"
 PREFIX = "driver.blender."
-# Kept in step with `shared_data_conflict` in crates/driver-blender/src/main.rs.
+# Kept in step with `SharedDataHint` in crates/types/src/shared_data.rs.
 SHARED_HINTS = {
     "copy": "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them.",
     "object_data": "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them.",
@@ -64,7 +64,7 @@ def plain_tools() -> list[Tool]:
 
 
 def tools_for(arm: str) -> list[Tool]:
-    return {"semwright": semwright_tools, "plain": plain_tools}[arm]()
+    return {"semwright": semwright_tools, "semwright-broker": semwright_tools, "plain": plain_tools}[arm]()
 
 
 def shared_message(detail: dict) -> str:
@@ -92,6 +92,14 @@ def invoke(arm_process, tool: Tool, args: dict) -> ToolOutcome:
             return ToolOutcome(_clip(data), "error")
         return ToolOutcome(_clip(data), "ok")
     failure = reply.get("error") or {}
+    if reply.get("via_broker"):
+        # The broker's error is what an MCP client sees: its code and message, verbatim. A
+        # shared-data refusal carries the driver's sentence and the affected objects as candidates.
+        error = {"code": failure.get("code", "BackendFailed"), "message": failure.get("message", "")}
+        if failure.get("candidates"):
+            error["candidates"] = failure["candidates"]
+        shared = error["code"] == "Conflict" and " is shared by " in error["message"]
+        return ToolOutcome(_clip({"error": error}), "refused_shared" if shared else "error")
     if tool.command.startswith(PREFIX):
         if isinstance(failure.get("shared"), dict):
             message = shared_message(failure["shared"])
@@ -102,7 +110,7 @@ def invoke(arm_process, tool: Tool, args: dict) -> ToolOutcome:
 
 def save(arm: str, arm_process, path: str) -> dict:
     """Save the open file after the conversation; the harness does this, never the model."""
-    command = "driver.blender.file.save" if arm == "semwright" else "plain.save"
+    command = "driver.blender.file.save" if arm.startswith("semwright") else "plain.save"
     reply = arm_process.call(command, {"path": path})
     if not reply.get("ok"):
         raise RuntimeError(f"saving the result failed: {reply.get('error')}")

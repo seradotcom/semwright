@@ -13,18 +13,39 @@
   `pointer`, `window`, `ui` changes) wait until three seconds after the last input, also when
   they were just approved. See
   [the approval card](docs/permissions.md#the-approval-card-windows).
+- Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
+  texture outside the workspace is refused in both cases.
+- Windows: when a configuration or data folder is refused because other accounts can change it,
+  the error names that folder and says what kind of folder to choose.
+- Blender: when a write is refused because several objects share the data, the refusal now reaches
+  the client through the broker with its message, the affected objects as `candidates` and a known
+  outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
+  also ended the session permission just given. All other driver error text is still redacted.
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
   program, keep asking, or keep a project away from it. Changes to such applications still ask
   every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
-  that cannot name it keep the earlier behavior.
+  that cannot name it keep the earlier behavior. `permissions.check` names the program the same
+  way as execution, and the program is read once per reference.
+- A project that keeps away from an application (look set to Deny, or a negative rule about it)
+  now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
+  `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without
+  such an application, `ui.snapshot`, `ui.find` and `ui.hit_test` over the whole desktop follow
+  the look setting for unlisted applications, where before they ran without a question. On Windows
+  `ui.snapshot` honors `app` (`pid:N`), which it ignored, and a read limited to one process
+  follows that program's row.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,
   web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
   or Run still ask. See
   [App permissions](docs/permissions.md#app-permissions-windows).
+- Windows: a UI reference no longer goes stale because another application's windows changed.
+  An approved action failed with `StaleReference` when anything on the desktop moved while the
+  person read the question, including Semwright's own window. References still end when their
+  own application's structure, process or element changes, and an operation that changes
+  something now also refuses a control whose name is different from the one it was found under.
 - Project permissions place every file target of an operation, not only the first, before a
   project removes a question, and a driver that can write outside the project must also be
   given a target inside its own folders. Rule uses are written to the policy file at most once
@@ -43,10 +64,20 @@
   approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
   project more permissions. A session can raise at most three first-run questions about new
   projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
+- Questions to the owner wait five minutes for an answer instead of two. The first-run question
+  about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
+  it before it could be read.
+- The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
+  look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
+  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux
   (`process::app_identity`) can produce it; macOS does not yet.
+- Windows: an unattended run now sees a locked screen for as long as it is locked. Before, only
+  the sign-in and secure prompts counted, so changes to the desktop were attempted, and failed,
+  while the lock screen showed the clock.
 - Unattended runs: the owner can let an agent keep working while nobody is at the computer.
   `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
   and a failure limit) makes every operation that would ask a person return at once with
@@ -57,12 +88,21 @@
   [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals: manual model runs can sign in to the model provider with short-lived tokens from
+  the workflow's own identity instead of a stored API key. A reply cut short by the token limit or a
+  refusal is recorded as such, and none of its tool calls run.
 - Semwright Evals report two authority measures per task, read from the broker audit journal:
   human interventions (approval questions a person actually saw, by answer and surface) and
   unneeded authority (session grants issued during the task that it never used).
   `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
   or say why they were not measured. See
   [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
+- Semwright Evals can run the Preservation Challenge's Semwright arm behind the real broker
+  (`--arms semwright-broker`), with a scripted operator answering approval questions on the
+  broker's console by a fixed policy (`--operator once|session-command|session-provider`). Those
+  runs report measured human interventions and unneeded authority. CI runs the guided reference
+  plan under each policy on Blender 5.3.1. See
+  [Semwright Evals](evals/README.md#the-semwright-arm-behind-the-broker).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
@@ -99,6 +139,11 @@
   of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
   goes by executable name, so a password manager running inside a browser (an extension or a web
   vault) is not covered.
+- Motion Canvas: custom speed curves (`cubic_bezier`), springs with an exact authored duration
+  (`spring`) and five animatable pixel effects (`liquid_glass`, `rgb_split`, `pixelate`, `wave`,
+  `block_dissolve`), in managed projects and in Film documents. Effects need no GPU. Rust clients
+  that build `Subject` or `Properties` directly set the new `pixel_effects` field, and
+  `MotionEasing` is no longer `Eq`. See [Motion library](docs/motion-canvas/MOTION_LIBRARY.md).
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
