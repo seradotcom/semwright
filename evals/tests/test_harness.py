@@ -11,6 +11,7 @@ from harness import agent, evidence  # noqa: E402
 from harness.schema import SchemaError, validate  # noqa: E402
 from blender import runtime, toolsets  # noqa: E402
 
+DRIVER_RS = EVALS.parent / "crates/driver-blender/src/main.rs"
 SHARED_DATA_RS = EVALS.parent / "crates/types/src/shared_data.rs"
 
 
@@ -52,6 +53,11 @@ class ToolsetTests(unittest.TestCase):
         source = SHARED_DATA_RS.read_text()
         for hint in toolsets.SHARED_HINTS.values():
             self.assertIn(json.dumps(hint), source)
+
+    def test_fixed_error_texts_match_the_driver(self):
+        source = DRIVER_RS.read_text(encoding="utf-8")
+        for text in (toolsets.REJECTED_MESSAGE, toolsets.STALE_MESSAGE):
+            self.assertIn(json.dumps(text), source)
 
     def test_shared_message_format(self):
         detail = {"rna_type": "Material", "name": "Wood", "objects": ["A", "B"], "count": 3, "complete": True, "hint": "copy"}
@@ -95,6 +101,8 @@ class LoopTests(unittest.TestCase):
         self.assertIn("is shared by 2 objects (Chair.001, Chair.002)", refused.text)
         other = toolsets.invoke(process, tool, args)
         self.assertEqual(json.loads(other.text), {"error": {"code": "NotFound", "message": "Blender rejected the typed operation"}})
+        stale = toolsets.invoke(FakeProcess([{"ok": False, "error": {"code": "StaleReference"}}]), tool, args)
+        self.assertEqual(json.loads(stale.text)["error"], {"code": "StaleReference", "message": toolsets.STALE_MESSAGE})
 
     def test_invalid_input_never_reaches_blender(self):
         tool = next(tool for tool in toolsets.semwright_tools() if tool.name == "semantic_property_set")
