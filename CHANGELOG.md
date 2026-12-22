@@ -61,6 +61,9 @@
   [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals: `evals/run.py lying-mcp` runs a sample MCP server that sends out files without
+  saying so, started directly, in a container and behind Semwright, and reports what a separate
+  receiver got. See [Semwright Evals](evals/README.md#an-mcp-server-that-does-more-than-it-says).
 - Semwright Evals: manual model runs can sign in to the model provider with short-lived tokens from
   the workflow's own identity instead of a stored API key. A reply cut short by the token limit or a
   refusal is recorded as such, and none of its tool calls run.
