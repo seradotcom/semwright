@@ -103,7 +103,7 @@ jobs:
           echo "8d106cbe6144c2dc7e881d61d2429c1a8a76e6b22ef48bd5e48dcf934953f71e  $GODOT" | sha256sum -c -
           "$GODOT" --version | tee verification/godot-real-ci/godot-version.log
           echo "GODOT_BIN=$GODOT" >> "$GITHUB_ENV"
-      - name: Native readback and scene-only save contracts
+      - name: Native readback, scene-only save and persistence contracts
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/godot-native-contracts"
@@ -111,7 +111,7 @@ jobs:
           cp -R integrations/godot/addons/semwright "$fixture/addons/"
           cp integrations/godot/tests/*_contract.gd "$fixture/tests/"
           printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Native Contracts"' > "$fixture/project.godot"
-          for contract in readback scene_save; do
+          for contract in readback scene_save persistence; do
             log="verification/godot-real-ci/${contract}-contract.log"
             timeout 90 "$GODOT_BIN" --headless --path "$fixture" \
               --script "res://tests/${contract}_contract.gd" 2>&1 | tee "$log"

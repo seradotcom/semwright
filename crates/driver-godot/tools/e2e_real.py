@@ -115,6 +115,34 @@ def assert_no_godot_errors(label, result):
 def stamp(value):
     return value["stamp"]
 
+# A scene as Godot writes it, with an instanced scene and a stored path to one of its own nodes.
+ADOPTED_LAMP = """[gd_scene format=3]
+
+[node name="Lamp" type="Node2D"]
+
+[node name="Bulb" type="Node2D" parent="."]
+"""
+ADOPTED_ROOM = """[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://adopted/lamp.tscn" id="1_lamp"]
+
+[node name="Room" type="Node2D"]
+
+[node name="Door" type="Node2D" parent="."]
+
+[node name="Follow" type="RemoteTransform2D" parent="."]
+remote_path = NodePath("../Door")
+
+[node name="Lamp" parent="." instance=ExtResource("1_lamp")]
+"""
+ADOPTED_LOST = """[gd_scene format=3]
+
+[ext_resource type="Texture2D" path="res://adopted/gone.png" id="1_gone"]
+
+[node name="Lost" type="Sprite2D"]
+texture = ExtResource("1_gone")
+"""
+
 def V2(x, y):
     return {"$type": "Vector2", "value": [x, y]}
 
@@ -165,6 +193,9 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         "    return float(semantic_value) * delta\n"
     )
     # A third-party add-on scene: Semwright may open it but never changes it.
+    (project / "adopted").mkdir()
+    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST)):
+        (project / "adopted" / f"{name}.tscn").write_text(text)
     (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
     (project / "addons" / "vendor" / "panel.tscn").write_text(
         '[gd_scene format=3]\n\n[node name="Panel" type="Control"]\n\n'
@@ -404,6 +435,33 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             assert refused["code"] == "PermissionDenied", (name, refused)
         assert file_sha(vendor_scene) == vendor_before, "protected add-on scene changed"
         assert adopted["res://addons/semwright/"]["coverage"] in {"code", "opaque"}
+
+        # Scenes made outside Semwright: a scene Godot cannot open is reported and the scene open
+        # before it stays open, and an edit inside an instanced scene is refused instead of lost.
+        opened = call("driver.godot.scene.open", {
+            "session": sid, "path": "res://adopted/room.tscn", "expect": st, "dry_run": False,
+        })
+        st = stamp(opened)
+        for name, extra, code in (
+            ("driver.godot.scene.open", {"path": "res://adopted/lost.tscn"}, "NotFound"),
+            ("driver.godot.node.patch", {"target": "Lamp/Bulb", "properties": [{"name": "visible", "value": False}]}, "PermissionDenied"),
+            ("driver.godot.node.remove", {"target": "Lamp/Bulb"}, "PermissionDenied"),
+            ("driver.godot.node.remove", {"target": "Door"}, "Conflict"),
+        ):
+            refused, _ = execute_failure(driver, caps, name, dict(
+                extra, session=sid, expect=st, dry_run=False,
+            ), f"adopted-{name}-{code}")
+            assert refused["code"] == code, (name, refused)
+        # The export step below packs the whole project, so the broken scene leaves with its test.
+        (project / "adopted" / "lost.tscn").unlink()
+        renamed = call("driver.godot.node.rename", {
+            "session": sid, "target": "Door", "name": "Gate", "expect": st, "dry_run": False,
+        })
+        st = stamp(renamed)
+        saved = call("driver.godot.scene.save", {"session": sid, "expect": st, "dry_run": False})
+        st = stamp(saved)
+        adopted_room = (project / "adopted" / "room.tscn").read_text()
+        assert 'remote_path = NodePath("../Gate")' in adopted_room and "Door" not in adopted_room, adopted_room
 
 
         def mutate(name, args):

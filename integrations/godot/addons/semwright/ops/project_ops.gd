@@ -1,6 +1,8 @@
 @tool
 extends RefCounted
 
+const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
+
 static func scene_reload(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
     if not conflict.is_empty(): return conflict
@@ -48,12 +50,17 @@ static func node_rename(ctx, args: Dictionary) -> Dictionary:
     var name = str(args.get("name", ""))
     if name.is_empty() or name.length() > 96 or name.contains("/"):
         return ctx._error("invalid_argument", "invalid node name")
+    var root = EditorInterface.get_edited_scene_root()
+    var references = PersistenceOps.references(root, node, "node.rename")
+    if not references.blocking.is_empty():
+        return ctx._error("conflict", PersistenceOps.blocking_message(node, "node.rename", references.blocking))
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [str(args.get("target", ""))], "dry-run")
     node.name = name
+    var affected = [str(root.get_path_to(node))] + PersistenceOps.apply_references(root, references.fixable)
     EditorInterface.mark_scene_as_unsaved()
     ctx._revision += 1
-    return ctx._mutation_result(true, [str(EditorInterface.get_edited_scene_root().get_path_to(node))], "Rename node")
+    return ctx._mutation_result(true, affected, "Rename node")
 
 static func node_reparent(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
@@ -63,13 +70,17 @@ static func node_reparent(ctx, args: Dictionary) -> Dictionary:
     var root = EditorInterface.get_edited_scene_root()
     if node == null or parent == null or node == root or node == parent or node.is_ancestor_of(parent):
         return ctx._error("invalid_argument", "invalid reparent operation")
+    var references = PersistenceOps.references(root, node, "node.reparent")
+    if not references.blocking.is_empty():
+        return ctx._error("conflict", PersistenceOps.blocking_message(node, "node.reparent", references.blocking))
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [str(args.get("target", ""))], "dry-run")
     node.reparent(parent, bool(args.get("keep_global_transform", true)))
     node.owner = root
+    var affected = [str(root.get_path_to(node))] + PersistenceOps.apply_references(root, references.fixable)
     EditorInterface.mark_scene_as_unsaved()
     ctx._revision += 1
-    return ctx._mutation_result(true, [str(root.get_path_to(node))], "Reparent node")
+    return ctx._mutation_result(true, affected, "Reparent node")
 
 static func group_set(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
