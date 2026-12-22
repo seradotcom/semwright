@@ -19,6 +19,7 @@ swash.workspace = true
 tiny-skia.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 wayland-client.workspace = true
 wayland-protocols.workspace = true

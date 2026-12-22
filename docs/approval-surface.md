@@ -24,9 +24,13 @@ card opens where the person left the last one. On Linux it reads the installed f
 different program that already controls the pointer could press a button.
 
 On Wayland the desktop owns the shortcuts: it asks the person, who can choose other keys, and
-`Desktop::shortcut` returns the ones they chose. Recent desktops only ask for programs they know by
+`Desktop::shortcut` returns the ones they chose. It returns nothing once the desktop ends the
+shortcut, and the broker can then ask again. Recent desktops only ask for programs they know by
 name, so Semwright's packages have to install a `io.github.seradotcom.Semwright.desktop` file
 before this works there. They do not yet.
+
+On GNOME `Desktop::reports_person_input` turns false while GNOME's service does not answer, and the
+surface keeps trying.
 
 ## Status icon
 
@@ -37,7 +41,8 @@ paused or waiting for an answer. Its menu pauses, resumes and stops agent work.
   Ubuntu includes. `Desktop::status_icon_placed` reports whether a panel took it.
 - **A choice in the menu is not proof of a person.** On Linux any program in the session can send
   one, and on macOS any program with the accessibility permission. Pausing and stopping this way
-  only make Semwright do less. The broker has to allow for it before "Resume" undoes a pause.
+  only make Semwright do less. The broker has to allow for it before "Resume" undoes a pause, and
+  pausing and resuming have to become separate events first: today both arrive as one toggle.
 
 ## Limits
 

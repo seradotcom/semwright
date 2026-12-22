@@ -3313,6 +3313,7 @@ version = "1.1.0"
 dependencies = [
  "dispatch2",
  "fontique",
+ "futures-util",
  "libc",
  "objc2",
  "objc2-app-kit",

@@ -66,3 +66,8 @@ jobs:
           timeout --signal=TERM --kill-after=5s 120s
           cargo test --locked -p semwright-approval-surface --test gnome_display
           -- --ignored --nocapture --test-threads=1
+      - name: Session services that fail
+        run: >-
+          timeout --signal=TERM --kill-after=5s 120s
+          cargo test --locked -p semwright-approval-surface --test session_services
+          -- --ignored --nocapture --test-threads=1
