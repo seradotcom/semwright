@@ -1663,7 +1663,7 @@ async fn oversized_approval_summary_is_refused_instead_of_truncated() {
 }
 
 struct ScriptedApprover {
-    answer: semwright_core::ApprovalAnswer,
+    answer: Mutex<semwright_core::ApprovalAnswer>,
     prompts: AtomicUsize,
     offers: Mutex<Vec<Option<semwright_core::GrantOffer>>>,
     escalations: Mutex<Vec<Option<&'static str>>>,
@@ -1672,7 +1672,7 @@ struct ScriptedApprover {
 impl ScriptedApprover {
     fn new(answer: semwright_core::ApprovalAnswer) -> Arc<Self> {
         Arc::new(Self {
-            answer,
+            answer: Mutex::new(answer),
             prompts: AtomicUsize::new(0),
             offers: Mutex::new(Vec::new()),
             escalations: Mutex::new(Vec::new()),
@@ -1695,7 +1695,7 @@ impl semwright_core::Approver for ScriptedApprover {
         self.offers.lock().unwrap().push(approval.grant_offer);
         self.escalations.lock().unwrap().push(approval.escalation);
         self.summaries.lock().unwrap().push(approval.summary);
-        Ok(self.answer)
+        Ok(*self.answer.lock().unwrap())
     }
 }
 struct GrantFixture {
@@ -3248,5 +3248,51 @@ async fn an_unattended_run_requires_every_limit() {
         .await;
     assert_eq!(too_long.error.unwrap().code, ErrorCode::InvalidArgument);
     assert_eq!(fixture.approver.prompts(), 0);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn questions_of_a_session_rest_after_three_refusals_in_a_row() {
+    let fixture = GrantFixture::new(ApprovalAnswer::Declined, SessionGrantConfig::default()).await;
+    let answer = |answer| *fixture.approver.answer.lock().unwrap() = answer;
+    let (session, other) = (unique_id(), unique_id());
+    let refused = async |command: &str| {
+        let refused = fixture.call(&session, command).await.error.unwrap();
+        assert_eq!(refused.code, ErrorCode::PolicyDenied);
+        assert!(refused.outcome_known);
+        refused.message
+    };
+    // An approval in between starts the count again.
+    refused("count").await;
+    refused("progress").await;
+    answer(ApprovalAnswer::Once);
+    assert!(fixture.call(&session, "count").await.ok);
+    answer(ApprovalAnswer::Declined);
+    // Requests that were already waiting behind the open question are not asked either.
+    let (a, b, c, d, e) = tokio::join!(
+        refused("count"),
+        refused("native"),
+        refused("progress"),
+        refused("count"),
+        refused("native"),
+    );
+    let messages = [a, b, c, d, e];
+    let rested = messages
+        .iter()
+        .filter(|message| message.starts_with("The owner was not asked and nothing was changed"))
+        .count();
+    assert_eq!(rested, 2, "{messages:?}");
+    assert_eq!(fixture.approver.prompts(), 6);
+    let record = &fixture.audit.tail(1).unwrap()[0];
+    assert_eq!(record.decision, "deny");
+    assert!(record.approval.is_none());
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+
+    // What needs no question goes on, and so do the questions of other sessions.
+    assert!(fixture.run(&session, "run.status", json!({})).await.ok);
+    answer(ApprovalAnswer::Once);
+    assert!(fixture.call(&other, "count").await.ok);
+    refused("count").await;
+    assert_eq!(fixture.approver.prompts(), 7);
     fixture.broker.shutdown().await;
 }
