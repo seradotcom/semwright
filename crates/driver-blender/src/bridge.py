@@ -572,6 +572,10 @@ def dispatch(command, args):
         if set(args) - {"allow_shared"} != {"ref", "property", "target_ref"}:
             raise CommandError("InvalidArgument", "Semantic relation write requires ref, property and target_ref")
         return semantic.relation_set(args["ref"], args["property"], args["target_ref"], allow_shared=allow_shared_arg(args))
+    if command == "driver.blender.semantic.relation.single_user":
+        if set(args) - {"allow_shared"} != {"ref", "property", "name"}:
+            raise CommandError("InvalidArgument", "Single user requires ref, property and name")
+        return semantic.relation_single_user(args["ref"], args["property"], args["name"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.mesh.summary":
         if set(args) != {"mesh_ref"}:
             raise CommandError("InvalidArgument", "Mesh summary requires mesh_ref")
