@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
+  look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
+  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  [what each system can guarantee](docs/approval-surface.md).
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
