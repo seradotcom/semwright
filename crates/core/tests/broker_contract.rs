@@ -20,7 +20,9 @@ struct Fixture {
 }
 impl Fixture {
     fn with_policy(config: PolicyConfig) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::in_directory(tempfile::tempdir().unwrap(), config)
+    }
+    fn in_directory(dir: tempfile::TempDir, config: PolicyConfig) -> Self {
         let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
         let desktop = Arc::new(FakeDesktop::new());
         let broker = Broker::new(
@@ -597,6 +599,50 @@ async fn denied_audit_is_not_labelled_allow() {
         .call("ui.invoke", json!({"ref":n["nodes"][0]["ref"]}))
         .await;
     assert_eq!(r.execution.policy_decision, "deny");
+}
+/// A sparse file stands for years of kept records; Windows would really reserve the space.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_record_of_changes_refuses_changes_and_still_reads() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit");
+    drop(Audit::open(&audit, 65536, 2).unwrap());
+    let kept = audit.join("kept-00000000000000000001.jsonl");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&kept)
+        .unwrap()
+        .set_len(1024 * 1024 * 1024)
+        .unwrap();
+    let f = Fixture::in_directory(
+        dir,
+        PolicyConfig {
+            profile: Profile::Desktop,
+            ..Default::default()
+        },
+    );
+    let n = f.find("Export").await;
+    let invoke = json!({"ref":n["nodes"][0]["ref"]});
+    let refused = f.call("ui.invoke", invoke.clone()).await;
+    let error = refused.error.unwrap();
+    assert_eq!(error.code, ErrorCode::ResourceExhausted);
+    assert!(error.message.contains("kept-"), "{}", error.message);
+    assert_eq!(f.desktop.invocations(), 0);
+    let tail = f.call("audit.tail", json!({"limit":5})).await;
+    assert!(tail.ok, "{tail:?}");
+    std::fs::rename(&kept, f._dir.path().join("moved.jsonl")).unwrap();
+    let invoked = f.call("ui.invoke", invoke).await;
+    assert!(invoked.ok, "{invoked:?}");
+    let changes = f
+        .call("audit.tail", json!({"limit":5,"changes":true}))
+        .await;
+    let events = changes.data.unwrap()["events"].clone();
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["command"], "ui.invoke");
+    assert_eq!(events[0]["phase"], "finish");
 }
 #[tokio::test]
 async fn audit_never_contains_typed_payload() {

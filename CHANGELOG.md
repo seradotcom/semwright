@@ -26,6 +26,12 @@
   only the contents that were there when it was asked: a file saved in the meantime is kept. See
   [Replacing a file that already exists](docs/permissions.md#replacing-a-file-that-already-exists).
   Automation that overwrites files made elsewhere now needs an answer, or a new file name.
+- The audit no longer forgets a change because many other requests came after it. Records of
+  operations that may have changed something, or that a person was asked about, are kept for at
+  least 30 days in `kept-*.jsonl`, apart from the journal that rotates by size.
+  `semwright audit tail --changes` shows only those. If they ever fill 1 GiB, Semwright refuses
+  further changes until the owner moves them away; reading goes on. Records now name the risk
+  class of the operation.
 - A project that keeps away from an application (look set to Deny, or a negative rule about it)
   now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
   `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without

@@ -1717,8 +1717,17 @@ impl Broker {
             .as_ref()
             .ok()
             .map(|invocation| invocation.capability.provenance());
+        // A dry run changes nothing, whatever its command could do.
+        let risk = descriptor.as_ref().ok().map(|invocation| {
+            if request.dry_run {
+                Risk::ReadOnly
+            } else {
+                invocation.capability.descriptor.risk
+            }
+        });
         let mut audit = match self.audit.begin_with_parent_provenance(
             &safe_name,
+            risk,
             &id,
             &session,
             provenance,
@@ -1744,18 +1753,23 @@ impl Broker {
                 .with_attribute("request_id", json!(id)),
         );
         let mut selected = "unselected".to_owned();
-        let result = self
-            .perform(
-                &session,
-                &id,
-                &request,
-                descriptor,
-                cancellation,
-                bound,
-                &mut selected,
-                &mut audit,
-            )
-            .await;
+        let room = risk.map_or(Ok(()), |risk| self.audit.require_room(risk));
+        let result = match room {
+            Ok(()) => {
+                self.perform(
+                    &session,
+                    &id,
+                    &request,
+                    descriptor,
+                    cancellation,
+                    bound,
+                    &mut selected,
+                    &mut audit,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         if let Some(grant) = audit.grant_id()
             && let Ok(mut grants) = self.grants.lock()
             && let Some(reason) = grants.record_outcome(
@@ -2969,7 +2983,13 @@ impl Broker {
             }
             "commands.describe" => Ok(json!({"command":self.describe(arg_str(args,"name")?)?})),
             "audit.tail" => {
-                Ok(json!({"events":self.audit.tail(args["limit"].as_u64().unwrap_or(30)as usize)?}))
+                let limit = args["limit"].as_u64().unwrap_or(30) as usize;
+                let events = if args["changes"].as_bool() == Some(true) {
+                    self.audit.changes(limit)?
+                } else {
+                    self.audit.tail(limit)?
+                };
+                Ok(json!({"events":events}))
             }
             "workflow.record.start" => self.workflow_record_start(
                 session,

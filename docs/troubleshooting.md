@@ -20,6 +20,7 @@
 | Chromium origin denied | Exact scheme/host/port in owner allowlist | Use a trusted local test origin, not a wildcard/normal-profile debugger |
 | Plugin `SandboxDenied` | bubblewrap, user namespaces, Landlock and helper | Validate platform support; never replace with direct execution |
 | Unknown action outcome | Timeout/cancel/disconnect after dispatch | Inspect application state before retrying; no success/rollback assumption |
+| `The record of past changes is full` | `kept-*.jsonl` in the audit folder, 1 GiB in total | Move those files to your own archive; no restart is needed |
 | Audit cannot be written | Owner/mode, space and bounded rotation | Restore the audit sink before authorizing more work |
 
 `doctor` reads runtime conditions, but the uncompiled source and compatibility matrix

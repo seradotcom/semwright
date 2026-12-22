@@ -40,7 +40,17 @@ formal proof of the kernel/Bubblewrap/Landlock/native-code stack.
 
 Audit stores typed metadata, not input/output bodies. It rotates bounded local files and
 chains hashes to detect accidental corruption. A same-UID attacker can rewrite it, so it
-is not an external tamper-proof ledger. Errors redact backend body text. The inspector
+is not an external tamper-proof ledger.
+
+Rotation by size alone would let a client push a record out by sending many harmless requests.
+Records of operations that may have changed something, or that a person was asked about, are
+therefore copied to `kept-*.jsonl` in the same folder before the journal overwrites them, and
+stay for at least 30 days. `semwright audit tail --changes` shows the latest of them. Refused
+requests and reads are not kept this way, because sending them costs nothing. When these files
+reach 1 GiB the broker refuses every operation that could change something, instead of
+forgetting one, until the owner moves the files out of the folder; reading goes on.
+
+Errors redact backend body text. The inspector
 escapes terminal control characters. Portal and browser screenshots are temporary private
 artifacts; normal expiry handling exists, but crash-recovery cleanup is not yet complete.
 
