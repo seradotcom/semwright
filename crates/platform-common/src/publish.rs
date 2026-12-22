@@ -17,7 +17,7 @@ use std::{
 
 /// The argument the broker sets when a file may be replaced. Clients cannot send it.
 const REPLACE_ARGUMENT: &str = "_replace";
-/// Stands for a file that exists but could not be read to compare it later.
+/// Stands for a file in a folder that cannot be read, so it cannot be compared later.
 const UNREAD: &str = "unread";
 /// Files remembered across all sessions. A forgotten one is only asked about again.
 const MAX_REMEMBERED: usize = 4096;
@@ -81,11 +81,13 @@ impl Publisher {
             return Ok(known.is_some().then(|| ExistingFile {
                 fingerprint: UNREAD.into(),
                 own: false,
+                unseen: true,
             }));
         }
         Ok(fingerprint(to)?.map(|fingerprint| ExistingFile {
             own: known == Some(Known::Wrote(fingerprint.clone())),
             fingerprint,
+            unseen: false,
         }))
     }
 
@@ -94,7 +96,9 @@ impl Publisher {
     pub fn publish(&self, to: &Destination, bytes: &[u8], args: &Value) -> Result<()> {
         let path = Path::new(to.path);
         match args.get(REPLACE_ARGUMENT).and_then(Value::as_str) {
-            Some(UNREAD) => to.root.write_atomic(path, bytes)?,
+            Some(UNREAD) if self.unreadable.contains(to.root_name) => {
+                to.root.write_atomic(path, bytes)?
+            }
             Some(approved) => match fingerprint(to)? {
                 Some(current) if current == approved => to.root.write_atomic(path, bytes)?,
                 Some(_) => {
@@ -169,8 +173,8 @@ impl Publisher {
     }
 }
 
-/// The digest of the file at `to`, or `None` when there is none. A path the root refuses to
-/// open stays an error; any other failure counts as a file that is there.
+/// The digest of the file at `to`, or `None` when there is none. A file that cannot be read
+/// is an error: replacing it could lose changes nobody would notice.
 fn fingerprint(to: &Destination) -> Result<Option<String>> {
     match to.root.read(Path::new(to.path), MAX_SCOPED_BINARY_BYTES) {
         Ok(bytes) => Ok(Some(hex::encode(Sha256::digest(&bytes)))),
@@ -183,7 +187,10 @@ fn fingerprint(to: &Destination) -> Result<Option<String>> {
         {
             Err(error)
         }
-        Err(_) => Ok(Some(UNREAD.into())),
+        Err(_) => Err(Error::new(
+            ErrorCode::Conflict,
+            "The file already there could not be read to compare it, or is too large to, so it cannot be replaced. Choose a new name",
+        )),
     }
 }
 
@@ -196,6 +203,7 @@ mod tests {
     /// One folder holding at most one file, on a platform with or without no-replace writes.
     struct Folder {
         file: Mutex<Option<Vec<u8>>>,
+        too_large: Mutex<bool>,
         readable: bool,
         no_replace: bool,
     }
@@ -203,6 +211,7 @@ mod tests {
         fn new(file: Option<&[u8]>, readable: bool, no_replace: bool) -> Self {
             Self {
                 file: Mutex::new(file.map(<[u8]>::to_vec)),
+                too_large: Mutex::default(),
                 readable,
                 no_replace,
             }
@@ -218,6 +227,9 @@ mod tests {
         fn read(&self, _: &Path, _: usize) -> Result<Vec<u8>> {
             if !self.readable {
                 return Err(Error::new(ErrorCode::PolicyDenied, "Root is not readable"));
+            }
+            if *self.too_large.lock().unwrap() {
+                return Err(Error::new(ErrorCode::ResourceExhausted, "too large"));
             }
             self.contents()
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "missing"))
@@ -323,7 +335,7 @@ mod tests {
             assert_eq!(error.code, ErrorCode::Conflict);
             assert_eq!(folder.contents().unwrap(), b"theirs");
             let seen = publisher.existing(&to(&folder, "a")).unwrap().unwrap();
-            assert!(!seen.own);
+            assert!(!seen.own && seen.unseen);
             publisher
                 .publish(
                     &to(&folder, "a"),
@@ -332,6 +344,31 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(folder.contents().unwrap(), b"mine");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_compared_in_a_readable_folder_is_never_replaced() {
+        for no_replace in [true, false] {
+            let folder = Folder::new(Some(b"theirs"), true, no_replace);
+            let publisher = publisher(&folder);
+            let seen = publisher.existing(&to(&folder, "a")).unwrap().unwrap();
+            assert!(!seen.unseen);
+            // It grows past what can be read, before the question or while it is open.
+            *folder.too_large.lock().unwrap() = true;
+            let refused = publisher.existing(&to(&folder, "a")).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Conflict);
+            for args in [
+                json!({}),
+                json!({"_replace": seen.fingerprint}),
+                json!({"_replace": UNREAD}),
+            ] {
+                let refused = publisher
+                    .publish(&to(&folder, "a"), b"mine", &args)
+                    .unwrap_err();
+                assert_eq!(refused.code, ErrorCode::Conflict);
+                assert_eq!(folder.contents().unwrap(), b"theirs");
+            }
         }
     }
 
