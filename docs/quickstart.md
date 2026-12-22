@@ -157,6 +157,16 @@ for that session, and `first-task` adds a cube with a material, saves a new copy
 approval: it never opens a file over your scene or replaces a file. Add `--dry-run` to see what a command
 would do, and `--json` for a machine-readable result. Details: [Blender](blender.md).
 
+## 5. A Godot project you already have
+
+```sh
+semwright godot connect <project folder>
+```
+
+It installs the add-on in the project, pairs and opens the editor, and shows how much of the project
+Semwright understands without changing it. `semwright godot disconnect <project folder>` gives the
+project back as it was. Details: [Godot](godot.md).
+
 ## What should I install?
 
 For normal use, install the **one native Semwright core bundle** for your OS and architecture. Splitting CLI/TUI/MCP into separately versioned downloads would create avoidable version-skew and support problems.
