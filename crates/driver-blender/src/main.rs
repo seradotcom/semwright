@@ -18,7 +18,7 @@ use std::{
 
 mod authoring_runtime;
 
-use semwright_driver_blender::effect;
+use semwright_driver_blender::{BLENDER_STARTUP_LIMIT, effect};
 
 const DRIVER_ID: &str = "blender";
 const DRIVER_SCOPE: &str = "driver:blender";
@@ -30,7 +30,7 @@ const BLENDER_TOOL: &str = "blender";
 const SESSION_RUNNER_TOOL: &str = "blender-session-runner";
 const MAX_DRIVER_SESSIONS: usize = 2;
 /// Blender release series this sandboxed driver verifies end to end in CI. The driver runs on Linux
-/// only; macOS and Windows evidence for these series comes from the add-on bridge, not this driver.
+/// and Windows; `docs/blender/SEMANTIC_COMPLETENESS.md` says which evidence each system has.
 const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
 /// Oldest Blender the driver starts against. Newer uncertified versions start too, with operation
 /// families gated by the runtime feature probe instead of a fixed version list.
@@ -1916,7 +1916,34 @@ fn capabilities() -> Result<Vec<Capability>> {
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
     values.push(adoption_capability());
+    for value in &mut values {
+        allow_session_start(&mut value.descriptor);
+    }
     Ok(values)
+}
+
+/// The first command of a session also waits for Blender to start. The runner gives Blender up to
+/// `BLENDER_STARTUP_LIMIT`; the seconds on top let its answer, or its reason, arrive.
+const SESSION_START_MS: u64 = BLENDER_STARTUP_LIMIT.as_millis() as u64 + 5_000;
+/// The longest a driver command may run.
+const MAX_COMMAND_MS: u64 = 300_000;
+
+/// The Broker and the Host stop a command when its descriptor says so, whichever part of it is
+/// slow, so the descriptor has to include the start of Blender. Managed authoring keeps the
+/// single budget that its plan is bound to.
+fn allow_session_start(descriptor: &mut CommandDescriptor) {
+    if !authoring_runtime::handles(&descriptor.name) {
+        descriptor.timeout_ms = (descriptor.timeout_ms + SESSION_START_MS).min(MAX_COMMAND_MS);
+    }
+}
+
+/// The time a command has once Blender is running, without the start it may have waited for.
+fn work_ms(descriptor: &CommandDescriptor) -> u64 {
+    if descriptor.timeout_ms < MAX_COMMAND_MS {
+        descriptor.timeout_ms - SESSION_START_MS
+    } else {
+        MAX_COMMAND_MS
+    }
 }
 
 fn capability(command: &str) -> Result<Capability> {
@@ -2468,8 +2495,8 @@ impl BlenderDriver {
 
         let summary = match async {
             let timeout_ms = match deadline {
-                Some(deadline) => deadline.timeout_ms(20_000)?,
-                None => 20_000,
+                Some(deadline) => deadline.timeout_ms(SESSION_START_MS)?,
+                None => SESSION_START_MS,
             };
             Self::exchange(
                 context,
@@ -2654,7 +2681,7 @@ impl Driver for BlenderDriver {
                 &session,
                 command,
                 args,
-                capability.descriptor.timeout_ms,
+                work_ms(&capability.descriptor),
             )
             .await
         };
@@ -2907,6 +2934,43 @@ mod tests {
             assert_eq!(capability.descriptor.requires, [DRIVER_SCOPE]);
             assert_eq!(capability.descriptor.backends, [DRIVER_SCOPE]);
         }
+    }
+
+    #[test]
+    fn the_first_command_can_wait_for_blender_to_start() {
+        // Before this the Broker stopped a first read after ten seconds, while Blender was starting.
+        assert!(u128::from(SESSION_START_MS) > BLENDER_STARTUP_LIMIT.as_millis());
+        for capability in capabilities().unwrap() {
+            let descriptor = &capability.descriptor;
+            assert!(
+                descriptor.timeout_ms <= MAX_COMMAND_MS,
+                "{}",
+                descriptor.name
+            );
+            if authoring_runtime::handles(&descriptor.name) {
+                continue;
+            }
+            assert!(
+                descriptor.timeout_ms >= SESSION_START_MS + 10_000,
+                "{} leaves no time to start Blender",
+                descriptor.name
+            );
+            // Waiting for the start does not give the command itself more time.
+            assert!(
+                work_ms(descriptor) + SESSION_START_MS == descriptor.timeout_ms
+                    || descriptor.timeout_ms == MAX_COMMAND_MS,
+                "{}",
+                descriptor.name
+            );
+        }
+        let read = capability("driver.blender.introspect.summary")
+            .unwrap()
+            .descriptor;
+        assert_eq!(work_ms(&read), 10_000);
+        let bake = capability("driver.blender.effect.apply")
+            .unwrap()
+            .descriptor;
+        assert_eq!(work_ms(&bake), MAX_COMMAND_MS);
     }
 
     #[test]
