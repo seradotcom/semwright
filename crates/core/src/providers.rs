@@ -1296,6 +1296,7 @@ impl Broker {
                             escalation: None,
                             pairing: Some(prompt.clone()),
                             remember: None,
+                            subject: None,
                             shown: shown.clone(),
                         },
                         cancellation.clone(),

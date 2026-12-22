@@ -20,6 +20,9 @@ struct Fixture {
 }
 impl Fixture {
     fn with_policy(config: PolicyConfig) -> Self {
+        Self::with_approver(config, Arc::new(NoApprover))
+    }
+    fn with_approver(config: PolicyConfig, approver: Arc<dyn semwright_core::Approver>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
         let desktop = Arc::new(FakeDesktop::new());
@@ -27,7 +30,7 @@ impl Fixture {
             Policy::new(config).unwrap(),
             vec![desktop.clone()],
             audit,
-            Arc::new(NoApprover),
+            approver,
             None,
             json!({"fixture":true}),
             true,
@@ -2478,5 +2481,63 @@ async fn a_read_of_the_whole_desktop_does_not_go_around_a_project_row() {
     policy.never.clear();
     projects.confirm(&policy).unwrap();
     assert_eq!(outcomes(&f, &whole).await, vec![None; 4]);
+    f.broker.shutdown().await;
+}
+
+/// Declines every question and keeps what it was about.
+#[derive(Default)]
+struct SubjectApprover(std::sync::Mutex<Vec<Option<semwright_core::ApprovalSubject>>>);
+#[async_trait::async_trait]
+impl semwright_core::Approver for SubjectApprover {
+    async fn approve(
+        &self,
+        approval: semwright_core::Approval,
+        _: CancellationToken,
+    ) -> semwright_types::Result<semwright_core::ApprovalAnswer> {
+        self.0.lock().unwrap().push(approval.subject);
+        Ok(semwright_core::ApprovalAnswer::Declined)
+    }
+}
+
+#[tokio::test]
+async fn a_question_names_the_program_and_control_the_broker_found() {
+    let approver = Arc::new(SubjectApprover::default());
+    let f = Fixture::with_approver(
+        PolicyConfig {
+            profile: Profile::Desktop,
+            confirm_mutations: true,
+            ..Default::default()
+        },
+        approver.clone(),
+    );
+    let found = f.find("Export").await;
+    let invoke = json!({"ref":found["nodes"][0]["ref"]});
+    let asked = || approver.0.lock().unwrap().pop().unwrap();
+
+    // Without a program the control is still named.
+    assert!(!f.call("ui.invoke", invoke.clone()).await.ok);
+    let subject = asked().unwrap();
+    assert_eq!(subject.control.as_deref(), Some("Export"));
+    assert_eq!((subject.program, subject.executable), (None, None));
+
+    f.desktop.set_program(Some(semwright_types::AppIdentity {
+        executable: r"C:\Program Files\Editor\Notepad.EXE".into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    }));
+    assert!(!f.call("ui.invoke", invoke).await.ok);
+    let subject = asked().unwrap();
+    assert_eq!(subject.control.as_deref(), Some("Export"));
+    assert_eq!(subject.program.as_deref(), Some("Notepad"));
+    assert!(subject.executable.is_some());
+
+    // Nothing in the arguments can stand in for what the broker did not find.
+    let launch = json!({"application":"Notepad"});
+    f.call("app.launch", launch).await;
+    if let Some(subject) = approver.0.lock().unwrap().pop() {
+        assert_eq!(subject, None);
+    }
+    assert_eq!(f.desktop.invocations(), 0);
     f.broker.shutdown().await;
 }

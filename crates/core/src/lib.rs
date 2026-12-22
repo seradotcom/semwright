@@ -88,6 +88,31 @@ impl ApprovalShown {
         }
     }
 }
+/// The file name of an executable without its folder or the `.exe` ending.
+fn program_name(executable: &str) -> String {
+    let file = executable
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(executable);
+    match file.len().checked_sub(4).map(|end| (end, file.get(end..))) {
+        Some((end, Some(ending))) if end > 0 && ending.eq_ignore_ascii_case(".exe") => &file[..end],
+        _ => file,
+    }
+    .to_string()
+}
+/// What an operation acts on, as the broker found it. Nothing here comes from the client's
+/// arguments, so an agent cannot make a question name another program. The strings still come
+/// from other programs: show them quoted, cleaned and shortened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalSubject {
+    /// Short name of the program: the application a driver was installed for, or the name of
+    /// the executable that owns the window or control.
+    pub program: Option<String>,
+    /// Full path of that executable, only to show its icon.
+    pub executable: Option<PathBuf>,
+    /// Accessible name of the control a `ui.*` operation acts on.
+    pub control: Option<String>,
+}
 #[derive(Clone)]
 pub struct Approval {
     /// The broker session and request this question belongs to.
@@ -107,6 +132,8 @@ pub struct Approval {
     /// Present when the owner may keep this answer for the task or remember it for the
     /// project. The rule shown is the rule that would be kept.
     pub remember: Option<project_policy::RememberOffer>,
+    /// The program and control the operation acts on. `None` when the broker cannot tell.
+    pub subject: Option<ApprovalSubject>,
     /// Filled by the approver with the surfaces it showed the question on.
     pub shown: ApprovalShown,
 }
@@ -588,12 +615,9 @@ impl Broker {
         projects.active(session)?;
         let Some(reference) = reference else {
             return self
-                .named_application(
-                    &projects,
-                    request,
-                    self.application(request, None, metadata)?,
-                )
-                .await;
+                .named_identity(request, self.application(request, None, metadata)?)
+                .await
+                .and_then(|identity| projects.program_app(&identity));
         };
         let backend = self.provider(&reference.backend)?;
         let generation = backend.generation;
@@ -614,12 +638,11 @@ impl Broker {
     }
     /// The program an `app` argument of a UI read stands for on the backend that runs it. It is
     /// read every time: unlike a reference, a process id can pass to another program.
-    async fn named_application(
+    async fn named_identity(
         &self,
-        projects: &project_policy::ProjectPolicies,
         request: &ExecuteRequest,
         app: &str,
-    ) -> Option<String> {
+    ) -> Option<semwright_types::AppIdentity> {
         if !matches!(request.command.as_str(), "ui.snapshot" | "ui.find") {
             return None;
         }
@@ -635,7 +658,7 @@ impl Broker {
             if let Ok(Ok(Some(identity))) =
                 tokio::time::timeout(Duration::from_secs(3), backend.app_named(app)).await
             {
-                return projects.program_app(&identity);
+                return Some(identity);
             }
         }
         None
@@ -1331,6 +1354,58 @@ impl Broker {
     }
     fn resolve_reference(&self, session: &str, args: &Value) -> Result<Option<Reference>> {
         self.resolve_reference_field(session, args, "ref")
+    }
+    /// The program and control a question is about, read from the backend while the question is
+    /// prepared. A failure only leaves the question without that name.
+    async fn approval_subject(
+        &self,
+        metadata: &semwright_registry::Metadata,
+        request: &ExecuteRequest,
+        reference: Option<&Reference>,
+    ) -> Option<ApprovalSubject> {
+        if metadata.source != SourceKind::Builtin || metadata.untrusted_metadata {
+            // A driver works in the application its manifest names; what an imported tool says
+            // about itself is not something the broker found.
+            let program = (metadata.source == SourceKind::Driver)
+                .then(|| metadata.app.clone())
+                .flatten()?;
+            return Some(ApprovalSubject {
+                program: Some(program),
+                ..ApprovalSubject::default()
+            });
+        }
+        let limit = Duration::from_secs(3);
+        let mut control = None;
+        let identity = match reference {
+            Some(reference) => {
+                let backend = self.provider(&reference.backend)?;
+                if request.command.starts_with("ui.") && reference.target.kind == "ui" {
+                    control =
+                        tokio::time::timeout(limit, backend.ui_action_target(&reference.target))
+                            .await
+                            .ok()
+                            .and_then(|target| target.ok().flatten())
+                            .map(|target| target.name)
+                            .filter(|name| !name.trim().is_empty());
+                }
+                tokio::time::timeout(limit, backend.app_identity(&reference.target))
+                    .await
+                    .ok()
+                    .and_then(|identity| identity.ok().flatten())
+            }
+            None => match self.application(request, None, metadata) {
+                Some(app) => self.named_identity(request, app).await,
+                None => None,
+            },
+        };
+        let subject = ApprovalSubject {
+            program: identity
+                .as_ref()
+                .map(|identity| program_name(&identity.executable)),
+            executable: identity.map(|identity| identity.executable.into()),
+            control,
+        };
+        (subject != ApprovalSubject::default()).then_some(subject)
     }
     /// The app run and control name behind a UI reference, from the backend that issued it.
     /// Any failure leaves the operation without a pinned target, so it is asked about on its
@@ -2031,6 +2106,7 @@ impl Broker {
                                     escalation: None,
                                     pairing: None,
                                     remember: None,
+                                    subject: None,
                                     shown: shown.clone(),
                                 },
                                 cancellation.clone(),
@@ -2357,6 +2433,9 @@ impl Broker {
                     None => None,
                 };
                 let offered = grant_offer.is_some();
+                let subject = self
+                    .approval_subject(&capability.metadata, request, reference.as_ref())
+                    .await;
                 let shown = ApprovalShown::default();
                 let answer = self
                     .approver
@@ -2372,6 +2451,7 @@ impl Broker {
                             escalation,
                             pairing: None,
                             remember: decision.remember.clone(),
+                            subject,
                             shown: shown.clone(),
                         },
                         cancellation.clone(),

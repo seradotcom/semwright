@@ -284,6 +284,7 @@ mod tests {
             escalation: None,
             pairing: None,
             remember: None,
+            subject: None,
             shown: Default::default(),
         }
     }
