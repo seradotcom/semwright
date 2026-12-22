@@ -508,7 +508,7 @@ fn specs() -> Vec<Spec> {
         ),
         spec(
             "scene.inspect",
-            "Inspect the current scene graph",
+            "Read the current scene in pages: total counts its nodes and next_offset continues where a page ended. properties false lists only paths, classes and groups, which suits a large scene",
             "scene",
             "scene",
             Route::Plugin,
@@ -517,7 +517,7 @@ fn specs() -> Vec<Spec> {
             15_000,
             false,
             false,
-            session_in,
+            scene_inspect_in,
             scene_out,
         ),
         spec(
@@ -3155,6 +3155,23 @@ fn empty() -> Value {
 fn session_in() -> Value {
     object(Map::from_iter([session_prop()]), &["session"])
 }
+fn scene_inspect_in() -> Value {
+    object(
+        Map::from_iter([
+            session_prop(),
+            (
+                "offset".into(),
+                json!({"type":"integer","minimum":0,"maximum":1000000}),
+            ),
+            (
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":1000}),
+            ),
+            ("properties".into(), boolean()),
+        ]),
+        &["session"],
+    )
+}
 fn mutation_in() -> Value {
     object(
         Map::from_iter([session_prop(), expect_prop(), dry_prop()]),
@@ -3541,10 +3558,12 @@ fn files_out() -> Value {
 }
 fn scene_out() -> Value {
     read_out(
-        json!({"type":"object","additionalProperties":false,"required":["scene","scene_ref","nodes"],"properties":{
+        json!({"type":"object","additionalProperties":false,"required":["scene","scene_ref","total","next_offset","nodes"],"properties":{
             "scene":{"type":"string"},
+            "total":{"type":"integer","minimum":0},
+            "next_offset":{"type":["integer","null"],"minimum":1},
             "scene_ref":{"anyOf":[{"type":"null"},godot_ref_schema()]},
-            "nodes":{"type":"array","maxItems":4000,"items":{"type":"object"}}
+            "nodes":{"type":"array","maxItems":1000,"items":{"type":"object"}}
         }}),
     )
 }

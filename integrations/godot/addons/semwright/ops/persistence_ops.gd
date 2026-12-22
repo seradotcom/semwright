@@ -316,6 +316,9 @@ static func broken_references(root: Node, node: Node, blocking: PackedStringArra
 
 # What stopped Godot from opening a scene, as an error response a person can act on.
 static func open_failure(path: String) -> Dictionary:
+    var file := FileAccess.open(path, FileAccess.READ)
+    if file != null and path.get_extension() == "tscn" and " format=2]" in file.get_line():
+        return as_error({"reason": "needs_conversion", "subject": path})
     var missing := []
     var seen := {}
     var pending: Array[String] = [path]
@@ -325,13 +328,13 @@ static func open_failure(path: String) -> Dictionary:
             continue
         seen[current] = true
         for dependency in ResourceLoader.get_dependencies(current):
-            var file := dependency_path(dependency)
-            if file.ends_with(".cs") and not ClassDB.class_exists("CSharpScript"):
+            var needed := dependency_path(dependency)
+            if needed.ends_with(".cs") and not ClassDB.class_exists("CSharpScript"):
                 return as_error({"reason": "needs_dotnet", "subject": path})
-            if not FileAccess.file_exists(file):
-                if file not in missing: missing.append(file)
-            elif file.get_extension() in ["tscn", "tres"]:
-                pending.append(file)
+            if not FileAccess.file_exists(needed):
+                if needed not in missing: missing.append(needed)
+            elif needed.get_extension() in ["tscn", "tres"]:
+                pending.append(needed)
     if missing.is_empty():
         return {"_error": "Godot did not open %s; its Output panel says why" % path, "_code": "backend_failed"}
     return as_error({"reason": "missing_files", "subject": path, "names": missing})

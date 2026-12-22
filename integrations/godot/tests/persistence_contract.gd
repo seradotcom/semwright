@@ -155,6 +155,9 @@ libraries = {
     var failure := PersistenceOps.open_failure(FOLDER.path_join("lost.tscn"))
     check(failure._refusal == {"reason": "missing_files", "subject": FOLDER.path_join("lost.tscn"), "names": ["res://gone.png"], "count": 1}, "a missing file is named: %s" % [failure])
 
+    write("old.tscn", "[gd_scene load_steps=2 format=2]\n\n[node name=\"Old\" type=\"Spatial\"]\n")
+    check(PersistenceOps.open_failure(FOLDER.path_join("old.tscn"))._refusal.reason == "needs_conversion", "a Godot 3 scene is named as such")
+
     var before := PersistenceOps.file_times()
     before[FOLDER.path_join("wheel.tscn")] = 1
     check(PersistenceOps.rewritten_files(before, FOLDER.path_join("car.tscn")) == [FOLDER.path_join("wheel.tscn")], "files rewritten by a save are reported")

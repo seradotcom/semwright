@@ -143,6 +143,23 @@ ADOPTED_LOST = """[gd_scene format=3]
 texture = ExtResource("1_gone")
 """
 
+# A scene larger than one page. Its script stands in for a person working in the editor: it moves
+# the last node when the file appears.
+ADOPTED_CROWD_NODES = 700
+ADOPTED_CROWD_SCRIPT = """@tool
+extends Node2D
+func _process(_delta):
+    if Engine.is_editor_hint() and FileAccess.file_exists("res://.move"):
+        DirAccess.remove_absolute(ProjectSettings.globalize_path("res://.move"))
+        get_child(get_child_count() - 1).position.x += 100
+"""
+ADOPTED_CROWD = (
+    '[gd_scene format=3]\n\n[ext_resource type="Script" path="res://adopted/crowd.gd" id="1"]\n\n'
+    '[node name="Crowd" type="Node2D"]\nscript = ExtResource("1")\n'
+) + "".join(
+    f'\n[node name="Walker{index:03d}" type="Sprite2D" parent="."]\n' for index in range(ADOPTED_CROWD_NODES - 1)
+)
+
 def V2(x, y):
     return {"$type": "Vector2", "value": [x, y]}
 
@@ -194,8 +211,9 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
     )
     # A third-party add-on scene: Semwright may open it but never changes it.
     (project / "adopted").mkdir()
-    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST)):
+    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("crowd", ADOPTED_CROWD)):
         (project / "adopted" / f"{name}.tscn").write_text(text)
+    (project / "adopted" / "crowd.gd").write_text(ADOPTED_CROWD_SCRIPT)
     (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
     (project / "addons" / "vendor" / "panel.tscn").write_text(
         '[gd_scene format=3]\n\n[node name="Panel" type="Control"]\n\n'
@@ -471,6 +489,33 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             value = call(name, payload)
             st = stamp(value)
             return value
+
+        # A large scene is read whole, in pages, and a change a person makes anywhere in it ends the
+        # stamp an edit was planned with.
+        mutate("driver.godot.scene.open", {"path": "res://adopted/crowd.tscn"})
+        paths, offset = [], 0
+        while offset is not None:
+            page = call("driver.godot.scene.inspect", {"session": sid, "offset": offset})["data"]
+            assert page["total"] == ADOPTED_CROWD_NODES and page["nodes"], page["total"]
+            assert page["nodes"][-1]["stored"]["position"], page["nodes"][-1]
+            paths += [row["path"] for row in page["nodes"]]
+            assert page["next_offset"] in (None, len(paths)), page["next_offset"]
+            offset = page["next_offset"]
+        assert paths == ["."] + [f"Walker{index:03d}" for index in range(ADOPTED_CROWD_NODES - 1)]
+        outline = call("driver.godot.scene.inspect", {"session": sid, "properties": False})["data"]
+        assert [row["path"] for row in outline["nodes"]] == paths and outline["next_offset"] is None
+        assert all("stored" not in row for row in outline["nodes"])
+        (project / ".move").write_text("")
+        for _ in range(100):
+            if not (project / ".move").exists():
+                break
+            time.sleep(0.05)
+        last = {"target": paths[-1], "properties": [{"name": "position", "value": V2(5, 5)}], "session": sid}
+        refused, _ = execute_failure(driver, caps, "driver.godot.node.patch", dict(
+            last, expect=st, dry_run=False,
+        ), "adopted-crowd-changed")
+        assert refused["code"] == "Conflict", refused
+        st = stamp(call("driver.godot.scene.inspect", {"session": sid, "limit": 1}))
 
         # Versioned introspection is descriptive only. It can search and describe
         # metadata but cannot invoke discovered methods.
