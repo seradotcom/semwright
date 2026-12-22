@@ -844,7 +844,7 @@ impl Backend for Windows {
             return Ok(None);
         };
         let image = std::path::Path::new(&identity.executable);
-        // An application built on a web engine has any name, so its windows tell. A process
+        // An application that is or embeds a web engine has any name, so its windows tell. A process
         // without a window of its own cannot be judged and counts as shared.
         let windows = window::enumerate()?;
         let mut own = windows
@@ -852,8 +852,9 @@ impl Backend for Windows {
             .filter(|window| window.pid == identity.pid)
             .peekable();
         let web = own.peek().is_none()
-            || own
-                .any(|window| semwright_platform_windows_sys::chromium::is_web_window(window.hwnd));
+            || own.any(|window| {
+                semwright_platform_windows_sys::chromium::shows_web_content(window.hwnd)
+            });
         Ok(Some(semwright_backend_api::AppRun {
             process: uia::process_run(identity.pid, identity.started),
             shared: web || protection::shared_process(image),

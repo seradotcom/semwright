@@ -58,7 +58,8 @@ pub struct AppOffer {
     /// What the operation being asked about needs. Answering [`ApprovedAccess::Look`] to one that
     /// needs [`ApprovedAccess::Work`] keeps the permission to look and refuses the operation.
     pub needs: ApprovedAccess,
-    /// The program runs what is typed into it, so typing there still asks.
+    /// The program runs what is typed or opened in it, so typing and pressing a control there
+    /// still ask.
     pub typing_asks: bool,
 }
 

@@ -1499,8 +1499,14 @@ impl Broker {
         }
         let caution = match needs {
             ApprovedAccess::Look => None,
-            ApprovedAccess::Work if run.runs_input && request.command == "ui.set_text" => {
-                Some("what is typed into this program can run")
+            ApprovedAccess::Work
+                if run.runs_input
+                    && matches!(
+                        request.command.as_str(),
+                        "ui.set_text" | "ui.set_value" | "ui.invoke"
+                    ) =>
+            {
+                Some("what is typed or opened in this program can run")
             }
             ApprovedAccess::Work => control
                 .map_or(Some("the control is unknown"), |(_, target)| {

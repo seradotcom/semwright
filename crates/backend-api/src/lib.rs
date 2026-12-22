@@ -45,11 +45,12 @@ pub struct AppRun {
     /// Same format as [`UiActionTarget::process`].
     pub process: String,
     /// The process shows content of other origins or applications: a web browser, an
-    /// application built on one, or a system host for other programs' windows. One answer for
-    /// the process would cover all of them, so none is offered.
+    /// application that is built on or embeds a web engine, or a system host for other
+    /// programs' windows. One answer for the process would cover all of them, so none is
+    /// offered.
     pub shared: bool,
-    /// What is typed into the program can run (a terminal, the Run box). Typing there asks
-    /// every time.
+    /// What is typed or opened in the program can run (a terminal, the shell). Typing there and
+    /// pressing a control ask every time.
     pub runs_input: bool,
 }
 
