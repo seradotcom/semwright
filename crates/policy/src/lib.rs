@@ -2,12 +2,23 @@
 //! Caller-provided backend preferences and confirmation flags never grant authority.
 mod filesystem;
 mod grants;
+mod guarantee;
+pub mod permissions;
+mod project;
+mod project_store;
 pub use filesystem::{Root, validate_relative_path};
 pub use grants::{
     Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
-    WINDOW_CAPTURE, WINDOW_READ_ELEMENTS, WINDOW_VIEW_COMMANDS, WindowGrantLimits, argument_items,
-    is_window_view,
+    UI_ACTION_COMMANDS, WINDOW_CAPTURE, WINDOW_READ_ELEMENTS, WINDOW_VIEW_COMMANDS,
+    WindowGrantLimits, argument_items, control_caution, is_ui_action, is_window_view,
 };
+pub use guarantee::{Guarantee, INTEGRATED_NOTICE};
+pub use project::{
+    AppAccess, Change, Conditions, Effect, MAX_RULES, Never, Outcome, PROJECT_POLICY_VERSION,
+    ProjectPolicy, ProjectRequest, Rule, RuleState, Setting, Source, Stopped, TaskLimit, Verdict,
+    combine,
+};
+pub use project_store::{Loaded, MAX_POLICY_BYTES, ProjectStore};
 use semwright_types::{
     CommandDescriptor, Error, ErrorCode, NATIVE_RESOURCE_READ_REQUIREMENT, Result,
 };
