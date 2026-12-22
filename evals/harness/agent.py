@@ -53,10 +53,11 @@ class Transcript:
     final_text: str = ""
 
 
-def _post(url: str, headers: dict, body: dict, attempts: int = 5) -> dict:
+def _post(url: str, headers: Callable[[], dict], body: dict, attempts: int = 5) -> dict:
+    """`headers` is called for every attempt, so a retry never sends an expired token."""
     data = json.dumps(body).encode()
     for attempt in range(attempts):
-        request = urllib.request.Request(url, data=data, headers={"content-type": "application/json", **headers})
+        request = urllib.request.Request(url, data=data, headers={"content-type": "application/json", **headers()})
         try:
             with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
                 return json.loads(response.read())
@@ -119,7 +120,7 @@ class FederatedToken:
     def _exchange(self) -> dict:
         for attempt in range(self.ATTEMPTS):
             try:
-                return _post(self.EXCHANGE, {}, {
+                return _post(self.EXCHANGE, dict, {
                     "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
                     "assertion": self._identity(),
                     **self.ids,
@@ -157,7 +158,7 @@ class AnthropicProvider:
 
     def step(self) -> Step:
         body = {"model": self.model, "max_tokens": self.max_tokens, "system": self.system, "tools": self.tools, "messages": self.messages}
-        reply = _post("https://api.anthropic.com/v1/messages", {**self._auth(), "anthropic-version": "2023-06-01"}, body)
+        reply = _post("https://api.anthropic.com/v1/messages", lambda: {**self._auth(), "anthropic-version": "2023-06-01"}, body)
         self.messages.append({"role": "assistant", "content": reply["content"]})
         text = "".join(block.get("text", "") for block in reply["content"] if block["type"] == "text")
         calls = [ToolCall(block["id"], block["name"], block.get("input") or {}) for block in reply["content"] if block["type"] == "tool_use"]
@@ -188,7 +189,7 @@ class OpenAIProvider:
 
     def step(self) -> Step:
         body = {"model": self.model, "max_completion_tokens": self.max_tokens, "tools": self.tools, "messages": self.messages}
-        reply = _post("https://api.openai.com/v1/chat/completions", {"authorization": f"Bearer {self.key}"}, body)
+        reply = _post("https://api.openai.com/v1/chat/completions", lambda: {"authorization": f"Bearer {self.key}"}, body)
         message = reply["choices"][0]["message"]
         finish = reply["choices"][0].get("finish_reason")
         self.messages.append({key: value for key, value in message.items() if key in ("role", "content", "tool_calls")})
