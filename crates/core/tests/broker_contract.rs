@@ -2332,14 +2332,40 @@ async fn a_project_row_for_a_program_without_a_driver_applies_to_its_windows() {
     assert_eq!(invoke.error.unwrap().code, ErrorCode::ConsentRequired);
     assert_eq!(f.desktop.invocations(), 0);
 
-    // The same window running another program is not the listed application.
+    // A permissions check answers the same as execution for the same reference.
+    let check = f
+        .call(
+            "permissions.check",
+            json!({"steps":[
+                {"command":"ui.inspect","args":inspect},
+                {"command":"ui.invoke","args":inspect},
+            ]}),
+        )
+        .await;
+    assert!(check.ok, "{check:?}");
+    let check = check.data.unwrap();
+    assert_eq!(check["allowed"], json!([0]));
+    assert_eq!(check["needed"], json!([1]));
+
+    // The program is read once per reference; the reference goes stale with its process.
+    let asked = f.desktop.identity_queries();
+    assert!(f.call("ui.inspect", inspect.clone()).await.ok);
+    assert_eq!(f.desktop.identity_queries(), asked);
+
+    // A window of another program is not the listed application.
     f.desktop.set_program(Some(program("/tmp/other/editor")));
+    f.desktop.disappear("toggle");
+    let found = f.find("Export").await;
+    let inspect = json!({"ref":found["nodes"][0]["ref"]});
     let other = f.call("ui.inspect", inspect.clone()).await;
     assert_eq!(other.error.unwrap().code, ErrorCode::ConsentRequired);
     assert_eq!(projects.seen_apps().len(), 2);
 
     // A row can also keep the project away from a program.
     f.desktop.set_program(Some(editor.clone()));
+    f.desktop.disappear("save2");
+    let found = f.find("Export").await;
+    let inspect = json!({"ref":found["nodes"][0]["ref"]});
     let mut closed = (*projects.active(&f.session).unwrap().policy).clone();
     closed.apps.insert(editor.app_key(), row(Setting::Deny));
     projects.confirm(&closed).unwrap();

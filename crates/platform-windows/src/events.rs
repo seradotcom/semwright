@@ -1,6 +1,6 @@
 use semwright_types::semantic_ui_event;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use uiautomation::{events::UIEventType, types::UIProperty};
 
 pub fn semantic_property_event(property: UIProperty) -> &'static str {
@@ -31,6 +31,52 @@ pub fn semantic_event(event: UIEventType) -> (&'static str, bool) {
         UIEventType::AutomationFocusChanged => (semantic_ui_event::FOCUS_CHANGED, false),
         UIEventType::AutomationPropertyChanged => (semantic_ui_event::PROPERTY_CHANGED, false),
         _ => (semantic_ui_event::OBJECT_CHANGED, false),
+    }
+}
+
+/// Most processes counted separately; past this every reference is invalidated once.
+const MAX_COUNTED_PROCESSES: usize = 1024;
+
+/// How often the structure of each process's windows changed. A UI reference is good while
+/// the count of its own process stands still: a change in another application says nothing
+/// about it, and would otherwise end a reference while its owner reads an approval question.
+#[derive(Debug, Default)]
+pub struct StructureEpochs {
+    everywhere: u64,
+    processes: BTreeMap<u32, u64>,
+}
+
+/// The state of one process's structure when a reference was issued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructureEpoch {
+    everywhere: u64,
+    process: u64,
+}
+
+impl StructureEpochs {
+    /// Record a structural event from `process`, or from a source that cannot be told, which
+    /// invalidates every reference.
+    pub fn changed(&mut self, process: Option<u32>) {
+        match process {
+            Some(pid)
+                if self.processes.contains_key(&pid)
+                    || self.processes.len() < MAX_COUNTED_PROCESSES =>
+            {
+                *self.processes.entry(pid).or_default() += 1;
+            }
+            _ => {
+                // Counts restart, so the general one must move with them.
+                self.everywhere += 1;
+                self.processes.clear();
+            }
+        }
+    }
+
+    pub fn of(&self, process: u32) -> StructureEpoch {
+        StructureEpoch {
+            everywhere: self.everywhere,
+            process: self.processes.get(&process).copied().unwrap_or_default(),
+        }
     }
 }
 
@@ -122,6 +168,33 @@ mod tests {
         let (invalidated, events) = queue.drain();
         assert!(invalidated);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn a_change_in_one_process_leaves_the_references_of_another() {
+        let mut epochs = StructureEpochs::default();
+        let (editor, other) = (epochs.of(1), epochs.of(2));
+        epochs.changed(Some(2));
+        assert_eq!(epochs.of(1), editor);
+        assert_ne!(epochs.of(2), other);
+
+        // A source nobody can name may be any process.
+        epochs.changed(None);
+        assert_ne!(epochs.of(1), editor);
+    }
+
+    #[test]
+    fn counting_too_many_processes_invalidates_every_reference() {
+        let mut epochs = StructureEpochs::default();
+        epochs.changed(Some(0));
+        let before = epochs.of(0);
+        for pid in 1..=MAX_COUNTED_PROCESSES as u32 {
+            epochs.changed(Some(pid));
+        }
+        assert!(epochs.processes.len() < MAX_COUNTED_PROCESSES);
+        assert_ne!(epochs.of(0), before);
+        epochs.changed(Some(0));
+        assert_ne!(epochs.of(0), before);
     }
 
     #[test]

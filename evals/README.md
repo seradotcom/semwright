@@ -110,8 +110,55 @@ regenerates it). Input is validated against those schemas and errors are reporte
 driver reports them.
 
 What it leaves out: the broker, approvals and the sandbox. Because no request goes through the
-broker, both arms record the authority measures below as not measured, with the reason, instead of
-reporting zero. The harness, not the model, saves the result file in both arms.
+broker, the `plain` and `semwright` arms record the authority measures below as not measured, with
+the reason, instead of reporting zero. The harness, not the model, saves the result file in every
+arm.
+
+## The Semwright arm behind the broker
+
+`semwright-broker` offers the model the same tools as `semwright`, but each call takes the path an
+MCP client takes: the `semwright` CLI, then `semwrightd`, then the Blender driver in its sandbox.
+The broker runs with `confirm_mutations = true` and `--approval-console` on a pseudo-terminal that
+the harness owns (`blender/broker.py`), so approval questions appear exactly as they would on a
+person's terminal. A scripted operator answers each one by a fixed policy, chosen with
+`--operator`:
+
+| Policy | Answer |
+|---|---|
+| `once` | `approve`: this operation only. |
+| `session-command` | `session-command`: this operation and later uses of the same command. |
+| `session-provider` | `session-provider`: this operation and any later Blender command at this risk or lower. |
+
+When a question offers no session permission, the operator approves once. The harness opens the
+start file before the task and saves the result after it; the operator approves those once, and
+they are not part of the task. The task is exactly the requests the agent sent, matched by request
+id in the broker's audit journal. Each run directory keeps the operator's log (`operator.json`),
+the approval terminal transcript, the broker log and the audit journal.
+
+This arm needs Linux, bubblewrap, a Blender 5.3 or 4.5 executable (the driver starts Blender
+itself, so the `bpy` module does not work) and the built binaries:
+
+```sh
+cargo build -p semwright-daemon --bin semwrightd -p semwright-cli --bin semwright \
+  -p semwright-driver-blender --bin semwright-blender-driver --bin semwright-blender-session-runner \
+  -p semwright-plugin-host --bin semwright-sandbox
+python3 evals/run.py preservation --blender /path/to/blender --semwright-bin target/debug --reference broker --out /tmp/broker
+python3 evals/run.py preservation --blender /path/to/blender --semwright-bin target/debug \
+  --provider anthropic --model MODEL --arms semwright-broker --operator session-command --out /tmp/models
+```
+
+`--reference broker` runs the guided plan once per policy and fails if the measures differ from
+what the plan implies. The plan makes five writes with three commands (`semantic.property.set`
+three times, `semantic.datablock.copy` and `semantic.relation.set` once each):
+
+| Reference | Interventions | Session permissions | Unneeded |
+|---|---|---|---|
+| `broker-guided-once` | 5 | 0 | 0 |
+| `broker-guided-session-command` | 3 | 3 | 2 (the copy and relation permissions are never used again) |
+| `broker-guided-session-provider` | 1 | 1 | 0 |
+
+`evals/tests/test_broker.py` checks the operator and, when `SEMWRIGHT_EVAL_BIN` names the built
+binaries, the whole lane against the broker's deterministic fixtures. CI runs both on Blender 5.3.1.
 
 ## Human interventions and unneeded authority
 
