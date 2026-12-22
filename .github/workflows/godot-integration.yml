@@ -129,6 +129,19 @@ jobs:
               fi
             done
           done
+      - name: Scene-only save in the open editor
+        run: |
+          set -euo pipefail
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            fixture="$(mktemp -d "$RUNNER_TEMP/godot-scene-save-editor.XXXXXX")"
+            mkdir -p "$fixture/addons"
+            cp -R integrations/godot/addons/semwright integrations/godot/tests/scene_save_editor "$fixture/addons/"
+            printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Scene Save"' \
+              '[editor_plugins]' 'enabled=PackedStringArray("res://addons/scene_save_editor/plugin.cfg")' > "$fixture/project.godot"
+            log="verification/godot-real-ci/scene-save-editor-$(basename "$godot").log"
+            timeout 90 "$godot" --headless --editor --path "$fixture" 2>&1 | tee "$log"
+            grep -q "^SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS:" "$log"
+          done
       - name: Adoption protection contract with a real GDExtension
         run: |
           set -euo pipefail

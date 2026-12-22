@@ -1,0 +1,73 @@
+@tool
+extends EditorPlugin
+# A scene-only save in the open editor: Godot must take the write for its own. Otherwise it offers to
+# reload the scene, and a reload drops the work that is not saved yet.
+const SaveOps = preload("res://addons/semwright/ops/scene_save_ops.gd")
+const FOLDER := "res://scene_save_editor_fixture"
+class Context extends RefCounted:
+    func _safe_res(path: String) -> bool:
+        return path.begins_with(FOLDER + "/")
+    func _error(code: String, message: String) -> Dictionary:
+        return {"_error": message, "_code": code}
+var failures: Array[String] = []
+func check(condition: bool, label: String) -> void:
+    if not condition: failures.append(label)
+func write(file: String, text: String) -> void:
+    var stream := FileAccess.open(FOLDER.path_join(file), FileAccess.WRITE)
+    stream.store_string(text)
+    stream.close()
+func _enter_tree() -> void:
+    run.call_deferred()
+func wait(seconds: float) -> void:
+    await get_tree().create_timer(seconds).timeout
+# Godot looks for files changed by others when its window gets the focus back.
+func offers_to_reload() -> bool:
+    get_tree().root.propagate_notification(NOTIFICATION_APPLICATION_FOCUS_IN)
+    await wait(0.5)
+    var pending: Array[Node] = [get_tree().root]
+    while not pending.is_empty():
+        var node: Node = pending.pop_back()
+        if node is ConfirmationDialog and node.visible: return true
+        pending.append_array(node.get_children(true))
+    return false
+func run() -> void:
+    DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(FOLDER))
+    write("paint.tres", "[gd_resource type=\"StandardMaterial3D\" load_steps=2 format=3]\n\n[sub_resource type=\"GradientTexture1D\" id=\"T\"]\nwidth = 32\n\n[resource]\nroughness = 0.7\nalbedo_texture = SubResource(\"T\")\n")
+    write("scene.tscn", "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Material\" path=\"" + FOLDER + "/paint.tres\" id=\"1\"]\n\n[node name=\"Root\" type=\"Node3D\"]\n\n[node name=\"Box\" type=\"MeshInstance3D\" parent=\".\"]\nmaterial_override = ExtResource(\"1\")\n")
+    var path := FOLDER + "/scene.tscn"
+    var paint_file := FOLDER + "/paint.tres"
+    while EditorInterface.get_resource_filesystem().is_scanning(): await get_tree().process_frame
+    EditorInterface.open_scene_from_path(path)
+    # File times count in seconds, so the save has to come at least one after the file was made.
+    await wait(2.0)
+    var root := EditorInterface.get_edited_scene_root()
+    check(root != null and root.scene_file_path == path, "the editor opened the scene")
+    if root != null and root.scene_file_path == path:
+        check(not await offers_to_reload(), "nothing to reload before the save")
+        var paint: StandardMaterial3D = root.get_node("Box").material_override
+        var paint_hash := FileAccess.get_sha256(paint_file)
+        root.position.x = 5
+        EditorInterface.mark_scene_as_unsaved()
+        paint.roughness = 0.2
+        EditorInterface.set_object_edited(paint, true)
+        paint.albedo_texture.width = 64
+        EditorInterface.set_object_edited(paint.albedo_texture, true)
+        var saved := SaveOps.save_scene_only(Context.new(), root, false)
+        check(saved.get("applied", false), "scene-only save succeeds: %s" % [saved])
+        check(FileAccess.get_file_as_string(path).contains("5, 0, 0)"), "the change is in the scene file")
+        check(not path in EditorInterface.get_unsaved_scenes(), "the editor knows that the scene is saved")
+        check(FileAccess.get_sha256(paint_file) == paint_hash, "the material's file is not written")
+        check(EditorInterface.is_object_edited(paint) and EditorInterface.is_object_edited(paint.albedo_texture), "the material still counts as edited")
+        check(is_equal_approx(paint.roughness, 0.2), "the material's edit is still open")
+        await wait(1.2)
+        check(not await offers_to_reload(), "Godot does not offer to reload its own save")
+        # The person's normal save writes what was set aside.
+        root.position.x = 6
+        EditorInterface.mark_scene_as_unsaved()
+        check(EditorInterface.save_scene() == OK, "a normal save succeeds")
+        check(FileAccess.get_file_as_string(paint_file).contains("roughness = 0.2"), "a normal save writes the material")
+    if failures.is_empty():
+        print("SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS: known to the editor, nothing to reload, external edits kept and not written")
+    else:
+        for failure in failures: push_error(failure)
+    get_tree().quit(0 if failures.is_empty() else 1)

@@ -1,6 +1,8 @@
 @tool
 extends RefCounted
 
+const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
+
 # Explicit conservative mode: only the existing scene file is saved.
 const MAX_NODES := 4000
 const MAX_RESOURCES := 512
@@ -82,8 +84,7 @@ static func save_scene_only(ctx, root: Node, dry_run: bool) -> Dictionary:
             return ctx._error("unsupported", "scene-only save does not support scene instances or placeholders")
     if Time.get_ticks_msec() - started > MAX_ELAPSED_MS: return ctx._error("resource_exhausted", "scene pack time budget exceeded; no file save attempted")
     if dry_run: return {"applied":false,"path":path,"external_resources":hashes.size(),"node_count":nodes.size()}
-    # Flags0: no bundling, external save, UID rewrite, or resource-path takeover.
-    var error := ResourceSaver.save(packed, path, 0)
+    var error := _write(root, packed, path)
     if error != OK: return ctx._error("backend_failed", "scene-only save failed; inspect scene bytes before retry")
     for resource_path in hashes:
         if FileAccess.get_sha256(resource_path) != hashes[resource_path]:
@@ -91,3 +92,36 @@ static func save_scene_only(ctx, root: Node, dry_run: bool) -> Dictionary:
     if Time.get_ticks_msec() - started > MAX_ELAPSED_MS:
         return ctx._error("resource_exhausted", "scene-only save deadline exceeded after write; inspect scene bytes before retry")
     return {"applied":true,"path":path,"external_resources":hashes.size(),"node_count":nodes.size()}
+
+# The editor writes the scene it has open. After any other write Godot takes the file for changed
+# outside, offers to reload it, and a reload drops all work not saved yet. The editor's save also
+# writes every edited resource kept in a file of its own, so those are set aside while it saves.
+static func _write(root: Node, packed: PackedScene, path: String) -> Error:
+    if not Engine.is_editor_hint() or EditorInterface.get_edited_scene_root() != root:
+        # Flags0: no bundling, external save, UID rewrite, or resource-path takeover.
+        return ResourceSaver.save(packed, path, 0)
+    var set_aside := _edited_in_other_files(path)
+    for resource in set_aside: EditorInterface.set_object_edited(resource, false)
+    var error := EditorInterface.save_scene()
+    for resource in set_aside: EditorInterface.set_object_edited(resource, true)
+    return error
+
+# Resources with unsaved edits that Godot has loaded from other files of the project, and the
+# resources stored inside them.
+static func _edited_in_other_files(scene: String) -> Array[Resource]:
+    var edited: Array[Resource] = []
+    var seen := {}
+    var pending: Array = []
+    for file in PersistenceOps.file_times():
+        if file != scene and ResourceLoader.has_cached(file): pending.append(ResourceLoader.get_cached_ref(file))
+    while not pending.is_empty() and seen.size() < MAX_VALUES:
+        var value = pending.pop_back()
+        if value is Array: pending.append_array(value)
+        elif value is Dictionary: pending.append_array(value.keys() + value.values())
+        # Godot never writes another scene here.
+        elif value is Resource and not value is PackedScene and not seen.has(value.get_instance_id()):
+            seen[value.get_instance_id()] = true
+            if EditorInterface.is_object_edited(value): edited.append(value)
+            for property in value.get_property_list():
+                if int(property.get("usage", 0)) & PROPERTY_USAGE_STORAGE != 0: pending.append(value.get(str(property.name)))
+    return edited
