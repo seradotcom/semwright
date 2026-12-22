@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows: when a configuration or data folder is refused because other accounts can change it,
+  the error names that folder and says what kind of folder to choose.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
@@ -45,10 +47,17 @@
 - Questions to the owner wait five minutes for an answer instead of two. The first-run question
   about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
   it before it could be read.
+- The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
+  look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
+  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
   matches a reused process id. Windows (`window::app_identity`) and Linux
   (`process::app_identity`) can produce it; macOS does not yet.
+- Windows: an unattended run now sees a locked screen for as long as it is locked. Before, only
+  the sign-in and secure prompts counted, so changes to the desktop were attempted, and failed,
+  while the lock screen showed the clock.
 - Unattended runs: the owner can let an agent keep working while nobody is at the computer.
   `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
   and a failure limit) makes every operation that would ask a person return at once with
