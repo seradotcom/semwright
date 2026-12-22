@@ -89,6 +89,16 @@ for them before the change, so an operation that reports success is one that sur
   written to that file as part of the change, which affects every scene that uses it. Resources
   that belong to an add-on or to an imported model are refused.
 - **`scene.save`** lists in `affected` every other file Godot wrote with the scene.
+- **Settings for nodes that are gone.** A scene can change nodes of a scene or model it inherits or
+  instances. When that file changes and a node is gone, for example after a model is exported again
+  with other settings, Godot erases what the scene had changed on it the next time it saves the
+  scene. `scene.save` is refused instead, and so is `editor.run.start`, because Godot saves the open
+  scenes before it runs the project. The refusal names the nodes and the file that no longer has
+  them, and the scene file keeps its settings. `scene.open`, `scene.reload` and `asset.reimport`
+  report the same in `lost_settings`. Bring the nodes back to keep the settings, or lose them with
+  `scene.save.drop_lost`, which takes the number of settings that were reported and always needs
+  approval. Godot follows a renamed node by its id, so a scene saved since Godot 4.6 loses nothing
+  then. A save that a person makes in the editor is not checked.
 
 Large scenes are read in pages too: `scene.inspect` reports `total` and `next_offset`, and
 `properties: false` lists only paths, classes and groups. A single node with more values than a page
@@ -97,7 +107,8 @@ every node, so an edit planned before a person changed one of them, or added, mo
 node, is refused. A resource counts by its class and path only: a change inside one, such as the
 colour of a material stored in the scene, does not end the stamp.
 
-`integrations/godot/tests/persistence_contract.gd` tests these rules in the real engine.
+`integrations/godot/tests/persistence_contract.gd` and `lost_settings_contract.gd` test these rules in
+the real engine.
 
 ## Blender
 
