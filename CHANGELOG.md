@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Blender: asking for something that does not exist, such as a mistyped property, object or file name,
+  no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
+  every unsaved change in it was lost.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Windows: when a configuration or data folder is refused because other accounts can change it,
