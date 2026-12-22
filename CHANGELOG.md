@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows: when a configuration or data folder is refused because other accounts can change it,
+  the error names that folder and says what kind of folder to choose.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
