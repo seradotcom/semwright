@@ -188,7 +188,7 @@ describe("Figma bridge trusted-session continuity UI",()=>{
     });
     expect(JSON.stringify(socket.sent)).not.toMatch(/proof|secret/);
 
-    await socket.server({type:"pair_pending",comparison_code:"482913",expires_in_ms:150000});
+    await socket.server({type:"pair_pending",comparison_code:"482913",expires_in_ms:330000});
     expect(ui.element("code").textContent).toBe("482 913");
     expect(ui.element("code").hidden).toBe(false);
     expect(ui.element("state").textContent).toContain("Semwright window");
@@ -245,7 +245,7 @@ describe("Figma bridge trusted-session continuity UI",()=>{
     ui.deliver(context);
     const declined=ui.sockets[0];
     declined.open();
-    await declined.server({type:"pair_pending",comparison_code:"000123",expires_in_ms:150000});
+    await declined.server({type:"pair_pending",comparison_code:"000123",expires_in_ms:330000});
     await declined.server({type:"close",reason:"pairing_declined"});
     expect(ui.element("state").textContent).toContain("declined");
     expect(ui.element("code").hidden).toBe(true);

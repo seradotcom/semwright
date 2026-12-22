@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// How long a question stays open before it counts as declined.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(semwright_types::APPROVAL_WAIT_SECONDS);
 pub const TITLE: &str = "Semwright approval";
 pub const APPROVE_ONCE: &str = "Approve once";
 pub const APPROVE_SESSION: &str = "Approve for this session";
