@@ -94,8 +94,8 @@ app is never interrupted and a keystroke can never answer it.
   and queued card, cancels every running request and revokes every session's references, jobs
   and session permissions. It also ends an active [unattended run](unattended.md): changes stay
   refused until the owner closes it. Clients reconnect with fresh references. A pause set from the menu
-  stays set after a stop. If another program owns the shortcut, the broker logs a warning and
-  the menu still works.
+  stays set after a stop. If another program owns the shortcut, the broker logs a warning,
+  the menu does not show it, and the menu item still works.
 - **Pause while you use the computer.** While you press keys or mouse buttons outside Semwright's
   own windows, and for three seconds after, requests that control the desktop (`input.*`,
   `pointer.*`, `window.*` and `ui.*` commands that change something) wait instead of running, so

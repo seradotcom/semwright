@@ -1367,8 +1367,19 @@ unsafe extern "system" fn card_procedure(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// The stop item. It names the shortcut only when this process owns it, because otherwise the
+/// keys do nothing here; choosing the item works either way.
+fn stop_item(shortcut: bool) -> String {
+    let label = "Stop all agent work";
+    if shortcut {
+        format!("{label}\t{STOP_SHORTCUT}")
+    } else {
+        label.into()
+    }
+}
+
 fn show_menu(host: HWND) {
-    let Some(paused) = with_ui(|ui| ui.paused) else {
+    let Some((paused, shortcut)) = with_ui(|ui| (ui.paused, ui.shortcut)) else {
         return;
     };
     let tooltip = with_ui(|ui| ui.tooltip.clone()).unwrap_or_default();
@@ -1389,8 +1400,12 @@ fn show_menu(host: HWND) {
             "Pause agent"
         };
         AppendMenuW(menu, MF_STRING, MENU_PAUSE, wide(pause).as_ptr());
-        let stop = format!("Stop all agent work\t{STOP_SHORTCUT}");
-        AppendMenuW(menu, MF_STRING, MENU_STOP, wide(&stop).as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_STOP,
+            wide(&stop_item(shortcut)).as_ptr(),
+        );
         let mut point = POINT::default();
         GetCursorPos(&mut point);
         SetForegroundWindow(host);
@@ -1747,6 +1762,12 @@ mod tests {
         };
         assert!(contains(&rect, point));
         assert!(!contains(&rect, POINT { x: 20, y: -5 }));
+    }
+
+    #[test]
+    fn the_menu_names_the_stop_shortcut_only_when_it_works() {
+        assert_eq!(stop_item(true), "Stop all agent work\tCtrl+Alt+Shift+S");
+        assert_eq!(stop_item(false), "Stop all agent work");
     }
 
     #[test]
