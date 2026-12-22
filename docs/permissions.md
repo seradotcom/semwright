@@ -75,7 +75,7 @@ systemd user service has no approval console and returns `ConsentRequired`.
 On Windows, `--approval-dialog` shows each question as a card in the center of the primary
 screen. Drag it by any part that is not a button to move it; the next cards appear where you
 left it, until the broker restarts. The card never takes keyboard focus, so typing in another
-app is never interrupted and a keystroke can never answer it. A quiet notification also announces it.
+app is never interrupted and a keystroke can never answer it.
 
 - **One card at a time.** Questions wait in arrival order; the card shows how many more are
   waiting. A shown card waits four minutes for an answer, then declines (the broker ends every
