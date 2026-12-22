@@ -1,0 +1,353 @@
+//! Persistent runtime-tool sessions: application processes, such as Blender with an open file, that
+//! stay between commands.
+//!
+//! Ending one loses the work that was never saved in it, so it ends only when the user sessions that
+//! used it are over, when the driver closes it, when its process breaks, or when it no longer
+//! answers. A command that is cancelled or takes too long does not end it.
+
+use super::{
+    Error, ErrorCode, Request, Result, RuntimeToolSession, SandboxProcess, SandboxStdin,
+    SandboxStdout, read_host_tool_session_frame, unique_id, write_frame,
+    write_host_tool_session_frame,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex as StdMutex, Weak},
+    time::Duration,
+};
+use tokio::{sync::Mutex, time::Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Sessions one driver may hold at once, each with its own application process.
+pub(super) const MAX_SESSIONS: usize = 16;
+/// Longest time a session may ask to stay without a request.
+pub(super) const MAX_IDLE_MS: u64 = 7 * 24 * 3_600_000;
+/// Processor time of a session's process over its whole life, the most a driver manifest can state.
+/// The manifest's own `cpu_seconds` is sized for one operation: a session renders and edits for
+/// hours, and stopping its process takes unsaved work with it. Every request has its own time limit.
+pub(super) const CPU_SECONDS: u64 = 86_400;
+/// How long the application may still take to finish a request nobody waits for any more. After
+/// that it counts as hung.
+const FINISH: Duration = Duration::from_secs(300);
+
+/// The process and its two ends. A request holds this until the application has answered it, also
+/// when the caller has left, so answers never reach the wrong request.
+pub(super) struct Channel {
+    pub process: SandboxProcess,
+    pub stdin: SandboxStdin,
+    pub stdout: SandboxStdout,
+}
+
+struct Session {
+    channel: Mutex<Channel>,
+    idle: Duration,
+    ends: StdMutex<Instant>,
+    users: StdMutex<BTreeSet<String>>,
+    over: CancellationToken,
+}
+
+impl Session {
+    /// Count the time without a request from `Instant::now() + busy`.
+    fn touch(&self, busy: Duration) {
+        *lock(&self.ends) = Instant::now() + busy + self.idle;
+    }
+    fn ends(&self) -> Instant {
+        *lock(&self.ends)
+    }
+    async fn reap(&self) {
+        // Whoever waits for an answer lets go of the channel first.
+        self.over.cancel();
+        let mut channel = self.channel.lock().await;
+        let _ = channel.process.kill().await;
+        let _ = channel.process.wait().await;
+    }
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn gone() -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        "Persistent runtime-tool session is unknown or already closed",
+    )
+}
+
+pub(super) struct Sessions {
+    entries: StdMutex<BTreeMap<String, Arc<Session>>>,
+    /// Why the Host itself turned a request down, for the caller to read.
+    refused: StdMutex<BTreeMap<String, Error>>,
+    /// The driver's input, to tell it which sessions are over.
+    driver: Arc<Mutex<SandboxStdin>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Sessions {
+    /// Must be called inside the runtime that serves the driver.
+    pub fn new(driver: Arc<Mutex<SandboxStdin>>) -> Arc<Self> {
+        Arc::new(Self {
+            entries: StdMutex::default(),
+            refused: StdMutex::default(),
+            driver,
+            runtime: tokio::runtime::Handle::current(),
+        })
+    }
+
+    /// The driver gets `error`. What it answers is redacted, so the caller of `request` later gets
+    /// the same words from [`Sessions::take_refusal`].
+    fn refuse(&self, request: &str, error: Error) -> Error {
+        self.explain(request, error.clone());
+        error
+    }
+
+    fn explain(&self, request: &str, error: Error) {
+        let mut refused = lock(&self.refused);
+        // As many as can be pending. A request that ended another way never asks for its entry.
+        if refused.len() >= 256 {
+            refused.clear();
+        }
+        refused.insert(request.to_owned(), error);
+    }
+
+    /// The session is not there. Its caller believes the application is still open.
+    fn missing(&self, request: &str) -> Error {
+        self.explain(
+            request,
+            Error::new(
+                ErrorCode::Unavailable,
+                "This application is no longer open, so changes that were not saved are lost. The next command opens it again, empty",
+            ),
+        );
+        gone()
+    }
+
+    pub fn take_refusal(&self, request: &str, code: ErrorCode) -> Option<Error> {
+        lock(&self.refused)
+            .remove(request)
+            .filter(|refusal| refusal.code == code)
+            .map(Error::uncertain)
+    }
+
+    /// Whether one more session has a place, or the answer for `request` when it does not.
+    pub fn admit(&self, request: &str) -> Result<()> {
+        if lock(&self.entries).len() < MAX_SESSIONS {
+            return Ok(());
+        }
+        Err(self.refuse(
+            request,
+            Error::new(
+                ErrorCode::ResourceExhausted,
+                format!(
+                    "{MAX_SESSIONS} sessions already have this application open, the most it allows at once. Close a client that no longer needs it; its place is free within 30 minutes"
+                ),
+            ),
+        ))
+    }
+
+    /// Keep a started process, or stop it again when there is no place left.
+    pub async fn insert(
+        self: &Arc<Self>,
+        request: &str,
+        id: String,
+        channel: Channel,
+        user: Option<String>,
+        idle: Duration,
+    ) -> Result<()> {
+        let session = Arc::new(Session {
+            channel: Mutex::new(channel),
+            idle,
+            ends: StdMutex::new(Instant::now() + idle),
+            users: StdMutex::new(user.into_iter().collect()),
+            over: CancellationToken::new(),
+        });
+        let inserted = {
+            let mut entries = lock(&self.entries);
+            let place = entries.len() < MAX_SESSIONS && !entries.contains_key(&id);
+            if place {
+                entries.insert(id.clone(), session.clone());
+            }
+            place
+        };
+        if !inserted {
+            session.reap().await;
+            self.admit(request)?;
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Persistent runtime-tool session already exists",
+            ));
+        }
+        self.runtime
+            .spawn(end_when_idle(Arc::downgrade(self), id, session.ends()));
+        Ok(())
+    }
+
+    /// Send one request to the session `id` and hand its answer to `reply`.
+    ///
+    /// When the caller leaves or its time is over, `reply` hears that at once and the application
+    /// gets [`FINISH`] to complete what it is doing. It keeps its open document that way.
+    pub async fn exchange<F: Future<Output = ()>>(
+        &self,
+        id: &str,
+        parent: (&str, Option<&str>),
+        payload: Vec<u8>,
+        timeout: Duration,
+        cancelled: &CancellationToken,
+        reply: impl FnOnce(Result<Vec<u8>>) -> F,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let (request, user) = parent;
+        let Some(session) = lock(&self.entries).get(id).cloned() else {
+            return reply(Err(self.missing(request))).await;
+        };
+        if let Some(user) = user {
+            lock(&session.users).insert(user.to_owned());
+        }
+        let left = || {
+            Error::new(
+                ErrorCode::Cancelled,
+                "Runtime-tool session request cancelled",
+            )
+        };
+        let mut channel = tokio::select! {
+            biased;
+            _ = session.over.cancelled() => return reply(Err(self.missing(request))).await,
+            _ = cancelled.cancelled() => return reply(Err(left())).await,
+            channel = session.channel.lock() => channel,
+            _ = tokio::time::sleep_until(deadline) => {
+                let busy = Error::new(
+                    ErrorCode::Conflict,
+                    "This application is still finishing an earlier command that was stopped. Its open document is kept; try again in a moment",
+                );
+                return reply(Err(self.refuse(request, busy))).await;
+            }
+        };
+        session.touch(timeout + FINISH);
+        let usable = {
+            let Channel { stdin, stdout, .. } = &mut *channel;
+            let mut answer = std::pin::pin!(async {
+                write_host_tool_session_frame(stdin, &payload).await?;
+                read_host_tool_session_frame(stdout).await
+            });
+            let stopped = tokio::select! {
+                biased;
+                answer = &mut answer => Ok(answer),
+                _ = session.over.cancelled() => Err(gone()),
+                _ = cancelled.cancelled() => Err(left()),
+                _ = tokio::time::sleep_until(deadline) => Err(Error::new(
+                    ErrorCode::Timeout,
+                    "Runtime-tool session request timed out",
+                )),
+            };
+            match stopped {
+                Ok(Ok(answer)) => {
+                    session.touch(Duration::ZERO);
+                    return reply(Ok(answer)).await;
+                }
+                Ok(Err(error)) if error.code == ErrorCode::ResourceExhausted => {
+                    let large = Error::new(
+                        ErrorCode::ResourceExhausted,
+                        "The answer of this application is larger than 256 KiB. The application stays open; ask for less at a time",
+                    );
+                    reply(Err(self.refuse(request, large))).await;
+                    true
+                }
+                Ok(Err(_)) => {
+                    let closed = Error::new(
+                        ErrorCode::Unavailable,
+                        "This application closed before it answered, so changes that were not saved are lost. The next command opens it again, empty",
+                    );
+                    reply(Err(self.refuse(request, closed))).await;
+                    false
+                }
+                Err(error) => {
+                    reply(Err(error)).await;
+                    tokio::select! {
+                        biased;
+                        _ = session.over.cancelled() => false,
+                        answer = tokio::time::timeout(FINISH, &mut answer) => match answer {
+                            Ok(Ok(_)) => true,
+                            Ok(Err(error)) => error.code == ErrorCode::ResourceExhausted,
+                            Err(_) => false,
+                        },
+                    }
+                }
+            }
+        };
+        drop(channel);
+        if usable {
+            session.touch(Duration::ZERO);
+        } else {
+            self.close(id).await;
+        }
+    }
+
+    pub async fn close(&self, id: &str) -> bool {
+        let session = lock(&self.entries).remove(id);
+        match session {
+            Some(session) => {
+                session.reap().await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub async fn close_all(&self) {
+        let entries = std::mem::take(&mut *lock(&self.entries));
+        for session in entries.into_values() {
+            session.reap().await;
+        }
+    }
+
+    /// A user session is over: stop the applications that only it was using, and tell the driver.
+    pub fn end_user(&self, user: &str) {
+        let mut ended = Vec::new();
+        lock(&self.entries).retain(|id, session| {
+            let mut users = lock(&session.users);
+            let over = users.remove(user) && users.is_empty();
+            if over {
+                ended.push((id.clone(), session.clone()));
+            }
+            !over
+        });
+        for (id, session) in ended {
+            let driver = self.driver.clone();
+            self.runtime.spawn(async move {
+                session.reap().await;
+                // A driver that asked for no close ignores the unknown request ID.
+                let notice = Request::ToolSessionClosed {
+                    id: unique_id(),
+                    session: RuntimeToolSession { id },
+                };
+                let _ = write_frame(&mut *driver.lock().await, &notice).await;
+            });
+        }
+    }
+}
+
+async fn end_when_idle(sessions: Weak<Sessions>, id: String, mut at: Instant) {
+    loop {
+        tokio::time::sleep_until(at).await;
+        let Some(sessions) = sessions.upgrade() else {
+            return;
+        };
+        let ended = {
+            let mut entries = lock(&sessions.entries);
+            let Some(session) = entries.get(&id) else {
+                return;
+            };
+            at = session.ends();
+            if at > Instant::now() {
+                continue;
+            }
+            entries.remove(&id)
+        };
+        if let Some(session) = ended {
+            session.reap().await;
+        }
+        return;
+    }
+}
