@@ -138,6 +138,38 @@ write = false
 The executable file may live inside the runtime directory. Driver Host treats the file-backed tool
 authority separately from generic directory-backed filesystem/artifact providers.
 
+## Windows
+
+On Windows the driver, the session runner and Blender run inside the Driver Host AppContainer and
+Job Object. The setup differs from Linux in these points:
+
+1. Unpack the official Blender ZIP release into a folder of its own. The `blender-runtime` mount
+   points to that folder and needs `"execute": true` as well as `"read_only": true`, because
+   Blender loads its DLLs and its Python from there.
+2. The `blender-executable` tool is `blender.exe` in that same folder. The runner refuses to start
+   when it is not byte for byte the file that was pinned.
+3. Only your account may have access to the Blender folder and to the two Semwright executables.
+   Driver Host refuses a tool that another account could change. In PowerShell:
+
+   ```powershell
+   icacls "D:\Apps\blender-5.3.1" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)(F)"
+   icacls "D:\Apps\semwright\semwright-blender-driver.exe" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(F)"
+   icacls "D:\Apps\semwright\semwright-blender-session-runner.exe" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(F)"
+   ```
+
+4. The `blender-session-runner` tool entry declares `"windows_lpac": ["registry_read"]`; see
+   [runtime tools](../../docs/runtime-tools.md). Blender works without `com_activation`, and it
+   opens files from other people, so do not declare it.
+5. The `scratch` and `font-config` mounts are ordinary folders of yours. `font-config` can be empty.
+
+The first command of a session waits up to 60 seconds for Blender to start, on top of the time the
+command itself has. Windows checks every file of the release the first time, so that start is the
+slowest. If Blender does not start, the reason is in `.semwright-native-failures` inside the
+workspace.
+
+`blender-windows-render.yml` runs this setup with Blender 4.5.17. Blender 5.3 inside the Windows
+sandbox has no run of its own yet.
+
 ## Isolation
 
 The DriverProvider pins the Rust driver ELF by SHA-256 and launches it through Bubblewrap plus

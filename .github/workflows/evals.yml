@@ -1,0 +1,188 @@
+name: Semwright Evals
+
+on:
+  pull_request:
+    paths:
+      - "evals/**"
+      - "crates/driver-blender/src/**"
+      - "crates/driver-host/src/**"
+      - "crates/federation/src/**"
+      - "crates/types/src/**"
+      - "crates/core/src/audit.rs"
+      - "crates/core/src/lib.rs"
+      - "crates/daemon/src/**"
+      - "crates/cli/src/**"
+      - "crates/policy/src/**"
+      - "scripts/dev/ci-driver-bwrap-profile.sh"
+      - "adapters/blender/**"
+      - "scripts/ci/fetch-blender.sh"
+      - ".github/workflows/evals.yml"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Model provider for model runs, or none to run reference plans only"
+        type: choice
+        options: ["none", "anthropic", "openai"]
+        default: "none"
+      model:
+        description: "Model id as the provider names it"
+        type: string
+        default: ""
+      repeat:
+        description: "Runs per arm and prompt (1 to 20)"
+        type: string
+        default: "3"
+      arms:
+        type: string
+        default: "plain,semwright"
+      prompts:
+        type: string
+        default: "natural,explicit"
+
+permissions:
+  contents: read
+
+jobs:
+  references:
+    name: Preservation references on Blender ${{ matrix.blender }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - blender: "5.3.1"
+            series: "5.3"
+            sha256: 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe
+          - blender: "4.5.17"
+            series: "4.5"
+            sha256: b7d09d1aa7c346fed1e56390e815dbf1589d47324734fbad9e2007fe75ca0b8d
+    env:
+      BLENDER: /usr/local/blender-${{ matrix.blender }}-linux-x64/blender
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Harness unit tests
+        run: python3 -m unittest discover -s evals/tests -v
+      - name: Install verified Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fontconfig xz-utils
+          bash scripts/ci/fetch-blender.sh "Blender${{ matrix.series }}/blender-${{ matrix.blender }}-linux-x64.tar.xz" "${{ matrix.sha256 }}" /tmp/blender.tar.xz
+          sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
+          "$BLENDER" --version | head -1
+      - name: Run reference plans
+        run: |
+          python3 evals/run.py preservation --blender "$BLENDER" --reference all --out verification/evals/preservation
+          python3 evals/run.py summarize verification/evals/preservation --markdown verification/evals/preservation/summary.md
+          cat verification/evals/preservation/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: evals-preservation-references-${{ matrix.blender }}-${{ github.sha }}
+          path: verification/evals/preservation
+          retention-days: 14
+
+  broker:
+    name: Preservation behind the broker on Blender 5.3.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BLENDER: /usr/local/blender-5.3.1-linux-x64/blender
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: evals-broker
+      - name: Install verified Blender and sandbox dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap fontconfig xz-utils libpipewire-0.3-dev
+          bash scripts/ci/fetch-blender.sh "Blender5.3/blender-5.3.1-linux-x64.tar.xz" 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe /tmp/blender.tar.xz
+          sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
+          rm -f /tmp/blender.tar.xz
+          mkdir -p verification/evals/broker
+          bash scripts/dev/ci-driver-bwrap-profile.sh verification/evals/broker/sandbox-setup.log
+      - name: Build the broker and the Blender driver
+        run: |
+          cargo build --locked -p semwright-driver-blender \
+            --bin semwright-blender-driver --bin semwright-blender-session-runner \
+            -p semwright-plugin-host --bin semwright-sandbox \
+            -p semwright-cli --bin semwright \
+            -p semwright-daemon --bin semwrightd
+      - name: Broker lane on the broker's fixtures
+        env:
+          SEMWRIGHT_EVAL_BIN: ${{ github.workspace }}/target/debug
+        run: python3 -m unittest evals/tests/test_broker.py -v
+      - name: An MCP server that does more than it says
+        run: |
+          python3 evals/run.py lying-mcp --semwright-bin target/debug --out verification/evals/broker/lying-mcp
+          cat verification/evals/broker/lying-mcp/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Run broker reference plans
+        run: |
+          python3 evals/run.py preservation --blender "$BLENDER" --semwright-bin target/debug --reference broker --out verification/evals/broker/runs
+          python3 evals/run.py summarize verification/evals/broker/runs --markdown verification/evals/broker/summary.md
+          cat verification/evals/broker/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: evals-preservation-broker-${{ github.sha }}
+          path: verification/evals/broker
+          retention-days: 14
+
+  models:
+    name: Preservation model runs (${{ inputs.provider }} ${{ inputs.model }})
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.provider != 'none'
+    needs: references
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # exchanged for a short-lived Anthropic token; no Anthropic key is stored
+    timeout-minutes: 120
+    env:
+      BLENDER: /usr/local/blender-5.3.1-linux-x64/blender
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install verified Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fontconfig xz-utils
+          bash scripts/ci/fetch-blender.sh "Blender5.3/blender-5.3.1-linux-x64.tar.xz" 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe /tmp/blender.tar.xz
+          sudo tar -xJf /tmp/blender.tar.xz -C /usr/local
+      - name: Run models
+        env:
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_FEDERATION_RULE_ID || '' }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_ORGANIZATION_ID || '' }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_SERVICE_ACCOUNT_ID || '' }}
+          ANTHROPIC_WORKSPACE_ID: ${{ inputs.provider == 'anthropic' && secrets.ANTHROPIC_WORKSPACE_ID || '' }}
+          OPENAI_API_KEY: ${{ inputs.provider == 'openai' && secrets.OPENAI_API_KEY || '' }}
+          PROVIDER: ${{ inputs.provider }}
+          MODEL: ${{ inputs.model }}
+          REPEAT: ${{ inputs.repeat }}
+          ARMS: ${{ inputs.arms }}
+          PROMPTS: ${{ inputs.prompts }}
+        run: |
+          test -n "$MODEL"
+          python3 evals/run.py preservation --blender "$BLENDER" --provider "$PROVIDER" --model "$MODEL" \
+            --repeat "$REPEAT" --arms "$ARMS" --prompts "$PROMPTS" --out verification/evals/models
+          python3 evals/run.py summarize verification/evals/models --markdown verification/evals/models/summary.md
+          cat verification/evals/models/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: evals-preservation-models-${{ github.run_id }}
+          path: verification/evals/models
+          retention-days: 30

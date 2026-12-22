@@ -6,6 +6,8 @@ type UiElement = {
   value: string;
   textContent: string;
   onclick: null | (() => void);
+  hidden?: boolean;
+  open?: boolean;
 };
 
 type Sent = Record<string, unknown>;
@@ -15,7 +17,7 @@ function uiHarness() {
   const match=html.match(/<script>([\s\S]*?)<\/script>/);
   if(!match)throw new Error("ui script missing");
   const elements=new Map<string,UiElement>();
-  for(const [id,value] of [["port","38471"],["secret",""],["connect",""],["disconnect",""],["state","Disconnected"]]){
+  for(const [id,value] of [["port","38471"],["secret",""],["connect",""],["disconnect",""],["state","Disconnected"],["code",""],["approve",""],["manual",""]]){
     elements.set(id,{value,textContent:value,onclick:null});
   }
   const pluginMessages:any[]=[];
@@ -163,5 +165,101 @@ describe("Figma bridge trusted-session continuity UI",()=>{
       type:"bridge-resume-clear",documentId,
     });
     expect(restarted.element("state").textContent).toBe("Disconnected");
+  });
+  it("connects through the Semwright approval window without a code",async()=>{
+    const credential={resumeId:"a".repeat(32),resumeToken:"b".repeat(64)};
+    const documentId="c".repeat(32);
+    const ui=uiHarness();
+    ui.deliver({
+      type:"document-context",editorType:"figma",documentId:"0:0",documentName:"Brand kit",pageId:"0:1",revision:3,
+      resumeCredential:null,documentContinuity:false,
+    });
+    expect(latest<any>(ui.pluginMessages,"bridge-status").ensureDocumentIdentity).toBe(true);
+    ui.deliver({
+      type:"document-context",editorType:"figma",documentId,documentName:"Brand kit",pageId:"0:1",revision:3,
+      resumeCredential:null,documentContinuity:true,
+    });
+    expect(ui.sockets).toHaveLength(1);
+    const socket=ui.sockets[0];
+    socket.open();
+    const request=socket.sent.at(-1)!;
+    expect(request).toMatchObject({
+      type:"pair_request",document_id:documentId,document_name:"Brand kit",generation:1,
+    });
+    expect(JSON.stringify(socket.sent)).not.toMatch(/proof|secret/);
+
+    await socket.server({type:"pair_pending",comparison_code:"482913",expires_in_ms:330000});
+    expect(ui.element("code").textContent).toBe("482 913");
+    expect(ui.element("code").hidden).toBe(false);
+    expect(ui.element("state").textContent).toContain("Semwright window");
+
+    await socket.server({
+      type:"ready",session_id:String(request.session_id),generation:1,revision:3,
+      resume_id:credential.resumeId,resume_token:credential.resumeToken,device_token:"d".repeat(64),
+    });
+    expect(ui.element("state").textContent).toContain("Connected");
+    expect(ui.element("code").hidden).toBe(true);
+    expect(latest(ui.pluginMessages,"bridge-resume-store")).toEqual({
+      type:"bridge-resume-store",documentId,credential,
+    });
+    expect(latest(ui.pluginMessages,"bridge-device-store")).toEqual({
+      type:"bridge-device-store",token:"d".repeat(64),
+    });
+  });
+
+  it("reconnects a remembered plugin after Semwright restarts without asking again",async()=>{
+    const credential={resumeId:"a".repeat(32),resumeToken:"b".repeat(64)};
+    const token="d".repeat(64);
+    const documentId="c".repeat(32);
+    const ui=uiHarness();
+    ui.deliver({
+      type:"document-context",editorType:"figma",documentId,pageId:"0:1",revision:2,
+      resumeCredential:credential,deviceToken:token,documentContinuity:true,
+    });
+    const resumed=ui.sockets[0];
+    resumed.open();
+    expect(resumed.sent.at(-1)!.type).toBe("resume_hello");
+    // The restarted driver no longer knows the resume credential.
+    await resumed.server({type:"close",reason:"resume_unavailable"});
+    ui.deliver({
+      type:"document-context",editorType:"figma",documentId,pageId:"0:1",revision:2,
+      resumeCredential:null,deviceToken:token,documentContinuity:true,
+    });
+    const paired=ui.sockets.at(-1)!;
+    expect(paired).not.toBe(resumed);
+    paired.open();
+    expect(paired.sent.at(-1)).toMatchObject({type:"pair_request",device_token:token});
+
+    ui.element("disconnect").onclick?.();
+    expect(latest(ui.pluginMessages,"bridge-device-clear")).toEqual({type:"bridge-device-clear"});
+  });
+
+  it("stops after a decline and offers the code when Semwright cannot ask",async()=>{
+    const documentId="c".repeat(32);
+    const context={
+      type:"document-context",editorType:"figma",documentId,pageId:"0:1",revision:1,
+      resumeCredential:null,documentContinuity:true,
+    };
+    const ui=uiHarness();
+    ui.deliver(context);
+    ui.deliver(context);
+    const declined=ui.sockets[0];
+    declined.open();
+    await declined.server({type:"pair_pending",comparison_code:"000123",expires_in_ms:330000});
+    await declined.server({type:"close",reason:"pairing_declined"});
+    expect(ui.element("state").textContent).toContain("declined");
+    expect(ui.element("code").hidden).toBe(true);
+    ui.deliver(context);
+    expect(ui.sockets).toHaveLength(1);
+
+    ui.element("approve").onclick?.();
+    ui.deliver(context);
+    expect(ui.sockets).toHaveLength(2);
+    const unavailable=ui.sockets[1];
+    unavailable.open();
+    expect(unavailable.sent.at(-1)!.type).toBe("pair_request");
+    await unavailable.server({type:"close",reason:"pairing_unavailable"});
+    expect(ui.element("state").textContent).toContain("pairing code");
+    expect(ui.element("manual").open).toBe(true);
   });
 });

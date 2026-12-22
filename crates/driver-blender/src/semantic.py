@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import stat
 from pathlib import Path
@@ -71,6 +72,11 @@ EXECUTABLE_IDENTIFIERS = {
 SENSITIVE_RELATIONS = {"driver", "drivers", "library", "script", "text"}
 RUNTIME_RELATIONS = {"id_data", "original", "override_library", "library_weak_reference", "user"}
 DOMAIN_SPECIFIC_POINTERS = {("Object", "data")}
+UNCOPYABLE_ROOTS = {
+    "objects": "Object copies need collection membership; use driver.blender.semantic.object.create",
+    "scenes": "Scene copies need dedicated scene semantics",
+    "shape_keys": "Shape keys belong to their geometry and are copied with it",
+}
 SENSITIVE_STRING_FRAGMENTS = {"filepath", "directory", "filename", "url", "uri", "command", "module", "script", "expression"}
 
 
@@ -155,9 +161,62 @@ def _property_status(prop):
     return "unsupported_by_design", "RNA value kind is outside the bounded generic value codec"
 
 
-def _enum_items(prop):
+# This operational color profile is intentionally bounded. Native instance lookups,
+# not the RNA type placeholder NONE, admit each advertised and writable value.
+INSTANCE_COLOR_ENUM_PROFILE = {
+    ("ColorManagedViewSettings", "view_transform"): ("view_settings", ("AgX", "Standard")),
+    ("ColorManagedViewSettings", "look"): ("view_settings", ("None",)),
+    ("ColorManagedDisplaySettings", "display_device"): ("display_settings", ("sRGB",)),
+}
+
+
+def _instance_color_enum_items(prop, owner, bpy_module):
+    owner_identifier = str(getattr(getattr(owner, "bl_rna", None), "identifier", ""))
+    property_id = str(getattr(prop, "identifier", ""))
+    profile = INSTANCE_COLOR_ENUM_PROFILE.get((owner_identifier, property_id))
+    if profile is None:
+        return None
+    if (
+        str(getattr(prop, "type", "")) != "ENUM"
+        or int(getattr(prop, "array_length", 0) or 0) != 0
+        or bool(getattr(prop, "is_enum_flag", False))
+        or bool(getattr(prop, "is_runtime", False))
+        or bpy_module is None
+    ):
+        raise ValueError("color enum requires a native scalar instance property")
+    relation, candidates = profile
+    scene = getattr(owner, "id_data", None)
+    scene_type = getattr(bpy_module.types, "Scene", None)
+    if (
+        scene_type is None
+        or not isinstance(scene, scene_type)
+        or getattr(scene, relation, None) != owner
+        or owner.bl_rna.properties.get(property_id) != prop
+    ):
+        raise ValueError("color enum is not owned by the resolved scene")
+    values = []
+    # The queried pointer and context belong to the same authenticated owner.
+    # This changes no RNA property and restores the ambient context on exit.
+    with bpy_module.context.temp_override(scene=scene):
+        for candidate in candidates:
+            label = bpy_module.types.UILayout.enum_item_name(owner, property_id, candidate)
+            if not isinstance(label, str):
+                raise ValueError("native color enum membership is unavailable")
+            if label:
+                values.append({"id": candidate, "name": _text(label, 512)})
+    return values
+
+
+def _enum_items(prop, owner=None, bpy_module=None):
     if str(getattr(prop, "type", "")) != "ENUM":
         return []
+    if owner is not None:
+        instance_values = _instance_color_enum_items(prop, owner, bpy_module)
+        if instance_values is not None:
+            return instance_values
+        instance_values = _instance_render_engine_enum_items(prop, owner, bpy_module)
+        if instance_values is not None:
+            return instance_values
     values = []
     try:
         for item in list(prop.enum_items)[:128]:
@@ -167,11 +226,58 @@ def _enum_items(prop):
     return values
 
 
+def _instance_render_engine_enum_items(prop, owner, bpy_module):
+    """Validate bounded static/current candidates against the native instance."""
+    owner_identifier = str(getattr(getattr(owner, "bl_rna", None), "identifier", ""))
+    property_id = str(getattr(prop, "identifier", ""))
+    if (owner_identifier, property_id) != ("RenderSettings", "engine"):
+        return None
+    if (
+        str(getattr(prop, "type", "")) != "ENUM"
+        or int(getattr(prop, "array_length", 0) or 0) != 0
+        or bool(getattr(prop, "is_enum_flag", False))
+        or bool(getattr(prop, "is_runtime", False))
+        or bpy_module is None
+    ):
+        raise ValueError("render engine enum requires a native scalar instance property")
+    scene = getattr(owner, "id_data", None)
+    scene_type = getattr(bpy_module.types, "Scene", None)
+    if (
+        scene_type is None
+        or not isinstance(scene, scene_type)
+        or getattr(scene, "render", None) != owner
+        or owner.bl_rna.properties.get(property_id) != prop
+    ):
+        raise ValueError("render engine enum is not owned by the resolved scene")
+    current = getattr(owner, property_id, None)
+    if not isinstance(current, str) or not current or len(current) > 256 or "\x00" in current:
+        raise ValueError("native render engine identifier is unavailable")
+    candidates = list(dict.fromkeys(item["id"] for item in _enum_items(prop)))
+    if current not in candidates:
+        candidates.append(current)
+    if len(candidates) > 128:
+        raise ValueError("render engine enum exceeds the bounded instance profile")
+    values = []
+    # Blender's rna_ui_get_enum_name resolves the dynamic items with this pointer
+    # and context, returning an empty name for an unknown identifier:
+    # https://github.com/blender/blender/blob/v4.5.0/source/blender/makesrna/intern/rna_ui_api.cc
+    with bpy_module.context.temp_override(scene=scene):
+        for candidate in candidates:
+            label = bpy_module.types.UILayout.enum_item_name(owner, property_id, candidate)
+            if not isinstance(label, str):
+                raise ValueError("native render engine membership is unavailable")
+            if label:
+                values.append({"id": candidate, "name": _text(label, 512)})
+    if not any(item["id"] == current for item in values):
+        raise ValueError("native current render engine membership is unavailable")
+    return values
+
+
 def _finite(value):
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
 
 
-def _property_descriptor(prop, owner_identifier=None):
+def _property_descriptor(prop, owner_identifier=None, owner=None, bpy_module=None):
     status, reason = _property_status(prop)
     ptype = _text(getattr(prop, "type", ""), 64)
     identifier = _text(getattr(prop, "identifier", ""), 256)
@@ -197,7 +303,18 @@ def _property_descriptor(prop, owner_identifier=None):
         value = getattr(prop, source, None)
         if _finite(value):
             out[target] = value
-    enum = _enum_items(prop)
+    color_profile = (str(owner_identifier or ""), identifier) in INSTANCE_COLOR_ENUM_PROFILE
+    engine_profile = (str(owner_identifier or ""), identifier) == ("RenderSettings", "engine")
+    if (color_profile or engine_profile) and owner is None:
+        enum = []
+        out["reason"] = ("Render engine enum choices require an authenticated instance" if engine_profile
+                         else "Color enum choices require an authenticated instance")
+    else:
+        enum = _enum_items(prop, owner, bpy_module)
+        if color_profile:
+            out["reason"] = "Bounded instance color profile; not an exhaustive native enum catalog"
+        elif engine_profile:
+            out["reason"] = "Bounded static/current render engine choices; not an exhaustive native enum catalog"
     if enum:
         out["enum"] = enum
     return out
@@ -228,19 +345,19 @@ def _serialize_scalar(value, ptype):
     raise ValueError("unsupported RNA value kind")
 
 
-def _default_value(prop):
+def _default_value(prop, owner=None, bpy_module=None):
     length = int(getattr(prop, "array_length", 0) or 0)
     if length:
         raw = list(getattr(prop, "default_array", ()))
         if len(raw) != length:
             raise ValueError("RNA array default is unavailable")
-        return _coerce(raw, prop)
+        return _coerce(raw, prop, owner, bpy_module)
     if not hasattr(prop, "default"):
         raise ValueError("RNA default is unavailable")
-    return _coerce(getattr(prop, "default"), prop)
+    return _coerce(getattr(prop, "default"), prop, owner, bpy_module)
 
 
-def _coerce(value, prop):
+def _coerce(value, prop, owner=None, bpy_module=None):
     status, _ = _property_status(prop)
     if status != "managed":
         raise ValueError("property is not generically mutable")
@@ -249,11 +366,11 @@ def _coerce(value, prop):
     if length:
         if not isinstance(value, list) or len(value) != length or length > MAX_ARRAY:
             raise ValueError("RNA array value has wrong length")
-        return [_coerce_scalar(item, prop, ptype) for item in value]
-    return _coerce_scalar(value, prop, ptype)
+        return [_coerce_scalar(item, prop, ptype, owner, bpy_module) for item in value]
+    return _coerce_scalar(value, prop, ptype, owner, bpy_module)
 
 
-def _coerce_scalar(value, prop, ptype):
+def _coerce_scalar(value, prop, ptype, owner=None, bpy_module=None):
     if ptype == "BOOLEAN":
         if not isinstance(value, bool):
             raise ValueError("boolean required")
@@ -274,9 +391,9 @@ def _coerce_scalar(value, prop, ptype):
             raise ValueError("number outside RNA bounds")
         return number
     if ptype == "ENUM":
-        if not isinstance(value, str) or len(value) > 256:
+        if not isinstance(value, str) or not value or len(value) > 256 or "\x00" in value:
             raise ValueError("enum identifier required")
-        allowed = {item["id"] for item in _enum_items(prop)}
+        allowed = {item["id"] for item in _enum_items(prop, owner, bpy_module)}
         if value not in allowed:
             raise ValueError("enum value is not allowed by RNA")
         return value
@@ -305,11 +422,28 @@ class SemanticError(Exception):
         self.code = code
 
 
+def canonical_existing(path):
+    """Canonical form of an existing path.
+
+    Inside the Windows AppContainer sandbox the final-path query behind ``resolve`` needs the
+    mount manager, which is denied. The Host already hands over canonical grant paths, so there
+    the path itself is accepted when it exists and is not a reparse point.
+    """
+    try:
+        return path.resolve(strict=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+    if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError("path is a reparse point")
+    return path
+
+
 class SemanticStore:
     def __init__(self, bpy, workspace):
         self.bpy = bpy
         self.workspace = Path(workspace)
-        if not self.workspace.is_absolute() or self.workspace == Path("/") or self.workspace.resolve(strict=True) != self.workspace:
+        if not self.workspace.is_absolute() or self.workspace == Path("/") or canonical_existing(self.workspace) != self.workspace:
             raise ValueError("Blender semantic workspace must be canonical and absolute")
         self.generation = 1
 
@@ -454,7 +588,7 @@ class SemanticStore:
         if rna is not None:
             owner_identifier = _text(getattr(rna, "identifier", ""), 256)
             for prop in list(rna.properties)[:1024]:
-                properties.append(_property_descriptor(prop, owner_identifier))
+                properties.append(_property_descriptor(prop, owner_identifier, item, self.bpy))
         return {
             "ref": self._ref(root, name, path),
             "root": root,
@@ -728,16 +862,29 @@ class SemanticStore:
         path = self.workspace.joinpath(*parts)
         if path.suffix.casefold() not in extensions:
             raise SemanticError("Unsupported", "Asset extension is outside the allowlist for this Blender datablock")
+        # canonical_existing does not follow links inside the Windows sandbox, so every parent
+        # below the workspace is checked here: a directory link would otherwise lead outside it.
+        current = self.workspace
+        for segment in parts[:-1]:
+            current = current / segment
+            try:
+                parent = current.lstat()
+            except FileNotFoundError as error:
+                raise SemanticError("NotFound", "Asset file does not exist") from error
+            if (not stat.S_ISDIR(parent.st_mode)
+                    or getattr(parent, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise SemanticError("PolicyDenied", "Directory links are not allowed in asset paths")
         try:
             metadata = path.lstat()
         except FileNotFoundError as error:
             raise SemanticError("NotFound", "Asset file does not exist") from error
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_ISLNK(metadata.st_mode):
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_ISLNK(metadata.st_mode)
+                or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise SemanticError("PolicyDenied", "Asset must be a single-link regular file")
         if metadata.st_size > 512 * 1024 * 1024:
             raise SemanticError("PolicyDenied", "Asset exceeds the 512 MiB semantic import ceiling")
         try:
-            resolved = path.resolve(strict=True)
+            resolved = canonical_existing(path)
             resolved.relative_to(self.workspace)
         except Exception as error:
             raise SemanticError("PolicyDenied", "Asset escaped the workspace root") from error
@@ -900,6 +1047,39 @@ class SemanticStore:
         self.changed()
         return {"ref": self._ref(root, item.name), "root": root, "name": item.name, "rna_type": _text(getattr(getattr(item, "bl_rna", None), "identifier", ""), 256), "changed": True, "generation": self.generation}
 
+    def datablock_copy(self, reference, name):
+        """Copy one root datablock under a new name; the copy starts with no users."""
+        root, _source_name, path, item = self._resolve(reference)
+        if path:
+            raise SemanticError("InvalidArgument", "Datablock copy requires a root datablock ref")
+        if not isinstance(name, str) or not name.strip() or len(name) > 128 or "\x00" in name:
+            raise SemanticError("InvalidArgument", "Datablock name is invalid")
+        if root in UNCOPYABLE_ROOTS:
+            raise SemanticError("Unsupported", UNCOPYABLE_ROOTS[root])
+        blocker = adoption_blocker(item)
+        if blocker is not None:
+            raise SemanticError("PolicyDenied", f"Semwright does not copy this datablock because {blocker}")
+        collection = self._root(root)
+        if collection.get(name) is not None:
+            raise SemanticError("Conflict", "Datablock name already exists; implicit suffixing is forbidden")
+        try:
+            copy = item.copy()
+        except Exception as error:
+            raise SemanticError("Unsupported", "Blender rejected the datablock copy") from error
+        try:
+            copy.name = name
+            renamed = copy.name == name
+        except Exception:
+            renamed = False
+        if not renamed:
+            try:
+                collection.remove(copy)
+            except Exception:
+                pass
+            raise SemanticError("Conflict", "Blender did not accept the copy name; implicit suffixing is forbidden")
+        self.changed()
+        return {"ref": self._ref(root, copy.name), "root": root, "name": copy.name, "rna_type": _text(getattr(getattr(copy, "bl_rna", None), "identifier", ""), 256), "changed": True, "generation": self.generation}
+
     def datablock_remove(self, reference):
         root, name, path, item = self._resolve(reference)
         if path:
@@ -996,6 +1176,79 @@ class SemanticStore:
             "changed": True,
             "generation": self.generation,
         }
+
+    def _root_of(self, datablock):
+        for root in ROOTS:
+            collection = getattr(self.bpy.data, root, None)
+            if collection is not None and collection.get(getattr(datablock, "name", "")) == datablock:
+                return root
+        raise SemanticError("Unsupported", "Datablock is outside the semantic RNA roots")
+
+    def relation_single_user(self, reference, property_id, name, allow_shared=False):
+        """Give one user its own copy of the datablock it points to (Blender's Make Single User).
+
+        The other users keep the original. The user is whatever holds the pointer: an Object
+        (`data`), a material slot (`material`), a group node (`node_tree`) or animation data
+        (`action`).
+        """
+        root, owner_name, path, item = self._resolve(reference)
+        rna = getattr(item, "bl_rna", None)
+        prop = rna.properties.get(property_id) if rna is not None else None
+        if prop is None:
+            raise SemanticError("NotFound", "RNA pointer property does not exist")
+        status, reason = _property_status(prop)
+        if status != "relation" or str(getattr(prop, "type", "")) != "POINTER" or bool(getattr(prop, "is_readonly", False)):
+            raise SemanticError("Unsupported", reason or "RNA pointer is not generically mutable")
+        source = getattr(item, property_id)
+        if not _is_id(source) or source.is_embedded_data:
+            raise SemanticError("InvalidArgument", "The property does not point to a datablock that can be copied")
+        if not isinstance(allow_shared, bool):
+            raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
+        source_root = self._root_of(source)
+        # A material slot can hold its material itself, so a slot of Object data that other Objects
+        # share, or that belongs to another .blend file, needs no change to that data. Any other
+        # pointer inside shared data would change all of its users.
+        slot_type = getattr(self.bpy.types, "MaterialSlot", None)
+        shared_slot = linked_slot = False
+        if property_id == "material" and slot_type is not None and isinstance(item, slot_type) and item.link == "DATA":
+            data = item.id_data.data
+            shared_slot = data.users - int(bool(data.use_fake_user)) > 1
+            linked_slot = data.library is not None
+        move_slot = shared_slot or linked_slot
+        if not allow_shared and not move_slot:
+            _require_unshared(self, reference, property_id)
+        if not shared_slot and source.users - int(bool(source.use_fake_user)) < 2:
+            return {"ref": self._ref(source_root, source.name), "root": source_root, "name": _text(source.name, MAX_NAME), "rna_type": _text(source.bl_rna.identifier, 256), "copied": False, "generation": self.generation}
+        action_slot = getattr(item, "action_slot", None) if property_id == "action" else None
+        slot = getattr(action_slot, "identifier", None)
+        held = None  # what a DATA-linked slot holds for the Object itself, normally unseen
+        copy = self.datablock_copy(self._ref(source_root, source.name), name)
+        copied = self._root(source_root).get(copy["name"])
+        try:
+            if move_slot:
+                item.link = "OBJECT"
+                held = item.material
+            setattr(item, property_id, copied)
+            if slot is not None and getattr(item.action_slot, "identifier", None) != slot:
+                item.action_slot = next(entry for entry in copied.slots if entry.identifier == slot)
+            if getattr(item, property_id) != copied:
+                raise RuntimeError("Blender did not keep the assignment")
+        except Exception as error:
+            try:
+                if move_slot:
+                    if item.link == "OBJECT":
+                        item.material = held
+                        item.link = "DATA"
+                else:
+                    setattr(item, property_id, source)
+                    if action_slot is not None:
+                        item.action_slot = action_slot
+                self._root(source_root).remove(copied)
+            except Exception:
+                raise SemanticError("BackendFailed", "Blender rejected the copy and the previous state could not be restored") from error
+            raise SemanticError("InvalidArgument", "Blender rejected the copied datablock for this property") from error
+        self.changed()
+        return {"ref": self._ref(source_root, copy["name"]), "root": source_root, "name": copy["name"], "rna_type": copy["rna_type"], "copied": True, "generation": self.generation}
 
     def _require_object(self, reference):
         root, name, path, item = self._resolve(reference)
@@ -3103,7 +3356,7 @@ class SemanticStore:
         except Exception as error:
             raise SemanticError("Unsupported", "RNA value cannot be represented safely") from error
         owner_identifier = _text(getattr(rna, "identifier", ""), 256) if rna is not None else ""
-        return {"ref": self._ref(root, name, path), "property": property_id, "value": value, "descriptor": _property_descriptor(prop, owner_identifier)}
+        return {"ref": self._ref(root, name, path), "property": property_id, "value": value, "descriptor": _property_descriptor(prop, owner_identifier, item, self.bpy)}
 
     def property_set(self, reference, property_id, value):
         root, name, path, item = self._resolve(reference)
@@ -3112,7 +3365,7 @@ class SemanticStore:
         if prop is None or property_id == "rna_type":
             raise SemanticError("NotFound", "RNA property does not exist")
         try:
-            coerced = _coerce(value, prop)
+            coerced = _coerce(value, prop, item, self.bpy)
             setattr(item, property_id, coerced)
         except SemanticError:
             raise
@@ -3134,7 +3387,7 @@ class SemanticStore:
         if status != "managed":
             raise SemanticError("Unsupported", reason or "RNA property is not generically mutable")
         try:
-            setattr(item, property_id, _default_value(prop))
+            setattr(item, property_id, _default_value(prop, item, self.bpy))
         except Exception as error:
             raise SemanticError("Unsupported", "RNA property does not expose a bounded reset default") from error
         self.changed()
@@ -3980,8 +4233,8 @@ SemanticStore.adoption = _store_adoption
 # because the change cannot be saved where it belongs. semantic_security.py checks this list
 # against every SemanticStore method that changes state.
 WRITE_TARGET_METHODS = (
-    "rename", "custom_set", "custom_remove", "datablock_remove", "relation_link",
-    "relation_unlink", "relation_set", "armature_bone_add", "armature_bone_remove",
+    "rename", "custom_set", "custom_remove", "datablock_copy", "datablock_remove", "relation_link",
+    "relation_unlink", "relation_set", "relation_single_user", "armature_bone_add", "armature_bone_remove",
     "armature_bone_parent_set", "pose_constraint_add", "pose_constraint_remove",
     "bone_collection_add", "bone_collection_remove", "bone_collection_assign",
     "node_interface_socket_add", "node_interface_panel_add", "node_interface_item_remove",
@@ -4010,6 +4263,143 @@ WRITE_TARGET_METHODS = (
 )
 
 
+# --- Shared data guard ---------------------------------------------------------------------------
+#
+# A generic write lands in one persistent ID, and every Object that uses that ID, directly or
+# through other IDs, sees the change. Setting a color inside a Material's node tree recolors every
+# Object using the Material; editing a Mesh shared by three Objects changes all three. Writes whose
+# owning ID is used by two or more Objects are refused unless the caller passes allow_shared, so a
+# change meant for one Object never spreads silently. Writes owned by an Object are never guarded.
+
+SHARED_MAX_DEPTH = 8
+SHARED_MAX_VISITED = 4096
+SHARED_NAMED_OBJECTS = 8
+SHARED_HINTS = {
+    "copy": "To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them.",
+    "object_data": "To change one Object only, give it its own copy with driver.blender.semantic.relation.single_user on the Object and property 'data', or pass allow_shared: true to change all of them.",
+    "slot_link": "To give one Object its own material, call driver.blender.semantic.relation.single_user on this slot and property 'material', or set the slot's link to 'OBJECT' first. Pass allow_shared: true to change all of them.",
+}
+
+# Generic writes into the content of the ID that their first ref resolves into.
+SHARED_GUARD_METHODS = (
+    "property_set", "property_reset", "relation_set", "relation_link", "relation_unlink",
+    "node_add", "node_remove", "node_link", "node_unlink",
+)
+
+
+def shared_message(detail):
+    names = ", ".join(detail["objects"])
+    if detail["count"] > len(detail["objects"]):
+        names += ", ..."
+    count = f"{detail['count']}" + ("" if detail["complete"] else " or more")
+    return f"{detail['rna_type']} '{detail['name']}' is shared by {count} objects ({names}). {SHARED_HINTS[detail['hint']]}"
+
+
+class SharedDataError(SemanticError):
+    """A write refused because it would change several Objects; `shared` is bounded structured data."""
+
+    def __init__(self, detail):
+        super().__init__("Conflict", shared_message(detail))
+        self.shared = detail
+
+
+def _write_owner(store, reference, property_id=None):
+    """The persistent ID a write through `reference` changes, and the hint for a refusal.
+
+    Embedded IDs (a Material's node tree) belong to the ID that embeds them; a path that leaves its
+    root through a pointer to another ID (an Object's `data`) writes into that ID instead.
+    """
+    root, name, path, _item = store._resolve(reference)
+    current = store._root(root).get(name)
+    owner = current
+    for step in path:
+        relation = getattr(current, step[1])
+        current = relation if step[0] == "p" else relation[step[2]]
+        if _is_id(current) and not current.is_embedded_data:
+            owner = current
+    slot_type = getattr(store.bpy.types, "MaterialSlot", None)
+    if property_id == "material" and slot_type is not None and isinstance(current, slot_type) and _text(getattr(current, "link", ""), 16) == "DATA":
+        # A DATA-linked slot stores its material in the Object data, which other Objects may share.
+        data = getattr(getattr(current, "id_data", None), "data", None)
+        if _is_id(data):
+            return data, "slot_link"
+    return owner, None
+
+
+def _affected_objects(store, owner):
+    """Objects that see a change to `owner`, following users transitively; (objects, complete)."""
+    object_type = store.bpy.types.Object
+    if isinstance(owner, object_type):
+        return [owner], True
+    seen = {owner}
+    frontier = [owner]
+    objects = {}
+    for _depth in range(SHARED_MAX_DEPTH):
+        if not frontier:
+            return list(objects.values()), True
+        try:
+            users = store.bpy.data.user_map(subset=frontier)
+        except Exception as error:
+            raise SemanticError("BackendFailed", "Blender could not report the users of the written datablock") from error
+        following = []
+        for key in frontier:
+            for user in users.get(key, ()):
+                if user in seen:
+                    continue
+                if len(seen) >= SHARED_MAX_VISITED:
+                    return list(objects.values()), False
+                seen.add(user)
+                if isinstance(user, object_type):
+                    objects[user.as_pointer()] = user
+                else:
+                    following.append(user)
+        frontier = following
+    return list(objects.values()), not frontier
+
+
+def _require_unshared(store, reference, property_id=None):
+    owner, hint = _write_owner(store, reference, property_id)
+    if isinstance(owner, store.bpy.types.Object):
+        return
+    objects, complete = _affected_objects(store, owner)
+    if len(objects) < 2 and complete:
+        return
+    if hint is None:
+        hint = "object_data" if any(getattr(obj, "data", None) == owner for obj in objects) else "copy"
+    names = sorted(_text(obj.name, MAX_NAME) for obj in objects)
+    raise SharedDataError({
+        "rna_type": _text(getattr(getattr(owner, "bl_rna", None), "identifier", ""), 64),
+        "name": _text(getattr(owner, "name", ""), MAX_NAME),
+        "objects": names[:SHARED_NAMED_OBJECTS],
+        "count": len(objects),
+        "complete": complete,
+        "hint": hint,
+    })
+
+
+def _guard_shared(method):
+    """Adds the keyword-only `allow_shared` argument to a generic content write."""
+
+    first, second = method.__code__.co_varnames[1:3]
+
+    def guarded(self, *args, allow_shared=False, **kwargs):
+        if not isinstance(allow_shared, bool):
+            raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
+        reference = args[0] if args else kwargs.get(first)
+        property_id = args[1] if len(args) > 1 else kwargs.get(second)
+        if not allow_shared and isinstance(reference, str):
+            _require_unshared(self, reference, property_id if isinstance(property_id, str) else None)
+        return method(self, *args, **kwargs)
+
+    guarded.__name__ = method.__name__
+    guarded.__doc__ = method.__doc__
+    guarded.__wrapped__ = method
+    return guarded
+
+
+for _name in SHARED_GUARD_METHODS:
+    setattr(SemanticStore, _name, _guard_shared(getattr(SemanticStore, _name)))
+
 def _require_local(store, reference):
     root, name, _path, item = store._resolve(reference)
     owner = getattr(item, "id_data", None) or item
@@ -4020,7 +4410,7 @@ def _require_local(store, reference):
 
 
 def _guard_write_target(method):
-    first = method.__code__.co_varnames[1]
+    first = getattr(method, "__wrapped__", method).__code__.co_varnames[1]
 
     def guarded(self, *args, **kwargs):
         reference = args[0] if args else kwargs.get(first)

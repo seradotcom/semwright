@@ -1,0 +1,58 @@
+//! A save a driver or add-on refused before writing anything, because the file on disk is not the
+//! one its session last read. The reason is one of the words below and the message is written
+//! here, so nothing from the file or the application crosses with it.
+use crate::{Error, ErrorCode};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileRefusal {
+    /// Someone else saved the file after this session opened or saved it.
+    ChangedOnDisk,
+    /// The file exists and the open scene did not come from it.
+    NotOpened,
+}
+
+impl FileRefusal {
+    fn text(self) -> &'static str {
+        match self {
+            Self::ChangedOnDisk => {
+                "Nothing was saved: the file changed on disk after this session last read it, so saving would erase someone else's work. Tell the user. Save under a new name with file.save_new, or open the file again and repeat the changes on it. Pass replace: true only if the user agrees to lose what is on disk"
+            }
+            Self::NotOpened => {
+                "Nothing was saved: a file with this name already exists and it is not the one open in this session. Choose a new name, or open that file first. Pass replace: true only if the user agrees to lose what is on disk"
+            }
+        }
+    }
+
+    /// The `Conflict` this refusal reports. The outcome is known: nothing was written.
+    pub fn into_error(self) -> Error {
+        let mut error = Error::new(ErrorCode::Conflict, self.text());
+        error.file_refusal = Some(self);
+        error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reason_is_a_closed_list_and_the_outcome_is_known() {
+        for (word, reason) in [
+            ("changed_on_disk", FileRefusal::ChangedOnDisk),
+            ("not_opened", FileRefusal::NotOpened),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<FileRefusal>(word.into()).unwrap(),
+                reason
+            );
+            let error = reason.into_error();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(error.outcome_known);
+            assert!(error.message.starts_with("Nothing was saved"));
+        }
+        assert!(serde_json::from_value::<FileRefusal>("anything else".into()).is_err());
+    }
+}

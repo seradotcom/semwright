@@ -14,8 +14,16 @@ pub use semwright_platform_linux_sys::filesystem::Root;
 pub use semwright_platform_macos_sys::filesystem::Root;
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::console::ConsoleTerminal;
+/// Whether the interactive input desktop is locked (screen lock, secure prompt). `None` where
+/// the host cannot tell; only Windows answers today.
+#[cfg(target_os = "windows")]
+pub use semwright_platform_windows_sys::desktop_state::input_desktop_locked;
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::dialog::ask as ask_on_desktop;
+#[cfg(not(target_os = "windows"))]
+pub fn input_desktop_locked() -> Option<bool> {
+    None
+}
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::filesystem::Root;
 
@@ -54,6 +62,21 @@ pub fn running_as_local_system() -> Result<bool> {
 #[cfg(target_os = "windows")]
 pub fn try_lock_session_file(file: &std::fs::File) -> Result<bool> {
     semwright_platform_windows_sys::paths::try_lock_session_file(file)
+}
+#[cfg(target_os = "windows")]
+pub fn validate_private_data_directory(path: &Path) -> Result<()> {
+    semwright_platform_windows_sys::paths::validate_private_data_directory(path)
+}
+#[cfg(target_os = "windows")]
+pub fn retain_private_setup_directory(
+    path: &Path,
+) -> Result<semwright_platform_windows_sys::launch::PrivateSetupDirectory> {
+    semwright_platform_windows_sys::launch::retain_private_setup_directory(path)
+}
+#[cfg(target_os = "windows")]
+/// Initialize validated private children under an owner-selected Windows data root.
+pub fn initialize_selected_data_paths(root: &Path) -> Result<PlatformPaths> {
+    semwright_platform_windows_sys::paths::selected_data_paths(root)
 }
 #[cfg(target_os = "windows")]
 pub fn windows_pipe_path(kind: &str) -> Result<PathBuf> {
@@ -119,6 +142,16 @@ pub fn validate_windows_client_peer(
     pipe: &tokio::net::windows::named_pipe::NamedPipeClient,
 ) -> Result<u32> {
     semwright_platform_windows_sys::pipe::validate_tokio_client_peer(pipe)
+}
+#[cfg(target_os = "windows")]
+pub fn validate_windows_broker_peer(
+    pipe: &tokio::net::windows::named_pipe::NamedPipeClient,
+) -> Result<()> {
+    semwright_platform_windows_sys::pipe::validate_tokio_broker_peer(pipe)
+}
+#[cfg(target_os = "windows")]
+pub fn retain_windows_spawned_broker(process: std::os::windows::io::RawHandle) -> Result<()> {
+    semwright_platform_windows_sys::pipe::retain_spawned_broker(process)
 }
 
 #[cfg(target_os = "linux")]
@@ -201,6 +234,20 @@ pub fn verify_application_executable(path: &Path, digest: &str) -> Result<()> {
 #[cfg(target_os = "windows")]
 pub fn verify_private_data_file(path: &Path, max_bytes: u64) -> Result<()> {
     semwright_platform_windows_sys::launch::verify_private_data_file(path, max_bytes)
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    semwright_platform_windows_sys::launch::read_owner_private_data_file(path, max_bytes)
+}
+
+#[cfg(target_os = "windows")]
+pub fn retain_windows_filesystem_grant(
+    path: &Path,
+    read: bool,
+    write: bool,
+) -> Result<semwright_platform_windows_sys::filesystem::RetainedGrantPath> {
+    semwright_platform_windows_sys::filesystem::retain_grant_path(path, read, write)
 }
 
 /// Verifies a private data file and returns the bytes read through the verified handle.

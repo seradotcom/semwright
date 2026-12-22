@@ -58,7 +58,10 @@ fn font(f: &FontSpec) -> Result<()> {
 }
 impl Film {
     pub fn validate(&self) -> Result<()> {
-        ensure(self.version == AUTHORING_VERSION, "Film version mismatch")?;
+        ensure(
+            matches!(self.version, AUTHORING_VERSION | AUTHORING_BLEND_VERSION),
+            "Film version mismatch",
+        )?;
         id(&self.id)?;
         self.output.frame_rate.validate()?;
         ensure(
@@ -174,6 +177,17 @@ impl Film {
                             "duplicate/reserved logical subject",
                         )?;
                         ensure(layers.contains(&subject.layer), "unknown subject layer")?;
+                        ensure(
+                            subject.blend_mode.is_normal()
+                                || self.version == AUTHORING_BLEND_VERSION,
+                            "non-normal subject blending requires Film version 2",
+                        )?;
+                        validate_pixel_effects(&subject.pixel_effects)?;
+                        ensure(
+                            subject.pixel_effects.is_empty()
+                                || !matches!(subject.content, SubjectContent::Camera { .. }),
+                            "pixel effects require a drawable subject, not a camera",
+                        )?;
                         subjects.insert(subject.id.as_str(), subject);
                         text(&subject.role, 128)?;
                         count += 1;
@@ -183,6 +197,7 @@ impl Film {
                                 runs,
                                 style,
                                 language,
+                                line_height,
                                 ..
                             } => {
                                 ensure(
@@ -191,6 +206,9 @@ impl Film {
                                         && e.type_scale.contains_key(style),
                                     "text style/runs invalid",
                                 )?;
+                                if let Some(value) = line_height {
+                                    finite(*value, 0.1, 10.0)?;
+                                }
                                 text(language, 64)?;
                                 let total = runs.iter().map(|r| r.text.len()).sum::<usize>();
                                 ensure(total <= 16384, "text byte budget")?;
@@ -429,6 +447,7 @@ impl Film {
                             "duplicate motion invocation",
                         )?;
                         id(&invocation.span_id)?;
+                        invocation.easing.validate()?;
                         invocation.primitive.validate(shot)?;
                         invocation_count += 1;
                     }

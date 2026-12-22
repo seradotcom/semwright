@@ -32,6 +32,12 @@ const PROJECT_MOUNT: &str = "project";
 const OUTPUT_MOUNT: &str = "output";
 const FONTCONFIG_MOUNT: &str = "fontconfig";
 const NODE_RENDER_FLAGS: [&str; 2] = ["--disable-wasm-trap-handler", "--max-old-space-size=512"];
+/// Inside the Windows AppContainer Node's module resolver cannot canonicalize paths: it
+/// lstats every ancestor folder, and the sandbox may not inspect those above its grants.
+/// Keep resolved module paths as spelled; the runtime bundle is a Host-granted, read-only
+/// mount, so no sandboxed code can redirect it.
+#[cfg(windows)]
+const NODE_WINDOWS_RENDER_FLAGS: [&str; 1] = ["--preserve-symlinks"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +164,49 @@ impl RenderFailureClass {
     }
 }
 
+/// Finite categories assigned only from an original Driver Host job failure.
+/// Resource exhaustion is not an OOM diagnosis; it also covers transport bounds.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostFailureKind {
+    Timeout,
+    ResourceExhausted,
+    AccessDenied,
+    Unavailable,
+    ProtocolFailure,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostFailure {
+    pub kind: HostFailureKind,
+    /// Copy the Host's original certainty; an absent flag stays unknown.
+    #[serde(default)]
+    pub outcome_known: bool,
+}
+
+impl HostFailure {
+    fn from_error(error: &Error) -> Self {
+        let kind = match error.code {
+            ErrorCode::Timeout => HostFailureKind::Timeout,
+            ErrorCode::ResourceExhausted => HostFailureKind::ResourceExhausted,
+            ErrorCode::PermissionDenied | ErrorCode::PolicyDenied | ErrorCode::SandboxDenied => {
+                HostFailureKind::AccessDenied
+            }
+            ErrorCode::Unavailable => HostFailureKind::Unavailable,
+            ErrorCode::ProtocolMismatch | ErrorCode::PluginProtocolError => {
+                HostFailureKind::ProtocolFailure
+            }
+            _ => HostFailureKind::Other,
+        };
+        Self {
+            kind,
+            outcome_known: error.outcome_known,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactSummary {
@@ -177,6 +226,9 @@ pub struct JobView {
     pub state: RenderState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<RenderFailureClass>,
+    /// Separate from renderer-controlled errorClass strings and never reconstructed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_failure: Option<HostFailure>,
     pub error: Option<String>,
     pub artifact: Option<ArtifactSummary>,
 }
@@ -273,6 +325,7 @@ impl RenderManager {
             job_ref: job_ref.clone(),
             state: RenderState::Starting,
             failure_class: None,
+            host_failure: None,
             error: None,
             artifact: None,
         };
@@ -455,6 +508,7 @@ impl RenderManager {
             },
             RuntimeToolJobStatus::Failed { error } => JobView {
                 state: RenderState::Failed,
+                host_failure: Some(HostFailure::from_error(&error)),
                 error: Some(error.message.chars().take(16_384).collect()),
                 ..current
             },
@@ -585,6 +639,7 @@ struct RenderInputs {
     lock: String,
     fonts: String,
     pins: Vec<serde_json::Value>,
+    managed_fonts: Vec<crate::fonts::ManagedFontEvidence>,
 }
 fn render_inputs(snapshot: &Snapshot, plan: &RenderPlan) -> Result<RenderInputs> {
     let runtime = semwright_driver_sdk::workspace_mount(RUNTIME_MOUNT)?;
@@ -640,11 +695,31 @@ fn render_inputs(snapshot: &Snapshot, plan: &RenderPlan) -> Result<RenderInputs>
             return Err(Error::invalid("Font stylesheet has no WOFF2 resources"));
         }
     }
+    let uses_managed_fonts = snapshot.project.authoring.as_ref().is_some_and(|binding| {
+        binding.intent.editorial.font.asset_digest.is_some()
+            || binding.intent.editorial.mono_font.asset_digest.is_some()
+    });
+    let managed_fonts = if uses_managed_fonts {
+        let root = snapshot
+            .generated_dir
+            .as_deref()
+            .ok_or_else(|| Error::invalid("Managed font source has not been materialized"))?;
+        crate::fonts::evidence(&snapshot.project, root)?
+    } else {
+        Vec::new()
+    };
     let mut hasher = Sha256::new();
     for (path, digest) in &resources {
         hasher.update(path.as_bytes());
         hasher.update([0]);
         hasher.update(digest.as_bytes());
+        hasher.update([0]);
+    }
+    for font in &managed_fonts {
+        hasher.update(b"managed-font\0");
+        hasher.update(font.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(font.sha256.as_bytes());
         hasher.update([0]);
     }
     let fonts = hex::encode(hasher.finalize());
@@ -655,6 +730,7 @@ fn render_inputs(snapshot: &Snapshot, plan: &RenderPlan) -> Result<RenderInputs>
         security::sha256(RENDER_HELPER.as_bytes()),
         &lock,
         &fonts,
+        &managed_fonts,
     ))
     .map_err(|e| Error::invalid(e.to_string()))?
     .as_str()
@@ -668,6 +744,7 @@ fn render_inputs(snapshot: &Snapshot, plan: &RenderPlan) -> Result<RenderInputs>
         lock,
         fonts,
         pins,
+        managed_fonts,
     })
 }
 
@@ -680,12 +757,13 @@ fn host_args(
 ) -> Result<(Vec<RuntimeToolArg>, Vec<u8>)> {
     security::relative_path(generated_relative)?;
     security::relative_path(output_relative)?;
-    let config = json!({
+    let mut config = json!({
         "authoring": snapshot.project.authoring.is_some(),
         "renderInputDigest": inputs.digest,
         "dependencyLockDigest": inputs.lock,
         "fontResourcesDigest": inputs.fonts,
         "fontResourcePins": inputs.pins,
+        "managedFonts": inputs.managed_fonts,
         "name": "frames",
         "width": plan.width,
         "height": plan.height,
@@ -699,6 +777,9 @@ fn host_args(
         "alpha": plan.alpha,
         "timeoutMs": plan.timeout_ms,
     });
+    if !plan.text_pixel_observation_frames.is_empty() {
+        config["textPixelObservationFrames"] = json!(plan.text_pixel_observation_frames);
+    }
     let program = format!(
         "globalThis.__SEMWRIGHT_RENDER_INPUT__ = {};\n{}",
         serde_json::to_string(&config)?,
@@ -715,6 +796,8 @@ fn host_args(
         .into_iter()
         .map(literal)
         .collect::<Vec<_>>();
+    #[cfg(windows)]
+    args.extend(NODE_WINDOWS_RENDER_FLAGS.into_iter().map(literal));
     args.extend([
         literal("--input-type=module"),
         literal("-"),
@@ -812,7 +895,7 @@ fn renderer_stderr_failure_class(stderr: &[u8]) -> Option<RenderFailureClass> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn renderer_status_failure_class(status: &std::process::ExitStatus) -> Option<RenderFailureClass> {
     #[cfg(unix)]
     {
@@ -835,7 +918,7 @@ fn renderer_status_failure_class(status: &std::process::ExitStatus) -> Option<Re
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn renderer_process_failure_code(status: &std::process::ExitStatus, stdout: &[u8]) -> ErrorCode {
     let receipt = renderer_failure_code(stdout);
     if receipt != ErrorCode::BackendFailed {
@@ -979,6 +1062,33 @@ fn validate_artifacts(
         samples.dedup();
         samples
     };
+    let canvas_color_bytes = crate::store::read_granted_file(
+        output,
+        "canvas-color-observations.json",
+        16 * 1024 * 1024,
+    )?;
+    let canvas_colors: serde_json::Value = serde_json::from_slice(&canvas_color_bytes)?;
+    if canvas_colors.as_object().is_none_or(|o| o.len() != 3)
+        || canvas_colors
+            .get("schema")
+            .and_then(serde_json::Value::as_str)
+            != Some("semwright.motion-canvas-context-color/1")
+        || canvas_colors
+            .get("render_input_digest")
+            .and_then(serde_json::Value::as_str)
+            != Some(render_input_digest)
+    {
+        return Err(Error::invalid("Native canvas color receipt mismatch"));
+    }
+    let color_frames = canvas_colors
+        .get("frames")
+        .and_then(serde_json::Value::as_array)
+        .filter(|rows| rows.len() == entries.len())
+        .ok_or_else(|| Error::invalid("Native canvas color observation count mismatch"))?;
+    let expected_space = match plan.color_space {
+        crate::model::ColorSpace::Srgb => "srgb",
+        crate::model::ColorSpace::DisplayP3 => "display-p3",
+    };
     let mut manifest = Vec::with_capacity(entries.len());
     let mut saw_transparency = false;
     for (index, entry) in entries.iter().enumerate() {
@@ -991,6 +1101,27 @@ fn validate_artifacts(
             ));
         }
         let bytes = fs::read(entry.path())?;
+        let canvas_row = &color_frames[index];
+        if canvas_row.as_object().is_none_or(|o| o.len() != 4)
+            || canvas_row.get("index").and_then(serde_json::Value::as_u64) != Some(index as u64)
+            || canvas_row.get("frame").and_then(serde_json::Value::as_u64)
+                != Some(plan.first_frame + index as u64)
+            || canvas_row
+                .get("png_sha256")
+                .and_then(serde_json::Value::as_str)
+                != Some(security::sha256(&bytes).as_str())
+        {
+            return Err(Error::invalid("Native canvas color/frame binding mismatch"));
+        }
+        let canvas_color = canvas_row
+            .get("canvas")
+            .ok_or_else(|| Error::invalid("Native canvas attributes missing"))?;
+        security::validate_canvas_color_evidence(
+            canvas_color,
+            plan.width,
+            plan.height,
+            expected_space,
+        )?;
         let deep = pixel_samples.contains(&index);
         let pixels = if deep {
             Some(security::inspect_png(&bytes)?)
@@ -1017,6 +1148,7 @@ fn validate_artifacts(
             "file": format!("frames/{name}"),
             "bytes": bytes.len(),
             "sha256": security::sha256(&bytes),
+            "canvas_color":canvas_color,
             "pixel_sha256": pixels.as_ref().map(|png| png.pixel_sha256.as_str()),
             "min_alpha": pixels.as_ref().map(|png| png.min_alpha),
             "max_alpha": pixels.as_ref().map(|png| png.max_alpha),
@@ -1061,6 +1193,8 @@ fn validate_artifacts(
     };
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
         "native_observations":native_observations,
+        "canvas_color_observation":{"path":"canvas-color-observations.json",
+            "sha256":security::sha256(&canvas_color_bytes),"bytes":canvas_color_bytes.len()},
         "renderer": "motion-canvas-core-renderer-v3.17.2",
         "plan": plan,
         "pixel_validation": {
@@ -1070,8 +1204,10 @@ fn validate_artifacts(
         "frames": manifest,
     }))?;
     let manifest_path = output.join("artifact-manifest.json");
-    fs::write(&manifest_path, &manifest_bytes)?;
-    std::fs::File::open(&manifest_path)?.sync_all()?;
+    // Flush through the writing handle: Windows refuses FlushFileBuffers on a read-only one.
+    let mut manifest_file = fs::File::create(&manifest_path)?;
+    std::io::Write::write_all(&mut manifest_file, &manifest_bytes)?;
+    manifest_file.sync_all()?;
     let first = entries
         .first()
         .unwrap()
@@ -1511,7 +1647,7 @@ mod runtime_path_tests {
                 Some(RenderFailureClass::RuntimePermission),
             ),
             (
-                br#"{"ok":false,"errorClass":"../../private"}"#.as_slice(),
+                br#"{"ok":false,"errorClass":"../../private","host_failure":{"kind":"timeout","outcome_known":true}}"#.as_slice(),
                 b"unclassified private local text".as_slice(),
                 None,
             ),
@@ -1526,6 +1662,7 @@ mod runtime_path_tests {
                         job_ref: job_ref.clone(),
                         state: RenderState::Rendering,
                         failure_class: None,
+                        host_failure: None,
                         error: None,
                         artifact: None,
                     },
@@ -1552,6 +1689,7 @@ mod runtime_path_tests {
                 .unwrap();
             assert_eq!(view.state, RenderState::Failed);
             assert_eq!(view.failure_class, expected);
+            assert!(view.host_failure.is_none());
             assert!(view.artifact.is_none());
             assert!(
                 view.error
@@ -1577,6 +1715,7 @@ mod runtime_path_tests {
             job_ref: job_ref.clone(),
             state: RenderState::Failed,
             failure_class: Some(RenderFailureClass::RendererStateMotionCore),
+            host_failure: None,
             error: Some("Motion Canvas render failed".into()),
             artifact: None,
         };
@@ -1604,5 +1743,185 @@ mod runtime_path_tests {
             Some("renderer_state_motion_core")
         );
         assert!(wire.get("failure_code").is_none());
+        assert!(wire.get("host_failure").is_none());
+        assert!(
+            serde_json::from_value::<JobView>(wire)
+                .unwrap()
+                .host_failure
+                .is_none()
+        );
+    }
+    #[test]
+    fn host_failure_metadata_is_finite_private_and_conservative() {
+        for (code, kind) in [
+            (ErrorCode::Timeout, HostFailureKind::Timeout),
+            (
+                ErrorCode::ResourceExhausted,
+                HostFailureKind::ResourceExhausted,
+            ),
+            (ErrorCode::PolicyDenied, HostFailureKind::AccessDenied),
+            (ErrorCode::PermissionDenied, HostFailureKind::AccessDenied),
+            (ErrorCode::SandboxDenied, HostFailureKind::AccessDenied),
+            (ErrorCode::Unavailable, HostFailureKind::Unavailable),
+            (
+                ErrorCode::ProtocolMismatch,
+                HostFailureKind::ProtocolFailure,
+            ),
+            (
+                ErrorCode::PluginProtocolError,
+                HostFailureKind::ProtocolFailure,
+            ),
+            (ErrorCode::BackendFailed, HostFailureKind::Other),
+        ] {
+            for known in [false, true] {
+                let mut original = Error::new(code, "private arbitrary Host detail");
+                original.outcome_known = known;
+                let metadata = HostFailure::from_error(&original);
+                assert_eq!(metadata.kind, kind);
+                assert_eq!(metadata.outcome_known, known);
+                let wire = serde_json::to_value(&metadata).unwrap();
+                assert_eq!(wire.as_object().unwrap().len(), 2);
+                assert_eq!(wire["outcome_known"], known);
+                assert!(wire.get("code").is_none());
+                assert!(wire.get("message").is_none());
+                assert!(!wire.to_string().contains("private"));
+                assert_eq!(
+                    serde_json::from_value::<HostFailure>(wire).unwrap(),
+                    metadata
+                );
+            }
+        }
+        assert!(
+            !serde_json::from_value::<HostFailure>(json!({"kind":"timeout"}))
+                .unwrap()
+                .outcome_known
+        );
+        for invalid in [
+            json!({"kind":"arbitrary","outcome_known":true}),
+            json!({"kind":"timeout","outcome_known":"true"}),
+            json!({"kind":"timeout","outcome_known":true,"message":"private"}),
+        ] {
+            assert!(serde_json::from_value::<HostFailure>(invalid).is_err());
+        }
+        // Host classes are not accepted as renderer-authored errorClass values.
+        assert_eq!(
+            renderer_failure_class(br#"{"ok":false,"errorClass":"timeout"}"#),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn host_failure_preserves_original_certainty_and_terminal_identity() {
+        for known in [false, true] {
+            let manager = RenderManager::new(false, PathBuf::from("/tmp/not-used"));
+            let job_ref = format!("job:test-host-failure-{known}");
+            manager.jobs.lock().await.insert(
+                job_ref.clone(),
+                Job {
+                    source_sha256: "a".repeat(64),
+                    view: JobView {
+                        job_ref: job_ref.clone(),
+                        state: RenderState::Rendering,
+                        failure_class: None,
+                        host_failure: None,
+                        error: None,
+                        artifact: None,
+                    },
+                    failure_code: None,
+                    host_job: None,
+                    authoring: false,
+                    render_input_digest: "b".repeat(64),
+                    plan: serde_json::from_value(json!({"renderer":"motion-canvas-core-renderer-v3.17.2","project_duration_ms":34,"width":32,"height":32,"fps":30,"first_frame":0,"end_frame_exclusive":1,"frame_count":1,"alpha":false,"color_space":"srgb","timeout_ms":1000})).unwrap(),
+                    output: PathBuf::from("/tmp/not-used"),
+                },
+            );
+            let mut original = Error::new(ErrorCode::Timeout, "Host-redacted failure");
+            original.outcome_known = known;
+            let view = manager
+                .apply_host_status(&job_ref, RuntimeToolJobStatus::Failed { error: original })
+                .await
+                .unwrap();
+            assert_eq!(view.job_ref, job_ref);
+            assert_eq!(view.state, RenderState::Failed);
+            assert!(view.artifact.is_none());
+            assert!(view.failure_class.is_none());
+            assert_eq!(
+                view.host_failure,
+                Some(HostFailure {
+                    kind: HostFailureKind::Timeout,
+                    outcome_known: known,
+                })
+            );
+            assert_eq!(
+                manager.failure_code(&job_ref).await,
+                Some(ErrorCode::Timeout)
+            );
+            let stable = manager
+                .apply_host_status(&job_ref, RuntimeToolJobStatus::Running)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(stable).unwrap(),
+                serde_json::to_value(view).unwrap()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_pixel_host_config_tests {
+    use super::*;
+
+    #[test]
+    fn text_pixel_plan_selection_reaches_the_original_host_program() {
+        let film: semwright_motion_authoring::Film = semwright_semantic_composition::strict_decode(
+            include_bytes!("../../../fixtures/composition/motion/technical.json"),
+        )
+        .unwrap();
+        let (project, _) = crate::authoring::project(&film, None).unwrap();
+        let snapshot = Snapshot {
+            source_sha256: security::sha256(&serde_json::to_vec(&project).unwrap()),
+            generated: crate::compiler::compile(&project).unwrap(),
+            project,
+            generated_dir: None,
+        };
+        // Pure serialization fixture, never a runtime admission or a receipt.
+        let inputs = RenderInputs {
+            digest: "ab".repeat(32),
+            lock: "cd".repeat(32),
+            fonts: "ef".repeat(32),
+            pins: vec![],
+            managed_fonts: vec![],
+        };
+        for selected in [vec![], vec![0, 10, 29]] {
+            let profile = RenderProfile {
+                first_frame: 0,
+                end_frame_exclusive: 30,
+                scale: crate::model::RenderScale::Full,
+                transparent: false,
+                timeout_ms: 10_000,
+                text_pixel_observation_frames: selected.clone(),
+            };
+            let plan = crate::validate::render_plan(&snapshot.project, &profile).unwrap();
+            let (_, program) =
+                host_args(&snapshot, &plan, "generated", "render-focal", &inputs).unwrap();
+            let program = String::from_utf8(program).unwrap();
+            let line = program
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("globalThis.__SEMWRIGHT_RENDER_INPUT__ = ")
+                .unwrap()
+                .strip_suffix(';')
+                .unwrap();
+            let actual: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(actual["renderInputDigest"], inputs.digest);
+            if selected.is_empty() {
+                assert!(actual.get("textPixelObservationFrames").is_none());
+            } else {
+                assert_eq!(actual["textPixelObservationFrames"], json!(selected));
+            }
+            assert!(program.len() <= 64 * 1024);
+        }
     }
 }

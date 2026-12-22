@@ -74,8 +74,8 @@ Do not claim certified physical Hyprland-login support or physical mixed-scale/m
 ### Already implemented/evidenced
 
 Native Windows CI covers the implemented UIA/host/secure-spawn authority surface. The interactive
-harness and self-hosted workflow are already in-tree, but hosted runners do not count as an unlocked
-desktop certificate.
+harness is already in-tree and is run by hand on an unlocked desktop; hosted runners do not count as
+an unlocked desktop certificate.
 
 ### Environment still required
 
@@ -93,8 +93,8 @@ an elevated target and the actual secure desktop.
 pwsh -NoProfile -File .\scripts\windows\run-interactive-certification.ps1 -CaptureMode Both
 ```
 
-   Alternatively dispatch `.github/workflows/windows-interactive.yml` only on a self-hosted Windows
-   runner attached to that unlocked desktop. GitHub-hosted runners are invalid for R18.
+   Run it by hand on that unlocked desktop. There is no CI workflow for this step: GitHub-hosted
+   runners are invalid for R18 and the project does not use self-hosted runners.
 3. Preserve the generated `verification/windows-interactive/<timestamp>/result.json`, row logs and
    SHA-256 log hashes. Do not edit a pending row to PASS without executing it.
 4. Complete the remaining rows from `docs/windows/LIVE_WINDOWS_TEST_MATRIX.md` on the same exact SHA:

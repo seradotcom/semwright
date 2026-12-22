@@ -1,13 +1,13 @@
 //! Ordinary approval questions answered by the client that sent the request.
 //!
 //! A client's answer cannot be attributed to a person: an MCP client may answer it with a hook
-//! or an automatic mode. So the client may only approve one operation of an ordinary mutating
-//! risk class, or decline. Session permissions and sensitive risk classes (destructive, secret,
-//! code execution, privilege-sensitive) are decided only in the broker's own approval window.
+//! or an automatic mode. So a client can only decline. Every approval is decided in the broker's
+//! own approval window, which opens at the same time as the client's question; declining in the
+//! client closes it.
 use async_trait::async_trait;
 use semwright_core::{Approval, ApprovalAnswer, Approver};
 use semwright_protocol::{ClientDecision, ServerMessage};
-use semwright_types::{Error, ErrorCode, Result, Risk, unique_id};
+use semwright_types::{Error, ErrorCode, Result, unique_id};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -18,9 +18,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::approval_dialog::{APPROVAL_TIMEOUT, describe};
 
-/// Only ordinary changes may be approved from the client, and only one at a time.
+/// A client may decline any question; it may never approve one.
+/// A plugin pairing question is never put to a client: the agent's own client could answer it.
 pub fn client_may_answer(approval: &Approval) -> bool {
-    matches!(approval.risk, Risk::MutatingReversible | Risk::Mutating)
+    approval.pairing.is_none()
 }
 
 struct Route {
@@ -158,6 +159,8 @@ impl ClientQuestions {
             // The client cannot be asked; the broker's own window still can.
             return Some(Ok(ClientDecision::UseWindow));
         }
+        // Delivered to the client, which decides whether a person sees it.
+        approval.shown.mark("client");
         Some(tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(Error::new(
@@ -182,13 +185,13 @@ pub fn client_question(approval: &Approval) -> (String, String) {
     let (heading, details) = describe(approval);
     let mut body = details;
     body.push_str(
-        "\n\nApprove once allows only this action. To allow it for the rest of the session, open the Semwright approval window.",
+        "\n\nSemwright is asking for approval in its own window. You can decline here; approving is only possible in that window.",
     );
     (heading, body)
 }
 
-/// Put ordinary questions to the requesting client when it accepted them; everything else, and
-/// any client that chooses the window, goes to the broker's own approval window.
+/// Every question goes to the broker's own approval window. A client that accepted questions
+/// is told at the same time and may decline from there, which closes the window.
 pub struct RoutedApprover {
     questions: Arc<ClientQuestions>,
     window: Arc<dyn Approver>,
@@ -200,12 +203,12 @@ impl RoutedApprover {
     }
 }
 
-/// What a client's decision allows. A client can never grant a session permission.
+/// What a client's decision decides. Only a decline counts; an approval from a client, which
+/// older clients may still send, leaves the question to the window.
 pub fn client_answer(decision: ClientDecision) -> Option<ApprovalAnswer> {
     match decision {
-        ClientDecision::ApproveOnce => Some(ApprovalAnswer::ClientOnce),
         ClientDecision::Decline => Some(ApprovalAnswer::Declined),
-        ClientDecision::UseWindow => None,
+        ClientDecision::ApproveOnce | ClientDecision::UseWindow => None,
     }
 }
 
@@ -216,20 +219,42 @@ impl Approver for RoutedApprover {
         approval: Approval,
         cancellation: CancellationToken,
     ) -> Result<ApprovalAnswer> {
-        if client_may_answer(&approval)
-            && let Some(decision) = self.questions.ask(&approval, &cancellation).await
-            && let Some(answer) = client_answer(decision?)
-        {
-            return Ok(answer);
+        let window_cancel = cancellation.child_token();
+        let for_client = approval.clone();
+        let window = self.window.approve(approval, window_cancel.clone());
+        let client = async {
+            if client_may_answer(&for_client) {
+                self.questions.ask(&for_client, &cancellation).await
+            } else {
+                None
+            }
+        };
+        tokio::pin!(window, client);
+        let mut client_open = true;
+        loop {
+            tokio::select! {
+                answer = &mut window => return answer,
+                decision = &mut client, if client_open => {
+                    client_open = false;
+                    if let Some(Ok(decision)) = decision
+                        && client_answer(decision) == Some(ApprovalAnswer::Declined)
+                    {
+                        // Close the window before reporting, so no dialog outlives the request.
+                        window_cancel.cancel();
+                        let _ = window.await;
+                        return Ok(ApprovalAnswer::Declined);
+                    }
+                }
+            }
         }
-        self.window.approve(approval, cancellation).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use semwright_core::{GrantOffer, GrantScope, NoApprover};
+    use semwright_core::{GrantOffer, GrantScope};
+    use semwright_types::Risk;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -252,8 +277,14 @@ mod tests {
                 max_operations_per_minute: 20,
                 max_items_per_operation: 25,
                 window_capture: false,
+                app_actions: false,
+                discloses_image: false,
+                idle_seconds: 600,
             }),
             escalation: None,
+            pairing: None,
+            remember: None,
+            shown: Default::default(),
         }
     }
 
@@ -264,6 +295,20 @@ mod tests {
         async fn approve(&self, _: Approval, _: CancellationToken) -> Result<ApprovalAnswer> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(ApprovalAnswer::Session(GrantScope::Command))
+        }
+    }
+
+    /// Stands in for a window nobody has answered yet: waits until it is cancelled.
+    struct PendingWindow(Arc<AtomicUsize>);
+    #[async_trait]
+    impl Approver for PendingWindow {
+        async fn approve(&self, _: Approval, cancel: CancellationToken) -> Result<ApprovalAnswer> {
+            cancel.cancelled().await;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Error::new(
+                ErrorCode::Cancelled,
+                "Approval request cancelled",
+            ))
         }
     }
 
@@ -288,26 +333,35 @@ mod tests {
     }
 
     #[test]
-    fn only_ordinary_changes_may_be_answered_by_a_client() {
-        assert!(client_may_answer(&approval(Risk::MutatingReversible)));
-        assert!(client_may_answer(&approval(Risk::Mutating)));
+    fn a_client_may_decline_any_question_but_never_approve_one() {
         for risk in [
-            Risk::ReadOnly,
+            Risk::MutatingReversible,
+            Risk::Mutating,
             Risk::Destructive,
             Risk::SecretAccess,
             Risk::CodeExecution,
             Risk::PrivilegeSensitive,
         ] {
-            assert!(!client_may_answer(&approval(risk)), "{risk:?}");
+            assert!(client_may_answer(&approval(risk)), "{risk:?}");
         }
     }
 
     #[test]
-    fn a_client_can_never_grant_a_session_permission() {
-        assert_eq!(
-            client_answer(ClientDecision::ApproveOnce),
-            Some(ApprovalAnswer::ClientOnce)
-        );
+    fn a_pairing_question_is_never_put_to_a_client() {
+        let mut question = approval(Risk::MutatingReversible);
+        question.pairing = Some(semwright_types::PairingPrompt {
+            id: "0123456789abcdef".into(),
+            client: "Figma plugin".into(),
+            detail: String::new(),
+            comparison_code: "482913".into(),
+            remembered: None,
+        });
+        assert!(!client_may_answer(&question));
+    }
+
+    #[test]
+    fn a_client_answer_can_only_decline() {
+        assert_eq!(client_answer(ClientDecision::ApproveOnce), None);
         assert_eq!(
             client_answer(ClientDecision::Decline),
             Some(ApprovalAnswer::Declined)
@@ -316,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ordinary_change_is_approved_once_by_the_client_without_the_window() {
+    async fn a_client_approval_leaves_the_decision_to_the_window() {
         let questions = Arc::new(ClientQuestions::default());
         let window = Arc::new(AtomicUsize::new(0));
         let approver = RoutedApprover::new(questions.clone(), Arc::new(Window(window.clone())));
@@ -325,27 +379,27 @@ mod tests {
             .approve(approval(Risk::MutatingReversible), CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(answer, ApprovalAnswer::ClientOnce);
-        assert_eq!(window.load(Ordering::SeqCst), 0);
+        assert_eq!(answer, ApprovalAnswer::Session(GrantScope::Command));
+        assert_eq!(window.load(Ordering::SeqCst), 1);
         drop(guard);
         drop(approver);
     }
 
     #[tokio::test]
-    async fn sensitive_risk_never_reaches_the_client() {
+    async fn declining_in_the_client_closes_the_window_and_declines() {
         let questions = Arc::new(ClientQuestions::default());
-        let window = Arc::new(AtomicUsize::new(0));
-        let approver = RoutedApprover::new(questions.clone(), Arc::new(Window(window.clone())));
-        let (guard, client) = client(questions.clone(), ClientDecision::ApproveOnce);
-        approver
+        let closed = Arc::new(AtomicUsize::new(0));
+        let approver =
+            RoutedApprover::new(questions.clone(), Arc::new(PendingWindow(closed.clone())));
+        let (guard, _client) = client(questions, ClientDecision::Decline);
+        let answer = approver
             .approve(approval(Risk::Destructive), CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(window.load(Ordering::SeqCst), 1);
+        assert_eq!(answer, ApprovalAnswer::Declined);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
         drop(guard);
         drop(approver);
-        drop(questions);
-        assert_eq!(client.await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -393,7 +447,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             cancel.cancel();
         });
-        let error = RoutedApprover::new(questions, Arc::new(NoApprover))
+        let closed = Arc::new(AtomicUsize::new(0));
+        let error = RoutedApprover::new(questions, Arc::new(PendingWindow(closed)))
             .approve(approval(Risk::MutatingReversible), token)
             .await
             .unwrap_err();

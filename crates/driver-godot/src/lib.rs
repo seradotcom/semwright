@@ -4,9 +4,10 @@ pub mod authoring;
 pub mod bridge;
 pub mod catalog;
 pub mod config;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod host_export_runtime;
 pub mod model;
+mod paths;
 pub mod runner;
 
 use async_trait::async_trait;

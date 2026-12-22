@@ -3,7 +3,10 @@ use schemars::JsonSchema;
 use semwright_media_time::Rational as Q;
 use semwright_semantic_composition::{ContractError as Error, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -94,6 +97,13 @@ pub enum NativeOp {
         prefix: String,
         suffix: String,
     },
+    PixelEffectTween {
+        target: String,
+        effect: String,
+        parameter: PixelParameter,
+        from: Option<f64>,
+        to: f64,
+    },
     Hold {
         targets: Vec<String>,
     },
@@ -104,7 +114,7 @@ pub enum NativeOp {
         size: Size,
     },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MotionEasing {
     Linear,
@@ -115,6 +125,19 @@ pub enum MotionEasing {
     OutExpo,
     InOutSine,
     OutElastic,
+    /// Custom speed curve, such as one drawn in a curve editor.
+    CubicBezier(CubicBezier),
+    /// Damped spring that settles exactly at the end of its interval.
+    Spring(Spring),
+}
+impl MotionEasing {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::CubicBezier(curve) => curve.validate(),
+            Self::Spring(spring) => spring.validate(),
+            _ => Ok(()),
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +162,18 @@ pub struct Invocation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Primitive {
+    /// Literal local geometry, restricted to the five declared channels.
+    GeometrySet {
+        target: String,
+        channel: Channel,
+        value: Operand,
+    },
+    GeometryTween {
+        target: String,
+        channel: Channel,
+        from: Operand,
+        to: Operand,
+    },
     FadeIn {
         target: String,
     },
@@ -306,6 +341,16 @@ pub enum Primitive {
         targets: Vec<String>,
         offset: Point,
     },
+    /// Animate one bounded parameter of an effect declared on the target.
+    /// An omitted `from` starts at the parameter's current value.
+    PixelEffectTween {
+        target: String,
+        effect: String,
+        parameter: PixelParameter,
+        #[serde(default)]
+        from: Option<f64>,
+        to: f64,
+    },
     Hold {
         targets: Vec<String>,
     },
@@ -313,6 +358,8 @@ pub enum Primitive {
 impl Primitive {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::GeometrySet { .. } => "geometry_set",
+            Self::GeometryTween { .. } => "geometry_tween",
             Self::FadeIn { .. } => "fade_in",
             Self::FadeOut { .. } => "fade_out",
             Self::SlideIn { .. } => "slide_in",
@@ -352,11 +399,13 @@ impl Primitive {
             Self::CodeDiff { .. } => "code_diff",
             Self::TextEmphasis { .. } => "text_emphasis",
             Self::Stagger { .. } => "stagger",
+            Self::PixelEffectTween { .. } => "pixel_effect_tween",
             Self::Hold { .. } => "hold",
         }
     }
     pub fn references(&self) -> Vec<&str> {
         match self {
+            Self::GeometrySet { target, .. } | Self::GeometryTween { target, .. } => vec![target],
             Self::Connect { path, from, to } => vec![path, from, to],
             Self::Group {
                 targets, anchor, ..
@@ -406,7 +455,8 @@ impl Primitive {
             | Self::Counter { target, .. }
             | Self::CodeFocus { target, .. }
             | Self::CodeDiff { target, .. }
-            | Self::TextEmphasis { target, .. } => vec![target],
+            | Self::TextEmphasis { target, .. }
+            | Self::PixelEffectTween { target, .. } => vec![target],
         }
     }
     pub fn validate(&self, shot: &Shot) -> Result<()> {
@@ -431,6 +481,23 @@ impl Primitive {
                 })
         };
         match self {
+            Self::GeometrySet {
+                target,
+                channel,
+                value,
+            } => {
+                validate_geometry_operand(content(target)?, *channel, value)?;
+            }
+            Self::GeometryTween {
+                target,
+                channel,
+                from,
+                to,
+            } => {
+                let target_content = content(target)?;
+                validate_geometry_operand(target_content, *channel, from)?;
+                validate_geometry_operand(target_content, *channel, to)?;
+            }
             Self::SlideIn { offset, .. }
             | Self::SlideOut { offset, .. }
             | Self::CarryForward { offset, .. }
@@ -586,6 +653,23 @@ impl Primitive {
                 finite(*scale, 0.01, 10.0)?;
                 color(fill)?;
             }
+            Self::PixelEffectTween {
+                target,
+                effect,
+                parameter,
+                from,
+                to,
+            } => {
+                let effects = shot
+                    .subjects
+                    .iter()
+                    .find(|s| s.id == *target)
+                    .map(|s| s.pixel_effects.as_slice())
+                    .unwrap_or_default();
+                for value in from.iter().chain(std::iter::once(to)) {
+                    validate_pixel_effect_animation(effects, effect, *parameter, *value)?;
+                }
+            }
             Self::Reveal { target } | Self::Conceal { target } => ensure(
                 !matches!(content(target)?, SubjectContent::Camera { .. }),
                 "width reveal requires layout-capable subject",
@@ -593,6 +677,30 @@ impl Primitive {
             _ => {}
         }
         Ok(())
+    }
+}
+fn validate_geometry_operand(
+    target: &SubjectContent,
+    channel: Channel,
+    value: &Operand,
+) -> Result<()> {
+    use crate::validate::{finite, point};
+    match (channel, value) {
+        (Channel::Position, Operand::Vector(position)) => point(*position),
+        (Channel::Scale, Operand::Vector(scale)) => {
+            finite(scale.x, 0.01, 10.0)?;
+            finite(scale.y, 0.01, 10.0)
+        }
+        (Channel::Rotation, Operand::Number(rotation)) => finite(*rotation, -360.0, 360.0),
+        (Channel::Width | Channel::Height, Operand::Number(size)) => {
+            ensure(!matches!(target, SubjectContent::Camera { .. }),
+                "geometry dimensions require a layout-capable subject")?;
+            finite(*size, 0.0, 16384.0)?;
+            ensure(*size > 0.0, "geometry dimensions must be strictly positive")
+        }
+        _ => Err(Error::Invalid(
+            "geometry requires a literal vector for position/scale or a literal number for rotation/width/height".into(),
+        )),
     }
 }
 fn tween(target: &str, channel: Channel, from: Option<Operand>, to: Operand) -> NativeOp {
@@ -642,6 +750,41 @@ pub fn compile_grammar(
         let zero = Q::ZERO;
         let one = Q::ONE;
         match &invocation.primitive {
+            GeometrySet {
+                target,
+                channel,
+                value,
+            } => {
+                ensure(
+                    duration > Q::ZERO,
+                    "geometry invocation span must have positive duration",
+                )?;
+                add(
+                    NativeOp::Set {
+                        target: target.clone(),
+                        channel: *channel,
+                        value: value.clone(),
+                    },
+                    zero,
+                    zero,
+                )?;
+            }
+            GeometryTween {
+                target,
+                channel,
+                from,
+                to,
+            } => {
+                ensure(
+                    duration > Q::ZERO,
+                    "geometry invocation span must have positive duration",
+                )?;
+                add(
+                    tween(target, *channel, Some(from.clone()), to.clone()),
+                    zero,
+                    one,
+                )?;
+            }
             FadeIn { target } => add(
                 tween(target, Opacity, Some(Number(0.0)), Number(1.0)),
                 zero,
@@ -1184,6 +1327,23 @@ pub fn compile_grammar(
                     )?;
                 }
             }
+            PixelEffectTween {
+                target,
+                effect,
+                parameter,
+                from,
+                to,
+            } => add(
+                NativeOp::PixelEffectTween {
+                    target: target.clone(),
+                    effect: effect.clone(),
+                    parameter: *parameter,
+                    from: *from,
+                    to: *to,
+                },
+                zero,
+                one,
+            )?,
             Hold { targets } => add(
                 NativeOp::Hold {
                     targets: targets.clone(),
@@ -1196,14 +1356,18 @@ pub fn compile_grammar(
     Ok(out)
 }
 impl NativeOp {
-    pub fn writes(&self) -> Vec<(&str, &'static str)> {
+    /// Every `(subject, track)` this operation drives while it runs.
+    pub fn writes(&self) -> Vec<(&str, Cow<'static, str>)> {
+        fn track<'a>(target: &'a str, name: &'static str) -> (&'a str, Cow<'static, str>) {
+            (target, Cow::Borrowed(name))
+        }
         match self {
             Self::Tween {
                 target, channel, ..
             }
             | Self::Set {
                 target, channel, ..
-            } => vec![(
+            } => vec![track(
                 target,
                 match channel {
                     Channel::Y | Channel::Position | Channel::WorldPosition => "position",
@@ -1222,29 +1386,38 @@ impl NativeOp {
                 },
             )],
             Self::ReactiveConnection { path, .. } | Self::MorphPoints { target: path, .. } => {
-                vec![(path, "path_points")]
+                vec![track(path, "path_points")]
             }
             Self::PathFollow { marker, orient, .. } => {
                 if *orient {
-                    vec![(marker, "position"), (marker, "rotation")]
+                    vec![track(marker, "position"), track(marker, "rotation")]
                 } else {
-                    vec![(marker, "position")]
+                    vec![track(marker, "position")]
                 }
             }
-            Self::CameraFollow { camera, .. } => vec![(camera, "position")],
-            Self::CodeSelection { target, .. } => vec![(target, "code_selection")],
-            Self::Counter { target, .. } => vec![(target, "text")],
+            Self::CameraFollow { camera, .. } => vec![track(camera, "position")],
+            Self::CodeSelection { target, .. } => vec![track(target, "code_selection")],
+            Self::Counter { target, .. } => vec![track(target, "text")],
             Self::LocalRegion { overlay, .. } => vec![
-                (overlay, "position"),
-                (overlay, "width"),
-                (overlay, "height"),
+                track(overlay, "position"),
+                track(overlay, "width"),
+                track(overlay, "height"),
             ],
+            Self::PixelEffectTween {
+                target,
+                effect,
+                parameter,
+                ..
+            } => vec![(
+                target,
+                Cow::Owned(format!("pixel_effect:{effect}:{}", parameter.name())),
+            )],
             Self::Hold { .. } => vec![],
         }
     }
 }
 pub fn validate_channels(instructions: &[Instruction]) -> Result<()> {
-    let mut tracks: BTreeMap<(&str, &str), Vec<&Instruction>> = BTreeMap::new();
+    let mut tracks: BTreeMap<(&str, Cow<'static, str>), Vec<&Instruction>> = BTreeMap::new();
     for i in instructions {
         for key in i.operation.writes() {
             tracks.entry(key).or_default().push(i);

@@ -29,10 +29,14 @@ semwright-types.workspace = true
 jsonschema.workspace = true
 png = "0.18.0"
 roxmltree = "0.21.1"
+read-fonts = { version = "=0.47.0", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.5", features = ["fs"] }
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
@@ -40,10 +44,10 @@ tempfile.workspace = true
 semwright-recipes.workspace = true
 semwright-registry.workspace = true
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dev-dependencies]
 semwright-backend-api.workspace = true
 semwright-core.workspace = true
-semwright-driver-host.workspace = true
+semwright-driver-host = { workspace = true, features = ["tool-failure-diagnostics"] }
 semwright-policy.workspace = true
 
 [lints]

@@ -8,24 +8,48 @@ const nativeAuthoring = fs.readFileSync(new URL('../../../composition/motion/nat
 
 test('runtime dependencies use exact versions', () => {
   for (const [name, version] of Object.entries({...pkg.dependencies, ...pkg.devDependencies})) {
-    assert.match(version, /^\d+\.\d+\.\d+$/, `${name} must use an exact version`);
+    if (name === '@semwright/motion-canvas-vite-plugin') {
+      assert.equal(version, 'file:vendor/semwright-motion-canvas-vite-plugin-3.17.2-semwright.1.tgz');
+      const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url)));
+      const provenance = JSON.parse(fs.readFileSync(new URL('../vendor/motion-canvas-vite-plugin.provenance.json', import.meta.url)));
+      const pinned = lock.packages['node_modules/' + name];
+      assert.equal(pinned.version, '3.17.2-semwright.1');
+      assert.equal(pinned.resolved, version);
+      assert.equal(pinned.integrity, provenance.archive.integrity);
+      assert.match(pinned.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/);
+      assert.notEqual(pinned.link, true);
+    } else {
+      assert.match(version, /^\d+\.\d+\.\d+$/, `${name} must use an exact version`);
+    }
   }
   assert.equal(pkg.engines.node, '22.22.0');
   assert.equal(pkg.dependencies['@motion-canvas/core'], '3.17.2');
   assert.equal(pkg.dependencies.playwright, '1.61.1');
 });
 
-test('render harness is bound to Driver Host, runtime-bundle Firefox, and local origin', () => {
+test('render harness is bound to Driver Host, runtime-bundle browser, and local origin', () => {
   assert.ok(render.includes('SEMWRIGHT_DRIVER_SANDBOX'));
   assert.ok(render.includes('landlock-bwrap-v1'));
+  assert.ok(render.includes('windows-appcontainer-job-v1'));
+  assert.ok(render.includes("if (process.platform !== 'win32') await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), 'dir');"));
+  assert.ok(render.includes('runtimeModulesPlugin(runtimeRoot)'));
   assert.ok(render.includes('buildForEditor:true'));
+  assert.ok(render.includes('project:normalizePath(projectEntry)'));
+  assert.ok(render.includes("await import(motionPluginEntry)"));
   assert.ok(render.includes('firefox.launchPersistentContext'));
   assert.ok(render.includes('context.pages()[0]'));
   assert.ok(!render.includes('context.newPage()'));
   assert.ok(render.includes('const runtimeRoot = await fs.realpath(process.cwd())'));
+  assert.ok(render.includes("const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;"));
   assert.ok(render.includes("process.env.PLAYWRIGHT_BROWSERS_PATH = '0'"));
   assert.ok(render.includes("await import('playwright')"));
-  assert.ok(render.includes("containedFile(runtimeRoot, firefox.executablePath(), 'Firefox executable')"));
+  assert.ok(render.includes("containedFile(runtimeRoot, browserPath, `${engine} executable`)"));
+  assert.ok(render.includes('chromiumHeadlessShellPath(chromium.executablePath())'));
+  // Only Windows selects the Chromium engine.
+  assert.ok(render.includes("const engine = process.platform === 'win32' ? 'chromium' : 'firefox';"));
+  assert.ok(render.includes('chromium.launchPersistentContext'));
+  assert.ok(render.includes("'--disable-gpu','--enable-features=NetworkServiceInProcess2'"));
+  assert.ok(render.includes('chromiumSandbox:false'));
   assert.ok(render.includes('executablePath:browser'));
   assert.ok(!render.includes('a.browser'));
   assert.ok(render.includes("'project-root'"));
@@ -35,6 +59,7 @@ test('render harness is bound to Driver Host, runtime-bundle Firefox, and local 
   assert.ok(render.includes('escapes runtime bundle'));
   assert.ok(render.includes("MOZ_DISABLE_CONTENT_SANDBOX:'1'"));
   assert.ok(render.includes("'dom.ipc.forkserver.enable':false"));
+  // Firefox stays the Linux engine; Chromium is the Windows engine.
   assert.ok(!render.includes('MOZ_FORCE_DISABLE_E10S'));
   assert.ok(!render.includes('MOZ_WEBRENDER'));
   assert.ok(!render.includes('connectOverCDP'));
@@ -43,9 +68,9 @@ test('render harness is bound to Driver Host, runtime-bundle Firefox, and local 
   assert.ok(render.includes("route.abort('blockedbyclient')"));
 });
 
-test('render harness reports bounded state when browser rendering stalls', () => {
+test('render harness retains bounded diagnostics when browser rendering stalls', () => {
   assert.ok(render.includes("phase:'created'"));
-  assert.ok(render.includes('render wait failed:'));
+  assert.ok(render.includes("failurePhase='render_wait_timeout'"));
   assert.ok(render.includes('diagnostics.length < 32'));
 });
 
@@ -84,7 +109,8 @@ test('authoring font evidence is derived from pinned Fontsource resources and br
   assert.ok(render.includes('unicode-range'));
   assert.ok(render.includes('await fonts.ready'));
   assert.ok(render.includes('await loadPinnedFontFaces(document.fonts'));
-  assert.ok(render.includes('document.fonts.check'));
+  assert.ok(render.includes("if (fonts.check(descriptor, requestedSample) !== true) throw new Error('pinned font check failed after load');"));
+  assert.ok(render.includes("if (fonts.check(descriptor, request.sample) !== true) throw new Error('pinned font check failed after ready');"));
   assert.ok(render.includes('font_resources_sha256'));
   assert.ok(!render.includes('font_ready:known(true)'));
 });
@@ -96,7 +122,7 @@ test('native styled text preserves Motion Canvas public Txt layout contract', ()
 });
 
 test('native observation never forces layout geometry before the native draw', () => {
-  const renderIndex=nativeAuthoring.indexOf('const result=render(context);');
+  const renderIndex=nativeAuthoring.indexOf('const result=observeNativeRender(n,context,reg,()=>render(context));');
   const matrixIndex=nativeAuthoring.indexOf('const matrix=context.getTransform().multiply(n.localToParent());');
   const bboxIndex=nativeAuthoring.indexOf('const box=n.cacheBBox();');
   assert.ok(renderIndex>=0);
@@ -108,7 +134,8 @@ test('native observation never forces layout geometry before the native draw', (
 });
 
 test('terminal authored shots stay visible through the final half-open frame', () => {
-  assert.ok(nativeAuthoring.includes("if(Math.abs(sec(shot.end)-end)>1e-9)root.opacity(0)"));
+  assert.match(nativeAuthoring, /if\(begin>lastTick\+1e-9\)return;/);
+  assert.match(nativeAuthoring, /if\(finish<=lastTick\+1e-9\)\{\s*yield\* atNativeFrame\(finish\);\s*root\.opacity\(0\);/);
   assert.ok(nativeAuthoring.includes("time<sec(r.data.end)-1e-9"));
 });
 

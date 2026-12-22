@@ -36,6 +36,10 @@ pub enum ProviderSignal {
         kind: String,
         payload: Value,
     },
+    /// A plugin asks to connect to this provider. Only the person at the desktop may answer.
+    PairingRequested(semwright_types::PairingPrompt),
+    /// The plugin holding this token disconnected on purpose and must be approved again.
+    PairingForgotten(semwright_types::DeviceToken),
     Progress {
         request_id: String,
         progress: JobProgress,
@@ -52,6 +56,17 @@ pub struct ProviderInterfaces {
     pub health: bool,
     /// Provider can emit broker-internal NativeTarget markers and validate them before reuse.
     pub native_refs: bool,
+}
+/// Issued only by the canonical Core for an already admitted invocation.
+/// Host retains the lease until matched release or confirmed owned-process exit.
+pub trait OwnerOperationLease: Send + Sync {
+    fn check_current(&self) -> Result<()>;
+    fn closing(&self) -> CancellationToken;
+    /// Immutable identity from the admitted Core binding; never a path or ACL.
+    fn logical_mount(&self) -> &str;
+}
+pub trait OwnerOperationAuthority: Send + Sync {
+    fn acquire(&self) -> Result<Box<dyn OwnerOperationLease>>;
 }
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -94,6 +109,18 @@ pub trait Provider: Send + Sync {
         descriptor: &CommandDescriptor,
         args: &Value,
     ) -> Result<Value>;
+    fn supports_owner_operation_permits(&self) -> bool {
+        false
+    }
+    async fn execute_with_owner_scope(
+        &self,
+        context: &Context,
+        descriptor: &CommandDescriptor,
+        args: &Value,
+        _scope: Option<Arc<dyn OwnerOperationAuthority>>,
+    ) -> Result<Value> {
+        self.execute(context, descriptor, args).await
+    }
     fn emits_native_refs(&self) -> bool {
         self.interfaces().native_refs
     }
@@ -103,11 +130,40 @@ pub trait Provider: Send + Sync {
             "Provider does not validate native references",
         ))
     }
+    /// See [`Backend::app_identity`].
+    async fn app_identity(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
+    /// See [`Backend::app_named`].
+    async fn app_named(&self, _app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
+    /// See [`Backend::ui_action_target`].
+    async fn ui_action_target(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<crate::UiActionTarget>> {
+        Ok(None)
+    }
     async fn is_focused(&self, _target: &NativeTarget) -> Result<bool> {
         Ok(false)
     }
     async fn shutdown(&self) -> Result<()> {
         Ok(())
+    }
+    /// Deliver the person's answer to a pairing request this provider raised.
+    async fn pairing_decision(
+        &self,
+        _id: &str,
+        _answer: semwright_types::PairingAnswer,
+    ) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "Provider does not accept pairing decisions",
+        ))
     }
 }
 /// Compatibility boundary: existing Linux and application backends are providers, not rewritten drivers.
@@ -185,6 +241,21 @@ impl Provider for NativeProvider {
     }
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
         self.backend.validate(target).await
+    }
+    async fn app_identity(
+        &self,
+        target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        self.backend.app_identity(target).await
+    }
+    async fn app_named(&self, app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        self.backend.app_named(app).await
+    }
+    async fn ui_action_target(
+        &self,
+        target: &NativeTarget,
+    ) -> Result<Option<crate::UiActionTarget>> {
+        self.backend.ui_action_target(target).await
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         self.backend.is_focused(target).await

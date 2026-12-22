@@ -16,8 +16,6 @@ use semwright_video_domain::support::VideoOperation;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
-    path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
 pub const VERSION: &str = "0.1.0";
@@ -172,6 +170,12 @@ impl App {
             }
             return Err(error);
         }
+        if command == crate::runtime::AUDIO_DERIVATIVE_COMMAND
+            && let Err(mut error) = crate::runtime::validate_audio_derivative_result(value)
+        {
+            error.outcome_known = false;
+            return Err(error);
+        }
         if value.encode().len() > 900_000 {
             let mut error = Error::limit("Result exceeds response frame budget");
             error.outcome_known = !capability.mutates();
@@ -218,8 +222,7 @@ impl App {
             let attempt = (|| -> Result<bool> {
                 let root = self.roots.get(&pin.root).ok_or_else(Error::stale)?;
                 let file = root.read_file(&pin.path, crate::xml::MAX_XML as u64)?;
-                let m = file.metadata()?;
-                if m.ino() != pin.inode || m.dev() != pin.device {
+                if crate::fs::identity(&file)? != (pin.device, pin.inode) {
                     return Ok(false);
                 }
                 let (hash, _) = reader_hash(file, crate::xml::MAX_XML as u64)?;
@@ -300,7 +303,7 @@ impl App {
                     .get(root_name)
                     .ok_or_else(|| Error::new("Unavailable", "Project mount is absent"))?;
                 let mut file = root.read_file(path, crate::xml::MAX_XML as u64)?;
-                let m = file.metadata()?;
+                let (device, inode) = crate::fs::identity(&file)?;
                 let mut bytes = vec![];
                 (&mut file)
                     .take(crate::xml::MAX_XML as u64 + 1)
@@ -316,13 +319,14 @@ impl App {
                         root: root_name.into(),
                         path: path.into(),
                         sha256: sha256(&bytes),
-                        device: m.dev(),
-                        inode: m.ino(),
+                        device,
+                        inode,
                     }),
                 );
             }
             "frames.encode" => return self.frames_encode(a),
             "av.mux" => return self.av_mux(a),
+            "audio.derive" => return self.audio_derive(a),
             "av.caption_pixels.verify" => return self.av_caption_pixels_verify(a),
             "sync.probe" => return self.sync_probe(a),
             "render.profiles" => {
@@ -1403,7 +1407,7 @@ impl App {
                 "Native caption owner output root is unavailable",
             )
         })?;
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
+        let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
         for (path, expected_hash, expected_bytes, staged_name) in [
             (source_path, source_sha, source_bytes, "original.mkv"),
             (master_path, master_sha, master_bytes, "master.mp4"),
@@ -1450,7 +1454,7 @@ impl App {
             )
         })?;
         let cancel = AtomicBool::new(false);
-        let metadata_work = PrivateDir::new(Path::new("/tmp"))?;
+        let metadata_work = PrivateDir::new(&crate::fs::scratch_base())?;
         let original =
             runtime.probe(inputs.path(), metadata_work.path(), "original.mkv", &cancel)?;
         let final_media =
@@ -1570,6 +1574,253 @@ impl App {
         ))
     }
 
+    fn audio_derive(&self, a: &Value) -> Result<Value> {
+        use crate::runtime::{
+            AUDIO_DERIVATIVE_METADATA_LIMIT, AudioDerivativeExecution, AudioDerivativeProfile,
+            finish_audio_derivative_original, preflight_audio_derivative_custody,
+            retain_audio_derivative_original,
+        };
+        let profile = AudioDerivativeProfile::parse(a.str("profile")?)?;
+        let source = a.get("source")?;
+        if source.str("root")? != "media" {
+            return Err(Error::new(
+                "PermissionDenied",
+                "Audio derivative source must use the delegated media Root",
+            ));
+        }
+        let path = source.str("path")?;
+        crate::fs::validate_relative(path)?;
+        let expected_sha256 = source.str("sha256")?;
+        if !valid_digest(expected_sha256) {
+            return Err(Error::invalid("Audio source digest is malformed"));
+        }
+        let expected_bytes = source.uint("size_bytes")?;
+        if expected_bytes < 44 || expected_bytes > profile.input_limit() as u64 {
+            return Err(Error::limit(
+                "Audio source byte expectation exceeds its profile",
+            ));
+        }
+        let frames = source.uint("sample_frames")?;
+        profile.output_frames(frames)?;
+        let layout = profile.source_layout();
+        if source.uint("sample_rate")? != u64::from(layout.0)
+            || source.uint("channels")? != u64::from(layout.1)
+        {
+            return Err(Error::unsupported(
+                "Audio source expectation differs from the selected profile",
+            ));
+        }
+        let output_path = a.str("output_path")?;
+        let output = self
+            .roots
+            .get("output")
+            .ok_or_else(|| Error::new("PermissionDenied", "Audio output Root is absent"))?;
+        preflight_audio_derivative_custody(output, output_path, false)?;
+        let media = self
+            .roots
+            .get("media")
+            .ok_or_else(|| Error::new("PermissionDenied", "Audio media Root is absent"))?;
+        let bytes = media.read(path, profile.input_limit())?;
+        if bytes.len() as u64 != expected_bytes || sha256(&bytes) != expected_sha256 {
+            return Err(Error::new(
+                "StaleReference",
+                "Audio source bytes changed before conversion",
+            ));
+        }
+        let observed_source = profile.inspect_source(&bytes, frames)?;
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            Error::new(
+                "Unavailable",
+                "Audio derivation requires the existing pinned confined FFmpeg runtime",
+            )
+        })?;
+        let mut phase = "source-validated";
+        let mut mutation_started = false;
+        let mut source_artifact: Option<crate::fs::Artifact> = None;
+        let mut output_original: Option<crate::fs::Artifact> = None;
+        let mut published: Option<crate::fs::Artifact> = None;
+        let mut output_absence_observed = false;
+        let mut output_capture_error = None;
+        let original = (|| -> Result<Value> {
+            let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
+            let work = PrivateDir::new(&crate::fs::scratch_base())?;
+            let mut staged = inputs.create("source.wav")?;
+            staged.write_all(&bytes)?;
+            staged.flush()?;
+            staged.sync_all()?;
+            drop(staged);
+            inputs.seal("source.wav")?;
+            let input_root = Root::open(inputs.path(), true, false)?;
+            if input_root.read("source.wav", profile.input_limit())? != bytes {
+                return Err(Error::new(
+                    "StaleReference",
+                    "Staged audio source differs from its original",
+                ));
+            }
+            phase = "source-original-publication";
+            mutation_started = true;
+            source_artifact = Some(output.publish_verified(
+                "output",
+                &format!("{output_path}.audio-derive.source.original.wav"),
+                bytes.as_slice(),
+                profile.input_limit() as u64,
+                expected_sha256,
+                expected_bytes,
+            )?);
+            let native = runtime.derive_audio(
+                AudioDerivativeExecution {
+                    inputs: inputs.path(),
+                    work: work.path(),
+                    output,
+                    output_path,
+                    source_sha256: expected_sha256,
+                    profile,
+                },
+                &AtomicBool::new(false),
+            );
+            phase = "output-original-read";
+            let candidate = (|| -> Result<Vec<u8>> {
+                let root = Root::open(work.path(), true, false)?;
+                let candidate = match root.read("derived.wav", profile.output_limit()) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        output_absence_observed = error.code == "NotFound";
+                        return Err(error);
+                    }
+                };
+                output_original = Some(retain_audio_derivative_original(
+                    output,
+                    &format!("{output_path}.audio-derive.output.original.wav"),
+                    &candidate,
+                    profile.output_limit(),
+                )?);
+                Ok(candidate)
+            })();
+            if let Err(error) = &candidate {
+                output_capture_error = Some(serde_json::json!({
+                    "code":error.code,"message":error.message,"outcome_known":error.outcome_known
+                }));
+            }
+            // Retain a returned partial/empty candidate even when FFmpeg failed.
+            // Failure to capture it must never replace the original native error.
+            // The native invocation remains the first causal error even though
+            // the separate candidate readback was attempted afterwards.
+            if native.is_err() {
+                phase = "native-conversion";
+            }
+            let native = native?;
+            let candidate = candidate?;
+            phase = "source-revalidation";
+            if input_root.read("source.wav", profile.input_limit())? != bytes
+                || media.read(path, profile.input_limit())? != bytes
+            {
+                return Err(Error::new(
+                    "StaleReference",
+                    "Original or staged audio changed during conversion",
+                ));
+            }
+            let candidate_sha256 = sha256(&candidate);
+            phase = "output-byte-validation";
+            let observed_target = profile.inspect_target(&candidate, frames)?;
+            if u128::from(observed_source.sample_frames) * u128::from(observed_target.sample_rate)
+                != u128::from(observed_target.sample_frames)
+                    * u128::from(observed_source.sample_rate)
+            {
+                return Err(Error::new(
+                    "Conflict",
+                    "Audio derivative does not conserve exact duration",
+                ));
+            }
+            phase = "final-publication";
+            published = Some(output.publish_verified(
+                "output",
+                output_path,
+                candidate.as_slice(),
+                profile.output_limit() as u64,
+                &candidate_sha256,
+                candidate.len() as u64,
+            )?);
+            let artifact = published
+                .as_ref()
+                .ok_or_else(|| Error::new("Internal", "Audio Artifact absent"))?;
+            if output.digest(output_path, profile.output_limit() as u64)? != artifact.sha256 {
+                return Err(Error::new(
+                    "StaleReference",
+                    "Published audio derivative changed before readback",
+                ));
+            }
+            phase = "validated-and-published";
+            Ok(obj([
+                ("schema", "semwright.mlt-audio-derivative/1".into()),
+                ("profile", profile.id().into()),
+                ("source_sha256", expected_sha256.into()),
+                ("recipe_sha256", native.recipe_sha256.into()),
+                ("runtime_sha256", native.runtime_sha256.into()),
+                ("source", observed_source.json()),
+                ("target", observed_target.json()),
+                ("artifact", artifact.json()),
+                (
+                    "original_source",
+                    source_artifact
+                        .as_ref()
+                        .ok_or_else(|| Error::new("Internal", "Audio original source absent"))?
+                        .json(),
+                ),
+                (
+                    "original_output",
+                    output_original
+                        .as_ref()
+                        .ok_or_else(|| Error::new("Internal", "Audio original output absent"))?
+                        .json(),
+                ),
+                (
+                    "process_originals",
+                    array(native.originals.iter().map(crate::fs::Artifact::json)),
+                ),
+                ("process_capture_complete", true.into()),
+            ]))
+        })();
+        let original = original.map_err(|mut error| {
+            if mutation_started {
+                error.outcome_known = false;
+            }
+            error
+        });
+        let identity = |artifact: &crate::fs::Artifact| {
+            serde_json::json!({
+                "root":artifact.root,"path":artifact.path,"sha256":artifact.sha256,"bytes":artifact.bytes
+            })
+        };
+        let terminal = serde_json::json!({
+            "schema":"semwright.audio-derivative-operation-original/1",
+            "profile":profile.id(),"output_path":output_path,
+            "source_sha256":expected_sha256,"source_bytes":expected_bytes,
+            "phase":phase,"mutation_started":mutation_started,
+            "source_original":source_artifact.as_ref().map(identity),
+            "output_original":output_original.as_ref().map(identity),
+            "output_absence_observed":output_absence_observed,
+            "output_capture_error":output_capture_error,
+            "published":published.as_ref().map(identity),
+            "operation_succeeded":original.is_ok(),
+            "original_error":original.as_ref().err().map(|error| serde_json::json!({
+                "code":error.code,"message":error.message,"outcome_known":error.outcome_known
+            })),
+            "native_execution_retried":false,"physical_acceptance":false
+        });
+        let retained = serde_json::to_vec(&terminal)
+            .map_err(|_| Error::invalid("Audio operation terminal serialization failed"))
+            .and_then(|bytes| {
+                retain_audio_derivative_original(
+                    output,
+                    &format!("{output_path}.audio-derive.operation.original.json"),
+                    &bytes,
+                    AUDIO_DERIVATIVE_METADATA_LIMIT,
+                )
+            })
+            .map(|_| ());
+        finish_audio_derivative_original(original, retained)
+    }
+
     fn av_mux(&self, a: &Value) -> Result<Value> {
         a.strict(
             &[
@@ -1670,259 +1921,362 @@ impl App {
             return Err(Error::limit("AV mux artifact byte budget"));
         }
 
-        let video_info = self.probe_resource(video_root, video_path)?;
-        let audio_info = self.probe_resource(audio_root, audio_path)?;
-        if !video_info.video
-            || video_info.audio
-            || video_info.width != Some(width)
-            || video_info.height != Some(height)
-            || video_info
-                .frames
-                .is_some_and(|frames| frames != frame_count)
-            || media_frames(&video_info, rate)? != frame_count
-        {
-            return Err(Error::new(
-                "Conflict",
-                "Verified Motion mezzanine does not match the AV delivery profile",
-            ));
-        }
-        if !audio_info.audio
-            || audio_info.video
-            || audio_info.sample_rate != Some(sample_rate)
-            || audio_info.channels != Some(channels)
-            || media_frames(&audio_info, rate)? != frame_count
-        {
-            return Err(Error::new(
-                "Conflict",
-                "Verified audio master does not match 48 kHz stereo AV duration",
-            ));
-        }
-
-        let runtime = self.runtime.as_ref().ok_or_else(|| {
-            Error::new(
-                "Unavailable",
-                "AV mux requires the pinned confined MLT/ffprobe/ffmpeg runtime",
-            )
-        })?;
-        let mut project = Project::new(Profile {
-            width,
-            height,
-            fps: rate,
-            progressive: true,
-            sample_aspect: (1, 1),
-            display_aspect: (width, height),
-            colorspace: 709,
-            audio_channels: u32::from(channels),
-        })?;
-        let range = FrameRange::new(0, frame_count)?;
-        project.assets.insert(
-            "av-video".into(),
-            MediaAsset {
-                id: "av-video".into(),
-                name: "Verified Motion mezzanine".into(),
-                kind: "video".into(),
-                resource: Resource::Scoped {
-                    root: video_root.into(),
-                    path: video_path.into(),
-                },
-                frames: Some(frame_count),
-                service: "avformat".into(),
-                original: None,
-                proxy: None,
-                opaque: false,
-            },
-        );
-        project.assets.insert(
-            "av-audio".into(),
-            MediaAsset {
-                id: "av-audio".into(),
-                name: "Verified final audio master".into(),
-                kind: "audio".into(),
-                resource: Resource::Scoped {
-                    root: audio_root.into(),
-                    path: audio_path.into(),
-                },
-                frames: Some(frame_count),
-                service: "avformat".into(),
-                original: None,
-                proxy: None,
-                opaque: false,
-            },
-        );
-        project.sequences[0].tracks = vec![
-            Track {
-                id: "av-video-track".into(),
-                name: "Video".into(),
-                kind: "video".into(),
-                muted: false,
-                hidden: false,
-                lanes: vec![Timeline {
-                    id: "av-video-lane".into(),
-                    clips: vec![Clip {
-                        id: "av-video-clip".into(),
-                        name: "Verified Motion".into(),
-                        asset: "av-video".into(),
-                        start: 0,
-                        source: range,
-                        effects: vec![],
-                        binding: None,
-                        speed: (1, 1),
-                    }],
-                }],
-                effects: vec![],
-                opaque: false,
-            },
-            Track {
-                id: "av-audio-track".into(),
-                name: "Audio".into(),
-                kind: "audio".into(),
-                muted: false,
-                hidden: false,
-                lanes: vec![Timeline {
-                    id: "av-audio-lane".into(),
-                    clips: vec![Clip {
-                        id: "av-audio-clip".into(),
-                        name: "Verified final mix".into(),
-                        asset: "av-audio".into(),
-                        start: 0,
-                        source: range,
-                        effects: vec![],
-                        binding: None,
-                        speed: (1, 1),
-                    }],
-                }],
-                effects: vec![],
-                opaque: false,
-            },
-        ];
-        project.validate()?;
-        let render_profile = RenderProfile {
-            id: "av-h264-aac",
-            width: Some(width),
-            height: Some(height),
-            video_codec: Some("libx264"),
-            audio_codec: Some("aac"),
-            container: "mp4",
-            extension: "mp4",
-        };
-        let pins = BTreeMap::from([
-            ("av-video".into(), video_sha256.into()),
-            ("av-audio".into(), audio_sha256.into()),
-        ]);
-        let cancel = AtomicBool::new(false);
-        let (artifact, media) = jobs::render_sync_pinned(
-            runtime,
-            project,
-            "sequence0",
-            &render_profile,
-            output_path,
-            self.roots.as_ref(),
-            &cancel,
-            &pins,
-            max_bytes,
-        )?;
-        if !media.video
-            || !media.audio
-            || media.width != Some(width)
-            || media.height != Some(height)
-            || media.frames.is_some_and(|frames| frames != frame_count)
-            || media.sample_rate != Some(sample_rate)
-            || media.channels != Some(channels)
-            || media.audio_sample_frames.is_none()
-            || media_frames(&media, rate)? != frame_count
-            || !media.codecs.iter().any(|codec| codec == "h264")
-            || !media.codecs.iter().any(|codec| codec == "aac")
-        {
-            return Err(Error::new(
-                "BackendFailed",
-                "Encoded AV master failed post-mux stream/profile verification",
-            ));
-        }
         let output_root = self
             .roots
             .get("output")
             .ok_or_else(|| Error::new("PermissionDenied", "AV output root absent"))?;
-        let mut master = output_root.read_file(output_path, max_bytes)?;
-        let decode_inputs = PrivateDir::new(Path::new("/tmp"))?;
-        let decode_work = PrivateDir::new(Path::new("/tmp"))?;
-        let mut staged = decode_inputs.create("master.mp4")?;
-        let mut staged_hash = Sha256::new();
-        let mut staged_bytes = 0u64;
-        let mut buffer = [0u8; 65_536];
-        loop {
-            let count = master.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            staged_bytes = staged_bytes
-                .checked_add(count as u64)
-                .filter(|size| *size <= max_bytes)
-                .ok_or_else(|| Error::limit("AV master decode snapshot exceeds byte budget"))?;
-            staged_hash.update(&buffer[..count]);
-            staged.write_all(&buffer[..count])?;
-        }
-        staged.flush()?;
-        staged.sync_all()?;
-        drop(staged);
-        if staged_hash.finish() != artifact.sha256 {
-            return Err(Error::new(
-                "StaleReference",
-                "Published AV master changed before final-audio decode",
-            ));
-        }
-        decode_inputs.seal("master.mp4")?;
-        let decoded_media = runtime.extract_audio(
-            decode_inputs.path(),
-            decode_work.path(),
-            "master.mp4",
-            sample_rate,
-            channels,
-            &cancel,
+        let auxiliary_scope = format!("{output_path}.av-aux");
+        let (mut auxiliary_inputs, mut auxiliary_work) =
+            output_root.create_original_workspaces(&auxiliary_scope)?;
+        let auxiliary_input_root = auxiliary_inputs.owned_root(true, false)?;
+        let auxiliary_work_root = auxiliary_work.owned_root(true, true)?;
+        let mut raw_originals = crate::originals::VideoOriginals::new_av_auxiliary(
+            output_root,
+            &auxiliary_work_root,
+            output_path,
+            max_bytes,
         )?;
-        let decoded_path = format!(
-            "{}.decoded.wav",
-            output_path
-                .strip_suffix(".mp4")
-                .ok_or_else(|| Error::invalid("AV master path lost .mp4 suffix"))?
-        );
-        let decoded_source = Root::open(decode_work.path(), true, false)?
-            .read_file("decoded-audio.wav", max_bytes)?;
-        let decoded_artifact =
-            output_root.publish("output", &decoded_path, decoded_source, max_bytes)?;
+        raw_originals.declare_workspaces(
+            &auxiliary_inputs,
+            &auxiliary_work,
+            &[
+                ("video-probe.bin".into(), jobs::MAX_MEDIA_BYTES + 1),
+                ("audio-probe.bin".into(), jobs::MAX_MEDIA_BYTES + 1),
+                ("master.mp4".into(), max_bytes),
+            ],
+        )?;
+        let mut process_originals_complete = true;
+        let mut completed_process_groups = 0usize;
+        let mut process_secondary_errors = Vec::new();
+        let mut master_sha256 = None;
+        // The original two probes, render, audio extraction and publication
+        // all finish inside this Result before either persistent owner drops.
+        let original = (|| -> Result<Value> {
+            let video_info = self.probe_owned_av_resource(
+                video_root,
+                video_path,
+                video_sha256,
+                "video-probe.bin",
+                0,
+                output_root,
+                &auxiliary_scope,
+                &auxiliary_inputs,
+                &auxiliary_work,
+                &auxiliary_input_root,
+                &auxiliary_work_root,
+                &mut process_originals_complete,
+                &mut completed_process_groups,
+                &mut process_secondary_errors,
+            )?;
+            let audio_info = self.probe_owned_av_resource(
+                audio_root,
+                audio_path,
+                audio_sha256,
+                "audio-probe.bin",
+                1,
+                output_root,
+                &auxiliary_scope,
+                &auxiliary_inputs,
+                &auxiliary_work,
+                &auxiliary_input_root,
+                &auxiliary_work_root,
+                &mut process_originals_complete,
+                &mut completed_process_groups,
+                &mut process_secondary_errors,
+            )?;
+            if !video_info.video
+                || video_info.audio
+                || video_info.codecs.len() != 1
+                || video_info.codecs[0] != "ffv1"
+                || video_info.width != Some(width)
+                || video_info.height != Some(height)
+                || video_info
+                    .frames
+                    .is_some_and(|frames| frames != frame_count)
+                || media_frames(&video_info, rate)? != frame_count
+            {
+                return Err(Error::new(
+                    "Conflict",
+                    "Verified Motion mezzanine does not match the AV delivery profile",
+                ));
+            }
+            if !audio_info.audio
+                || audio_info.video
+                || audio_info.sample_rate != Some(sample_rate)
+                || audio_info.channels != Some(channels)
+                || media_frames(&audio_info, rate)? != frame_count
+            {
+                return Err(Error::new(
+                    "Conflict",
+                    "Verified audio master does not match 48 kHz stereo AV duration",
+                ));
+            }
 
-        Ok(obj([
-            ("artifact", artifact.json()),
-            ("decoded_audio", decoded_artifact.json()),
-            ("decoded_audio_media", decoded_media.json()),
-            (
-                "decoded_audio_sample_frames",
-                decoded_media
-                    .audio_sample_frames
-                    .ok_or_else(|| {
-                        Error::new(
-                            "BackendFailed",
-                            "Decoded final audio WAV sample count missing",
-                        )
-                    })?
-                    .into(),
-            ),
-            ("profile", "h264-aac-mp4".into()),
-            ("frame_count", frame_count.into()),
-            ("fps_num", u64::from(rate.num).into()),
-            ("fps_den", u64::from(rate.den).into()),
-            ("sample_rate", u64::from(sample_rate).into()),
-            ("channels", u64::from(channels).into()),
-            (
-                "audio_sample_frames",
-                media
-                    .audio_sample_frames
-                    .ok_or_else(|| Error::new("BackendFailed", "Final audio sample count missing"))?
-                    .into(),
-            ),
-            ("media", media.json()),
-            ("video_sha256", video_sha256.into()),
-            ("audio_sha256", audio_sha256.into()),
-        ]))
+            let runtime = self.runtime.as_ref().ok_or_else(|| {
+                Error::new(
+                    "Unavailable",
+                    "AV mux requires the pinned confined MLT/ffprobe/ffmpeg runtime",
+                )
+            })?;
+            let mut project = Project::new(Profile {
+                width,
+                height,
+                fps: rate,
+                progressive: true,
+                sample_aspect: (1, 1),
+                display_aspect: (width, height),
+                colorspace: 709,
+                audio_channels: u32::from(channels),
+            })?;
+            let range = FrameRange::new(0, frame_count)?;
+            project.assets.insert(
+                "av-video".into(),
+                MediaAsset {
+                    id: "av-video".into(),
+                    name: "Verified Motion mezzanine".into(),
+                    kind: "video".into(),
+                    resource: Resource::Scoped {
+                        root: video_root.into(),
+                        path: video_path.into(),
+                    },
+                    frames: Some(frame_count),
+                    service: "avformat".into(),
+                    original: None,
+                    proxy: None,
+                    opaque: false,
+                },
+            );
+            project.assets.insert(
+                "av-audio".into(),
+                MediaAsset {
+                    id: "av-audio".into(),
+                    name: "Verified final audio master".into(),
+                    kind: "audio".into(),
+                    resource: Resource::Scoped {
+                        root: audio_root.into(),
+                        path: audio_path.into(),
+                    },
+                    frames: Some(frame_count),
+                    service: "avformat".into(),
+                    original: None,
+                    proxy: None,
+                    opaque: false,
+                },
+            );
+            project.sequences[0].tracks = vec![
+                Track {
+                    id: "av-video-track".into(),
+                    name: "Video".into(),
+                    kind: "video".into(),
+                    muted: false,
+                    hidden: false,
+                    lanes: vec![Timeline {
+                        id: "av-video-lane".into(),
+                        clips: vec![Clip {
+                            id: "av-video-clip".into(),
+                            name: "Verified Motion".into(),
+                            asset: "av-video".into(),
+                            start: 0,
+                            source: range,
+                            effects: vec![],
+                            binding: None,
+                            speed: (1, 1),
+                        }],
+                    }],
+                    effects: vec![],
+                    opaque: false,
+                },
+                Track {
+                    id: "av-audio-track".into(),
+                    name: "Audio".into(),
+                    kind: "audio".into(),
+                    muted: false,
+                    hidden: false,
+                    lanes: vec![Timeline {
+                        id: "av-audio-lane".into(),
+                        clips: vec![Clip {
+                            id: "av-audio-clip".into(),
+                            name: "Verified final mix".into(),
+                            asset: "av-audio".into(),
+                            start: 0,
+                            source: range,
+                            effects: vec![],
+                            binding: None,
+                            speed: (1, 1),
+                        }],
+                    }],
+                    effects: vec![],
+                    opaque: false,
+                },
+            ];
+            project.validate()?;
+            let render_profile = RenderProfile {
+                id: "av-h264-aac",
+                width: Some(width),
+                height: Some(height),
+                video_codec: Some("libx264"),
+                audio_codec: Some("aac"),
+                container: "mp4",
+                extension: "mp4",
+            };
+            let pins = BTreeMap::from([
+                ("av-video".into(), video_sha256.into()),
+                ("av-audio".into(), audio_sha256.into()),
+            ]);
+            let cancel = AtomicBool::new(false);
+            let native = jobs::render_sync_pinned(
+                runtime,
+                project,
+                "sequence0",
+                &render_profile,
+                output_path,
+                self.roots.as_ref(),
+                &cancel,
+                &pins,
+                max_bytes,
+            )?;
+            let jobs::RenderedOutput {
+                artifact,
+                media,
+                native_input,
+                native_input_sources,
+                color_observation,
+            } = native;
+            master_sha256 = Some(artifact.sha256.clone());
+            let native_input =
+                native_input.ok_or_else(|| Error::invalid("AV native input was not retained"))?;
+            let color_observation = color_observation
+                .ok_or_else(|| Error::invalid("AV full video observation missing"))?;
+            if !media.video
+                || !media.audio
+                || media.width != Some(width)
+                || media.height != Some(height)
+                || media.frames.is_some_and(|frames| frames != frame_count)
+                || media.sample_rate != Some(sample_rate)
+                || media.channels != Some(channels)
+                || media.audio_sample_frames.is_none()
+                || media_frames(&media, rate)? != frame_count
+                || !media.codecs.iter().any(|codec| codec == "h264")
+                || !media.codecs.iter().any(|codec| codec == "aac")
+            {
+                return Err(Error::new(
+                    "BackendFailed",
+                    "Encoded AV master failed post-mux stream/profile verification",
+                ));
+            }
+            let mut master = output_root.read_file(output_path, max_bytes)?;
+            let mut staged = auxiliary_inputs.create("master.mp4")?;
+            let mut staged_hash = Sha256::new();
+            let mut staged_bytes = 0u64;
+            let mut buffer = [0u8; 65_536];
+            loop {
+                let count = master.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                staged_bytes = staged_bytes
+                    .checked_add(count as u64)
+                    .filter(|size| *size <= max_bytes)
+                    .ok_or_else(|| Error::limit("AV master decode snapshot exceeds byte budget"))?;
+                staged_hash.update(&buffer[..count]);
+                staged.write_all(&buffer[..count])?;
+            }
+            staged.flush()?;
+            staged.sync_all()?;
+            drop(staged);
+            if staged_hash.finish() != artifact.sha256 {
+                return Err(Error::new(
+                    "StaleReference",
+                    "Published AV master changed before final-audio decode",
+                ));
+            }
+            auxiliary_inputs.seal("master.mp4")?;
+            let custody = crate::runtime::Ffv1ProcessCustody::with_owned_work(
+                output_root,
+                &auxiliary_scope,
+                &artifact.sha256,
+                crate::originals::VideoOriginalKind::AvAudioDecode,
+                &auxiliary_work_root,
+            )?;
+            let decoded = runtime.extract_audio_observed(
+                auxiliary_inputs.path(),
+                auxiliary_work.path(),
+                "master.mp4",
+                sample_rate,
+                channels,
+                &cancel,
+                max_bytes,
+                Some(&custody),
+            );
+            let decoded = custody.complete(decoded);
+            process_originals_complete &= custody.original_capture_complete();
+            completed_process_groups += 1;
+            if let Some(error) = custody.secondary_report() {
+                process_secondary_errors.push(error);
+            }
+            let decoded_media = decoded?;
+            let decoded_path = format!(
+                "{}.decoded.wav",
+                output_path
+                    .strip_suffix(".mp4")
+                    .ok_or_else(|| Error::invalid("AV master path lost .mp4 suffix"))?
+            );
+            let decoded_source = auxiliary_work_root.read_file("decoded-audio.wav", max_bytes)?;
+            let decoded_artifact =
+                output_root.publish("output", &decoded_path, decoded_source, max_bytes)?;
+
+            Ok(obj([
+                ("artifact", artifact.json()),
+                ("native_input", native_input.json()),
+                (
+                    "native_input_sources",
+                    array(native_input_sources.iter().map(crate::fs::Artifact::json)),
+                ),
+                ("color_observation", color_observation.json()),
+                ("decoded_audio", decoded_artifact.json()),
+                ("decoded_audio_media", decoded_media.json()),
+                (
+                    "decoded_audio_sample_frames",
+                    decoded_media
+                        .audio_sample_frames
+                        .ok_or_else(|| {
+                            Error::new(
+                                "BackendFailed",
+                                "Decoded final audio WAV sample count missing",
+                            )
+                        })?
+                        .into(),
+                ),
+                ("profile", "h264-aac-mp4".into()),
+                ("frame_count", frame_count.into()),
+                ("fps_num", u64::from(rate.num).into()),
+                ("fps_den", u64::from(rate.den).into()),
+                ("sample_rate", u64::from(sample_rate).into()),
+                ("channels", u64::from(channels).into()),
+                (
+                    "audio_sample_frames",
+                    media
+                        .audio_sample_frames
+                        .ok_or_else(|| {
+                            Error::new("BackendFailed", "Final audio sample count missing")
+                        })?
+                        .into(),
+                ),
+                ("media", media.json()),
+                ("video_sha256", video_sha256.into()),
+                ("audio_sha256", audio_sha256.into()),
+            ]))
+        })();
+        raw_originals.finish(
+            original,
+            master_sha256.as_deref(),
+            process_originals_complete && completed_process_groups == 3,
+            &process_secondary_errors,
+            &mut auxiliary_inputs,
+            &mut auxiliary_work,
+            &auxiliary_input_root,
+            &auxiliary_work_root,
+        )
     }
 
     fn frames_encode(&self, a: &Value) -> Result<Value> {
@@ -1987,6 +2341,7 @@ impl App {
             .get("plan")
             .and_then(serde_json::Value::as_object)
             .ok_or_else(|| Error::invalid("Motion frame manifest omitted render plan"))?;
+        crate::color::require_srgb_plan(plan)?;
         let required_u64 = |name: &str| -> Result<u64> {
             plan.get(name)
                 .and_then(serde_json::Value::as_u64)
@@ -2024,15 +2379,77 @@ impl App {
                 "Motion frame manifest count does not match its render plan",
             ));
         }
+        crate::color::observation_budget(width, height, frame_count)?;
+        let output = self
+            .roots
+            .get("output")
+            .ok_or_else(|| Error::new("Unavailable", "Output mount is absent"))?;
+        if !output.readable || !output.writable {
+            return Err(Error::new(
+                "PermissionDenied",
+                "Complete readback requires readable/writable output",
+            ));
+        }
+        crate::color::preflight_observation_output(
+            output,
+            output_path,
+            width,
+            height,
+            frame_count,
+            false,
+        )?;
         let parent = manifest_path
             .rsplit_once('/')
             .map(|(parent, _)| parent)
             .unwrap_or("");
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let (mut inputs, mut work) = output.create_original_workspaces(output_path)?;
+        let staged_root = inputs.owned_root(true, false)?;
+        let work_root = work.owned_root(true, true)?;
+        let mut raw_originals = crate::originals::VideoOriginals::new(
+            output,
+            &work_root,
+            output_path,
+            (width, height),
+            frame_count,
+            "mezzanine.mkv",
+            crate::originals::VideoOriginalKind::MotionFrames,
+            0,
+        )?;
+        let input_members = (0..frame_count)
+            .map(|index| {
+                first_frame
+                    .checked_add(index)
+                    .map(|number| (format!("{number:06}.png"), 32 * 1024 * 1024))
+                    .ok_or_else(|| Error::limit("Owned Motion input roster overflow"))
+            })
+            .collect::<Result<Vec<(String, u64)>>>()?;
+        raw_originals.declare_workspaces(&inputs, &work, &input_members)?;
+        if work_root.available_bytes_for("mezzanine.mkv")? < raw_originals.required_free_bytes {
+            return Err(Error::limit(
+                "Scratch filesystem lacks complete-readback peak space",
+            ));
+        }
         let mut total = 0u64;
         for (index, frame) in frames.iter().enumerate() {
             let index_u64 = index as u64;
+            let actual_canvas = frame.get("canvas_color").ok_or_else(|| {
+                Error::new(
+                    "Unsupported",
+                    "Original Motion manifest lacks actual canvas color observations",
+                )
+            })?;
+            semwright_driver_motion_canvas::security::validate_canvas_color_evidence(
+                actual_canvas,
+                width,
+                height,
+                "srgb",
+            )
+            .map_err(|_| {
+                Error::new(
+                    "Unsupported",
+                    "Original Motion canvas is not observed sRGB; no color inferred from plan",
+                )
+            })?;
             if frame.get("index").and_then(serde_json::Value::as_u64) != Some(index_u64) {
                 return Err(Error::invalid(
                     "Motion frame manifest index is not contiguous",
@@ -2107,36 +2524,85 @@ impl App {
                 ));
             }
             inputs.seal(&destination_name)?;
+            let original_png = staged_root.read(&destination_name, crate::color::PNG_LIMIT)?;
+            crate::color::inspect_source_png(&original_png, width, height)?;
         }
-        let media = runtime.encode_frames(
-            inputs.path(),
-            work.path(),
-            first_frame,
-            frame_count,
-            fps_num,
-            fps_den,
-            width,
-            height,
-            &AtomicBool::new(false),
+        let cancel = AtomicBool::new(false);
+        // Uses only the already-admitted output Root. Stage originals are
+        // published before PrivateDir drops, including the original error path.
+        let custody = crate::runtime::Ffv1ProcessCustody::with_owned_work(
+            output,
+            output_path,
+            expected_manifest_sha256,
+            crate::originals::VideoOriginalKind::MotionFrames,
+            &work_root,
         )?;
-        let output = self
-            .roots
-            .get("output")
-            .ok_or_else(|| Error::new("Unavailable", "Output mount is absent"))?;
-        let source = Root::open(work.path(), true, false)?.read_file("mezzanine.mkv", max_bytes)?;
-        let artifact = output.publish("output", output_path, source, max_bytes)?;
-        Ok(obj([
-            ("artifact", artifact.json()),
-            ("source_manifest_sha256", expected_manifest_sha256.into()),
-            ("codec", "ffv1".into()),
-            ("container", "matroska".into()),
-            ("frame_count", frame_count.into()),
-            ("width", u64::from(width).into()),
-            ("height", u64::from(height).into()),
-            ("fps_num", u64::from(fps_num).into()),
-            ("fps_den", u64::from(fps_den).into()),
-            ("media", media.json()),
-        ]))
+        let original = (|| -> Result<Value> {
+            let encoded = runtime.encode_frames_observed(
+                inputs.path(),
+                work.path(),
+                first_frame,
+                frame_count,
+                fps_num,
+                fps_den,
+                width,
+                height,
+                &cancel,
+                Some(&custody),
+            )?;
+            let observed = &encoded.observation;
+            let source_binding = serde_json::json!({
+                "source_kind":"motion_canvas_frame_manifest_bytes","root":root_name,
+                "path":manifest_path,"sha256":expected_manifest_sha256,"bytes":manifest_bytes.len(),
+                "source_first_frame":first_frame,
+            });
+            let observation = crate::color::publish_observation(
+                observed,
+                &work_root,
+                output,
+                output_path,
+                source_binding,
+                None,
+                (width, height),
+                fps_num,
+                fps_den,
+                &cancel,
+            )?;
+            let artifact = output.publish_verified(
+                "output",
+                output_path,
+                work_root.read_file("mezzanine.mkv", max_bytes)?,
+                max_bytes,
+                &observed.video_sha256,
+                observed.video_bytes,
+            )?;
+            crate::color::verify_published_video(output, &artifact)?;
+            Ok(obj([
+                ("artifact", artifact.json()),
+                ("color_observation", observation.json()),
+                ("source_manifest_sha256", expected_manifest_sha256.into()),
+                ("codec", "ffv1".into()),
+                ("container", "matroska".into()),
+                ("frame_count", (observed.frames.len() as u64).into()),
+                ("width", u64::from(width).into()),
+                ("height", u64::from(height).into()),
+                ("fps_num", u64::from(fps_num).into()),
+                ("fps_den", u64::from(fps_den).into()),
+                ("media", encoded.media.json()),
+            ]))
+        })();
+        let original = custody.complete(original);
+        let process_secondary_errors = custody.secondary_report().into_iter().collect::<Vec<_>>();
+        raw_originals.finish(
+            original,
+            Some(expected_manifest_sha256),
+            custody.original_capture_complete(),
+            &process_secondary_errors,
+            &mut inputs,
+            &mut work,
+            &staged_root,
+            &work_root,
+        )
     }
 
     fn sync_probe(&self, a: &Value) -> Result<Value> {
@@ -2202,8 +2668,8 @@ impl App {
             .get(root_name)
             .ok_or_else(|| Error::new("PermissionDenied", "Sync media mount absent"))?;
         let mut source = mount.read_file(path, jobs::MAX_MEDIA_BYTES)?;
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
+        let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let mut destination = inputs.create("sync-media.bin")?;
         let mut hasher = Sha256::new();
         let mut copied = 0u64;
@@ -2282,6 +2748,92 @@ impl App {
         ]))
     }
 
+    /// The two AV probes use predeclared output-owned files. The MAX+1 staging
+    /// sentinel remains an original even when its growth check rejects it.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_owned_av_resource(
+        &self,
+        root: &str,
+        path: &str,
+        expected_sha256: &str,
+        basename: &str,
+        slot: usize,
+        output: &Root,
+        auxiliary_scope: &str,
+        inputs: &PrivateDir,
+        work: &PrivateDir,
+        input_root: &Root,
+        work_root: &Root,
+        process_originals_complete: &mut bool,
+        completed_process_groups: &mut usize,
+        process_secondary_errors: &mut Vec<serde_json::Value>,
+    ) -> Result<crate::runtime::MediaInfo> {
+        if !matches!(
+            (slot, basename),
+            (0, "video-probe.bin") | (1, "audio-probe.bin")
+        ) || !matches!(root, "project" | "media" | "output")
+            || !valid_digest(expected_sha256)
+        {
+            return Err(Error::invalid(
+                "Owned AV probe is outside its original closed role",
+            ));
+        }
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            Error::new(
+                "Unavailable",
+                "AV probe requires the pinned confined ffprobe runtime",
+            )
+        })?;
+        let mount = self
+            .roots
+            .get(root)
+            .ok_or_else(|| Error::new("PermissionDenied", "AV media mount absent"))?;
+        let mut source = mount.read_file(path, jobs::MAX_MEDIA_BYTES)?;
+        let mut destination = inputs.create(basename)?;
+        let copied = std::io::copy(
+            &mut (&mut source).take(jobs::MAX_MEDIA_BYTES + 1),
+            &mut destination,
+        )?;
+        if copied > jobs::MAX_MEDIA_BYTES {
+            return Err(Error::limit("Media grew during staging"));
+        }
+        destination.flush()?;
+        destination.sync_all()?;
+        drop(destination);
+        inputs.seal(basename)?;
+        let (staged_sha256, _) = reader_hash(
+            input_root.read_file(basename, jobs::MAX_MEDIA_BYTES)?,
+            jobs::MAX_MEDIA_BYTES,
+        )?;
+        if staged_sha256 != expected_sha256 {
+            return Err(Error::new(
+                "StaleReference",
+                "AV probe source differs from its verified input digest",
+            ));
+        }
+        let custody = crate::runtime::Ffv1ProcessCustody::for_input_probe(
+            output,
+            auxiliary_scope,
+            &staged_sha256,
+            slot,
+            work_root,
+        )?;
+        let original = runtime.probe_observed(
+            inputs.path(),
+            work.path(),
+            basename,
+            &AtomicBool::new(false),
+            Some(&custody),
+        );
+        let original = custody.complete(original);
+        *process_originals_complete &= custody.original_capture_complete();
+        *completed_process_groups += 1;
+        if let Some(error) = custody.secondary_report() {
+            process_secondary_errors.push(error);
+        }
+        original
+    }
+
     fn probe_resource(&self, root: &str, path: &str) -> Result<crate::runtime::MediaInfo> {
         if !matches!(root, "project" | "media" | "output") {
             return Err(Error::new("PermissionDenied", "Media root not granted"));
@@ -2297,8 +2849,8 @@ impl App {
             .get(root)
             .ok_or_else(|| Error::new("PermissionDenied", "Media mount absent"))?;
         let mut file = mount.read_file(path, jobs::MAX_MEDIA_BYTES)?;
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
+        let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let mut dest = inputs.create("probe.bin")?;
         let copied = std::io::copy(&mut (&mut file).take(jobs::MAX_MEDIA_BYTES + 1), &mut dest)?;
         if copied > jobs::MAX_MEDIA_BYTES {
@@ -2545,4 +3097,289 @@ fn media_frames(info: &crate::runtime::MediaInfo, fps: FrameRate) -> Result<u64>
         ));
     }
     Ok(frames as u64)
+}
+
+#[cfg(test)]
+mod audio_derivative_contract_tests {
+    use super::*;
+
+    const COMMAND: &str = "driver.mlt-video.audio.derive";
+
+    fn internal(value: &serde_json::Value) -> Value {
+        crate::json::parse(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    fn source_wav() -> Vec<u8> {
+        let samples = 1_200u32;
+        let data_bytes = samples * 4;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&192_000u32.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        bytes.resize(44 + data_bytes as usize, 0);
+        bytes
+    }
+
+    struct Fixture {
+        _media: tempfile::TempDir,
+        output: tempfile::TempDir,
+        app: App,
+        args: serde_json::Value,
+        original: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let media = tempfile::tempdir().unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let original = source_wav();
+            std::fs::write(media.path().join("source.wav"), &original).unwrap();
+            let roots = BTreeMap::from([
+                (
+                    "media".into(),
+                    Arc::new(
+                        Root::open(&media.path().canonicalize().unwrap(), true, false).unwrap(),
+                    ),
+                ),
+                (
+                    "output".into(),
+                    Arc::new(
+                        Root::open(&output.path().canonicalize().unwrap(), true, true).unwrap(),
+                    ),
+                ),
+            ]);
+            let app = App::new(roots, None).unwrap();
+            let args = serde_json::json!({
+                "profile":"pcm16-stereo48-to-mono16-v1",
+                "source":{"root":"media","path":"source.wav","sha256":sha256(&original),
+                    "size_bytes":original.len(),"sample_rate":48000,"channels":2,"sample_frames":1200},
+                "output_path":"derived.wav"
+            });
+            Self {
+                _media: media,
+                output,
+                app,
+                args,
+                original,
+            }
+        }
+
+        fn call(&mut self, args: &serde_json::Value) -> Result<Value> {
+            let digest = self
+                .app
+                .capabilities
+                .iter()
+                .find(|cap| cap.name == COMMAND)
+                .unwrap()
+                .digest
+                .clone();
+            self.app.execute(COMMAND, &digest, internal(args))
+        }
+
+        fn unchanged(&self) {
+            assert_eq!(
+                self.app.roots["media"].read("source.wav", 2 << 20).unwrap(),
+                self.original
+            );
+            assert_eq!(std::fs::read_dir(self.output.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn descriptor_is_closed_mutating_and_not_a_read_only_audio_observation() {
+        let fixture = Fixture::new();
+        let cap = fixture
+            .app
+            .capabilities
+            .iter()
+            .find(|cap| cap.name == COMMAND)
+            .unwrap();
+        assert!(cap.mutates());
+        assert_eq!(cap.descriptor.str("idempotency").unwrap(), "non_idempotent");
+        assert_eq!(cap.descriptor.uint("timeout_ms").unwrap(), 300_000);
+        assert!(cap.input(&internal(&fixture.args)).is_ok());
+        for (field, value) in [
+            ("filter", serde_json::json!("caller text")),
+            ("max_bytes", serde_json::json!(u64::MAX)),
+            ("ready", serde_json::json!(true)),
+        ] {
+            let mut args = fixture.args.clone();
+            args[field] = value;
+            assert!(cap.input(&internal(&args)).is_err());
+        }
+        let mut args = fixture.args.clone();
+        args["source"]["root"] = serde_json::json!("output");
+        assert!(cap.input(&internal(&args)).is_err());
+        args = fixture.args.clone();
+        args["source"]["trim"] = serde_json::json!(true);
+        assert!(cap.input(&internal(&args)).is_err());
+    }
+
+    #[test]
+    fn input_identity_is_checked_before_runtime_or_any_output_publication() {
+        let mut fixture = Fixture::new();
+        let mut args = fixture.args.clone();
+        args["source"]["sha256"] = serde_json::json!("a".repeat(64));
+        assert_eq!(fixture.call(&args).unwrap_err().code, "StaleReference");
+        fixture.unchanged();
+        args = fixture.args.clone();
+        args["source"]["size_bytes"] = serde_json::json!(fixture.original.len() + 1);
+        assert_eq!(fixture.call(&args).unwrap_err().code, "StaleReference");
+        fixture.unchanged();
+    }
+
+    #[test]
+    fn byte_layout_and_integral_clock_are_checked_without_a_runtime() {
+        let mut fixture = Fixture::new();
+        for count in [1_201, 384_003] {
+            let mut args = fixture.args.clone();
+            args["source"]["sample_frames"] = serde_json::json!(count);
+            assert_eq!(fixture.call(&args).unwrap_err().code, "Unsupported");
+            fixture.unchanged();
+        }
+        let mut args = fixture.args.clone();
+        args["source"]["sample_frames"] = serde_json::json!(1_203);
+        assert_eq!(fixture.call(&args).unwrap_err().code, "Conflict");
+        fixture.unchanged();
+        let args = fixture.args.clone();
+        assert_eq!(fixture.call(&args).unwrap_err().code, "Unavailable");
+        fixture.unchanged();
+    }
+
+    #[test]
+    fn occupied_original_or_target_is_never_replaced_during_preflight() {
+        for name in [
+            "derived.wav",
+            "derived.wav.audio-derive.output.original.wav",
+        ] {
+            let mut fixture = Fixture::new();
+            std::fs::write(fixture.output.path().join(name), b"keep exact original").unwrap();
+            let args = fixture.args.clone();
+            assert_eq!(fixture.call(&args).unwrap_err().code, "Conflict");
+            assert_eq!(
+                std::fs::read(fixture.output.path().join(name)).unwrap(),
+                b"keep exact original"
+            );
+            assert_eq!(std::fs::read_dir(fixture.output.path()).unwrap().count(), 1);
+        }
+    }
+
+    // This is a structural DTO fixture, never a native render/derivation proof.
+    fn response_shape() -> serde_json::Value {
+        let artifact = |path: &str, bytes: u64, sha: String| {
+            serde_json::json!({
+                "root":"output","path":path,"sha256":sha,"bytes":bytes
+            })
+        };
+        let profile = crate::runtime::AudioDerivativeProfile::Stereo48ToMono16V1;
+        let path = "derived.wav";
+        serde_json::json!({
+            "schema":"semwright.mlt-audio-derivative/1","profile":profile.id(),
+            "source_sha256":"a".repeat(64),"recipe_sha256":profile.recipe_sha256().unwrap(),
+            "runtime_sha256":"b".repeat(64),
+            "source":{"sample_rate":48000,"channels":2,"channel_mask":null,"container_bits":16,
+                "valid_bits":16,"ieee_float":false,"sample_frames":1200},
+            "target":{"sample_rate":16000,"channels":1,"channel_mask":null,"container_bits":16,
+                "valid_bits":16,"ieee_float":false,"sample_frames":400},
+            "artifact":artifact(path,844,"c".repeat(64)),
+            "original_source":artifact(&format!("{path}.audio-derive.source.original.wav"),4844,"a".repeat(64)),
+            "original_output":artifact(&format!("{path}.audio-derive.output.original.wav"),844,"c".repeat(64)),
+            "process_originals":[
+                artifact(&format!("{path}.audio-derive.ffmpeg.argv.original.json"),1,"d".repeat(64)),
+                artifact(&format!("{path}.audio-derive.ffmpeg.stdout.original.bin"),0,sha256(&[])),
+                artifact(&format!("{path}.audio-derive.ffmpeg.stderr.original.bin"),0,sha256(&[])),
+                artifact(&format!("{path}.audio-derive.ffmpeg.terminal.original.json"),1,"e".repeat(64))
+            ],"process_capture_complete":true
+        })
+    }
+
+    #[test]
+    fn response_binding_rejects_forged_clock_masks_recipe_and_original_sha() {
+        let fixture = Fixture::new();
+        let valid = response_shape();
+        assert!(
+            fixture
+                .app
+                .validate_output(COMMAND, &internal(&valid))
+                .is_ok()
+        );
+        let mut cases = Vec::new();
+        let mut bad = valid.clone();
+        bad["target"]["sample_frames"] = serde_json::json!(401);
+        cases.push(bad);
+        let mut bad = valid.clone();
+        bad["source"]["channel_mask"] = serde_json::json!(0);
+        cases.push(bad);
+        let mut bad = valid.clone();
+        bad["recipe_sha256"] = serde_json::json!("f".repeat(64));
+        cases.push(bad);
+        let mut bad = valid.clone();
+        bad["runtime_sha256"] = serde_json::json!("short");
+        cases.push(bad);
+        let mut bad = valid.clone();
+        bad["original_source"]["sha256"] = serde_json::json!("f".repeat(64));
+        cases.push(bad);
+        let mut bad = valid.clone();
+        bad["original_output"]["bytes"] = serde_json::json!(845);
+        cases.push(bad);
+        for bad in cases {
+            let error = fixture
+                .app
+                .validate_output(COMMAND, &internal(&bad))
+                .unwrap_err();
+            assert!(!error.outcome_known);
+        }
+    }
+
+    #[test]
+    fn empty_streams_require_real_empty_hash_and_complete_closed_roster() {
+        let fixture = Fixture::new();
+        let valid = response_shape();
+        assert!(
+            fixture
+                .app
+                .validate_output(COMMAND, &internal(&valid))
+                .is_ok()
+        );
+        let mut bad = valid.clone();
+        bad["process_originals"].as_array_mut().unwrap().pop();
+        assert!(
+            fixture
+                .app
+                .validate_output(COMMAND, &internal(&bad))
+                .is_err()
+        );
+        let mut bad = valid.clone();
+        bad["process_originals"][1]["sha256"] = serde_json::json!("a".repeat(64));
+        assert!(
+            fixture
+                .app
+                .validate_output(COMMAND, &internal(&bad))
+                .is_err()
+        );
+        let mut bad = valid.clone();
+        bad["process_originals"][1]["path"] = serde_json::json!("elsewhere.bin");
+        assert!(
+            fixture
+                .app
+                .validate_output(COMMAND, &internal(&bad))
+                .is_err()
+        );
+        let mut bad = valid;
+        bad["process_capture_complete"] = serde_json::json!(false);
+        assert!(
+            fixture
+                .app
+                .validate_output(COMMAND, &internal(&bad))
+                .is_err()
+        );
+    }
 }

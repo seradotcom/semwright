@@ -24,6 +24,21 @@ impl Context {
         }
     }
 }
+/// What a backend reports about the control a UI reference points to, for approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiActionTarget {
+    /// One run of the app the control belongs to, such as `pid:1234@133500000000000000`
+    /// (process id and start time). A restarted app, or a new process that reuses the id,
+    /// gets a different value.
+    pub process: String,
+    /// The control's accessible name as the app reports it. Only used to add caution.
+    pub name: String,
+    /// The control is web content, or belongs to a web browser. Its process hosts pages from
+    /// any origin, so one approval for the process would cover all of them: such a control
+    /// never gets an app permission.
+    pub web_content: bool,
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -67,6 +82,27 @@ pub trait Backend: Send + Sync {
             ErrorCode::Unsupported,
             "Backend does not validate this target type",
         ))
+    }
+    /// The running program behind a window or UI reference: its executable or package, process
+    /// id and start time. `None` (the default) when the backend cannot name it. The reference
+    /// is validated first, so the answer is about the process the reference was issued for.
+    async fn app_identity(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
+    /// The running program an `app` argument names, for reads that are scoped to one
+    /// application without a reference. `None` (the default) when the backend cannot tell
+    /// which program that is; the read then counts as one that may reach every application.
+    async fn app_named(&self, _app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
+    /// The app process and name of the control behind a UI reference, so that a per-app
+    /// session permission can be pinned to that process. `None` (the default) keeps one
+    /// approval per operation.
+    async fn ui_action_target(&self, _target: &NativeTarget) -> Result<Option<UiActionTarget>> {
+        Ok(None)
     }
     /// Conservative by default: input is forbidden unless a backend can prove focus.
     async fn is_focused(&self, _target: &NativeTarget) -> Result<bool> {

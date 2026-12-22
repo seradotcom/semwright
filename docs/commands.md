@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-170 built-in descriptors. A descriptor is not proof of live backend support.
+186 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -113,6 +113,16 @@ for many backends at this stage; strengthening them is a release gate.
 | `capabilities.search` | `desktop.observe` | read_only | 10000 ms | core |
 | `capabilities.describe` | `desktop.observe` | read_only | 10000 ms | core |
 | `route.plan` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.check` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.explain` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.list` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.project.use` | `desktop.observe` | read_only | 330000 ms | core |
+| `permissions.revoke` | `desktop.observe` | mutating | 10000 ms | core |
+| `run.start` | `desktop.observe` | privilege_sensitive | 10000 ms | core |
+| `run.status` | `desktop.observe` | read_only | 10000 ms | core |
+| `run.report` | `desktop.observe` | read_only | 10000 ms | core |
+| `run.stop` | `desktop.observe` | mutating_reversible | 10000 ms | core |
+| `run.close` | `desktop.observe` | privilege_sensitive | 10000 ms | core |
 | `jobs.start` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `jobs.get` | `desktop.observe` | read_only | 10000 ms | core |
@@ -170,6 +180,9 @@ for many backends at this stage; strengthening them is a release gate.
 | `project.asset.inspect` | `filesystem.read:root` | read_only | 10000 ms | core |
 | `project.asset.rename` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
 | `project.asset.reconcile` | `filesystem.read:root`, `project.manage` | mutating | 20000 ms | core |
+| `project.asset.native_origin` | `filesystem.read:root` | read_only | 45000 ms | core |
+| `project.asset.reconcile_native` | `filesystem.read:root`, `project.manage` | mutating | 45000 ms | core |
+| `project.asset.record_native_master` | `filesystem.read:root`, `project.manage` | mutating | 45000 ms | core |
 | `project.asset.rebind` | `filesystem.read:root`, `project.manage` | mutating | 20000 ms | core |
 | `project.asset.tombstone` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
 | `project.query` | `filesystem.read:root` | read_only | 10000 ms | core |
@@ -181,6 +194,9 @@ for many backends at this stage; strengthening them is a release gate.
 | `project.asset.provenance` | `filesystem.read:root` | read_only | 10000 ms | core |
 | `project.gc.preview` | `filesystem.read:root` | read_only | 10000 ms | core |
 | `project.gc.collect` | `filesystem.read:root`, `project.manage` | mutating | 10000 ms | core |
+| `providers.release_bound` | `providers.release_bound` | mutating | 15000 ms | core |
+| `providers.mount.observe` | `filesystem.read` | read_only | 10000 ms | core |
+| `providers.execute_bound` | `providers.execute_bound` | mutating | 300000 ms | core |
 
 ## `doctor`
 
@@ -506,7 +522,7 @@ Idempotency: `read_only`. Dry run: `true`.
 
 ## `app.launch`
 
-Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable.
+Launch only an administrator-configured, digest-pinned application key, never arbitrary argv. Available on Linux, macOS and Windows when the owner configures launch keys; an application entry can ask for Chromium/Electron accessibility so its web content is visible to ui.snapshot. Unconfigured hosts fail closed rather than interpreting the key as an ambient executable. On Windows the application starts behind the person's current window unless foreground is true; activation reports what was asked (macOS cannot ask, Linux omits it).
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -517,6 +533,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
     "application": {
       "type": "string",
       "maxLength": 128
+    },
+    "foreground": {
+      "type": "boolean"
     }
   },
   "required": [
@@ -1421,7 +1440,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `pointer.click_at`
 
-Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window.
+Last-resort pixel route: click or double-click at a point inside a referenced window. Prefer ui.* or driver commands. With capture, x and y are pixels of that screen.capture_window image; without it, whole window frame pixels. Refuses points outside the window, off screen or covered by another window. With restore_cursor the person's cursor goes back where it was afterwards, unless they moved it meanwhile; cursor_restored says whether it did.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 
@@ -1461,6 +1480,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
       "type": "string",
       "maxLength": 40,
       "pattern": "^cap:[0-9a-f]{32}$"
+    },
+    "restore_cursor": {
+      "type": "boolean"
     }
   },
   "required": [
@@ -1544,6 +1566,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
       "type": "string",
       "maxLength": 40,
       "pattern": "^cap:[0-9a-f]{32}$"
+    },
+    "restore_cursor": {
+      "type": "boolean"
     }
   },
   "required": [
@@ -2519,7 +2544,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `blender.file.save`
 
-Save the current scene under the owner-configured workspace.
+Save the current scene under the owner-configured workspace. Refuses with Conflict, writing nothing, when the file on disk is not the one this session last opened or saved.
 
 Idempotency: `destructive`. Dry run: `true`.
 
@@ -2530,6 +2555,11 @@ Idempotency: `destructive`. Dry run: `true`.
     "path": {
       "type": "string",
       "maxLength": 4096
+    },
+    "replace": {
+      "type": "boolean",
+      "default": false,
+      "description": "Replace the file even if it changed on disk or is not the one open in this session. Work saved there by someone else is lost."
     }
   },
   "required": [
@@ -3200,6 +3230,294 @@ Idempotency: `read_only`. Dry run: `false`.
       }
     }
   }
+}
+```
+
+## `permissions.check`
+
+Check, without executing or approving anything, what a task would need under the global and project permission policies. Sorts its steps into needed (required and would ask), optional (an alternative that would ask), forbidden (refused; no approval lets it through), unknown (only decidable when it runs) and allowed, says which steps need a real unlocked desktop, and shows the exact rule the owner could remember for each step that asks. Pass the task's steps, or route.plan arguments. Never widens a policy; execution re-checks.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "required": [
+        "steps"
+      ]
+    },
+    {
+      "required": [
+        "plan"
+      ]
+    }
+  ],
+  "properties": {
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "args": {
+            "type": "object"
+          },
+          "optional": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "description": "Arguments of route.plan. The selected route is required; every other plannable candidate is an optional alternative."
+    }
+  }
+}
+```
+
+## `permissions.explain`
+
+Explain, without executing it, why one command with these arguments would be allowed, asked about or refused: the global decision, the project policy row, rule, task limit or 'never' that decided, the smallest owner change that would resolve it, and whether it needs a real unlocked desktop. Only the owner can apply that change, in a Semwright window.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "command"
+  ],
+  "properties": {
+    "command": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "args": {
+      "type": "object"
+    }
+  }
+}
+```
+
+## `permissions.list`
+
+List the permission policy of the current project: application and effect rows, 'never' rules, and every remembered rule with its exact scope, state, last use, number of uses and whether it has gone unused long enough to review.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `permissions.project.use`
+
+Work in a project under its owner-confirmed permission policy for the rest of this session. Binding only relaxes operations the broker itself places inside the project; a task limit can only narrow, and binding again cannot widen it. When the project has no policy yet and root is given, Semwright asks the owner the first-run question in its own window; otherwise it says the project needs setup by the owner.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "project"
+  ],
+  "properties": {
+    "project": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "task_limit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "apps": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "folders": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "read_only": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
+```
+
+## `permissions.revoke`
+
+Remove (revoke) or stop (suspend) remembered rules of the current project, and end every session permission issued under them. Only ever narrows: nothing here can add, resume or widen a rule; that is the owner's decision in a Semwright window.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "rules"
+  ],
+  "properties": {
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9_-]+$"
+      }
+    },
+    "action": {
+      "enum": [
+        "revoke",
+        "suspend"
+      ]
+    }
+  }
+}
+```
+
+## `run.start`
+
+Ask the owner to start an unattended run: for up to max_minutes (at most 12 hours), operations that would ask a person are set aside as pending instead of waiting, and every change counts against max_operations and max_consecutive_failures. A run never adds authority: what needed approval still does not run until the owner approves it in Semwright. Only the owner can start a run, in Semwright's own approval surface; a client can only decline. All limits are required.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "max_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 720
+    },
+    "max_operations": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "max_consecutive_failures": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    }
+  },
+  "required": [
+    "max_minutes",
+    "max_operations",
+    "max_consecutive_failures"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `run.status`
+
+Return the unattended run's state, limits, counters and remaining time, without its pending items.
+
+Idempotency: `read_only`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `run.report`
+
+Return the unattended run's full report: what was done, what is pending for the owner and why, what failed, and what stays outside Semwright. Also refreshes the report files in the broker's state directory. Never an approval.
+
+Idempotency: `read_only`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `run.stop`
+
+End the active unattended run. Needs no approval because it only removes what the run allowed; changes are then refused until the owner closes the run.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
+}
+```
+
+## `run.close`
+
+Ask the owner to close an unattended run after reviewing its report. Afterwards operations ask a person again as usual. The report stays on disk.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "required": [],
+  "additionalProperties": false
 }
 ```
 
@@ -4909,6 +5227,151 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 }
 ```
 
+## `project.asset.native_origin`
+
+Corroborate the selected saved Motionwright master against its original Broker mux in the same authenticated session. Returns unknown when the bounded audit lacks proof.
+
+Idempotency: `read_only`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "resource": {
+      "type": "string",
+      "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  },
+  "required": [
+    "root",
+    "binding_ref",
+    "resource",
+    "generation",
+    "revision",
+    "receipt_id"
+  ]
+}
+```
+
+## `project.asset.reconcile_native`
+
+Observe and retain the selected saved Motionwright revision under an owner-authorized provider binding.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "resource": {
+      "type": "string",
+      "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "root",
+    "binding_ref",
+    "resource",
+    "generation",
+    "revision"
+  ]
+}
+```
+
+## `project.asset.record_native_master`
+
+Record the saved master and its two input revisions from an already verified owner mux in one Project Graph transaction.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-zA-Z0-9_-]+$"
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "resource": {
+      "type": "string",
+      "pattern": "^project:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  },
+  "required": [
+    "root",
+    "binding_ref",
+    "resource",
+    "generation",
+    "revision",
+    "receipt_id"
+  ]
+}
+```
+
 ## `project.asset.rebind`
 
 Explicitly bind an existing logical asset to a replacement scoped file generation and reconcile it.
@@ -5412,12 +5875,59 @@ Idempotency: `read_only`. Dry run: `true`.
       "type": "integer",
       "minimum": 1,
       "maximum": 256
+    },
+    "native": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "stable_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "dependency_causes": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "provider",
+        "resource",
+        "stable_id"
+      ]
     }
   },
   "required": [
-    "root",
-    "project",
-    "asset"
+    "root"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "project",
+        "asset"
+      ],
+      "properties": {
+        "native": false
+      }
+    },
+    {
+      "required": [
+        "native"
+      ],
+      "properties": {
+        "project": false,
+        "asset": false
+      }
+    }
   ]
 }
 ```
@@ -5491,5 +6001,194 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     "project",
     "assets"
   ]
+}
+```
+
+## `providers.release_bound`
+
+Release an exact active provider generation bound by the same authenticated session mount. Reject a missing, expired, foreign or changed binding. Drain admitted operations and await actual ProviderLease shutdown; never infer child process closure or media success from this receipt.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "provider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    }
+  },
+  "required": [
+    "provider",
+    "root",
+    "binding_ref"
+  ],
+  "additionalProperties": false
+}
+```
+
+## `providers.mount.observe`
+
+Observe the actual DriverHost workspace instance and issue a short-lived session binding. Optional media-ro-output-rw pairs bind both native directory instances on the same live provider lease. Supplying binding_ref instead revalidates that exact original admission without renewing its TTL; provider/root must match and new pair/profile selectors are forbidden. Paths, flags and identities are facts, not local filesystem capabilities or project ACLs.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "provider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "profile": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "name": {
+          "const": "voice-alignment"
+        },
+        "require_execution": {
+          "type": "boolean",
+          "description": "Require the original Host to admit execution before returning an analysis-input reference."
+        }
+      },
+      "required": [
+        "version",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "pair": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "name": {
+          "const": "media-ro-output-rw"
+        }
+      },
+      "required": [
+        "version",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    }
+  },
+  "required": [
+    "provider",
+    "root"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "not": {
+        "required": [
+          "binding_ref",
+          "profile"
+        ]
+      }
+    },
+    {
+      "not": {
+        "required": [
+          "binding_ref",
+          "pair"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "pair"
+        ]
+      },
+      "then": {
+        "properties": {
+          "root": {
+            "const": "media"
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+## `providers.execute_bound`
+
+Execute one original direct DriverHost command against an opaque live mount binding. Original policy, confirmation, audit, uncertainty and non-retry semantics remain authoritative. Paired admissions revalidate both original roots and return their completion evidence. A known completed result may have expired or closing admission; that evidence grants no later local capture or adoption authority and is not an uninterrupted reservation.
+
+Idempotency: `non_idempotent`. Dry run: `true`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "binding_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "command"
+      ],
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "args": {
+          "type": "object",
+          "maxProperties": 128
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "backend": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "binding_ref",
+    "request"
+  ],
+  "additionalProperties": false
 }
 ```

@@ -229,6 +229,7 @@ fn manifest(executable: PathBuf, runtime_sha256: String) -> Manifest {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "godot-export-runtime".into(),
@@ -239,6 +240,7 @@ fn manifest(executable: PathBuf, runtime_sha256: String) -> Manifest {
                 dependencies: vec!["godot".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ],
         network: false,
@@ -370,10 +372,7 @@ fn effect_rule_passes(response: &Value, rule: &str) -> bool {
         } else {
             Value::Null
         };
-        eprintln!(
-            "EFFECT_RULE_NOT_PASS rule={rule} check={} reopened={}",
-            check, reopened
-        );
+        eprintln!("EFFECT_RULE_NOT_PASS rule={rule} check={check} reopened={reopened}");
     }
     verdict == Some("PASS")
 }

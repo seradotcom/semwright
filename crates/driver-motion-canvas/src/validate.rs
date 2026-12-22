@@ -262,6 +262,12 @@ pub fn properties(node: &Node, theme: &Theme) -> Result<()> {
             "Invalid line dash",
         )?;
     }
+    semwright_motion_authoring::validate_pixel_effects(&p.pixel_effects)
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    ensure(
+        p.pixel_effects.is_empty() || !matches!(node.kind, NodeKind::Camera | NodeKind::Knot),
+        "Pixel effects require a drawable node",
+    )?;
     ensure(p.filters.len() <= 16, "Too many node filters")?;
     for filter in &p.filters {
         let valid = match filter.kind {
@@ -377,6 +383,7 @@ fn animated_value(
     kind: NodeKind,
     property: &AnimatedProperty,
     value: &AnimatedValue,
+    effects: &[PixelEffect],
     theme: &Theme,
 ) -> Result<()> {
     use AnimatedProperty::*;
@@ -441,6 +448,15 @@ fn animated_value(
             ensure(number(*v, -1e9, 1e9), "Counter exceeds bounds")
         }
         (Semantic(_), _) => unreachable!("handled above"),
+        (PixelEffect(target), AnimatedValue::Number(v)) => {
+            semwright_motion_authoring::validate_pixel_effect_animation(
+                effects,
+                &target.effect,
+                target.parameter,
+                *v,
+            )
+            .map_err(|e| Error::invalid(e.to_string()))
+        }
         _ => Err(Error::invalid("Animation value has the wrong type")),
     }
 }
@@ -464,11 +480,16 @@ fn property_key(property: &AnimatedProperty) -> &str {
         LetterSpacing => "letter_spacing",
         CameraZoom => "zoom",
         Semantic(name) => name,
+        PixelEffect(_) => "pixel_effects",
     }
 }
 fn conflicting(a: &AnimatedProperty, b: &AnimatedProperty) -> bool {
     use AnimatedProperty::*;
-    property_key(a) == property_key(b) && !matches!((a, b), (X, Y) | (Y, X))
+    match (a, b) {
+        (X, Y) | (Y, X) => false,
+        (PixelEffect(a), PixelEffect(b)) => a == b,
+        _ => property_key(a) == property_key(b),
+    }
 }
 pub fn animations(scene: &Scene, theme: &Theme) -> Result<()> {
     let mut intervals: Vec<(&Animation, u64, u64)> = Vec::new();
@@ -494,10 +515,16 @@ pub fn animations(scene: &Scene, theme: &Theme) -> Result<()> {
                 )?;
             }
         }
-        animated_value(node.kind, &animation.property, &animation.to, theme)?;
-        if let Some(v) = &animation.from {
-            animated_value(node.kind, &animation.property, v, theme)?;
+        let effects = &node.properties.pixel_effects;
+        for value in animation.from.iter().chain(std::iter::once(&animation.to)) {
+            animated_value(node.kind, &animation.property, value, effects, theme)?;
         }
+        match animation.easing {
+            Easing::CubicBezier(curve) => curve.validate(),
+            Easing::Spring(spring) => spring.validate(),
+            _ => Ok(()),
+        }
+        .map_err(|e| Error::invalid(e.to_string()))?;
         let (start, end) = animation_times(scene, animation)?;
         for (other, os, oe) in &intervals {
             ensure(
@@ -765,6 +792,8 @@ pub struct RenderPlan {
     pub first_frame: u64,
     pub end_frame_exclusive: u64,
     pub frame_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_pixel_observation_frames: Vec<u64>,
     pub project_duration_ms: u64,
     pub alpha: bool,
     pub color_space: ColorSpace,
@@ -798,6 +827,21 @@ pub fn render_plan(project: &Project, profile: &RenderProfile) -> Result<RenderP
             "Authoring renders must replay from frame zero until checkpoint/seek equivalence is independently proven",
         )?;
     }
+    if !profile.text_pixel_observation_frames.is_empty() {
+        ensure(
+            project.authoring.is_some()
+                && u64::from(width) * u64::from(height) <= 1920 * 1080
+                && profile.text_pixel_observation_frames.len() <= 7
+                && profile.text_pixel_observation_frames.iter().all(|frame| {
+                    (profile.first_frame..profile.end_frame_exclusive).contains(frame)
+                })
+                && profile
+                    .text_pixel_observation_frames
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1]),
+            "Native text pixel sample roster requires bounded authoring frames",
+        )?;
+    }
     ensure(
         (1000..=300_000).contains(&profile.timeout_ms),
         "Render timeout exceeds bounds",
@@ -811,6 +855,7 @@ pub fn render_plan(project: &Project, profile: &RenderProfile) -> Result<RenderP
         first_frame: profile.first_frame,
         end_frame_exclusive: profile.end_frame_exclusive,
         frame_count: profile.end_frame_exclusive - profile.first_frame,
+        text_pixel_observation_frames: profile.text_pixel_observation_frames.clone(),
         project_duration_ms: project.duration_ms(),
         alpha: profile.transparent || project.settings.background.is_none(),
         color_space: project.settings.color_space,

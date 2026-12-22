@@ -82,31 +82,31 @@
     },
     "tweening": {
       "BeatSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "BounceSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "JumpSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "PlopSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "SmoothSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "StrikeSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "SwingSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "arcLerp": {
@@ -130,39 +130,39 @@
         "status": "managed"
       },
       "createEaseInBack": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseInBounce": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseInElastic": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseInOutBack": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseInOutBounce": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseInOutElastic": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseOutBack": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseOutBounce": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "createEaseOutElastic": {
-        "reason": "parameterized timing-function factory; managed Easing intentionally uses a finite versioned set",
+        "reason": "parameterized timing-function factory; managed custom curves use easing.cubic_bezier and easing.spring",
         "status": "unsupported_by_design"
       },
       "deepLerp": {
@@ -294,7 +294,7 @@
         "status": "managed"
       },
       "makeSpring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "map": {
@@ -310,7 +310,7 @@
         "status": "managed"
       },
       "spring": {
-        "reason": "physical spring generator/preset is not yet a persistent managed animation primitive",
+        "reason": "upstream spring generator has a simulation-dependent duration; managed springs use easing.spring with an authored duration",
         "status": "unsupported_by_design"
       },
       "textLerp": {

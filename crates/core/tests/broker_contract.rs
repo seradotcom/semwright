@@ -2237,3 +2237,246 @@ async fn executions_report_the_selected_route_and_fidelity_only_on_success() {
     let wire = serde_json::to_value(&unsuccessful).unwrap();
     assert!(wire["execution"].get("fidelity").is_none());
 }
+
+async fn call_with_id(f: &Fixture, session: &str, id: &str) -> Envelope {
+    f.broker
+        .clone()
+        .execute(
+            session.into(),
+            id.into(),
+            ExecuteRequest {
+                command: "doctor".into(),
+                args: json!({}),
+                dry_run: false,
+                backend: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn request_id_fence_is_per_session_and_never_fills_up() {
+    let f = Fixture::new(Profile::Observe);
+    let first = call_with_id(&f, &f.session, "first").await;
+    assert!(first.ok, "{first:?}");
+    let replay = call_with_id(&f, &f.session, "first").await;
+    assert_eq!(replay.error.unwrap().code, ErrorCode::Conflict);
+    // Another session may use the same client ID.
+    let other = call_with_id(&f, "other-session", "first").await;
+    assert!(other.ok, "{other:?}");
+    // More calls than the per-session window never exhaust the fence.
+    for index in 0..5_000 {
+        let result = call_with_id(&f, &f.session, &format!("call-{index}")).await;
+        assert!(result.ok, "call {index}: {:?}", result.error);
+    }
+    // Recent IDs stay fenced.
+    let recent = call_with_id(&f, &f.session, "call-4999").await;
+    assert_eq!(recent.error.unwrap().code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn a_project_row_for_a_program_without_a_driver_applies_to_its_windows() {
+    use semwright_policy::{AppAccess, ProjectPolicy, Setting};
+    use semwright_types::AppIdentity;
+    let f = Fixture::new(Profile::Desktop);
+    let root = f._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    f.broker
+        .configure_project_policies(&f._dir.path().join("permissions"))
+        .unwrap();
+    let projects = f.broker.projects().unwrap();
+    let program = |executable: &str| AppIdentity {
+        executable: executable.into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    };
+    let editor = program("/opt/fixture/editor");
+    let row = |look| AppAccess {
+        look,
+        edit: Setting::Ask,
+        executable: None,
+    };
+    let mut policy = ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        Vec::<String>::new(),
+    )
+    .unwrap();
+    policy.apps.insert(editor.app_key(), row(Setting::Allow));
+    projects.confirm(&policy).unwrap();
+
+    // A search of the whole desktop asks once the session works in a project, so the
+    // references of this test come from before that.
+    let found = f.find("Export").await;
+    let inspect = json!({"ref":found["nodes"][0]["ref"]});
+    projects.bind(&f.session, "demo", None).unwrap();
+
+    // A backend that cannot name the program leaves it under the row for other applications.
+    let unnamed = f.call("ui.inspect", inspect.clone()).await;
+    assert_eq!(unnamed.error.unwrap().code, ErrorCode::ConsentRequired);
+    assert!(projects.seen_apps().is_empty());
+
+    // The program the owner listed may be looked at without a question.
+    f.desktop.set_program(Some(editor.clone()));
+    let listed = f.call("ui.inspect", inspect.clone()).await;
+    assert!(listed.ok, "{listed:?}");
+    let seen = projects.seen_apps();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].app, editor.app_key());
+    assert_eq!(seen[0].label, "editor");
+
+    // Changing something in it still asks: it is not a typed operation.
+    let invoke = f.call("ui.invoke", inspect.clone()).await;
+    assert_eq!(invoke.error.unwrap().code, ErrorCode::ConsentRequired);
+    assert_eq!(f.desktop.invocations(), 0);
+
+    // A permissions check answers the same as execution for the same reference.
+    let check = f
+        .call(
+            "permissions.check",
+            json!({"steps":[
+                {"command":"ui.inspect","args":inspect},
+                {"command":"ui.invoke","args":inspect},
+            ]}),
+        )
+        .await;
+    assert!(check.ok, "{check:?}");
+    let check = check.data.unwrap();
+    assert_eq!(check["allowed"], json!([0]));
+    assert_eq!(check["needed"], json!([1]));
+
+    // The program is read once per reference; the reference goes stale with its process.
+    let asked = f.desktop.identity_queries();
+    assert!(f.call("ui.inspect", inspect.clone()).await.ok);
+    assert_eq!(f.desktop.identity_queries(), asked);
+
+    // Lets the next searches of the whole desktop through without a question.
+    let mut searching = policy.clone();
+    searching.other_apps.look = Setting::Allow;
+
+    // A window of another program is not the listed application.
+    f.desktop.set_program(Some(program("/tmp/other/editor")));
+    f.desktop.disappear("toggle");
+    projects.confirm(&searching).unwrap();
+    let found = f.find("Export").await;
+    projects.confirm(&policy).unwrap();
+    let inspect = json!({"ref":found["nodes"][0]["ref"]});
+    let other = f.call("ui.inspect", inspect.clone()).await;
+    assert_eq!(other.error.unwrap().code, ErrorCode::ConsentRequired);
+    assert_eq!(projects.seen_apps().len(), 2);
+
+    // A row can also keep the project away from a program.
+    f.desktop.set_program(Some(editor.clone()));
+    f.desktop.disappear("save2");
+    projects.confirm(&searching).unwrap();
+    let found = f.find("Export").await;
+    projects.confirm(&policy).unwrap();
+    let inspect = json!({"ref":found["nodes"][0]["ref"]});
+    let mut closed = (*projects.active(&f.session).unwrap().policy).clone();
+    closed.apps.insert(editor.app_key(), row(Setting::Deny));
+    projects.confirm(&closed).unwrap();
+    let denied = f.call("ui.inspect", inspect).await;
+    assert_eq!(denied.error.unwrap().code, ErrorCode::PolicyDenied);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_read_of_the_whole_desktop_does_not_go_around_a_project_row() {
+    use semwright_policy::{AppAccess, Never, ProjectPolicy, Setting};
+    use semwright_types::AppIdentity;
+    let f = Fixture::new(Profile::Desktop);
+    let root = f._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    f.broker
+        .configure_project_policies(&f._dir.path().join("permissions"))
+        .unwrap();
+    let projects = f.broker.projects().unwrap();
+    let editor = AppIdentity {
+        executable: "/opt/fixture/editor".into(),
+        package: None,
+        pid: 4242,
+        started: 7,
+    };
+    f.desktop.set_program(Some(editor.clone()));
+    let mut policy = ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        Vec::<String>::new(),
+    )
+    .unwrap();
+    projects.confirm(&policy).unwrap();
+    projects.bind(&f.session, "demo", None).unwrap();
+
+    let whole = [
+        ("ui.snapshot", json!({})),
+        (
+            "ui.find",
+            json!({"selector":{"name":{"value":"Export","op":"exact"}}}),
+        ),
+        ("ui.hit_test", json!({"x":1,"y":1})),
+        // A process the backend cannot identify is not a way to name one application.
+        ("ui.snapshot", json!({"app":"pid:1"})),
+    ];
+    let scoped = [
+        ("ui.snapshot", json!({"app":"pid:4242"})),
+        ("ui.find", json!({"selector":{"app":"pid:4242"}})),
+    ];
+    async fn outcomes(f: &Fixture, calls: &[(&str, Value)]) -> Vec<Option<ErrorCode>> {
+        let mut outcomes = Vec::new();
+        for (command, args) in calls {
+            let result = f.call(command, args.clone()).await;
+            outcomes.push(result.error.map(|error| error.code));
+        }
+        outcomes
+    }
+
+    // With no row about the program, both kinds of read ask, as for any unlisted application.
+    let asks = Some(ErrorCode::ConsentRequired);
+    let refused = Some(ErrorCode::PolicyDenied);
+    assert_eq!(outcomes(&f, &whole).await, vec![asks; 4]);
+    assert_eq!(outcomes(&f, &scoped).await, vec![asks; 2]);
+
+    // A listed program is read without a question; the rest of the desktop still asks.
+    let row = |look| AppAccess {
+        look,
+        edit: Setting::Ask,
+        executable: None,
+    };
+    policy.apps.insert(editor.app_key(), row(Setting::Allow));
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &scoped).await, vec![None; 2]);
+    assert_eq!(outcomes(&f, &whole).await, vec![asks; 4]);
+
+    // Keeping the project away from it also refuses the reads that would show it, even when
+    // other applications may be looked at freely.
+    policy.apps.insert(editor.app_key(), row(Setting::Deny));
+    policy.other_apps.look = Setting::Allow;
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &scoped).await, vec![refused; 2]);
+    assert_eq!(outcomes(&f, &whole).await, vec![refused; 4]);
+    let explained = f.call("ui.snapshot", json!({})).await.error.unwrap();
+    assert!(
+        explained.message.contains("editor"),
+        "{}",
+        explained.message
+    );
+
+    // A negative rule about an application does the same.
+    policy.apps.clear();
+    policy.never.insert(Never::App(editor.app_key()));
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &whole).await, vec![refused; 4]);
+
+    // Listing windows stays available: it is how a client names one of them.
+    assert!(f.call("window.list", json!({})).await.ok);
+
+    // Without anything to keep away from, the owner's choice for other applications applies.
+    policy.never.clear();
+    projects.confirm(&policy).unwrap();
+    assert_eq!(outcomes(&f, &whole).await, vec![None; 4]);
+    f.broker.shutdown().await;
+}

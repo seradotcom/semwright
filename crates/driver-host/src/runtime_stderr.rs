@@ -1,4 +1,4 @@
-//! Bounded stderr for one Linux Host-mediated runtime-tool invocation.
+//! Bounded stderr for one Linux or Windows Host-mediated runtime-tool invocation.
 //! Raw bytes return only in that caller's existing ToolExecutionOutput.
 //! No logs, files, grants, public diagnostics, or shared payload queues.
 
@@ -123,6 +123,12 @@ impl RuntimeToolStderr {
             .failure
             .unwrap_or(CaptureFailure::Incomplete)
             .error()
+    }
+
+    /// Live-test diagnostics only: the bytes captured so far, for a tool that timed out.
+    #[cfg(all(feature = "tool-failure-diagnostics", target_os = "windows"))]
+    pub(super) fn snapshot(&self) -> Vec<u8> {
+        self.state().bytes.clone()
     }
 
     /// Called within the invocation's original deadline, after process exit.

@@ -1,6 +1,8 @@
 # Motion Canvas rendering
 
-Pinned renderer baseline: Motion Canvas **3.17.2**, Node **22.22.0**, Playwright **1.61.1**, Vite **5.4.21**.
+Pinned renderer baseline: Motion Canvas core/2d **3.17.2**, Node **22.22.0**, Playwright **1.61.1**, Vite **6.4.6**, and **`@semwright/motion-canvas-vite-plugin@3.17.2-semwright.1`**.
+
+The maintained plugin's source, build and editor contracts are described in [VITE_PLUGIN_FORK.md](VITE_PLUGIN_FORK.md). Native/Host acceptance at the integrated source remains a separate gate; changing the build integration does not inherit acceptance from an earlier runtime.
 
 Semwright render profiles use a half-open frame range `[first_frame, end_frame_exclusive)`. Motion Canvas 3.17.2 accepts an inclusive end time, so the pinned helper translates the final semantic frame to `(end_frame_exclusive - 1) / fps`; this prevents an extra exported frame at range boundaries.
 
@@ -42,6 +44,12 @@ The renderer deliberately pins Playwright 1.61.1 / Firefox 151.0. CI with Playwr
 The certified Ubuntu path runs the Playwright-pinned Firefox build inside the already-required Driver Host Bubblewrap + Landlock boundary. Node is the SHA-pinned Host tool; Firefox is resolved canonically from the explicitly executable owner runtime bundle and cannot escape that root. The complete browser bundle is not yet claimed as an immutable Host-attested artifact. Firefox's nested content sandbox is disabled with fixed helper-owned environment settings only after the outer Semwright sandbox marker is present; this avoids nesting a second sandbox authority while keeping AppArmor, Landlock, explicit filesystem grants, process limits and `network=false` authoritative.
 
 Chrome-for-Testing/Chromium was evaluated first. Multiple exact CI builds aborted with `SIGTRAP/int3` before a usable automation endpoint appeared, even after isolated AppArmor, task-budget and address-space experiments. The production route therefore fails away from that browser rather than weakening Semwright's sandbox.
+
+## Windows
+
+On Windows the same helper runs inside the Driver Host AppContainer (LPAC) and Job Object, and launches the Chromium headless shell of the pinned Playwright release instead of Firefox. Firefox does not start in that sandbox. The browser's own sandbox and crash reporter are off, because both need process and named-pipe access the AppContainer denies, and the Driver Host boundary is the isolation layer. The `motion-node` tool entry must declare `"windows_lpac": ["registry_read", "com_activation"]` in the owner manifest: Node needs the first to initialize Winsock, and the headless shell needs the second to start. Other Host tools receive neither.
+
+Windows and Linux renders therefore use different browser engines. The same project renders the same frames and timing on both, but pixels are not identical: text rasterization, antialiasing and some compositing differ between Chromium and Firefox. Compare a render against a reference from the same platform. The `renderer` value in each result ends with the engine that produced it (`-chromium` or `-firefox`).
 
 Running `render.mjs` directly outside the Driver Host boundary fails closed.
 
