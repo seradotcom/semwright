@@ -61,7 +61,8 @@ impl Broker {
     }
 
     /// Resolve one step without executing it: its route level from route planning, and the
-    /// decision from [`Broker::decide`] with the same application and provider `execute` uses.
+    /// decision from [`Broker::decide_as`] with the same application, program and provider
+    /// `execute` uses.
     async fn plan_step(&self, session: &str, index: usize, wanted: &Wanted) -> PlannedStep {
         let planned = self
             .plan_candidate(session, index, &wanted.command, wanted.args.clone())
@@ -118,12 +119,16 @@ impl Broker {
             dry_run: false,
             backend: None,
         };
-        let decision = self.decide(
+        let program = self
+            .project_application(session, &capability.metadata, reference.as_ref())
+            .await;
+        let decision = self.decide_as(
             session,
             &capability.descriptor,
             &capability.metadata,
             &request.args,
             self.application(&request, reference.as_ref(), &capability.metadata),
+            program.as_deref(),
             dynamic_provider
                 .as_ref()
                 .map(|provider| provider.identity.id.as_str()),

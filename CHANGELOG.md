@@ -2,11 +2,8 @@
 
 ## Unreleased
 
-- Motion Canvas: custom speed curves (`cubic_bezier`), springs with an exact authored duration
-  (`spring`) and five animatable pixel effects (`liquid_glass`, `rgb_split`, `pixelate`, `wave`,
-  `block_dissolve`), in managed projects and in Film documents. Effects need no GPU. Rust clients
-  that build `Subject` or `Properties` directly set the new `pixel_effects` field, and
-  `MotionEasing` is no longer `Eq`. See [Motion library](docs/motion-canvas/MOTION_LIBRARY.md).
+- Windows: when a configuration or data folder is refused because other accounts can change it,
+  the error names that folder and says what kind of folder to choose.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
@@ -16,13 +13,19 @@
   the process behind a window or UI element reference, so the owner can allow looking at one
   program, keep asking, or keep a project away from it. Changes to such applications still ask
   every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
-  that cannot name it keep the earlier behavior.
+  that cannot name it keep the earlier behavior. `permissions.check` names the program the same
+  way as execution, and the program is read once per reference.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,
   web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
   or Run still ask. See
   [App permissions](docs/permissions.md#app-permissions-windows).
+- Windows: a UI reference no longer goes stale because another application's windows changed.
+  An approved action failed with `StaleReference` when anything on the desktop moved while the
+  person read the question, including Semwright's own window. References still end when their
+  own application's structure, process or element changes, and an operation that changes
+  something now also refuses a control whose name is different from the one it was found under.
 - Project permissions place every file target of an operation, not only the first, before a
   project removes a question, and a driver that can write outside the project must also be
   given a target inside its own folders. Rule uses are written to the policy file at most once
@@ -64,6 +67,12 @@
   `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
   or say why they were not measured. See
   [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
+- Semwright Evals can run the Preservation Challenge's Semwright arm behind the real broker
+  (`--arms semwright-broker`), with a scripted operator answering approval questions on the
+  broker's console by a fixed policy (`--operator once|session-command|session-provider`). Those
+  runs report measured human interventions and unneeded authority. CI runs the guided reference
+  plan under each policy on Blender 5.3.1. See
+  [Semwright Evals](evals/README.md#the-semwright-arm-behind-the-broker).
 - Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
   first task, the Blender Preservation Challenge. A model recolors one chair whose material is
   shared with three other objects, once with arbitrary Python and once with Semwright's typed
@@ -100,6 +109,11 @@
   of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
   goes by executable name, so a password manager running inside a browser (an extension or a web
   vault) is not covered.
+- Motion Canvas: custom speed curves (`cubic_bezier`), springs with an exact authored duration
+  (`spring`) and five animatable pixel effects (`liquid_glass`, `rgb_split`, `pixelate`, `wave`,
+  `block_dissolve`), in managed projects and in Film documents. Effects need no GPU. Rust clients
+  that build `Subject` or `Properties` directly set the new `pixel_effects` field, and
+  `MotionEasing` is no longer `Eq`. See [Motion library](docs/motion-canvas/MOTION_LIBRARY.md).
 - `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
   dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
   recognition pass over a flattened, high-contrast copy of the image adds words the first pass
