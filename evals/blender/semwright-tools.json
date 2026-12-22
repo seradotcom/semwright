@@ -275,6 +275,45 @@
       "risk": "mutating_reversible"
     },
     {
+      "command": "driver.blender.semantic.relation.single_user",
+      "description": "Give one user its own copy of the shared datablock it points to, leaving the other users on the original: an Object (property data), a material slot (material), a group node (node_tree) or animation data (action)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_shared": {
+            "default": false,
+            "description": "Change a datablock even when two or more Objects use it, so all of them change. Without it the write is refused with a Conflict that names the affected Objects.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "New exact name for the copy",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "property": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "property",
+          "name"
+        ],
+        "type": "object"
+      },
+      "risk": "mutating_reversible"
+    },
+    {
       "command": "driver.blender.semantic.datablock.copy",
       "description": "Copy one local root Blender datablock under a new exact name; the copy starts unassigned, so a change to it affects no other user",
       "input_schema": {

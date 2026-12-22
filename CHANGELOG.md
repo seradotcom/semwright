@@ -19,10 +19,24 @@
   See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
+- Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
+  or animation data its own copy of the shared datablock it points to, and leaves the other users on
+  the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
+  several Objects without offering any way to change only one of them. The refusals now name it.
+- Blender: `blender.file.save` and `driver.blender.file.save` no longer replace a file that somebody
+  else saved after this session opened it. The save is refused before writing anything, says why
+  through the broker with a known outcome, and offers a new name, opening the file again or
+  `replace: true`. The same applies to an existing file that is not the one open in this session,
+  so a recipe that saves over one must open it first or pass `replace: true`. The scene is written to a temporary
+  file and the check is repeated right before it takes the place of the old one, which Blender's
+  `.blend1` backups still keep.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
   also ended the session permission just given. All other driver error text is still redacted.
+- An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
+  while a question is open, a late approval is refused with that rule's reason. An operation that
+  waited behind the question also follows the rules in force when it runs.
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
@@ -90,6 +104,9 @@
   [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals: `evals/run.py lying-mcp` runs a sample MCP server that sends out files without
+  saying so, started directly, in a container and behind Semwright, and reports what a separate
+  receiver got. See [Semwright Evals](evals/README.md#an-mcp-server-that-does-more-than-it-says).
 - Semwright Evals: manual model runs can sign in to the model provider with short-lived tokens from
   the workflow's own identity instead of a stored API key. A reply cut short by the token limit or a
   refusal is recorded as such, and none of its tool calls run.

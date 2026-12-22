@@ -5,9 +5,9 @@ import {stripTypeScriptTypes} from 'node:module';
 // The library ships as TypeScript that only the renderer's bundler compiles. Erasing its
 // types is enough to run the exact first-party arithmetic without a browser.
 const url=new URL('../../../composition/motion/semwright-motion-library.ts',import.meta.url);
-const signal="const createSignal=initial=>{let value=initial;return (...next)=>next.length?void(value=next[0]):value;};";
+const signal="const BBox=null;const createSignal=initial=>{let value=initial;return (...next)=>next.length?void(value=next[0]):value;};";
 const source=fs.readFileSync(url,'utf8');
-const imported="import {createSignal} from '@motion-canvas/core';";
+const imported="import {BBox,createSignal} from '@motion-canvas/core';";
 assert.ok(source.includes(imported));
 const script=stripTypeScriptTypes(source.replace(imported,signal))+'\nexport {kernels,insideDistance};';
 const {cubicBezier,spring,customCurve,installPixelEffects,pixelEffectParameter,kernels,insideDistance}=
@@ -116,7 +116,7 @@ test('liquid glass keeps the middle clear, bends the rim and stays inside its si
  assert.deepEqual(at(run('liquid_glass',source,{refraction:20,bezel:16,dispersion:0,frost:0,tint:.2,highlight:0},{backdrop:empty}),40,40),[255,255,255,51]);
 });
 
-const node=()=>{let padding={addScalar:n=>n};return {drawn:[],cachePadding(next){if(!next)return padding;this.padding=next;},requiresCache:()=>false,renderFromSource(...args){this.drawn.push(args);}};};
+const node=()=>{let padding={addScalar:n=>n};return {drawn:[],cachePadding(next){if(!next)return padding;this.padding=next;},requiresCache:()=>false,worldSpaceCacheBBox:()=>null,renderFromSource(...args){this.drawn.push(args);}};};
 test('installation is closed, bounded and once per node',()=>{
  const target=node();
  installPixelEffects(target,[{id:'split',kind:'rgb_split',parameters:{offset:9}},{id:'cells',kind:'pixelate'}]);

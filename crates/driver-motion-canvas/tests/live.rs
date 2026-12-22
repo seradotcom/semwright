@@ -130,6 +130,7 @@ fn manifest(executable: PathBuf, node_sha256: String) -> Manifest {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }],
         network: false,
         nvidia_gpu: false,
@@ -519,6 +520,9 @@ async fn library_real_motion_canvas_render_runs_inside_sandbox() {
     let white = |p: &[u8]| p[..3].iter().all(|c| *c > 250);
     let solid = first.count([-300, -190], [150, 20], white);
     assert!(solid < 3_000, "{solid}");
+
+    // A node that continues past the frame keeps its colours up to the frame edge.
+    assert_eq!(first.count([-625, 230], [15, 15], white), 900);
 
     // The spring passes its target before settling exactly on it.
     let orange = |p: &[u8]| p[0] > 225 && p[1].abs_diff(104) < 12 && p[2].abs_diff(60) < 12;
