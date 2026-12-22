@@ -52,7 +52,9 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+parley = { version = "0.13", default-features = false, features = ["system"] }
+fontique = { version = "0.13", default-features = false, features = ["system", "fontconfig-dlopen"] }
+swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 url = "2"
 base64 = "0.23"

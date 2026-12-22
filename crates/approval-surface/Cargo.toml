@@ -12,9 +12,11 @@ publish = false
 workspace = true
 
 [dependencies]
-cosmic-text = { workspace = true }
+fontique.workspace = true
+parley.workspace = true
 semwright-types.workspace = true
-tiny-skia = { workspace = true }
+swash.workspace = true
+tiny-skia.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
