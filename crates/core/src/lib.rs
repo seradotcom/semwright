@@ -2298,6 +2298,12 @@ impl Broker {
                 let summary = if request.command == "plugin.install" {
                     let m = &request.args["manifest"];
                     json!({"plugin":m["name"],"sha256":m["sha256"],"executable":m["executable"],"mounts":m["mounts"],"network":m["network"]}).to_string()
+                } else if request.command == "run.start" {
+                    format!(
+                        "{} {}",
+                        unattended::START_NOTICE,
+                        confirmation_summary(&request.command, &request.args)
+                    )
                 } else {
                     confirmation_summary(&request.command, &request.args)
                 };
@@ -3045,6 +3051,10 @@ impl Broker {
         let _ = tokio::time::timeout(Duration::from_secs(3), self.provider_tasks.wait()).await;
         for backend in self.providers() {
             let _ = tokio::time::timeout(Duration::from_secs(5), backend.shutdown()).await;
+        }
+        // Operations have drained: write what an active run collected since its last report.
+        if let Ok(mut runs) = self.runs() {
+            runs.flush();
         }
     }
 }

@@ -1667,6 +1667,7 @@ struct ScriptedApprover {
     prompts: AtomicUsize,
     offers: Mutex<Vec<Option<semwright_core::GrantOffer>>>,
     escalations: Mutex<Vec<Option<&'static str>>>,
+    summaries: Mutex<Vec<String>>,
 }
 impl ScriptedApprover {
     fn new(answer: semwright_core::ApprovalAnswer) -> Arc<Self> {
@@ -1675,6 +1676,7 @@ impl ScriptedApprover {
             prompts: AtomicUsize::new(0),
             offers: Mutex::new(Vec::new()),
             escalations: Mutex::new(Vec::new()),
+            summaries: Mutex::new(Vec::new()),
         })
     }
     fn prompts(&self) -> usize {
@@ -1692,6 +1694,7 @@ impl semwright_core::Approver for ScriptedApprover {
         approval.shown.mark("window");
         self.offers.lock().unwrap().push(approval.grant_offer);
         self.escalations.lock().unwrap().push(approval.escalation);
+        self.summaries.lock().unwrap().push(approval.summary);
         Ok(self.answer)
     }
 }
@@ -3134,6 +3137,13 @@ async fn an_unattended_run_defers_questions_and_never_adds_authority() {
         "allow_after_confirmation"
     );
     assert_eq!(fixture.approver.prompts(), 2);
+    // The owner is told, in words, the one thing a run extends.
+    let asked = fixture.approver.summaries.lock().unwrap().last().cloned();
+    assert!(
+        asked.as_deref().is_some_and(|summary| summary
+            .contains("session permissions you already gave do not expire when idle")),
+        "{asked:?}"
+    );
     let run = started.data.as_ref().unwrap()["run"]
         .as_str()
         .unwrap()
