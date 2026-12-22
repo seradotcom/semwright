@@ -1,4 +1,5 @@
 """Small, disclosed Blender fixtures. Only run in a disposable background process."""
+import json
 import os
 import sys
 import tempfile
@@ -7,6 +8,9 @@ from pathlib import Path
 import bpy
 
 assert bpy.app.background
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from control import apply_once, approve, inventory, replay
+
 sys.path.insert(0, str(Path(os.environ["RUNNER_TEMP"]) / "packages"))
 from blendiff.diff_engine.diff_engine import DiffEngine
 from blendiff.extractor.scene_extractor import SceneExtractor
@@ -127,11 +131,13 @@ def check_delivery(family):
 def observe(base, edit):
     load(base)
     before = snapshot()
+    plain = inventory()
     edit()
     after = snapshot()
     diff = DiffEngine().compare(before, after)
     print("OBSERVE", edit.__name__, "changes", diff.has_changes, "objects",
-          [item.name for item in diff.object_diffs], "skipped", diff.skipped_domains)
+          [item.name for item in diff.object_diffs], "skipped", diff.skipped_domains,
+          "inventory_changed", inventory() != plain)
 
 
 def split():
@@ -141,6 +147,54 @@ def split():
 
 def energy():
     D.objects["Left"].data.energy = 997
+
+
+def evaluate_patch(base, root, family, data, review):
+    """Use a fresh approval for each negative test. Only a successful replay may save."""
+    prepared = approve(base, data)
+    assert not apply_once(approve(base, data), base, data, root / "omitted.blend", execute=lambda _: None)
+    assert not (root / "omitted.blend").exists()
+    wrong = approve(base, data)
+    swapped = json.loads(data)
+    swapped["cameras"]["Wide"] = 70
+    assert not apply_once(wrong, base, json.dumps(swapped), root / "swapped.blend")
+    assert not (root / "swapped.blend").exists()
+    changed = root / "changed.blend"
+    load(base)
+    save(changed)
+    ticket = approve(changed, data)
+    D.objects["Safe"].location.y = 4
+    save(changed)
+    assert not apply_once(ticket, changed, data, root / "drift.blend")
+    assert not (root / "drift.blend").exists()
+    out = root / f"{family}-{review}.blend"
+    assert apply_once(prepared, base, data, out)
+    assert not apply_once(prepared, base, data, root / "repeat.blend")
+    assert not (root / "repeat.blend").exists()
+    load(out)
+    check_delivery(family)
+    print("PATCH", family, review, "persisted", "bytes", len(data), "swap drift repeat omission rejected")
+
+
+def side_effect(base, root, data):
+    """Measure a real unintended write outside the control's small inventory."""
+    def defective(scene):
+        replay(scene)
+        D.meshes["Tile"].vertices[0].co.z = 0.75
+
+    bad = root / "side-effect.blend"
+    accepted = apply_once(approve(base, data), base, data, bad, execute=defective)
+    if accepted:
+        load(bad)
+        actual = snapshot()
+        vertex = D.meshes["Tile"].vertices[0].co.z
+        load(base)
+        replay(json.loads(data))
+        diff = DiffEngine().compare(snapshot(), actual)
+        print("SIDE_EFFECT", "accepted", accepted, "vertex_z", vertex,
+              "full_diff", diff.has_changes, "modified_count", len(diff.modified_objects))
+    else:
+        print("SIDE_EFFECT", "accepted", accepted)
 
 
 def run(root):
@@ -159,15 +213,21 @@ def run(root):
             save(root / "supplier.blend")
             load(root / "supplier.blend")
             target = snapshot()
+            data = json.dumps(inventory(), sort_keys=True)
             diff = DiffEngine().compare(before, target)
             changes = {o.name: [p.property_path for p in o.changes] for o in diff.modified_objects}
             print("REVIEW", family, variant, "added", [o.name for o in diff.added_objects],
                   "tile", changes.get("P0"), "safe", changes.get("Safe"))
             if "Safe" in changes:
                 assert variant == "forbidden"
-                print("RESULT", family, variant, "rejected")
+                print("REJECT", family, variant, "protected camera")
                 continue
             assert variant != "forbidden"
+            if "--control" in sys.argv:
+                evaluate_patch(base, root, family, data, variant)
+                if family == "lighting" and variant == "clean":
+                    side_effect(base, root, data)
+                continue
             load(base)
             plan = MergeEngine().three_way_diff(before, snapshot(), target)
             result = Applier().apply_all(plan, C)
