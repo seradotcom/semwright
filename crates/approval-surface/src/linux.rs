@@ -15,6 +15,7 @@ use std::{
     os::{fd::BorrowedFd, unix::net::UnixStream},
     sync::{
         Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::JoinHandle,
@@ -104,6 +105,8 @@ pub struct Desktop {
     line: Line,
     thread: Option<JoinHandle<()>>,
     started: Started,
+    /// Whether a person's use of the computer is being noticed.
+    activity: Arc<AtomicBool>,
     shortcut: Shortcut,
     /// What the session's desktop offers besides its display.
     services: Option<Services>,
@@ -246,15 +249,16 @@ impl Desktop {
             .recv()
             .unwrap_or_else(|_| Err(Error::unavailable("The desktop approval thread stopped")));
         match started {
-            Ok(mut started) => {
+            Ok(started) => {
                 let line = Line {
                     commands,
                     wake: Arc::new(Mutex::new(wake)),
                 };
-                if let Some(services) = &services {
+                let activity = Arc::new(AtomicBool::new(started.activity));
+                if let Some(services) = &mut services {
                     services.follow_appearance(line.clone());
                     if !started.activity {
-                        started.activity = services.watch_activity(line.clone());
+                        services.watch_activity(line.clone(), activity.clone());
                     }
                 }
                 let shortcut = started.shortcut.then(|| STOP_SHORTCUT.to_owned());
@@ -266,6 +270,7 @@ impl Desktop {
                     line,
                     thread: Some(thread),
                     started,
+                    activity,
                     shortcut,
                     services,
                 })
@@ -292,8 +297,9 @@ impl Desktop {
     }
 
     /// Ask a Wayland desktop for the stop shortcut. It may show the person a window about it,
-    /// so call this once and at a moment when that is expected. [`Self::shortcut`] has the
-    /// result when they answer. Does nothing where the shortcut is already registered.
+    /// so call this at a moment when that is expected. [`Self::shortcut`] has the result when they
+    /// answer, and loses it if the desktop ends the shortcut; then this can be called again. Does
+    /// nothing where the shortcut is registered or an earlier request still stands.
     pub fn request_shortcut(&self) {
         if let Some(services) = &self.services
             && !self.shortcut_registered()
@@ -325,9 +331,10 @@ impl Desktop {
         self.started.proof
     }
 
-    /// Whether this display reports that a person is using the computer.
+    /// Whether a person's use of the computer is being noticed now. On GNOME this can change:
+    /// while its service does not answer, nobody is noticed.
     pub fn reports_person_input(&self) -> bool {
-        self.started.activity
+        self.activity.load(Ordering::Relaxed)
     }
 
     /// Whether the surface still works. Once false, no card can be shown or answered.
