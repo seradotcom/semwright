@@ -144,7 +144,7 @@ fn the_card_is_answered_and_dragged_without_taking_focus() {
     let (width, height) = SCREEN;
     std::fs::write(
         &config,
-        format!("output HEADLESS-1 resolution {width}x{height}\nxwayland disable\n"),
+        format!("output * resolution {width}x{height}\nxwayland disable\n"),
     )
     .unwrap();
     let _desktop = run("sway", &["-c", config.to_str().unwrap()], folder, None);
@@ -245,7 +245,31 @@ fn the_card_is_answered_and_dragged_without_taking_focus() {
         [DesktopEvent::Pressed { card: 7, button: 1 }]
     );
     assert_eq!(focus(), focused);
+
+    // The only screen goes away and another comes: the card waits, and opens there.
+    let tell = |what: &[&str]| {
+        let done = Command::new("swaymsg")
+            .arg("-s")
+            .arg(&control)
+            .args(what)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{what:?}");
+    };
+    tell(&["output", "HEADLESS-1", "unplug"]);
+    sleep(Duration::from_millis(500));
+    assert!(desktop.alive());
+    tell(&["create_output"]);
+    sleep(Duration::from_millis(1200));
+    let approve = (approve.0 - 200, approve.1 - 50);
+    pointer.click(approve);
+    assert_eq!(
+        presses(&events),
+        [DesktopEvent::Pressed { card: 7, button: 0 }]
+    );
     desktop.hide_card(7);
+    pointer.click(approve);
+    assert_eq!(presses(&events), []);
 }
 
 /// The row of the buttons, by clicking down the middle of the first one until it answers.

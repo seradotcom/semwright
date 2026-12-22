@@ -49,6 +49,9 @@ pub enum DesktopEvent {
 }
 
 /// How well the system lets the card tell a person's click from one another program made.
+///
+/// This is only about who clicked. On every system the caller must also keep Semwright's own
+/// pointer still while a card is open: moving it under a person's click needs no forged one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickProof {
     /// The system names the device behind each click, and clicks made through its test
@@ -58,9 +61,8 @@ pub enum ClickProof {
     /// The system records which program posted a click, and those are rejected, but it does not
     /// promise that the record cannot be changed.
     Reported,
-    /// The system does not say where a click came from. The caller must keep its own pointer
-    /// control off while a card is open; other programs that already control the pointer
-    /// cannot be recognised.
+    /// The system does not say where a click came from. Other programs that already control the
+    /// pointer cannot be recognised.
     None,
 }
 

@@ -118,14 +118,46 @@ pub(crate) struct Ui {
     origin: Point,
     /// Where the person last dragged a card, for the next ones.
     moved_to: Option<Point>,
-    /// Paints of this card whose time on screen the server has not confirmed yet.
+    /// Layouts whose time on screen the server has not confirmed yet. Each gets exactly one
+    /// notice, so this also counts those of earlier cards, which must not arm this one.
     unconfirmed: usize,
     pointer_on_card: bool,
     last_report: Option<Instant>,
 }
 
+/// Whether the X server runs inside a Wayland desktop. It says so with an extension since
+/// version 23.1; older ones name their outputs `XWAYLAND0` and so on.
+fn is_xwayland(connection: &RustConnection, root: Window) -> Outcome<bool> {
+    if connection.query_extension(b"XWAYLAND")?.reply()?.present {
+        return Ok(true);
+    }
+    // Every Xwayland has RandR.
+    let extension = x11rb::protocol::randr::X11_EXTENSION_NAME;
+    if connection.extension_information(extension)?.is_none() {
+        return Ok(false);
+    }
+    let resources = connection
+        .randr_get_screen_resources_current(root)?
+        .reply()?;
+    for output in resources.outputs {
+        let output = connection
+            .randr_get_output_info(output, resources.config_timestamp)?
+            .reply()?;
+        if output.name.starts_with(b"XWAYLAND") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Ui {
-    pub fn connect(display: Option<&str>, events: Events, model: Model) -> Outcome<Self> {
+    /// `wayland` when the session is a Wayland one, whatever the X server says about itself.
+    pub fn connect(
+        display: Option<&str>,
+        wayland: bool,
+        events: Events,
+        model: Model,
+    ) -> Outcome<Self> {
         let (connection, number) = x11rb::connect(display)?;
         let setup = connection.setup();
         let screen = setup
@@ -143,8 +175,8 @@ impl Ui {
             return Err(Failure("The approval card needs the X Input extension"));
         }
         let version = connection.xinput_xi_query_version(2, 2)?.reply()?;
-        if (version.major_version, version.minor_version) < (2, 1) {
-            return Err(Failure("The approval card needs X Input 2.1 or newer"));
+        if (version.major_version, version.minor_version) < (2, 2) {
+            return Err(Failure("The approval card needs X Input 2.2 or newer"));
         }
         let atoms = Atoms::new(&connection)?.reply()?;
 
@@ -211,10 +243,7 @@ impl Ui {
             .check()?;
         // On Wayland desktops, X clients see input only over their own windows and every device
         // is the compositor's.
-        let nested = connection
-            .query_extension(b"XWAYLAND")?
-            .reply()
-            .is_ok_and(|reply| reply.present);
+        let nested = wayland || is_xwayland(&connection, root)?;
         let stop_keys = if nested {
             Vec::new()
         } else {
@@ -357,7 +386,6 @@ impl Ui {
             None => centered(size, work),
         };
         let (width, height) = size;
-        self.unconfirmed = 0;
         self.connection.configure_window(
             self.window,
             &ConfigureWindowAux::new()

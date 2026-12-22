@@ -119,12 +119,22 @@ enum Layer {
     Wayland(Box<wayland::Ui>),
 }
 
+/// Whether this session belongs to a Wayland desktop, even one the card could not use. The X
+/// server there is the desktop's own, and proves nothing about a click.
+fn wayland_session() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    set("WAYLAND_DISPLAY")
+        || set("WAYLAND_SOCKET")
+        || std::env::var_os("XDG_SESSION_TYPE").is_some_and(|kind| kind == "wayland")
+}
+
 impl Layer {
     fn connect(display: &Display, events: Events) -> Result<Self> {
         let model = Model::new(Fonts::new()?);
         Ok(match display {
             Display::X11(name) => Self::X11(Box::new(x11::Ui::connect(
                 Some(name.as_str()),
+                false,
                 events,
                 model,
             )?)),
@@ -133,12 +143,16 @@ impl Layer {
                 events,
                 model,
             )?)),
-            Display::Session => match wayland::Session::open(None) {
-                Ok(session) => {
-                    Self::Wayland(Box::new(wayland::Ui::connect(session, events, model)?))
+            Display::Session => {
+                // Read first: connecting takes `WAYLAND_SOCKET` out of the environment.
+                let wayland = wayland_session();
+                match wayland::Session::open(None) {
+                    Ok(session) => {
+                        Self::Wayland(Box::new(wayland::Ui::connect(session, events, model)?))
+                    }
+                    Err(_) => Self::X11(Box::new(x11::Ui::connect(None, wayland, events, model)?)),
                 }
-                Err(_) => Self::X11(Box::new(x11::Ui::connect(None, events, model)?)),
-            },
+            }
         })
     }
 
