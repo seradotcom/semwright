@@ -73,6 +73,8 @@ impl Fixture {
             Vec::<String>::new(),
         )
         .unwrap();
+        // Finding the button looks at the whole desktop; that is not what these tests are about.
+        policy.other_apps.look = Setting::Allow;
         policy.apps.insert(
             editor.app_key(),
             AppAccess {
@@ -95,20 +97,21 @@ impl Fixture {
         }
     }
     async fn call(&self, command: &str, args: Value) -> Envelope {
-        self.broker
-            .clone()
-            .execute(
-                self.session.clone(),
-                unique_id(),
-                ExecuteRequest {
-                    command: command.into(),
-                    args,
-                    dry_run: false,
-                    backend: None,
-                },
-                CancellationToken::new(),
-            )
+        let call = self.broker.clone().execute(
+            self.session.clone(),
+            unique_id(),
+            ExecuteRequest {
+                command: command.into(),
+                args,
+                dry_run: false,
+                backend: None,
+            },
+            CancellationToken::new(),
+        );
+        // A question the test does not answer would otherwise wait forever.
+        tokio::time::timeout(Duration::from_secs(20), call)
             .await
+            .unwrap_or_else(|_| panic!("{command} waited for an answer nobody gives"))
     }
     async fn export_button(&self) -> Value {
         let found = self
@@ -166,6 +169,37 @@ async fn an_approval_still_runs_when_the_rules_did_not_take_it_away() {
     });
     assert!(result.ok, "{result:?}");
     assert_eq!(f.desktop.invocations(), 1);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_read_that_waited_is_about_the_program_that_has_the_process_now() {
+    let f = Fixture::new();
+    let button = f.export_button().await;
+    let projects = f.broker.projects().unwrap();
+    let mut policy = (*projects.active(&f.session).unwrap().policy).clone();
+    policy.other_apps.look = Setting::Ask;
+    projects.confirm(&policy).unwrap();
+    let looking = async {
+        f.owner.asked.notified().await;
+        let look_at = f.call(
+            "ui.snapshot",
+            json!({"app":format!("pid:{}", f.editor.pid)}),
+        );
+        let owner = async {
+            // Long enough for the read to pass its first check and queue.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            f.desktop.set_program(Some(AppIdentity {
+                executable: "/tmp/other/program".into(),
+                ..f.editor.clone()
+            }));
+            f.owner.answer.notify_one();
+        };
+        tokio::join!(look_at, owner).0
+    };
+    let (_, looked) = tokio::join!(f.call("ui.invoke", button), looking);
+    let error = looked.error.unwrap();
+    assert_eq!(error.code, ErrorCode::ConsentRequired, "{error:?}");
     f.broker.shutdown().await;
 }
 

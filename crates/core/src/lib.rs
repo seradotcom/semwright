@@ -1870,18 +1870,18 @@ impl Broker {
         let rule_provider = dynamic_provider
             .as_ref()
             .map(|provider| provider.identity.id.clone());
-        let decide = |reference: Option<&Reference>| {
+        let decide = |reference: Option<&Reference>, program: Option<&str>| {
             self.decide_as(
                 session,
                 descriptor,
                 &capability.metadata,
                 &request.args,
                 self.application(request, reference, &capability.metadata),
-                program.as_deref(),
+                program,
                 rule_provider.as_deref(),
             )
         };
-        let decision = decide(reference.as_ref());
+        let decision = decide(reference.as_ref(), program.as_deref());
         if let Some(trace) = decision.trace() {
             audit.project(trace);
         }
@@ -2046,7 +2046,7 @@ impl Broker {
                             ));
                         }
                         audit.decision("allow_after_confirmation");
-                        still_allowed(&decide(reference.as_ref()), true)
+                        still_allowed(&decide(reference.as_ref(), program.as_deref()), true)
                             .inspect_err(|_| audit.decision("deny"))?;
                     }
                     governed
@@ -2457,7 +2457,12 @@ impl Broker {
         // The owner can change the project's rules while a question is open or while this
         // operation waits behind one. An answer given for the earlier rules does not outlive
         // a rule that now refuses the operation.
-        still_allowed(&decide(reference.as_ref()), rules_asked)
+        // The program is read again too: a process id named in the arguments can have passed to
+        // another program meanwhile.
+        let program = self
+            .project_application(session, &capability.metadata, request, reference.as_ref())
+            .await;
+        still_allowed(&decide(reference.as_ref(), program.as_deref()), rules_asked)
             .inspect_err(|_| audit.decision("deny"))?;
         let context = Context {
             session: session.into(),
