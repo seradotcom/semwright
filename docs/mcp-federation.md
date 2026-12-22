@@ -195,12 +195,16 @@ The upstream must mount `<root>/<shadow_directory>` writable at `upstream_shadow
 have no other view of the workspace; in particular it must not see `<root>/<frozen_directory>`.
 The shadow directory holds only each plan's working copy. The pristine base, the frozen result,
 digest checks and read-backs live in the frozen directory, so a script cannot rewrite what its
-effect is compared with. Profiles must not share a tool, govern a tool another profile denies, or
-share a shadow or frozen directory within one root. The policy must grant `governed`, the imported
-tool, `artifact.handoff` on `root`, and, with an adapter, its effect commands.
+effect is compared with. Profiles must not share a tool or govern a tool another profile denies.
+No two shadow or frozen directories may be the same folder or lie one inside the other: names are
+compared without letter case, and the broker compares the real paths of the filesystem roots, so
+two grants that name one folder count as one. A document inside any shadow or frozen directory
+of its root is refused. The policy must grant `governed`, the imported tool, `artifact.handoff` on
+`root`, and, with an adapter, its effect commands.
 
-A profile with an `adapter` names a driver namespace that implements `<adapter>.effect.plan` and
-`<adapter>.effect.apply`; its plans carry typed changes and the opaque residue the replay could
+A profile with an `adapter` names a driver namespace (it must start with `driver.`) that
+implements `<adapter>.effect.plan` and `<adapter>.effect.apply`. The adapter reports the effect the
+owner reviews and receives the path of the real document, so an imported MCP server cannot be one; its plans carry typed changes and the opaque residue the replay could
 not reproduce. A profile without one still keeps the upstream off the real file: its plan has no
 typed changes and lists a changed document as one opaque `document` entry with the SHA-256 and
 size before and after, which only `governed.adopt` can apply.
@@ -219,7 +223,8 @@ size before and after, which only `governed.adopt` can apply.
 - `governed.adopt {plan_id, plan_digest}` replaces the real file with the frozen shadow result,
   opaque changes included, after the same base check, and reads the file back. It is
   destructive and asks the operator with a summary of the plan that lists the opaque entries
-  (up to 32, with the total count).
+  (up to 32, with the total count, and the size before and after where the entry has one). A
+  plan whose result is identical to its base is refused with `Conflict` before anyone is asked.
 - `governed.discard {plan_id}` forgets a plan. Shadow and frozen files are kept, about three
   copies of the document per proposal plus one per check; the broker has no delete primitive, so
   the owner removes old plan directories by hand when no plan is open.

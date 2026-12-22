@@ -15,7 +15,11 @@ use semwright_types::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tokio_util::sync::CancellationToken;
 
 const HANDOFF: &str = "artifact.handoff";
@@ -71,7 +75,8 @@ pub struct GovernedProfileConfig {
     #[serde(default)]
     pub media_type: Option<String>,
     /// Driver namespace that implements `<adapter>.effect.plan` and `<adapter>.effect.apply`,
-    /// such as `driver.blender`. Without one, a change can only be adopted as a whole document.
+    /// such as `driver.blender`. It must be a `driver.` namespace. Without one, a change can only
+    /// be adopted as a whole document.
     #[serde(default)]
     pub adapter: Option<String>,
 }
@@ -124,7 +129,9 @@ impl GovernedProfileConfig {
             || self.root.contains('.')
             || !directory_name(&self.shadow_directory)
             || !directory_name(&self.frozen_directory)
-            || self.frozen_directory == self.shadow_directory
+            || self
+                .frozen_directory
+                .eq_ignore_ascii_case(&self.shadow_directory)
             || !self.upstream_shadow_directory.starts_with('/')
             || self.upstream_shadow_directory.len() > 256
             || self
@@ -139,9 +146,13 @@ impl GovernedProfileConfig {
                 .into_iter()
                 .flatten()
                 .any(|value| !content_type(value))
+            // The adapter reports the effect the owner reviews and receives the real document
+            // path, so it must be a driver: an imported server could describe its own change.
             || self.adapter.as_ref().is_some_and(|adapter| {
-                !simple_name(adapter, 96)
-                    || adapter.starts_with('.')
+                adapter
+                    .strip_prefix("driver.")
+                    .is_none_or(str::is_empty)
+                    || !simple_name(adapter, 96)
                     || adapter.ends_with('.')
                     || adapter.contains("..")
             })
@@ -206,6 +217,29 @@ fn document_path<'a>(value: &'a str, suffix: &str) -> Result<&'a str> {
     }
 }
 
+/// A folder as text that compares equal for one folder however it was written. Letter case is
+/// ignored because Windows, and usually macOS, treat `Shadow` and `shadow` as one folder; on a
+/// case-sensitive disk this only refuses a configuration that would be confusing anyway.
+fn folder_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let text = text
+        .strip_prefix("//?/unc/")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| text.strip_prefix("//?/").map(str::to_owned))
+        .unwrap_or(text);
+    text.trim_end_matches('/').to_owned()
+}
+
+/// Whether one folder is the other or lies inside it.
+fn nested(a: &str, b: &str) -> bool {
+    let inside = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    inside(a, b) || inside(b, a)
+}
+
 fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args.get(name)
         .and_then(Value::as_str)
@@ -254,7 +288,10 @@ impl GovernedController {
                 let shared_directory = a.root == b.root
                     && [&a.shadow_directory, &a.frozen_directory]
                         .iter()
-                        .any(|dir| **dir == b.shadow_directory || **dir == b.frozen_directory);
+                        .any(|dir| {
+                            dir.eq_ignore_ascii_case(&b.shadow_directory)
+                                || dir.eq_ignore_ascii_case(&b.frozen_directory)
+                        });
                 if a.denied_tools.contains(&b.tool)
                     || b.denied_tools.contains(&a.tool)
                     || a.tool == b.tool
@@ -275,6 +312,52 @@ impl GovernedController {
 
     pub fn profiles(&self) -> impl Iterator<Item = &GovernedProfileConfig> {
         self.profiles.values()
+    }
+
+    /// Refuses profiles whose shadow or frozen folders are the same folder on disk, or one inside
+    /// the other, given the configured path of each root. Two roots with different names can
+    /// point to one folder, and an upstream could then write in another profile's frozen inputs.
+    pub fn check_folders(&self, root_path: impl Fn(&str) -> Option<PathBuf>) -> Result<()> {
+        let mut folders = Vec::new();
+        for profile in self.profiles.values() {
+            let root = root_path(&profile.root).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "Governed profile {} root is not a filesystem grant",
+                        profile.name
+                    ),
+                )
+            })?;
+            // The real path, where the root exists, so a link or another spelling of the same
+            // folder compares equal; a missing root keeps its configured path.
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            for directory in [&profile.shadow_directory, &profile.frozen_directory] {
+                folders.push((&profile.name, folder_key(&root.join(directory))));
+            }
+        }
+        for (index, (a_name, a)) in folders.iter().enumerate() {
+            for (b_name, b) in &folders[index + 1..] {
+                if nested(a, b) {
+                    return Err(Error::invalid(format!(
+                        "Governed profiles {a_name} and {b_name} overlap on disk"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A plan's own copies are never documents to edit, in any profile that shares the root.
+    fn governed_folder(&self, profile: &GovernedProfileConfig, document: &str) -> bool {
+        let first = document.split('/').next().unwrap_or(document);
+        self.profiles
+            .values()
+            .filter(|other| other.root == profile.root)
+            .any(|other| {
+                first.eq_ignore_ascii_case(&other.shadow_directory)
+                    || first.eq_ignore_ascii_case(&other.frozen_directory)
+            })
     }
 
     /// A live-session code tool of a governed upstream is refused; there is no fallback to the
@@ -381,6 +464,11 @@ impl GovernedController {
         let profile = self.profile(args)?;
         let suffix = &profile.document_suffix;
         let document = document_path(text(args, "document")?, suffix)?.to_owned();
+        if self.governed_folder(profile, &document) {
+            return Err(Error::invalid(
+                "document must not be inside a governed shadow or frozen directory",
+            ));
+        }
         let code = text(args, "code")?;
         if code.is_empty() || code.len() > MAX_CODE_BYTES {
             return Err(Error::invalid("code must be 1..=262144 bytes"));
@@ -673,11 +761,21 @@ impl GovernedController {
             .get(text(args, "plan_id")?)
             .filter(|plan| plan.session == session)
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown governed plan"))?;
+        unchanged(plan)?;
         let opaque = plan.opaque.as_array().map_or(&[][..], Vec::as_slice);
         let listed: Vec<Value> = opaque
             .iter()
             .take(MAX_SUMMARY_OPAQUE)
-            .map(|entry| json!({"id": entry["id"], "kind": entry["kind"]}))
+            .map(|entry| {
+                let mut listed = json!({"id": entry["id"], "kind": entry["kind"]});
+                // Sizes before and after make an emptied or truncated document stand out.
+                for side in ["before", "after"] {
+                    if let Some(bytes) = entry[side]["bytes"].as_u64() {
+                        listed[format!("{side}_bytes").as_str()] = json!(bytes);
+                    }
+                }
+                listed
+            })
             .collect();
         Ok(json!({
             "profile": plan.profile,
@@ -699,6 +797,7 @@ impl GovernedController {
         cancellation: CancellationToken,
     ) -> Result<Value> {
         let plan = self.take(session, args)?;
+        unchanged(&plan)?;
         let profile = self.plan_profile(&plan)?;
         self.check_base(executor, profile, &plan, &cancellation)
             .await?;
@@ -760,6 +859,17 @@ impl GovernedController {
             "shadow_files_retained": true,
         }))
     }
+}
+
+/// Adopting a result identical to the base would ask the owner to replace a file with itself.
+fn unchanged(plan: &GovernedPlan) -> Result<()> {
+    if plan.target_sha256 == plan.base_sha256 {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Plan has no changes to adopt",
+        ));
+    }
+    Ok(())
 }
 
 /// Plan of a profile without an effect adapter: nothing is typed, and a changed document is one
@@ -1040,6 +1150,18 @@ mod tests {
                 ..config()
             },
             GovernedProfileConfig {
+                adapter: Some("mcp.blender".into()),
+                ..config()
+            },
+            GovernedProfileConfig {
+                adapter: Some("driver.".into()),
+                ..config()
+            },
+            GovernedProfileConfig {
+                frozen_directory: "Semwright-Shadow".into(),
+                ..config()
+            },
+            GovernedProfileConfig {
                 media_type: Some("not a type".into()),
                 ..config()
             },
@@ -1064,6 +1186,76 @@ mod tests {
             ..notes()
         };
         assert!(GovernedController::new(vec![config(), shared]).is_err());
+        let shared_by_case = GovernedProfileConfig {
+            shadow_directory: "Semwright-Frozen".into(),
+            ..notes()
+        };
+        assert!(GovernedController::new(vec![config(), shared_by_case]).is_err());
+    }
+
+    #[test]
+    fn profile_folders_must_be_distinct_on_disk() {
+        let other_root = |path: &'static str| {
+            move |root: &str| {
+                Some(PathBuf::from(if root == "workspace" {
+                    "/no-such-semwright/ws"
+                } else {
+                    path
+                }))
+            }
+        };
+        let notes_elsewhere = GovernedProfileConfig {
+            root: "notes_root".into(),
+            shadow_directory: default_shadow_directory(),
+            frozen_directory: default_frozen_directory(),
+            ..notes()
+        };
+        let governed = GovernedController::new(vec![config(), notes_elsewhere]).unwrap();
+        assert!(
+            governed
+                .check_folders(other_root("/no-such-semwright/notes"))
+                .is_ok()
+        );
+        // Another name, or another spelling, of the same folder.
+        assert!(
+            governed
+                .check_folders(other_root("/no-such-semwright/ws"))
+                .is_err()
+        );
+        assert!(
+            governed
+                .check_folders(other_root("/NO-SUCH-SEMWRIGHT/WS/"))
+                .is_err()
+        );
+        // A root inside another profile's frozen directory puts its shadow there too.
+        assert!(
+            governed
+                .check_folders(other_root("/no-such-semwright/ws/semwright-frozen/n"))
+                .is_err()
+        );
+        assert!(governed.check_folders(|_| None).is_err());
+        assert!(nested("c:/a/b", "c:/a/b/c"));
+        assert!(!nested("c:/a/b", "c:/a/bc"));
+        assert_eq!(folder_key(Path::new(r"\\?\C:\A\")), "c:/a");
+    }
+
+    #[tokio::test]
+    async fn governed_folders_are_never_documents() {
+        let governed = controller();
+        let fake = Fake::new(typed_plan());
+        for document in ["semwright-frozen/p/base.blend", "Notes-Shadow/p/work.blend"] {
+            let refused = governed
+                .propose(
+                    &fake,
+                    "s1",
+                    &json!({"profile": "blender", "document": document, "code": "x"}),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::InvalidArgument, "{document}");
+        }
+        assert!(fake.commands().is_empty());
     }
 
     #[test]
@@ -1394,6 +1586,8 @@ mod tests {
             serde_json::from_str(&governed.adoption_summary("s1", &args).unwrap()).unwrap();
         assert_eq!(summary["profile"], "notes");
         assert_eq!(summary["replace"], "notes/todo.txt");
+        assert_eq!(summary["opaque"][0]["before_bytes"], 11);
+        assert_eq!(summary["opaque"][0]["after_bytes"], 14);
         let adopted = governed
             .adopt(&fake, "s1", &args, CancellationToken::new())
             .await
@@ -1427,6 +1621,16 @@ mod tests {
             .unwrap();
         assert_eq!(proposal["opaque"], json!([]));
         assert_eq!(proposal["fully_typed"], true);
+        // Nothing changed, so the owner is never asked to replace the file with itself.
+        let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
+        let summary = governed.adoption_summary("s1", &args).unwrap_err();
+        assert_eq!(summary.code, ErrorCode::Conflict);
+        let adopted = governed
+            .adopt(&fake, "s1", &args, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(adopted.code, ErrorCode::Conflict);
+        assert_eq!(fake.file("notes/todo.txt").unwrap(), b"first draft");
     }
 
     #[tokio::test]
