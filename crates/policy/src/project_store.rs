@@ -93,7 +93,14 @@ impl ProjectStore {
         }
         #[cfg(windows)]
         let bytes = if authority {
-            semwright_platform_services::read_owner_private_data_file(path, MAX_POLICY_BYTES)?
+            // A client can see this error, so it does not carry the local path.
+            semwright_platform_services::read_owner_private_data_file(path, MAX_POLICY_BYTES)
+                .map_err(|error| {
+                    Error::new(
+                        error.code,
+                        "The confirmed project policy, or a folder above it, can be read or changed by other accounts, or could not be read",
+                    )
+                })?
         } else {
             fs::read(path)?
         };
