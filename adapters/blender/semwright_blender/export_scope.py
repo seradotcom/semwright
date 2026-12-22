@@ -45,7 +45,9 @@ def inspect_export_closure(bpy, workspace, collection, animations):
             vertex_count += len(obj.data.vertices)
             require(vertex_count <= 1_048_576, "export source geometry budget")
             require(len(obj.data.materials) <= 64, "export material slot budget")
-            for material in obj.data.materials:
+            # A slot can hold its material in the Mesh or in the Object itself; the exporter uses both.
+            held = [slot.material for slot in obj.material_slots]
+            for material in [*obj.data.materials, *held]:
                 if material: materials[material.as_pointer()] = material
         require(len(obj.modifiers) <= 64 and len(obj.constraints) <= 64, "export modifier/constraint budget")
         for modifier in obj.modifiers:
