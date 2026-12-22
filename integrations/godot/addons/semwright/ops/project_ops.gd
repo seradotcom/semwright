@@ -1,6 +1,7 @@
 @tool
 extends RefCounted
 
+const EditorOps = preload("res://addons/semwright/ops/editor_ops.gd")
 const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
 
 static func scene_reload(ctx, args: Dictionary) -> Dictionary:
@@ -116,13 +117,13 @@ static func input_remove(ctx, args: Dictionary) -> Dictionary:
 
 static func assets_status(ctx, _args: Dictionary) -> Dictionary:
     var fs = EditorInterface.get_resource_filesystem()
-    return {"stamp":ctx._stamp(),"data":{"scanning":fs.is_scanning(),"importing":fs.is_importing(),"progress":clampf(fs.get_scanning_progress(), 0.0, 1.0)}}
+    return {"stamp":ctx._stamp(),"data":{"scanning":fs.is_scanning(),"importing":EditorOps.is_importing(fs),"progress":clampf(fs.get_scanning_progress(), 0.0, 1.0)}}
 
 static func assets_rescan(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
     if not conflict.is_empty(): return conflict
     var fs = EditorInterface.get_resource_filesystem()
-    if fs.is_scanning() or fs.is_importing(): return ctx._error("conflict", "resource filesystem is already busy")
+    if fs.is_scanning() or EditorOps.is_importing(fs): return ctx._error("conflict", "resource filesystem is already busy")
     if bool(args.get("dry_run", false)): return ctx._mutation_result(false, ["res://"], "dry-run")
     fs.scan()
     ctx._revision += 1

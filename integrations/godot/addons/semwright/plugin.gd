@@ -40,6 +40,7 @@ const RefOps = preload("res://addons/semwright/ops/ref_ops.gd")
 const VariantCodec = preload("res://addons/semwright/ops/variant_codec.gd")
 const AdoptionOps = preload("res://addons/semwright/ops/adoption_ops.gd")
 const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
+const Pairing = preload("res://addons/semwright/ops/pairing.gd")
 
 var _ws: WebSocketPeer
 var _phase := "disconnected"
@@ -56,18 +57,31 @@ var _reconnect_attempt := 0
 var _reconnect_at_ms := 0
 var _authenticated_once := false
 var _pre_ready_failures := 0
+# With a pairing file, Semwright may simply not be running yet: keep trying quietly.
+var _waits_for_broker := false
 
 func _enter_tree() -> void:
     _bind_editor_events()
     _manual_disconnect = false
-    _port = int(OS.get_environment("SEMWRIGHT_GODOT_PORT"))
-    _project = OS.get_environment("SEMWRIGHT_GODOT_PROJECT")
-    _secret = OS.get_environment("SEMWRIGHT_GODOT_SECRET")
-    if _port <= 0 or _project.length() != 64 or _secret.length() != 64:
+    if not _load_pairing():
         # Offline loading is intentional for headless validation/export and for projects
         # where the owner has not paired Semwright. Do not warn in that case.
         return
     _connect_bridge()
+
+# The environment wins. Otherwise the owner's pairing file, written by `semwright godot connect`,
+# is read again before each connection attempt, so an open editor follows a changed connection.
+func _load_pairing() -> bool:
+    var pairing := Pairing.from_environment()
+    _waits_for_broker = pairing.is_empty()
+    if _waits_for_broker:
+        pairing = Pairing.from_owner_file(ProjectSettings.globalize_path("res://"))
+    if pairing.is_empty():
+        return false
+    _port = pairing["port"]
+    _project = pairing["project"]
+    _secret = pairing["secret"]
+    return true
 
 func _exit_tree() -> void:
     _manual_disconnect = true
@@ -135,6 +149,11 @@ func _on_resources_reimported(resources: PackedStringArray) -> void:
 func _connect_bridge() -> void:
     if _manual_disconnect:
         return
+    if _waits_for_broker and not _load_pairing():
+        _manual_disconnect = true
+        _phase = "disconnected"
+        set_process(false)
+        return
     _ws = WebSocketPeer.new()
     _ws.inbound_buffer_size = 524288
     _ws.outbound_buffer_size = 524288
@@ -154,7 +173,8 @@ func _schedule_reconnect(reason: String) -> void:
         _phase = "disconnected"
         set_process(false)
         return
-    if not _authenticated_once:
+    var broker_answered := _hello_sent
+    if not _authenticated_once and (broker_answered or not _waits_for_broker):
         _pre_ready_failures += 1
         if _pre_ready_failures >= PRE_READY_FAILURE_LIMIT:
             push_error("Semwright: bridge authentication/bootstrap failed repeatedly: %s" % reason)
@@ -193,7 +213,7 @@ func _process(_delta: float) -> void:
                 return
             _handle_message(parsed)
     elif state == WebSocketPeer.STATE_CLOSED:
-        if _phase != "disconnected":
+        if _phase != "disconnected" and (_hello_sent or not _waits_for_broker):
             push_warning("Semwright: bridge disconnected; scheduling reconnect.")
         _schedule_reconnect("socket closed")
 
@@ -616,7 +636,7 @@ func _project_inspect() -> Dictionary:
             "name": str(ProjectSettings.get_setting("application/config/name", "")),
             "engine": str(Engine.get_version_info().get("string", "unknown")),
             "scene": "" if root == null else str(root.scene_file_path),
-            "unsaved": not EditorInterface.get_unsaved_scenes().is_empty(),
+            "unsaved": not EditorOps.unsaved_scenes(self).is_empty(),
         }
     }
 
