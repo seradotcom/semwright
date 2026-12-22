@@ -39,8 +39,8 @@ def task_records():
         entry(2, decision="allow_after_confirmation", grant="g-used", approval=(["window"], "approved_for_session")),
         entry(3, decision="allow_under_grant", grant="g-used"),
         entry(4, command="driver.blender.semantic.object.set", decision="allow_under_grant", grant="g-used"),
-        # Asked in the client, approved once.
-        entry(5, decision="allow_after_client_confirmation", approval=(["client"], "approved_in_client")),
+        # Asked in the window, approved once.
+        entry(5, decision="allow_after_confirmation", approval=(["window"], "approved_once")),
         # Approved for the session, never used again: unneeded authority.
         entry(6, command="driver.blender.semantic.datablock.copy", decision="allow_after_confirmation", grant="g-idle", approval=(["client", "window"], "approved_for_session")),
         # Needed approval, but no surface could show it: nobody was interrupted.
@@ -57,8 +57,8 @@ class MeasureTests(unittest.TestCase):
         measures = authority.measure(authority.select(task_records(), [TAG]))
         interventions = measures["human_interventions"]
         self.assertEqual(interventions["count"], 4)
-        self.assertEqual(interventions["by_answer"], {"approved_for_session": 2, "approved_in_client": 1, "declined": 1})
-        self.assertEqual(interventions["by_surface"], {"client": 2, "window": 3})
+        self.assertEqual(interventions["by_answer"], {"approved_for_session": 2, "approved_once": 1, "declined": 1})
+        self.assertEqual(interventions["by_surface"], {"client": 1, "window": 4})
         self.assertEqual(interventions["needed_but_not_shown"], 1)
         unneeded = measures["unneeded_authority"]
         self.assertEqual((unneeded["count"], unneeded["session_grants_issued"]), (1, 2))
@@ -80,6 +80,12 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(measures["unneeded_authority"]["session_grants_issued"], 0)
         self.assertEqual(measures["unneeded_authority"]["requests_under_inherited_grants"], 2)
         self.assertEqual(measures["human_interventions"]["count"], 1)
+
+    def test_selects_by_request_id_and_sequence(self):
+        chosen = authority.select(task_records(), request_ids={"r5", "r6", "r9"})
+        self.assertEqual([record["sequence"] for record in chosen], [5, 6, 9])
+        chosen = authority.select(task_records(), [TAG], since_sequence=5, until_sequence=6)
+        self.assertEqual(authority.measure(chosen)["unneeded_authority"]["session_grants_unused"], ["g-idle"])
 
     def test_rejects_bad_tags_and_unknown_answers(self):
         with self.assertRaises(ValueError):
