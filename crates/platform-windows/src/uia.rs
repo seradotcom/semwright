@@ -1,5 +1,9 @@
-use crate::{events::semantic_event, roles::semantic_role};
-use semwright_backend_api::ProviderSignal;
+use crate::{
+    events::{StructureEpoch, StructureEpochs, semantic_event},
+    protection::{ProtectedProcesses, protected_error},
+    roles::semantic_role,
+};
+use semwright_backend_api::{ProviderSignal, UiActionTarget};
 use semwright_platform_windows_sys::{
     chromium,
     window::{self, process_creation_time},
@@ -13,11 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -86,7 +86,9 @@ struct Entry {
     element: UIElement,
     stamp: Stamp,
     revision: u64,
-    event_generation: u64,
+    epoch: StructureEpoch,
+    /// Digest of the accessible name when the reference was issued.
+    name: [u8; 32],
 }
 
 struct InstalledEvents {
@@ -121,11 +123,13 @@ struct State {
     walker: UITreeWalker,
     entries: BTreeMap<String, Entry>,
     next_revision: u64,
-    event_generation: Arc<AtomicU64>,
+    epochs: Arc<Mutex<StructureEpochs>>,
     _events: Option<InstalledEvents>,
     /// Chromium renderer hosts whose web tree was already requested and observed. Later
     /// snapshots repeat the cheap requests but do not wait again.
     chromium_ready: BTreeSet<isize>,
+    /// Processes whose UI is never walked, returned or acted on.
+    protected: ProtectedProcesses,
 }
 
 #[derive(Clone)]
@@ -154,6 +158,7 @@ enum Call {
     Inspect(NativeTarget, mpsc::Sender<Result<Value>>),
     HitTest(i32, i32, mpsc::Sender<Result<Value>>),
     Validate(NativeTarget, mpsc::Sender<Result<Value>>),
+    ActionTarget(NativeTarget, mpsc::Sender<Result<Value>>),
     Focused(NativeTarget, mpsc::Sender<Result<Value>>),
     Shutdown(mpsc::Sender<Result<Value>>),
 }
@@ -166,13 +171,13 @@ fn bounded(s: String) -> String {
     }
 }
 
+/// The process an application name reported by this backend (`pid:N`) stands for.
+pub fn app_pid(app: &str) -> Option<u32> {
+    app.strip_prefix("pid:")?.parse().ok()
+}
+
 pub fn selector_has_pushdown(selector: &Selector) -> bool {
-    selector
-        .app
-        .as_deref()
-        .and_then(|value| value.strip_prefix("pid:"))
-        .and_then(|value| value.parse::<u32>().ok())
-        .is_some()
+    selector.app.as_deref().and_then(app_pid).is_some()
         || selector.role.is_some()
         || selector
             .name
@@ -194,11 +199,7 @@ pub fn selector_has_pushdown(selector: &Selector) -> bool {
 }
 
 fn possible_selector_match(element: &UIElement, selector: &Selector) -> bool {
-    if let Some(wanted_pid) = selector
-        .app
-        .as_deref()
-        .and_then(|value| value.strip_prefix("pid:"))
-        .and_then(|value| value.parse::<u32>().ok())
+    if let Some(wanted_pid) = selector.app.as_deref().and_then(app_pid)
         && let Ok(actual_pid) = element.get_process_id()
         && actual_pid != wanted_pid
     {
@@ -319,6 +320,12 @@ fn uia_error(_: uiautomation::Error, message: &'static str) -> Error {
 /// Process generation recorded for elements whose owning process refuses a query handle.
 const PROTECTED_PROCESS_GENERATION: u64 = 0;
 
+/// One run of a process: its id and creation time, so a new process that reuses the id is
+/// told apart.
+fn process_run(pid: u32, start: u64) -> String {
+    format!("pid:{pid}@{start}")
+}
+
 fn stamp(element: &UIElement) -> Result<Stamp> {
     let pid = element
         .get_process_id()
@@ -347,19 +354,58 @@ fn stamp(element: &UIElement) -> Result<Stamp> {
     })
 }
 
+/// Digest of an element's accessible name, which UIA does not report changes of here.
+fn name_digest(element: &UIElement) -> [u8; 32] {
+    Sha256::digest(element.get_name().unwrap_or_default().as_bytes()).into()
+}
+
+/// Count a structural event for the process it came from.
+fn count_change(epochs: &Mutex<StructureEpochs>, sender: &UIElement, event: Option<UIEventType>) {
+    let process = sender.get_process_id().ok();
+    // A closed window can no longer say whose it was. Its own references fail on their own,
+    // because their elements are gone, so it does not have to end everyone else's.
+    if process.is_none() && event == Some(UIEventType::Window_WindowClosed) {
+        return;
+    }
+    epochs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .changed(process);
+}
+
 fn install_events(
     automation: &UIAutomation,
     signals: broadcast::Sender<ProviderSignal>,
-    event_generation: Arc<AtomicU64>,
+    epochs: Arc<Mutex<StructureEpochs>>,
 ) -> uiautomation::Result<InstalledEvents> {
     let root = automation.get_root_element()?;
+    // Events from a protected app are not passed on: even its process id would tell an agent
+    // that the app is open. Structural events still invalidate references to that app.
+    let protected = Arc::new(std::sync::Mutex::new(ProtectedProcesses::default()));
+    if let (Ok(pid), Ok(mut known)) = (root.get_process_id(), protected.lock()) {
+        known.allow_unidentified(pid);
+    }
+    let hidden = move |sender: &UIElement| {
+        sender.get_process_id().is_ok_and(|pid| {
+            protected
+                .lock()
+                .map(|mut known| known.is_protected(pid))
+                .unwrap_or(true)
+        })
+    };
+    let generic_hidden = hidden.clone();
+    let focus_hidden = hidden.clone();
+    let structure_hidden = hidden;
 
     let generic_signals = signals.clone();
-    let generic_generation = event_generation.clone();
+    let generic_epochs = epochs.clone();
     let generic: Box<CustomEventHandlerFn> = Box::new(move |sender, event| {
         let (kind, structural) = semantic_event(event);
         if structural {
-            generic_generation.fetch_add(1, Ordering::SeqCst);
+            count_change(&generic_epochs, sender, Some(event));
+        }
+        if generic_hidden(sender) {
+            return Ok(());
         }
         let _ = generic_signals.send(ProviderSignal::Event {
             kind: kind.into(),
@@ -375,6 +421,9 @@ fn install_events(
 
     let focus_signals = signals.clone();
     let focus: Box<CustomFocusChangedEventHandlerFn> = Box::new(move |sender| {
+        if focus_hidden(sender) {
+            return Ok(());
+        }
         let _ = focus_signals.send(ProviderSignal::Event {
             kind: semwright_types::semantic_ui_event::FOCUS_CHANGED.into(),
             payload: json!({
@@ -387,10 +436,13 @@ fn install_events(
     let focus_handler = UIFocusChangedEventHandler::from(focus);
 
     let structure_signals = signals;
-    let structure_generation = event_generation;
+    let structure_epochs = epochs;
     let structure: Box<CustomStructureChangedEventHandlerFn> =
         Box::new(move |sender, change_type, runtime_id| {
-            structure_generation.fetch_add(1, Ordering::SeqCst);
+            count_change(&structure_epochs, sender, None);
+            if structure_hidden(sender) {
+                return Ok(());
+            }
             let runtime_id = runtime_id.map(|ids| ids.iter().take(32).copied().collect::<Vec<_>>());
             let _ = structure_signals.send(ProviderSignal::Event {
                 kind: semwright_types::semantic_ui_event::STRUCTURE_CHANGED.into(),
@@ -438,13 +490,32 @@ fn install_events(
 }
 
 impl State {
+    /// Whether `element` belongs to a protected app. Its subtree is skipped by every walk.
+    fn hidden(&mut self, element: &UIElement) -> bool {
+        element
+            .get_process_id()
+            .is_ok_and(|pid| self.protected.is_protected(pid))
+    }
+
+    fn epoch(&self, pid: u32) -> StructureEpoch {
+        self.epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .of(pid)
+    }
+
     fn remember(&mut self, element: UIElement, kind: &str) -> Result<NativeTarget> {
         let stamp = stamp(&element)?;
+        if self.protected.is_protected(stamp.pid) {
+            return Err(protected_error());
+        }
         let identity = format!("uia:{}", digest_stamp(&stamp));
-        let event_generation = self.event_generation.load(Ordering::SeqCst);
+        let epoch = self.epoch(stamp.pid);
+        let name = name_digest(&element);
         if let Some(entry) = self.entries.get_mut(&identity)
             && entry.stamp == stamp
-            && entry.event_generation == event_generation
+            && entry.epoch == epoch
+            && entry.name == name
         {
             entry.element = element;
             return Ok(NativeTarget {
@@ -463,7 +534,8 @@ impl State {
                 element,
                 stamp: stamp.clone(),
                 revision,
-                event_generation,
+                epoch,
+                name,
             },
         );
         Ok(NativeTarget {
@@ -475,9 +547,22 @@ impl State {
         })
     }
 
+    fn action_target(&mut self, target: &NativeTarget) -> Result<Value> {
+        let element = self.resolve(target)?;
+        let stamp = stamp(&element)?;
+        if stamp.process_start == PROTECTED_PROCESS_GENERATION {
+            return Ok(json!({}));
+        }
+        let image = window::process_image(stamp.pid);
+        Ok(json!({
+            "process": process_run(stamp.pid, stamp.process_start),
+            "name": bounded(element.get_name().unwrap_or_default()),
+            "web_content": crate::protection::web_content(&stamp.framework, image.as_deref()),
+        }))
+    }
+
     fn resolve(&mut self, target: &NativeTarget) -> Result<UIElement> {
-        let current_event_generation = self.event_generation.load(Ordering::SeqCst);
-        let (element, expected, revision, event_generation) = {
+        let (element, expected, revision, epoch) = {
             let entry = self.entries.get(&target.identity).ok_or_else(|| {
                 Error::new(ErrorCode::StaleReference, "Unknown Windows UIA reference")
             })?;
@@ -485,10 +570,10 @@ impl State {
                 entry.element.clone(),
                 entry.stamp.clone(),
                 entry.revision,
-                entry.event_generation,
+                entry.epoch,
             )
         };
-        if event_generation != current_event_generation {
+        if epoch != self.epoch(expected.pid) {
             self.entries.remove(&target.identity);
             return Err(Error::new(
                 ErrorCode::StaleReference,
@@ -509,6 +594,28 @@ impl State {
             return Err(Error::new(
                 ErrorCode::StaleReference,
                 "Windows UIA object identity changed",
+            ));
+        }
+        if self.protected.is_protected(fresh.pid) {
+            self.entries.remove(&target.identity);
+            return Err(protected_error());
+        }
+        Ok(element)
+    }
+
+    /// [`Self::resolve`] for an operation that changes something. The person may have approved it
+    /// minutes after the reference was issued, for the control as it was named then.
+    fn resolve_for_change(&mut self, target: &NativeTarget) -> Result<UIElement> {
+        let element = self.resolve(target)?;
+        let renamed = self
+            .entries
+            .get(&target.identity)
+            .is_none_or(|entry| entry.name != name_digest(&element));
+        if renamed {
+            self.entries.remove(&target.identity);
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Windows UIA control has another name now; take a fresh semantic snapshot",
             ));
         }
         Ok(element)
@@ -722,6 +829,16 @@ impl State {
             && let Ok(mut child) = self.walker.get_first_child(&element)
         {
             for _ in 0..MAX_CHILDREN {
+                // A protected app's window is left out entirely, as in window.list.
+                if self.hidden(&child) {
+                    match self.walker.get_next_sibling(&child) {
+                        Ok(next) => {
+                            child = next;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 direct_children += 1;
                 if depth < max_depth && *count < max_nodes && Instant::now() < deadline {
                     match self.node(
@@ -906,16 +1023,15 @@ impl State {
     ) -> Result<Value> {
         let max_nodes = max_nodes.clamp(1, MAX_NODES);
         let max_depth = max_depth.min(MAX_DEPTH);
-        let scoped_pid = selector
-            .app
-            .as_deref()
-            .and_then(|value| value.strip_prefix("pid:"))
-            .and_then(|value| value.parse::<u32>().ok());
+        let scoped_pid = selector.app.as_deref().and_then(app_pid);
         let mut queue = VecDeque::new();
         let deadline = match scoped_pid {
             // An app-scoped search starts at that app's top-level windows, so the budget is
             // spent inside the app instead of on every other window of the desktop.
             Some(pid) => {
+                if self.protected.is_protected(pid) {
+                    return Err(protected_error());
+                }
                 let tops: Vec<HWND> = window::enumerate()?
                     .into_iter()
                     .filter(|w| w.pid == pid)
@@ -1001,7 +1117,9 @@ impl State {
             if depth < max_depth {
                 if let Ok(mut child) = self.walker.get_first_child(&element) {
                     for index in 0..MAX_CHILDREN {
-                        queue.push_back((child.clone(), depth + 1));
+                        if !self.hidden(&child) {
+                            queue.push_back((child.clone(), depth + 1));
+                        }
                         match self.walker.get_next_sibling(&child) {
                             Ok(next) if index + 1 == MAX_CHILDREN => {
                                 let _ = next;
@@ -1225,7 +1343,7 @@ impl State {
     }
 
     fn invoke(&mut self, target: &NativeTarget) -> Result<Value> {
-        let e = self.resolve(target)?;
+        let e = self.resolve_for_change(target)?;
         e.get_pattern::<UIInvokePattern>()
             .map_err(|_| {
                 Error::new(
@@ -1239,7 +1357,7 @@ impl State {
     }
 
     fn set_text(&mut self, target: &NativeTarget, value: &str) -> Result<Value> {
-        let e = self.resolve(target)?;
+        let e = self.resolve_for_change(target)?;
         if e.is_password().unwrap_or(false) {
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
@@ -1281,7 +1399,7 @@ impl State {
         if !value.is_finite() {
             return Err(Error::invalid("UIA range value must be finite"));
         }
-        let e = self.resolve(target)?;
+        let e = self.resolve_for_change(target)?;
         e.get_pattern::<UIRangeValuePattern>()
             .map_err(|_| {
                 Error::new(
@@ -1326,7 +1444,7 @@ impl State {
     }
 
     fn toggle(&mut self, target: &NativeTarget) -> Result<Value> {
-        let e = self.resolve(target)?;
+        let e = self.resolve_for_change(target)?;
         let p = e.get_pattern::<UITogglePattern>().map_err(|_| {
             Error::new(
                 ErrorCode::Unsupported,
@@ -1342,7 +1460,7 @@ impl State {
         if index > 2_000 {
             return Err(Error::invalid("UIA selection index exceeds budget"));
         }
-        let container = self.resolve(target)?;
+        let container = self.resolve_for_change(target)?;
         let mut child = self.walker.get_first_child(&container).map_err(|_| {
             Error::new(
                 ErrorCode::Unsupported,
@@ -1371,7 +1489,7 @@ impl State {
     }
 
     fn expand(&mut self, target: &NativeTarget, expand: bool) -> Result<Value> {
-        let e = self.resolve(target)?;
+        let e = self.resolve_for_change(target)?;
         let p = e.get_pattern::<UIExpandCollapsePattern>().map_err(|_| {
             Error::new(
                 ErrorCode::Unsupported,
@@ -1389,8 +1507,7 @@ impl UiaActor {
     pub fn start(signals: broadcast::Sender<ProviderSignal>) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<Call>();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let event_generation = Arc::new(AtomicU64::new(1));
-        let actor_generation = event_generation.clone();
+        let actor_epochs = Arc::new(Mutex::new(StructureEpochs::default()));
         thread::Builder::new()
             .name("semwright-uia".into())
             .spawn(move || {
@@ -1419,17 +1536,27 @@ impl UiaActor {
                         return;
                     }
                 };
-                let events = install_events(&automation, signals, actor_generation.clone()).ok();
+                let events = install_events(&automation, signals, actor_epochs.clone()).ok();
                 let events_active = events.is_some();
                 let mut state = State {
                     automation,
                     walker,
                     entries: BTreeMap::new(),
                     next_revision: 0,
-                    event_generation: actor_generation,
+                    epochs: actor_epochs,
                     _events: events,
                     chromium_ready: BTreeSet::new(),
+                    protected: ProtectedProcesses::default(),
                 };
+                // The desktop root belongs to csrss.exe, which refuses every query. It stays
+                // walkable; each window under it is checked by its own process.
+                if let Ok(pid) = state
+                    .automation
+                    .get_root_element()
+                    .and_then(|root| root.get_process_id())
+                {
+                    state.protected.allow_unidentified(pid);
+                }
                 let _ = ready_tx.send(Ok(events_active));
                 while let Ok(call) = rx.recv() {
                     let stop = matches!(call, Call::Shutdown(_));
@@ -1514,6 +1641,17 @@ impl UiaActor {
     pub fn validate(&self, t: NativeTarget) -> Result<()> {
         self.request(|r| Call::Validate(t, r)).map(|_| ())
     }
+    /// The process run (`pid:N@start`) and accessible name of the control behind `t`, or
+    /// `None` when the run cannot be told apart from a later process with the same id.
+    pub fn action_target(&self, t: NativeTarget) -> Result<Option<UiActionTarget>> {
+        let value = self.request(|r| Call::ActionTarget(t, r))?;
+        Ok(value["process"].as_str().map(|process| UiActionTarget {
+            process: process.into(),
+            name: value["name"].as_str().unwrap_or_default().into(),
+            // Anything but an explicit `false` counts as web content.
+            web_content: value["web_content"].as_bool() != Some(false),
+        }))
+    }
     pub fn focused(&self, t: NativeTarget) -> Result<bool> {
         self.request(|r| Call::Focused(t, r))
             .map(|v| v["focused"].as_bool() == Some(true))
@@ -1566,6 +1704,9 @@ fn dispatch(state: &mut State, call: Call) {
         }
         Call::Validate(t, r) => {
             let _ = r.send(state.resolve(&t).map(|_| json!({"valid":true})));
+        }
+        Call::ActionTarget(t, r) => {
+            let _ = r.send(state.action_target(&t));
         }
         Call::Focused(t, r) => {
             let _ = r.send(

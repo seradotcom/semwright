@@ -16,6 +16,7 @@ The substrate provides, on every certified runtime:
 - safe pointer set and collection link/unlink where Blender exposes those semantics;
 - semantic rename and bounded JSON-compatible custom properties;
 - bounded datablock lifecycle for roots with direct Blender APIs;
+- a shared data guard: generic content writes refuse a datablock used by two or more Objects unless `allow_shared` is set, and `semantic.datablock.copy` gives one Object its own copy;
 - stale-reference rejection after every semantic mutation.
 
 Deep relation traversal means one persistent root can reach subobjects such as mesh vertices, modifiers, constraints, Action/F-Curve data, node sockets, pose bones, Mask points, Sequence strips, tracking markers and other nested RNA state.
@@ -116,7 +117,7 @@ Blender 5 is the official target. The driver certifies two release series and st
 
 The probe (`features()` in `src/bridge.py`) checks layered Actions, layered Grease Pencil, the strip-based Sequencer, hair Curves, bone collections, node tree interfaces and the bundled glTF exporter. A disabled family answers `Unsupported` with the missing API and the certified versions. `driver.blender.introspect.summary` and the driver health report include the running version, whether it is certified and the disabled features. On an uncertified version, any failure that could come from Blender itself names that version, so a version problem is never reported as an ordinary failure. Risky operations keep the same approval rules on every version.
 
-Where the evidence comes from: the semantic, adoption and professional operations oracles run on both certified series in `blender-semantic.yml`. This sandboxed driver runs on Linux only, so its evidence is Linux evidence; macOS and Windows runs of the certified series come from the add-on bridge. The authoring, adversarial lab, Tideling and effects lanes still pin Blender 4.5.14 and have no Blender 5 evidence yet.
+Where the evidence comes from: the semantic, adoption and professional operations oracles run on both certified series in `blender-semantic.yml`. The sandboxed driver runs on Linux, and on Windows inside the Driver Host AppContainer; the Windows sandbox evidence (`blender-windows-render.yml`) covers Blender 4.5.17 only, with one session that creates an object, renders with Cycles, loads an image and saves. macOS runs of the certified series, and the other Windows runs, come from the add-on bridge. The authoring, adversarial lab, Tideling and effects lanes still pin Blender 4.5.14 and have no Blender 5 evidence yet.
 
 Version differences the shared code handles:
 

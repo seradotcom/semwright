@@ -1,10 +1,12 @@
 //! Authoring intent above video-domain and managed Motion Canvas, never an NLE replacement.
 mod grammar;
+mod library;
 mod measurement;
 mod model;
 mod temporal;
 mod validate;
 pub use grammar::*;
+pub use library::*;
 pub use measurement::*;
 pub use model::*;
 use schemars::JsonSchema;
@@ -13,7 +15,10 @@ use semwright_semantic_composition::{Result, canonical_digest, ensure};
 use serde::{Deserialize, Serialize};
 pub use temporal::*;
 
+/// Original Film wire version, retained for existing callers.
 pub const AUTHORING_VERSION: u32 = 1;
+/// Film v2 adds bounded subject compositing and stable sibling layer ties.
+pub const AUTHORING_BLEND_VERSION: u32 = 2;
 pub fn shot_root(id: &str) -> String {
     format!("sw-shot-{id}")
 }

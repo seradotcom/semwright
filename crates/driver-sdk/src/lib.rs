@@ -1,17 +1,22 @@
 //! Versioned application-driver contract. Drivers are providers; this crate has no broker or MCP authority.
 
 pub mod continuity;
+mod operation_permit;
 use async_trait::async_trait;
-pub use semwright_platform_api::launch::NVIDIA_BLENDER_EXECUTABLE;
+pub use operation_permit::{OperationPermit, OperationPermitGuard};
+use operation_permit::{
+    PermitChannel, PermitChannelCloseGuard, PermitInvocation, PermitInvocationCloseGuard,
+};
 use semwright_platform_api::launch::{
     HOST_TOOL_ARG_PREFIX, MountClass, SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV,
     decode_materialized_mounts, decode_materialized_tools,
 };
+pub use semwright_platform_api::launch::{NVIDIA_BLENDER_EXECUTABLE, WindowsLpacCapability};
 use semwright_protocol::{read_frame, write_frame};
 use semwright_types::provider::canonical_slug;
 use semwright_types::{
-    CommandDescriptor, Error, ErrorCode, JobArtifact, JobProgress, NativeTarget, ProviderIdentity,
-    Result, SourceKind, unique_id,
+    CommandDescriptor, DeviceToken, Error, ErrorCode, JobArtifact, JobProgress, NativeTarget,
+    PairingAnswer, PairingPrompt, ProviderIdentity, Result, SourceKind, unique_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,7 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const DRIVER_MANIFEST_VERSION: u32 = 1;
 pub const DRIVER_PROTOCOL_MIN_VERSION: u32 = 1;
-pub const DRIVER_PROTOCOL_VERSION: u32 = 8;
+pub const DRIVER_PROTOCOL_VERSION: u32 = 9;
+pub const DRIVER_PROTOCOL_OPERATION_PERMITS: u32 = 9;
 
 const MAX_TOOL_ARGS: usize = 32;
 const MAX_TOOL_ARG_BYTES: usize = 4 * 1024;
@@ -381,6 +387,9 @@ pub struct DriverInterfaces {
     /// Protocol v4: driver may request Host-mediated execution of owner-pinned sealed tools.
     #[serde(default)]
     pub host_tools: bool,
+    /// Protocol v9: an in-application plugin may ask the person, through the broker, to connect.
+    #[serde(default)]
+    pub pairing: bool,
 }
 fn default_health() -> bool {
     true
@@ -484,9 +493,19 @@ pub struct DriverToolMount {
     /// equal the enclosing driver resources; the driver keeps its own limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<DriverResources>,
+    /// Windows LPAC capabilities this tool needs. Each is granted only to this tool's child,
+    /// and only when it is declared here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows_lpac: Vec<WindowsLpacCapability>,
 }
 impl DriverToolMount {
     fn validate(&self) -> Result<()> {
+        let unique_lpac = self.windows_lpac.iter().collect::<BTreeSet<_>>();
+        if unique_lpac.len() != self.windows_lpac.len() {
+            return Err(Error::invalid(
+                "Driver tool repeats a Windows LPAC capability",
+            ));
+        }
         if let Some(resources) = &self.resources {
             if !self.nvidia_gpu || self.name != "blender-session-runner" {
                 return Err(Error::new(
@@ -751,6 +770,12 @@ impl Manifest {
         if self.interfaces.host_tools && self.tools.is_empty() {
             return Err(Error::invalid(
                 "Host-mediated sealed tools require at least one owner-pinned tool",
+            ));
+        }
+        if self.protocol < 9 && self.interfaces.pairing {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Plugin pairing approval requires driver protocol v9",
             ));
         }
         if self.publisher.is_empty()
@@ -1324,6 +1349,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<DriverRequestContext>,
     },
+    OperationPermitGranted {
+        id: String,
+        parent: String,
+        permit: String,
+        logical_mount: String,
+    },
+    OperationPermitFailure {
+        id: String,
+        parent: String,
+        error: Error,
+    },
+    OperationPermitClose {
+        parent: String,
+        permit: String,
+    },
     ToolResult {
         id: String,
         output: ToolExecutionOutput,
@@ -1376,6 +1416,11 @@ pub enum Request {
     Shutdown {
         id: String,
     },
+    /// Protocol v9: the person's answer to a `PairingRequest`. Only the broker sends it.
+    PairingDecision {
+        id: String,
+        answer: PairingAnswer,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1398,6 +1443,15 @@ pub enum Response {
     Result {
         id: String,
         value: Value,
+    },
+    OperationPermitAcquire {
+        id: String,
+        parent: String,
+    },
+    OperationPermitRelease {
+        id: String,
+        parent: String,
+        permit: String,
     },
     ToolExecute {
         id: String,
@@ -1493,6 +1547,14 @@ pub enum Response {
         kind: String,
         payload: Value,
     },
+    /// Protocol v9: a plugin asks to connect. The broker asks the person, never an agent.
+    PairingRequest {
+        prompt: PairingPrompt,
+    },
+    /// Protocol v9: the plugin holding this token disconnected on purpose; forget it.
+    PairingForget {
+        token: DeviceToken,
+    },
     CapabilitiesChanged,
     Progress {
         id: String,
@@ -1505,8 +1567,50 @@ pub enum Response {
 #[derive(Debug, Clone)]
 pub enum DriverChildEvent {
     CapabilitiesChanged,
-    Event { kind: String, payload: Value },
+    Event {
+        kind: String,
+        payload: Value,
+    },
+    /// Ask the person to let a plugin connect. The answer arrives on `decision`; it is dropped,
+    /// which reads as a refusal, when the host did not negotiate pairing or the request is invalid.
+    PairingRequested {
+        prompt: PairingPrompt,
+        decision: PairingDecision,
+    },
+    /// The person disconnected a remembered plugin: it must be approved again next time.
+    PairingForgotten {
+        token: DeviceToken,
+    },
 }
+
+/// The sending half of one pairing answer. Cloning shares it: the first answer wins.
+#[derive(Clone)]
+pub struct PairingDecision(Arc<std::sync::Mutex<Option<oneshot::Sender<PairingAnswer>>>>);
+
+impl PairingDecision {
+    pub fn channel() -> (Self, oneshot::Receiver<PairingAnswer>) {
+        let (sender, receiver) = oneshot::channel();
+        (
+            Self(Arc::new(std::sync::Mutex::new(Some(sender)))),
+            receiver,
+        )
+    }
+
+    /// The sender, if no one has answered yet. The driver host takes it to deliver the
+    /// person's answer; a driver has no reason to answer its own question.
+    pub fn take(&self) -> Option<oneshot::Sender<PairingAnswer>> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+impl std::fmt::Debug for PairingDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairingDecision")
+    }
+}
+
+/// At most this many pairing questions wait for an answer at once per driver.
+const MAX_PENDING_PAIRINGS: usize = 4;
 
 #[derive(Clone)]
 pub struct DriverExecutionContext {
@@ -1520,8 +1624,25 @@ pub struct DriverExecutionContext {
     tool_calls: ToolCallWaiters,
     tool_jobs: ToolJobWaiters,
     tool_sessions: ToolSessionWaiters,
+    operation_permit: Arc<PermitInvocation>,
 }
 impl DriverExecutionContext {
+    /// Acquire a reservation from this admitted invocation before locking app storage.
+    /// Older Host protocols fail locally, without sending an unknown frame.
+    pub async fn acquire_operation_permit(&self) -> Result<OperationPermit> {
+        self.operation_permit
+            .acquire(self.protocol, &self.output)
+            .await
+    }
+
+    /// Enter only a permit issued to this exact opaque invocation instance.
+    pub fn enter_operation_permit<'a>(
+        &self,
+        permit: &'a OperationPermit,
+    ) -> Result<OperationPermitGuard<'a>> {
+        self.operation_permit.enter(permit)
+    }
+
     pub fn request_id(&self) -> &str {
         &self.request_id
     }
@@ -2540,6 +2661,9 @@ async fn serve_v1<D: Driver>(
             | Request::Interfaces { .. }
             | Request::Cancel { .. }
             | Request::Validate { .. }
+            | Request::OperationPermitGranted { .. }
+            | Request::OperationPermitFailure { .. }
+            | Request::OperationPermitClose { .. }
             | Request::ToolResult { .. }
             | Request::ToolFailure { .. }
             | Request::ToolJobStarted { .. }
@@ -2548,7 +2672,8 @@ async fn serve_v1<D: Driver>(
             | Request::ToolSessionStarted { .. }
             | Request::ToolSessionFrame { .. }
             | Request::ToolSessionClosed { .. }
-            | Request::ToolSessionFailure { .. } => {
+            | Request::ToolSessionFailure { .. }
+            | Request::PairingDecision { .. } => {
                 return Err(Error::new(
                     ErrorCode::ProtocolMismatch,
                     "Driver protocol v1 received a newer-protocol or duplicate request",
@@ -2572,6 +2697,11 @@ async fn serve_v2<D: Driver>(
     let tool_calls: ToolCallWaiters = Arc::new(Mutex::new(BTreeMap::new()));
     let tool_jobs: ToolJobWaiters = Arc::new(Mutex::new(BTreeMap::new()));
     let tool_sessions: ToolSessionWaiters = Arc::new(Mutex::new(BTreeMap::new()));
+    let operation_permits = Arc::new(PermitChannel::default());
+    let _permit_channel_close = PermitChannelCloseGuard(operation_permits.clone());
+    let pairings: Arc<Mutex<BTreeMap<String, oneshot::Sender<PairingAnswer>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let pairing_negotiated = protocol >= 9 && interfaces.pairing;
     let (responses, mut response_rx) = mpsc::unbounded_channel::<Response>();
 
     let writer = tokio::spawn(async move {
@@ -2583,6 +2713,7 @@ async fn serve_v2<D: Driver>(
 
     let event_task = child_events.take().map(|mut events| {
         let responses = responses.clone();
+        let pairings = pairings.clone();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 let response = match event {
@@ -2607,6 +2738,30 @@ async fn serve_v2<D: Driver>(
                             continue;
                         }
                         Response::Event { kind, payload }
+                    }
+                    DriverChildEvent::PairingRequested { prompt, decision } => {
+                        // Dropping the sender refuses: an unnegotiated host or malformed request
+                        // must never leave the plugin waiting for an answer that cannot come.
+                        let Some(sender) = decision.take() else {
+                            continue;
+                        };
+                        if !pairing_negotiated || prompt.validate().is_err() {
+                            continue;
+                        }
+                        let mut waiting = pairings.lock().await;
+                        waiting.retain(|_, pending| !pending.is_closed());
+                        if waiting.len() >= MAX_PENDING_PAIRINGS || waiting.contains_key(&prompt.id)
+                        {
+                            continue;
+                        }
+                        waiting.insert(prompt.id.clone(), sender);
+                        Response::PairingRequest { prompt }
+                    }
+                    DriverChildEvent::PairingForgotten { token } => {
+                        if !pairing_negotiated || token.validate().is_err() {
+                            continue;
+                        }
+                        Response::PairingForget { token }
                     }
                 };
                 if responses.send(response).is_err() {
@@ -2731,12 +2886,17 @@ async fn serve_v2<D: Driver>(
                 let tool_calls = tool_calls.clone();
                 let tool_jobs = tool_jobs.clone();
                 let tool_sessions = tool_sessions.clone();
+                let operation_permits = operation_permits.clone();
                 tasks.spawn(async move {
+                    let permit_invocation =
+                        PermitInvocation::new(id.clone(), &token, operation_permits);
+                    let permit_close = PermitInvocationCloseGuard(permit_invocation.clone());
                     let context = DriverExecutionContext {
                         request_id: id.clone(),
                         session: request_context.session,
                         native_target: request_context.native_target,
                         cancellation: token,
+                        operation_permit: permit_invocation,
                         output: responses.clone(),
                         interfaces,
                         protocol,
@@ -2750,6 +2910,7 @@ async fn serve_v2<D: Driver>(
                             .execute_with_context(&command, &descriptor_sha256, args, context)
                             .await
                     };
+                    drop(permit_close);
                     active.lock().await.remove(&id);
                     let response = match result {
                         Ok(value) => Response::Result { id, value },
@@ -2757,6 +2918,38 @@ async fn serve_v2<D: Driver>(
                     };
                     let _ = responses.send(response);
                 });
+            }
+            Request::OperationPermitGranted {
+                id,
+                parent,
+                permit,
+                logical_mount,
+            } => {
+                if protocol < DRIVER_PROTOCOL_OPERATION_PERMITS {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolMismatch,
+                        "Unnegotiated operation-permit grant",
+                    ));
+                }
+                operation_permits.granted(&id, &parent, &permit, &logical_mount, &responses)?;
+            }
+            Request::OperationPermitFailure { id, parent, error } => {
+                if protocol < DRIVER_PROTOCOL_OPERATION_PERMITS {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolMismatch,
+                        "Unnegotiated operation-permit failure",
+                    ));
+                }
+                operation_permits.failed(&id, &parent, error)?;
+            }
+            Request::OperationPermitClose { parent, permit } => {
+                if protocol < DRIVER_PROTOCOL_OPERATION_PERMITS {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolMismatch,
+                        "Unnegotiated operation-permit close",
+                    ));
+                }
+                operation_permits.close(&parent, &permit)?;
             }
             Request::ToolResult { id, output } => {
                 if protocol < 4 || !interfaces.host_tools {
@@ -2916,6 +3109,7 @@ async fn serve_v2<D: Driver>(
                 if let Some(token) = token {
                     token.cancel();
                 }
+                operation_permits.close_parent(&target);
                 responses
                     .send(Response::Cancelled {
                         id,
@@ -2936,6 +3130,7 @@ async fn serve_v2<D: Driver>(
                 });
             }
             Request::Shutdown { id } => {
+                operation_permits.close_all();
                 for token in active.lock().await.values() {
                     token.cancel();
                 }
@@ -2945,6 +3140,18 @@ async fn serve_v2<D: Driver>(
                     .send(Response::Shutdown { id })
                     .map_err(|_| Error::unavailable("Driver protocol writer is closed"))?;
                 break;
+            }
+            Request::PairingDecision { id, answer } => {
+                if !pairing_negotiated || answer.validate().is_err() {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolMismatch,
+                        "Driver received an unnegotiated pairing decision",
+                    ));
+                }
+                // An answer for a request that already ended (the plugin left) is ignored.
+                if let Some(sender) = pairings.lock().await.remove(&id) {
+                    let _ = sender.send(answer);
+                }
             }
             Request::Hello { .. } => {
                 return Err(Error::new(
@@ -3096,6 +3303,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
         let mut denied = candidate.clone();
@@ -3133,6 +3341,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(native),
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
         let encoded = serde_json::to_value(&candidate).unwrap();
@@ -3317,6 +3526,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         valid.validate().unwrap();
 
@@ -3339,6 +3549,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "tool-b".into(),
@@ -3349,6 +3560,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ];
         assert!(duplicate_name.validate().is_err());
@@ -3363,6 +3575,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         assert!(bad_digest.validate().is_err());
     }
@@ -3386,6 +3599,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -3435,6 +3649,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -3569,6 +3784,7 @@ mod tests {
                 dependencies: vec!["helper".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "helper-root".into(),
@@ -3579,6 +3795,7 @@ mod tests {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ];
         candidate.validate().unwrap();
@@ -3650,13 +3867,14 @@ mod tests {
     }
 
     fn job_wait_context() -> (DriverExecutionContext, mpsc::UnboundedReceiver<Response>) {
+        let cancellation = CancellationToken::new();
         let (output, receiver) = mpsc::unbounded_channel();
         (
             DriverExecutionContext {
                 request_id: "job-wait-request".into(),
                 session: "owner-session".into(),
                 native_target: None,
-                cancellation: CancellationToken::new(),
+                cancellation: cancellation.clone(),
                 output,
                 interfaces: DriverInterfaces {
                     host_tools: true,
@@ -3666,6 +3884,11 @@ mod tests {
                 tool_calls: Arc::new(Mutex::new(BTreeMap::new())),
                 tool_jobs: Arc::new(Mutex::new(BTreeMap::new())),
                 tool_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+                operation_permit: PermitInvocation::new(
+                    "job-wait-request",
+                    &cancellation,
+                    Arc::new(PermitChannel::default()),
+                ),
             },
             receiver,
         )
@@ -3839,6 +4062,11 @@ mod tests {
             tool_calls: Arc::new(Mutex::new(BTreeMap::new())),
             tool_jobs: tool_jobs.clone(),
             tool_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            operation_permit: PermitInvocation::new(
+                "runtime-tool-cleanup",
+                &cancellation,
+                Arc::new(PermitChannel::default()),
+            ),
         };
         let job = RuntimeToolJob {
             id: "job-cleanup-1".into(),
@@ -3903,6 +4131,11 @@ mod tests {
             tool_calls: Arc::new(Mutex::new(BTreeMap::new())),
             tool_jobs: Arc::new(Mutex::new(BTreeMap::new())),
             tool_sessions: tool_sessions.clone(),
+            operation_permit: PermitInvocation::new(
+                "runtime-session-test",
+                &cancellation,
+                Arc::new(PermitChannel::default()),
+            ),
         };
 
         let start_context = context.clone();
@@ -4067,6 +4300,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }];
         candidate.validate().unwrap();
 
@@ -4090,12 +4324,13 @@ mod tests {
 
     #[test]
     fn runtime_tool_mode_hides_platform_specific_execution() {
+        let cancellation = CancellationToken::new();
         let (output, _receiver) = mpsc::unbounded_channel();
         let context = DriverExecutionContext {
             request_id: "runtime-tool-test".into(),
             session: "owner-session".into(),
             native_target: None,
-            cancellation: CancellationToken::new(),
+            cancellation: cancellation.clone(),
             output,
             interfaces: DriverInterfaces {
                 host_tools: true,
@@ -4105,6 +4340,11 @@ mod tests {
             tool_calls: Arc::new(Mutex::new(BTreeMap::new())),
             tool_jobs: Arc::new(Mutex::new(BTreeMap::new())),
             tool_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            operation_permit: PermitInvocation::new(
+                "runtime-tool-test",
+                &cancellation,
+                Arc::new(PermitChannel::default()),
+            ),
         };
 
         #[cfg(target_os = "windows")]

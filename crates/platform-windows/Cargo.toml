@@ -38,3 +38,4 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 proptest.workspace = true
+semwright-registry.workspace = true

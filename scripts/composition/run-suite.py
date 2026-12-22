@@ -25,6 +25,12 @@ SUITES = {
         "packages": ["semwright-motion-authoring"],
         "targets": ["--all-targets"],
         "minimum": 29,
+        # The focal DOM case requires retained native originals.
+        "test_args": [
+            "--exact",
+            "--skip",
+            "actual_dom_wire_originals_deserialize_and_validate_without_synthesizing_fields",
+        ],
     },
     "contracts": {
         "packages": ["semwright-semantic-composition", "semwright-media-time"],
@@ -91,6 +97,7 @@ def main():
         cmd.extend(["-p", package])
     cmd.extend(suite["targets"])
     cmd.extend(["--", "--nocapture"])
+    cmd.extend(suite.get("test_args", []))
     root.mkdir(parents=True, exist_ok=True)
     log_path = root / (args.suite + ".log")
     with log_path.open("w") as log:

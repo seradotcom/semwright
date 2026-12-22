@@ -1,0 +1,343 @@
+{
+  "schema_version": 1,
+  "tools": [
+    {
+      "command": "driver.blender.semantic.objects",
+      "description": "List revision-bound refs for persistent Blender datablocks in an allowlisted RNA root",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "root": {
+            "enum": [
+              "actions",
+              "annotations",
+              "armatures",
+              "brushes",
+              "cache_files",
+              "cameras",
+              "collections",
+              "curves",
+              "fonts",
+              "grease_pencils",
+              "grease_pencils_v3",
+              "hair_curves",
+              "images",
+              "lattices",
+              "lights",
+              "lightprobes",
+              "linestyles",
+              "masks",
+              "materials",
+              "meshes",
+              "metaballs",
+              "movieclips",
+              "node_groups",
+              "objects",
+              "paint_curves",
+              "palettes",
+              "particles",
+              "pointclouds",
+              "scenes",
+              "shape_keys",
+              "sounds",
+              "speakers",
+              "textures",
+              "volumes",
+              "worlds"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "root"
+        ],
+        "type": "object"
+      },
+      "risk": "read_only"
+    },
+    {
+      "command": "driver.blender.semantic.object.describe",
+      "description": "Describe one revision-bound Blender RNA datablock and classify its properties",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "type": "object"
+      },
+      "risk": "read_only"
+    },
+    {
+      "command": "driver.blender.semantic.relations",
+      "description": "Traverse one RNA pointer/collection relation and return revision-bound child refs",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "property": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "property"
+        ],
+        "type": "object"
+      },
+      "risk": "read_only"
+    },
+    {
+      "command": "driver.blender.semantic.property.get",
+      "description": "Read one bounded scalar/enum/array RNA property from a revision-bound datablock",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "property": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "property"
+        ],
+        "type": "object"
+      },
+      "risk": "read_only"
+    },
+    {
+      "command": "driver.blender.semantic.property.set",
+      "description": "Set one RNA property through the bounded typed semantic codec and rotate generation",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_shared": {
+            "default": false,
+            "description": "Change a datablock even when two or more Objects use it, so all of them change. Without it the write is refused with a Conflict that names the affected Objects.",
+            "type": "boolean"
+          },
+          "property": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "maxLength": 2048,
+                      "type": "string"
+                    }
+                  ]
+                },
+                "maxItems": 32,
+                "type": "array"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ref",
+          "property",
+          "value"
+        ],
+        "type": "object"
+      },
+      "risk": "mutating_reversible"
+    },
+    {
+      "command": "driver.blender.semantic.relation.set",
+      "description": "Set one safe RNA pointer relation to another revision-bound semantic ref or null",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_shared": {
+            "default": false,
+            "description": "Change a datablock even when two or more Objects use it, so all of them change. Without it the write is refused with a Conflict that names the affected Objects.",
+            "type": "boolean"
+          },
+          "property": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          },
+          "target_ref": {
+            "oneOf": [
+              {
+                "maxLength": 1536,
+                "minLength": 16,
+                "pattern": "^blender-rna/v1/",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ref",
+          "property",
+          "target_ref"
+        ],
+        "type": "object"
+      },
+      "risk": "mutating_reversible"
+    },
+    {
+      "command": "driver.blender.semantic.relation.single_user",
+      "description": "Give one user its own copy of the shared datablock it points to, leaving the other users on the original: an Object (property data), a material slot (material), a group node (node_tree) or animation data (action)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_shared": {
+            "default": false,
+            "description": "Change a datablock even when two or more Objects use it, so all of them change. Without it the write is refused with a Conflict that names the affected Objects.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "New exact name for the copy",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "property": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "property",
+          "name"
+        ],
+        "type": "object"
+      },
+      "risk": "mutating_reversible"
+    },
+    {
+      "command": "driver.blender.semantic.datablock.copy",
+      "description": "Copy one local root Blender datablock under a new exact name; the copy starts unassigned, so a change to it affects no other user",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 1536,
+            "minLength": 16,
+            "pattern": "^blender-rna/v1/",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "name"
+        ],
+        "type": "object"
+      },
+      "risk": "mutating_reversible"
+    }
+  ]
+}

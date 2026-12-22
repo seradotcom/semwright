@@ -14,11 +14,34 @@ REGISTRY = {command["name"]: command for command in COMMANDS}
 
 class ContractTests(unittest.TestCase):
     def test_all_command_schemas_valid(self):
-        self.assertEqual(len(COMMANDS), 170)
+        self.assertEqual(len(COMMANDS), 186)
         for command in COMMANDS:
             for key in ("input_schema", "output_schema"):
                 with self.subTest(command=command["name"], kind=key):
                     jsonschema.Draft202012Validator.check_schema(command[key])
+
+    def test_bound_provider_release_is_explicit_and_session_scoped(self):
+        release = REGISTRY["providers.release_bound"]
+        self.assertEqual(release["requires"], ["providers.release_bound"])
+        self.assertEqual(release["backends"], ["core"])
+        self.assertEqual(release["risk"], "mutating")
+        self.assertEqual(release["idempotency"], "non_idempotent")
+        self.assertFalse(release["dry_run"])
+        self.assertFalse(release["interactive_consent"])
+        self.assertFalse(release["input_schema"]["additionalProperties"])
+        self.assertEqual(
+            set(release["input_schema"]["required"]),
+            {"provider", "root", "binding_ref"},
+        )
+        result = release["output_schema"]
+        self.assertFalse(result["additionalProperties"])
+        self.assertEqual(result["properties"]["lease_shutdown_completed"], {"const": True})
+        self.assertEqual(result["properties"]["native_process_closure_inferred"], {"const": False})
+        self.assertEqual(
+            set(result["required"]),
+            {"provider", "connection", "provider_generation", "binding_ref",
+             "catalog_revision", "lease_shutdown_completed", "native_process_closure_inferred"},
+        )
 
     def test_blender_glb_export_is_registered_and_bounded(self):
         export = REGISTRY["blender.export.glb"]
@@ -34,6 +57,53 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(set(provenance), set(REGISTRY))
         self.assertEqual(provenance[export["name"]]["provider"], "blender-native")
         self.assertIn("artifact-out:model/3d", provenance[export["name"]]["tags"])
+
+    def test_native_graph_reconciliation_requires_an_owner_binding_and_exact_version(self):
+        command = REGISTRY["project.asset.reconcile_native"]
+        self.assertEqual(command["risk"], "mutating")
+        self.assertEqual(set(command["requires"]), {"filesystem.read:root", "project.manage"})
+        self.assertEqual(command["backends"], ["core"])
+        schema = command["input_schema"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), {"root", "binding_ref", "resource", "generation", "revision"})
+
+    def test_native_origin_is_a_closed_owner_read_without_client_receipt_admission(self):
+        command = REGISTRY["project.asset.native_origin"]
+        self.assertEqual(command["risk"], "read_only")
+        self.assertEqual(command["requires"], ["filesystem.read:root"])
+        self.assertEqual(command["backends"], ["core"])
+        schema = command["input_schema"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(
+            set(schema["required"]),
+            {"root", "binding_ref", "resource", "generation", "revision", "receipt_id"},
+        )
+        output = command["output_schema"]
+        self.assertFalse(output["additionalProperties"])
+        self.assertEqual(set(output["required"]), {"project", "graph_schema", "result"})
+        variants = output["properties"]["result"]["oneOf"]
+        self.assertEqual([v["properties"]["state"]["const"] for v in variants],
+                         ["unknown", "mux_verified"])
+        self.assertEqual(variants[0]["required"], ["state"])
+        self.assertTrue(all(not v["additionalProperties"] for v in variants))
+        verified = variants[1]
+        properties = verified["properties"]
+        self.assertNotIn("sealed_tools_sha256", verified["required"])
+        self.assertEqual(properties["sealed_tools_sha256"]["pattern"], "^[0-9a-f]{64}$")
+        media = properties["media_inputs"]
+        self.assertFalse(media["additionalProperties"])
+        self.assertEqual(set(media["required"]), {"video_sha256", "audio_sha256"})
+        self.assertNotIn("media_inputs", variants[0]["properties"])
+
+    def test_native_master_recording_reuses_the_closed_owner_selector(self):
+        read = REGISTRY["project.asset.native_origin"]
+        write = REGISTRY["project.asset.record_native_master"]
+        self.assertEqual(write["input_schema"], read["input_schema"])
+        self.assertEqual(set(write["requires"]), {"filesystem.read:root", "project.manage"})
+        self.assertEqual(write["backends"], ["core"])
+        self.assertEqual(write["risk"], "mutating")
+        self.assertEqual(write["idempotency"], "non_idempotent")
+        self.assertFalse(write["dry_run"])
 
     def test_unique_command_names(self):
         self.assertEqual(len(COMMANDS), len(REGISTRY))
@@ -170,7 +240,10 @@ class ContractTests(unittest.TestCase):
             with self.subTest(command=command["name"]):
                 self.assertRegex(command["name"], r"^[a-z0-9_.-]{1,128}$")
                 self.assertTrue(command["requires"])
-                self.assertLessEqual(command["timeout_ms"], 300000)
+                # The setup question waits five minutes for the owner's answer, and the
+                # command has to outlive it.
+                limit = 330000 if command["name"] == "permissions.project.use" else 300000
+                self.assertLessEqual(command["timeout_ms"], limit)
                 self.assertGreater(command["timeout_ms"], 0)
                 self.assertTrue(command["backends"])
                 self.assertIn(command["idempotency"], ("read_only", "idempotent", "non_idempotent", "destructive"))

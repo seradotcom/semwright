@@ -50,6 +50,9 @@ struct FixtureProvider {
     validated: AtomicUsize,
     entered: Notify,
     release: Notify,
+    shutdown_held: AtomicBool,
+    shutdown_entered: Notify,
+    shutdown_release: Notify,
 }
 struct BuiltinEventBackend {
     signal: broadcast::Sender<ProviderSignal>,
@@ -100,7 +103,9 @@ impl FixtureProvider {
         Self::with_source(SourceKind::Driver)
     }
     fn with_source(source: SourceKind) -> Arc<Self> {
-        let identity = ProviderIdentity::external(source, "fixture", "1").unwrap();
+        Self::with_identity(ProviderIdentity::external(source, "fixture", "1").unwrap())
+    }
+    fn with_identity(identity: ProviderIdentity) -> Arc<Self> {
         let commands = vec![
             command(&identity, "count"),
             command(&identity, "offline"),
@@ -121,6 +126,9 @@ impl FixtureProvider {
             validated: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
+            shutdown_held: AtomicBool::new(false),
+            shutdown_entered: Notify::new(),
+            shutdown_release: Notify::new(),
         })
     }
 
@@ -145,6 +153,9 @@ impl FixtureProvider {
             validated: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
+            shutdown_held: AtomicBool::new(false),
+            shutdown_entered: Notify::new(),
+            shutdown_release: Notify::new(),
         })
     }
 }
@@ -302,6 +313,10 @@ impl Provider for FixtureProvider {
     async fn shutdown(&self) -> Result<()> {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
         self.closed.cancel();
+        if self.shutdown_held.load(Ordering::SeqCst) {
+            self.shutdown_entered.notify_one();
+            self.shutdown_release.notified().await;
+        }
         Ok(())
     }
 }
@@ -886,6 +901,46 @@ async fn recovery_rejects_other_identity_and_owner_removal() {
             .code,
         ErrorCode::Conflict
     );
+    assert!(fixture.broker.describe("driver.fixture.count").is_err());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn driver_being_removed_is_not_recovered_while_it_shuts_down() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let previous: Arc<dyn Provider> = fixture.provider.clone();
+    fixture.provider.shutdown_held.store(true, Ordering::SeqCst);
+    let broker = fixture.broker.clone();
+    let removal = tokio::spawn(async move { broker.remove_provider("driver:fixture").await });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.provider.shutdown_entered.notified(),
+    )
+    .await
+    .unwrap();
+    // The process has exited and the entry is still registered while removal waits.
+    wait_inactive(&fixture.broker).await;
+    assert!(!fixture.broker.provider_recovery_eligible(&previous));
+    assert_eq!(
+        fixture
+            .broker
+            .replace_disconnected_provider(&previous, FixtureProvider::new())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    fixture
+        .provider
+        .shutdown_held
+        .store(false, Ordering::SeqCst);
+    fixture.provider.shutdown_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), removal)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(fixture.broker.describe("driver.fixture.count").is_err());
     fixture.broker.shutdown().await;
 }
@@ -1612,6 +1667,7 @@ struct ScriptedApprover {
     prompts: AtomicUsize,
     offers: Mutex<Vec<Option<semwright_core::GrantOffer>>>,
     escalations: Mutex<Vec<Option<&'static str>>>,
+    summaries: Mutex<Vec<String>>,
 }
 impl ScriptedApprover {
     fn new(answer: semwright_core::ApprovalAnswer) -> Arc<Self> {
@@ -1620,6 +1676,7 @@ impl ScriptedApprover {
             prompts: AtomicUsize::new(0),
             offers: Mutex::new(Vec::new()),
             escalations: Mutex::new(Vec::new()),
+            summaries: Mutex::new(Vec::new()),
         })
     }
     fn prompts(&self) -> usize {
@@ -1634,8 +1691,10 @@ impl semwright_core::Approver for ScriptedApprover {
         _: CancellationToken,
     ) -> Result<semwright_core::ApprovalAnswer> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
+        approval.shown.mark("window");
         self.offers.lock().unwrap().push(approval.grant_offer);
         self.escalations.lock().unwrap().push(approval.escalation);
+        self.summaries.lock().unwrap().push(approval.summary);
         Ok(self.answer)
     }
 }
@@ -1660,9 +1719,15 @@ impl GrantFixture {
         answer: semwright_core::ApprovalAnswer,
         session_grants: semwright_policy::SessionGrantConfig,
     ) -> Self {
+        Self::with_provider(FixtureProvider::with_source(source), answer, session_grants).await
+    }
+    async fn with_provider(
+        provider: Arc<FixtureProvider>,
+        answer: semwright_core::ApprovalAnswer,
+        session_grants: semwright_policy::SessionGrantConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
-        let provider = FixtureProvider::with_source(source);
         for descriptor in provider.commands.lock().unwrap().iter_mut() {
             let risk = if descriptor.name.ends_with("count") {
                 Risk::MutatingReversible
@@ -1758,6 +1823,64 @@ async fn provider_session_grant_stops_repeated_prompts_and_is_audited() {
 }
 
 #[tokio::test]
+async fn audit_records_only_the_approval_questions_actually_shown() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    let asked = fixture.audit.tail(1).unwrap()[0].approval.clone().unwrap();
+    assert_eq!(asked.shown, vec!["window".to_owned()]);
+    assert_eq!(asked.answer, "approved_for_session");
+    // Covered by the grant: no question, so no approval trace.
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.audit.tail(1).unwrap()[0].approval.is_none());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_question_no_surface_could_show_is_recorded_as_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+    let provider = FixtureProvider::new();
+    for descriptor in provider.commands.lock().unwrap().iter_mut() {
+        if descriptor.name.ends_with("count") {
+            descriptor.risk = Risk::PrivilegeSensitive;
+            descriptor.input_schema = json!({"type":"object"});
+        }
+    }
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [provider.identity.id.clone()].into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![],
+        audit.clone(),
+        Arc::new(semwright_core::NoApprover),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(provider.clone()).await.unwrap();
+    let refused = call(
+        broker.clone(),
+        "driver.fixture.count".into(),
+        json!({}),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!refused.ok);
+    let trace = audit.tail(1).unwrap()[0].approval.clone().unwrap();
+    assert!(trace.shown.is_empty());
+    assert_eq!(trace.answer, "not_shown");
+    broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_grant_does_not_reach_other_sessions_higher_risk_or_destructive_commands() {
     let fixture = GrantFixture::new(
         ApprovalAnswer::Session(GrantScope::Provider),
@@ -1830,30 +1953,6 @@ async fn approving_once_keeps_one_prompt_per_operation() {
 }
 
 #[tokio::test]
-async fn a_client_approval_is_recorded_apart_and_covers_only_ordinary_changes() {
-    let fixture =
-        GrantFixture::new(ApprovalAnswer::ClientOnce, SessionGrantConfig::default()).await;
-    let session = unique_id();
-    for command in ["count", "native"] {
-        let result = fixture.call(&session, command).await;
-        assert!(result.ok, "{command}: {result:?}");
-        assert_eq!(
-            result.execution.policy_decision,
-            "allow_after_client_confirmation"
-        );
-        let record = &fixture.audit.tail(1).unwrap()[0];
-        assert_eq!(record.decision, "allow_after_client_confirmation");
-        assert!(record.grant.is_none());
-    }
-    // A client answer to a destructive action is refused even if an approver passes it on.
-    let destructive = fixture.call(&session, "progress").await;
-    assert!(!destructive.ok);
-    assert_eq!(destructive.error.unwrap().code, ErrorCode::PolicyDenied);
-    assert_eq!(fixture.approver.prompts(), 3);
-    fixture.broker.shutdown().await;
-}
-
-#[tokio::test]
 async fn disabled_session_grants_offer_nothing_and_ignore_a_session_answer() {
     let fixture = GrantFixture::new(
         ApprovalAnswer::Session(GrantScope::Provider),
@@ -1916,6 +2015,402 @@ async fn uncertain_outcome_ends_the_session_grant() {
     assert_eq!(fixture.approver.prompts(), 1);
     assert!(fixture.call(&session, "count").await.ok);
     assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+/// A driver for one application whose only writable folder is inside a project that asks
+/// about changes in that application.
+async fn project_fixture(answer: semwright_core::ApprovalAnswer) -> (GrantFixture, String) {
+    let mut identity = ProviderIdentity::external(SourceKind::Driver, "fixture", "1").unwrap();
+    identity.application = Some("org.example.Editor".into());
+    let fixture = GrantFixture::with_provider(
+        FixtureProvider::with_identity(identity),
+        answer,
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let state = fixture._dir.path().join("permissions");
+    let root = fixture._dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    fixture.broker.configure_project_policies(&state).unwrap();
+    let projects = fixture.broker.projects().unwrap();
+    let mut policy = semwright_policy::ProjectPolicy::start_working(
+        "demo",
+        "Demo",
+        std::fs::canonicalize(&root).unwrap().to_str().unwrap(),
+        ["org.example.Editor".to_string()],
+    )
+    .unwrap();
+    policy.apps.get_mut("org.example.Editor").unwrap().edit = semwright_policy::Setting::Ask;
+    projects.confirm(&policy).unwrap();
+    projects.set_provider_workspace(
+        &fixture.provider.identity.id,
+        fixture.provider.identity.application.clone(),
+        vec![root],
+    );
+    let session = unique_id();
+    assert!(matches!(
+        projects.bind(&session, "demo", None).unwrap(),
+        semwright_core::project_policy::Bound::Active(_)
+    ));
+    (fixture, session)
+}
+
+#[tokio::test]
+async fn a_remembered_project_rule_survives_sessions_until_it_is_revoked() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+
+    // The first change asks, and the owner remembers it for the project.
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+    let record = &fixture.audit.tail(1).unwrap()[0];
+    assert_eq!(record.decision, "allow_after_confirmation");
+    let rule = record.project.as_ref().unwrap().rule.clone().unwrap();
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(policy.rules.len(), 1);
+    assert_eq!(policy.rules[0].id, rule);
+
+    // The same change no longer asks, in this session or in a later one, and each use names
+    // the rule and the policy it ran under.
+    let later = unique_id();
+    projects.bind(&later, "demo", None).unwrap();
+    for session in [&session, &later] {
+        let envelope = fixture.call(session, "count").await;
+        assert_eq!(
+            envelope.execution.policy_decision,
+            "allow_under_project_policy"
+        );
+        let record = &fixture.audit.tail(1).unwrap()[0];
+        let trace = record.project.as_ref().unwrap();
+        assert_eq!(trace.rule.as_deref(), Some(rule.as_str()));
+        assert_eq!(trace.project, "demo");
+        assert!(record.grant.is_none());
+    }
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert_eq!(projects.active(&session).unwrap().policy.rules[0].uses, 2);
+
+    // A rule covers its command only, and never a destructive one.
+    assert!(fixture.call(&session, "native").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    for expected in [3, 4] {
+        assert!(fixture.call(&session, "progress").await.ok);
+        assert_eq!(fixture.approver.prompts(), expected);
+    }
+    assert_eq!(projects.active(&session).unwrap().policy.rules.len(), 2);
+
+    // A session that works in no project is asked as before.
+    assert!(fixture.call(&unique_id(), "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 5);
+
+    // Suspending stops the rule on the next operation; revoking removes it for every session.
+    fixture
+        .broker
+        .suspend_project_rule("demo", &rule, "Stopped by the owner")
+        .unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 6);
+    // The owner answered that question by remembering again, which is a new rule; with both
+    // gone the next change asks.
+    let rules: Vec<String> = projects
+        .active(&later)
+        .unwrap()
+        .policy
+        .rules
+        .iter()
+        .filter(|rule| rule.commands.iter().any(|name| name.ends_with("count")))
+        .map(|rule| rule.id.clone())
+        .collect();
+    assert_eq!(rules.len(), 2);
+    for rule in &rules {
+        fixture.broker.revoke_project_rule("demo", rule).unwrap();
+    }
+    assert!(fixture.call(&later, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 7);
+    fixture.broker.shutdown().await;
+}
+
+struct ScriptedSetup {
+    choice: semwright_core::project_policy::FirstRun,
+    intros: Mutex<Vec<semwright_core::project_policy::ProjectIntro>>,
+}
+#[async_trait]
+impl semwright_core::project_policy::ProjectSetup for ScriptedSetup {
+    async fn first_run(
+        &self,
+        intro: semwright_core::project_policy::ProjectIntro,
+        _: CancellationToken,
+    ) -> Result<semwright_core::project_policy::FirstRun> {
+        self.intros.lock().unwrap().push(intro);
+        Ok(self.choice)
+    }
+}
+
+#[tokio::test]
+async fn the_owner_chooses_how_a_new_project_starts() {
+    use semwright_core::project_policy::{Bound, FirstRun};
+    for choice in [FirstRun::StartWorking, FirstRun::SetUp, FirstRun::Declined] {
+        let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+        let projects = fixture.broker.projects().unwrap();
+        let root = fixture._dir.path().join("project");
+        let root = root.to_str().unwrap();
+        // Without a surface that can ask, a project without a policy changes nothing.
+        let unasked = fixture
+            .broker
+            .use_project(
+                &session,
+                "fresh",
+                Some("Fresh"),
+                Some(root),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(unasked, Bound::NeedsSetup));
+
+        let setup = Arc::new(ScriptedSetup {
+            choice,
+            intros: Mutex::new(Vec::new()),
+        });
+        fixture.broker.configure_project_setup(setup.clone());
+        let bound = fixture
+            .broker
+            .use_project(
+                &session,
+                "fresh",
+                Some("Fresh"),
+                Some(root),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let intro = setup.intros.lock().unwrap()[0].clone();
+        assert_eq!(intro.name, "Fresh");
+        assert_eq!(intro.driver_apps, ["org.example.Editor"]);
+        let stored = projects.store().load("fresh").unwrap();
+        match choice {
+            FirstRun::StartWorking => {
+                assert!(matches!(bound, Bound::Active(_)));
+                assert_eq!(projects.active(&session).unwrap().id, "fresh");
+                // The starting policy allows usual work in the project's applications.
+                let envelope = fixture.call(&session, "count").await;
+                assert_eq!(
+                    envelope.execution.policy_decision,
+                    "allow_under_project_policy"
+                );
+            }
+            FirstRun::SetUp => {
+                assert!(matches!(bound, Bound::NeedsSetup));
+                assert!(matches!(
+                    stored,
+                    semwright_policy::Loaded::Pending { active: None, .. }
+                ));
+                assert_eq!(projects.active(&session).unwrap().id, "demo");
+            }
+            FirstRun::Declined => {
+                assert!(matches!(bound, Bound::NeedsSetup));
+                assert_eq!(stored, semwright_policy::Loaded::Missing);
+            }
+        }
+        // The owner is not asked twice about a project that has a policy or a proposal.
+        fixture
+            .broker
+            .use_project(
+                &session,
+                "fresh",
+                Some("Fresh"),
+                Some(root),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let asked = setup.intros.lock().unwrap().len();
+        assert_eq!(asked, if choice == FirstRun::Declined { 2 } else { 1 });
+        fixture.broker.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_can_raise_only_a_few_first_run_questions() {
+    use semwright_core::project_policy::{Bound, FirstRun};
+    let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+    let root = fixture._dir.path().join("project");
+    let root = root.to_str().unwrap();
+    let setup = Arc::new(ScriptedSetup {
+        choice: FirstRun::Declined,
+        intros: Mutex::new(Vec::new()),
+    });
+    fixture.broker.configure_project_setup(setup.clone());
+    let use_project = |session: String, project: String| {
+        let broker = fixture.broker.clone();
+        async move {
+            broker
+                .use_project(
+                    &session,
+                    &project,
+                    None,
+                    Some(root),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    // A missing folder is refused before it counts.
+    assert!(
+        fixture
+            .broker
+            .use_project(
+                &session,
+                "gone",
+                None,
+                Some("/no/such/folder"),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+    for index in 0..semwright_core::MAX_FIRST_RUN_QUESTIONS + 2 {
+        let bound = use_project(session.clone(), format!("fresh{index}")).await;
+        assert!(matches!(bound, Bound::NeedsSetup));
+    }
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS
+    );
+    // The limit is per session.
+    use_project(unique_id(), "fresh-other".into()).await;
+    assert_eq!(
+        setup.intros.lock().unwrap().len(),
+        semwright_core::MAX_FIRST_RUN_QUESTIONS + 1
+    );
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_project_whose_folder_is_gone_stops_allowing_until_confirmed_again() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    std::fs::remove_dir_all(fixture._dir.path().join("project")).unwrap();
+    let later = unique_id();
+    fixture
+        .broker
+        .use_project(&later, "demo", None, None, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let held = projects.active(&later).unwrap().policy;
+    assert!(held.held.is_some());
+    for session in [&later, &session] {
+        assert!(fixture.call(session, "count").await.ok);
+    }
+    assert_eq!(fixture.approver.prompts(), 3);
+    // Nothing longer than once is offered while the policy waits, so no rule was added.
+    assert_eq!(projects.active(&later).unwrap().policy.rules.len(), 1);
+
+    // Only an owner confirmation lifts the hold.
+    let mut confirmed = (*held).clone();
+    confirmed.held = None;
+    assert!(projects.store().save_narrowing(&confirmed).is_err());
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remembered_rule_stops_when_the_application_is_another_program() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    let program = |executable: &str, pid| semwright_types::AppIdentity {
+        executable: executable.into(),
+        package: None,
+        pid,
+        started: 7,
+    };
+    let approved = program("/opt/editor/editor", 10);
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&approved));
+
+    // Remembering ties the application to the program the owner was looking at.
+    assert!(fixture.call(&session, "count").await.ok);
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.apps["org.example.Editor"].executable,
+        Some(approved.app_key())
+    );
+
+    // The same program started again keeps the rule.
+    fixture.broker.note_running_program(
+        "org.example.Editor",
+        Some(&program("/opt/editor/editor", 11)),
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    // Another program under the same application name does not inherit it.
+    fixture
+        .broker
+        .note_running_program("org.example.Editor", Some(&program("/tmp/editor", 12)));
+    let policy = projects.active(&session).unwrap().policy;
+    assert_eq!(
+        policy.rules[0].state,
+        semwright_policy::RuleState::Suspended
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_task_permission_is_not_saved_and_ends_with_its_session() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Task).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    let envelope = fixture.call(&session, "count").await;
+    assert_eq!(
+        envelope.execution.policy_decision,
+        "allow_under_task_permission"
+    );
+    assert_eq!(fixture.approver.prompts(), 1);
+    assert!(projects.active(&session).unwrap().policy.rules.is_empty());
+
+    let other = unique_id();
+    projects.bind(&other, "demo", None).unwrap();
+    assert!(fixture.call(&other, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    fixture.broker.revoke_session(&session);
+    projects.bind(&session, "demo", None).unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 3);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_project_rule_does_not_apply_when_the_driver_works_outside_the_project() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Remember).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    projects.set_provider_workspace(
+        &fixture.provider.identity.id,
+        fixture.provider.identity.application.clone(),
+        vec![elsewhere.path().to_path_buf()],
+    );
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+    // Nothing longer than once is offered there, so the answer counted as once.
+    assert_eq!(projects.active(&session).unwrap().policy.rules.len(), 1);
     fixture.broker.shutdown().await;
 }
 
@@ -2008,6 +2503,9 @@ fn console_instructions_escape_provider_text_and_state_the_limits() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: false,
+            app_actions: false,
+            discloses_image: false,
+            idle_seconds: 600,
         }),
     );
     let text = lines.join("\n");
@@ -2037,11 +2535,43 @@ fn window_capture_console_offer_is_limited_to_that_window() {
             max_operations_per_minute: 60,
             max_items_per_operation: 25,
             window_capture: true,
+            app_actions: false,
+            discloses_image: false,
+            idle_seconds: 900,
         }),
     );
     let text = lines.join("\n");
     assert!(text.contains("session-command abc123"));
     assert!(text.contains("this same window"));
+    assert!(text.contains("whatever it shows next"));
+    assert!(text.contains("keeping the images inside Semwright"));
+    assert!(text.contains("15 minutes without use"));
+    assert!(!text.contains("session-provider"));
+}
+
+#[test]
+fn app_permission_console_offer_names_the_app_and_what_still_asks() {
+    let lines = semwright_core::approval_instructions(
+        "abc123",
+        Some(&semwright_core::GrantOffer {
+            provider: "windows".into(),
+            app: Some("pid:42".into()),
+            risk: Risk::Mutating,
+            ttl_seconds: 1_800,
+            max_operations: 200,
+            max_operations_per_minute: 60,
+            max_items_per_operation: 25,
+            window_capture: false,
+            app_actions: true,
+            discloses_image: false,
+            idle_seconds: 600,
+        }),
+    );
+    let text = lines.join("\n");
+    assert!(text.contains("session-command abc123"));
+    assert!(text.contains("controls of this app until it closes"));
+    assert!(text.contains("Typing text"));
+    assert!(text.contains("10 minutes without use"));
     assert!(!text.contains("session-provider"));
 }
 
@@ -2148,5 +2678,575 @@ async fn provider_context_change_ends_its_session_grants() {
     let after = fixture.call(&session, "count").await;
     assert_eq!(after.execution.policy_decision, "allow_after_confirmation");
     assert_eq!(fixture.approver.prompts(), 2);
+    fixture.broker.shutdown().await;
+}
+
+fn replay_fence_request() -> ExecuteRequest {
+    ExecuteRequest {
+        command: "driver.fixture.count".into(),
+        args: json!({}),
+        dry_run: false,
+        backend: None,
+    }
+}
+
+#[tokio::test]
+async fn replay_fence_refuses_completed_same_session_request_without_reexecuting() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let first = fixture
+        .broker
+        .clone()
+        .execute(
+            session.clone(),
+            request_id.clone(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(first.ok, "{first:?}");
+    let mut changed = replay_fence_request();
+    changed.args = json!({"ref":"different"});
+    let replay = fixture
+        .broker
+        .clone()
+        .execute(session, request_id, changed, CancellationToken::new())
+        .await;
+    assert!(
+        !replay.ok,
+        "a submitted request ID must not be dispatched twice"
+    );
+    let error = replay.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replay_fence_reserves_request_id_before_first_future_poll() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    let duplicate = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!duplicate.ok, "an unpolled submission must reserve its ID");
+    let error = duplicate.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    let first = pending.await;
+    assert!(first.ok, "{first:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replay_fence_dropped_unpolled_future_is_never_replayed_blindly() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    drop(pending);
+    let error = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .expect("a dropped submission must not be replayed blindly");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn replay_fence_keeps_distinct_sessions_independent() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let request_id = unique_id();
+    for _ in 0..2 {
+        let result = fixture
+            .broker
+            .clone()
+            .execute(
+                unique_id(),
+                request_id.clone(),
+                replay_fence_request(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(result.ok, "{result:?}");
+    }
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn replay_fence_blocks_replay_while_original_provider_is_running() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let request_id = unique_id();
+    let running = tokio::spawn(fixture.broker.clone().execute(
+        session.clone(),
+        request_id.clone(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    let duplicate = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    let error = duplicate.error.expect("concurrent replay must be refused");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+    fixture.provider.release.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.ok, "{first:?}");
+}
+
+#[tokio::test]
+async fn replay_fence_keeps_uncertainty_after_broker_shutdown() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let request_id = unique_id();
+    let first = fixture
+        .broker
+        .clone()
+        .execute(
+            session.clone(),
+            request_id.clone(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(first.ok, "{first:?}");
+    fixture.broker.shutdown().await;
+    let duplicate = fixture
+        .broker
+        .clone()
+        .execute(
+            session.clone(),
+            request_id,
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(duplicate.code, ErrorCode::Conflict);
+    assert!(!duplicate.outcome_known);
+    let fresh = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            unique_id(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(fresh.code, ErrorCode::Unavailable);
+    assert!(fresh.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn revoking_session_cancels_unpolled_direct_call_before_dispatch() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let parent = CancellationToken::new();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        unique_id(),
+        replay_fence_request(),
+        parent.clone(),
+    );
+    fixture.broker.revoke_session(&session);
+    let error = pending.await.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(error.outcome_known);
+    assert!(!parent.is_cancelled());
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_session_cancels_dispatched_direct_call_with_uncertain_outcome() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let parent = CancellationToken::new();
+    let pending = fixture.broker.clone().execute(
+        session.clone(),
+        unique_id(),
+        replay_fence_request(),
+        parent.clone(),
+    );
+    let running = tokio::spawn(pending);
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.broker.revoke_session(&session);
+    let result = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = result.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(!error.outcome_known);
+    assert!(!parent.is_cancelled());
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.provider.cancelled.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn revoking_unrelated_session_preserves_running_direct_call() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let parent = CancellationToken::new();
+    let running = tokio::spawn(fixture.broker.clone().execute(
+        session,
+        unique_id(),
+        replay_fence_request(),
+        parent.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.broker.revoke_session(&unique_id());
+    assert!(!parent.is_cancelled());
+    assert!(!running.is_finished());
+    fixture.provider.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_unpolled_direct_call_without_dispatch() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let pending = fixture.broker.clone().execute(
+        unique_id(),
+        unique_id(),
+        replay_fence_request(),
+        CancellationToken::new(),
+    );
+    fixture.broker.shutdown().await;
+    let error = pending.await.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_retained_session_executor_refuses_followup_execution_and_describe() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    fixture.broker.revoke_session(&session);
+    let describe = executor
+        .describe("driver.fixture.count")
+        .expect_err("a revoked executor must not describe capabilities");
+    assert_eq!(describe.code, ErrorCode::StaleReference);
+    let error = executor
+        .execute(replay_fence_request(), CancellationToken::new())
+        .await
+        .expect_err("a revoked executor must not dispatch");
+    assert_eq!(error.code, ErrorCode::StaleReference);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_session_cancels_dispatched_session_executor_call() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    fixture.provider.blocked.store(true, Ordering::SeqCst);
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    let running = tokio::spawn(async move {
+        executor
+            .execute(replay_fence_request(), CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), fixture.provider.entered.notified())
+        .await
+        .unwrap();
+    fixture.broker.revoke_session(&session);
+    let error = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.provider.cancelled.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn shutdown_revokes_executor_leases_and_refuses_new_direct_requests() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let executor = fixture.broker.session_executor(session.clone());
+    fixture.broker.shutdown().await;
+    let lease_error = executor
+        .describe("driver.fixture.count")
+        .expect_err("shutdown must revoke retained executors");
+    assert_eq!(lease_error.code, ErrorCode::StaleReference);
+    let error = fixture
+        .broker
+        .clone()
+        .execute(
+            session,
+            unique_id(),
+            replay_fence_request(),
+            CancellationToken::new(),
+        )
+        .await
+        .error
+        .unwrap();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.outcome_known);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn revoking_unrelated_session_preserves_another_executor_lease() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let executor = fixture.broker.session_executor(unique_id());
+    fixture.broker.revoke_session(&unique_id());
+    assert!(executor.describe("driver.fixture.count").is_ok());
+    let result = executor
+        .execute(replay_fence_request(), CancellationToken::new())
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn executor_lease_capacity_fails_closed_and_releases_on_drop() {
+    let fixture = Fixture::new(true);
+    fixture.mount().await;
+    let session = unique_id();
+    let mut leases = (0..256)
+        .map(|_| fixture.broker.session_executor(session.clone()))
+        .collect::<Vec<_>>();
+    assert!(leases[0].describe("driver.fixture.count").is_ok());
+    let overflow = fixture.broker.session_executor(session.clone());
+    let error = overflow
+        .describe("driver.fixture.count")
+        .expect_err("lease exhaustion must fail closed");
+    assert_eq!(error.code, ErrorCode::ResourceExhausted);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
+    drop(leases.pop());
+    let replacement = fixture.broker.session_executor(session);
+    assert!(replacement.describe("driver.fixture.count").is_ok());
+}
+
+impl GrantFixture {
+    async fn run(&self, session: &str, command: &str, args: Value) -> Envelope {
+        self.broker
+            .clone()
+            .execute(
+                session.to_owned(),
+                unique_id(),
+                ExecuteRequest {
+                    command: command.to_owned(),
+                    args,
+                    dry_run: false,
+                    backend: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+}
+
+fn night(max_operations: u64) -> Value {
+    json!({"max_minutes":600,"max_operations":max_operations,"max_consecutive_failures":3})
+}
+
+#[tokio::test]
+async fn an_unattended_run_defers_questions_and_never_adds_authority() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    // Before leaving: one ordinary change approved for the session, then the run itself.
+    assert!(fixture.call(&session, "count").await.ok);
+    let started = fixture.run(&session, "run.start", night(100)).await;
+    assert!(started.ok, "{started:?}");
+    assert_eq!(
+        started.execution.policy_decision,
+        "allow_after_confirmation"
+    );
+    assert_eq!(fixture.approver.prompts(), 2);
+    // The owner is told, in words, the one thing a run extends.
+    let asked = fixture.approver.summaries.lock().unwrap().last().cloned();
+    assert!(
+        asked.as_deref().is_some_and(|summary| summary
+            .contains("session permissions you already gave do not expire when idle")),
+        "{asked:?}"
+    );
+    let run = started.data.as_ref().unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Covered by what the owner already gave: runs without anyone.
+    let covered = fixture.call(&session, "count").await;
+    assert!(covered.ok, "{covered:?}");
+    // Needs a person: answered at once, nobody asked, nothing ran.
+    let calls = fixture.provider.calls.load(Ordering::SeqCst);
+    let deferred = fixture.call(&session, "progress").await;
+    assert!(!deferred.ok);
+    assert_eq!(deferred.execution.policy_decision, "deferred");
+    assert_eq!(fixture.audit.tail(1).unwrap()[0].decision, "deferred");
+    let error = deferred.error.unwrap();
+    assert_eq!(error.code, ErrorCode::ConsentRequired);
+    let deferral = error.deferred.unwrap();
+    assert_eq!(deferral.execution, "deferred");
+    assert_eq!(deferral.reason, "approval_required");
+    assert_eq!(deferral.run, run);
+    assert_eq!(fixture.approver.prompts(), 2);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), calls);
+    // Starting another run is itself a question, so it is deferred too.
+    let nested = fixture.run(&session, "run.start", night(100)).await;
+    assert!(nested.error.unwrap().deferred.is_some());
+    assert_eq!(fixture.audit.tail(1).unwrap()[0].decision, "deferred");
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    let report = fixture.run(&session, "run.report", json!({})).await;
+    let report = report.data.unwrap();
+    assert_eq!(report["counts"]["deferred"], 2);
+    assert_eq!(report["pending"][0]["id"], deferral.pending_id.as_str());
+    assert!(
+        report["pending"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("progress")
+    );
+
+    // Stopping needs nobody, even with confirm_mutations, and then changes wait.
+    let stopped = fixture.run(&session, "run.stop", json!({})).await;
+    assert!(stopped.ok, "{stopped:?}");
+    assert_eq!(fixture.approver.prompts(), 2);
+    let held = fixture.call(&session, "count").await;
+    assert_eq!(held.error.unwrap().code, ErrorCode::PolicyDenied);
+    // Closing is the owner's: asked, then everything is back to normal.
+    let closed = fixture.run(&session, "run.close", json!({})).await;
+    assert!(closed.ok, "{closed:?}");
+    assert_eq!(fixture.approver.prompts(), 3);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 3);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unattended_run_ends_on_its_budget_and_keeps_holding() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    let session = unique_id();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.run(&session, "run.start", night(2)).await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    let over = fixture.call(&session, "count").await;
+    assert_eq!(over.error.unwrap().code, ErrorCode::PolicyDenied);
+    let status = fixture
+        .run(&session, "run.status", json!({}))
+        .await
+        .data
+        .unwrap();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["end_reason"], "operation_budget");
+    assert_eq!(status["counts"]["done"], 2);
+    // Ended runs defer nothing: there is no run left to hold the question for the owner,
+    // and a change is refused before any question.
+    let destructive = fixture.call(&session, "progress").await;
+    assert_eq!(destructive.error.unwrap().code, ErrorCode::PolicyDenied);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unattended_run_requires_every_limit() {
+    let fixture = GrantFixture::new(ApprovalAnswer::Once, SessionGrantConfig::default()).await;
+    let session = unique_id();
+    let missing = fixture
+        .run(
+            &session,
+            "run.start",
+            json!({"max_minutes":60,"max_operations":10}),
+        )
+        .await;
+    assert_eq!(missing.error.unwrap().code, ErrorCode::InvalidArgument);
+    let too_long = fixture
+        .run(
+            &session,
+            "run.start",
+            json!({"max_minutes":721,"max_operations":10,"max_consecutive_failures":3}),
+        )
+        .await;
+    assert_eq!(too_long.error.unwrap().code, ErrorCode::InvalidArgument);
+    assert_eq!(fixture.approver.prompts(), 0);
     fixture.broker.shutdown().await;
 }

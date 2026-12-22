@@ -1,4 +1,4 @@
-use semwright_types::{Error, ErrorCode, Result};
+use semwright_types::{AppIdentity, Error, ErrorCode, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use windows::{
@@ -10,8 +10,8 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-            GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, WM_CLOSE,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, WM_CLOSE,
         },
     },
     core::{BOOL, PWSTR},
@@ -46,6 +46,11 @@ fn title(hwnd: HWND) -> String {
     } else {
         String::from_utf16_lossy(&buf[..n as usize])
     }
+}
+
+/// Full path of a process's executable image, if the process can be queried.
+pub fn process_image(pid: u32) -> Option<PathBuf> {
+    image(pid)
 }
 
 fn image(pid: u32) -> Option<PathBuf> {
@@ -108,6 +113,62 @@ pub fn process_creation_time(pid: u32) -> Result<u64> {
         )
     })?;
     Ok(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+}
+
+/// The running app behind a process id: executable, package (for packaged apps), process id
+/// and start time. `StaleReference` if the process is gone, `PermissionDenied` if it refuses a
+/// query handle (protected system processes).
+pub fn app_identity(pid: u32) -> Result<AppIdentity> {
+    let started = process_creation_time(pid)?;
+    let executable = image(pid)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::StaleReference,
+                "Windows process image unavailable",
+            )
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let package = package_family_name(pid);
+    // The image and package were read after the start time: if the process exited and its id
+    // was reused in between, the start time no longer matches and the identity is refused.
+    if process_creation_time(pid)? != started {
+        return Err(Error::new(
+            ErrorCode::StaleReference,
+            "Windows process changed while it was identified",
+        ));
+    }
+    Ok(AppIdentity {
+        executable,
+        package,
+        pid,
+        started,
+    })
+}
+
+/// The package family name of a packaged (UWP/MSIX) process; `None` for unpackaged processes.
+fn package_family_name(pid: u32) -> Option<String> {
+    use windows::Win32::{
+        Foundation::ERROR_SUCCESS, Storage::Packaging::Appx::GetPackageFamilyName,
+    };
+    // SAFETY: requested access is query-only and no handle inheritance is enabled.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // PACKAGE_FAMILY_NAME_MAX_LENGTH is 64 characters plus the terminator; leave headroom.
+    let mut buf = vec![0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: the process handle is live and the output buffer holds `len` UTF-16 units.
+    let status = unsafe { GetPackageFamilyName(handle, &mut len, Some(PWSTR(buf.as_mut_ptr()))) };
+    // SAFETY: the handle was opened above and is closed exactly once.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if status != ERROR_SUCCESS || len == 0 {
+        // APPMODEL_ERROR_NO_PACKAGE: an ordinary, unpackaged process.
+        return None;
+    }
+    // `len` includes the terminating null.
+    let end = (len as usize).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end])).filter(|name| !name.is_empty())
 }
 
 pub fn enumerate() -> Result<Vec<NativeWindow>> {
@@ -284,6 +345,13 @@ pub fn virtual_desktop() -> Result<crate::geometry::Rect> {
 }
 
 /// DPI scale of the monitor the window is on (1.0 = 96 DPI).
+/// True when the window is minimized. Windows.Graphics.Capture delivers no frame for a
+/// minimized window, so callers refuse it instead of waiting for one.
+pub fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: IsIconic only reads window state; an invalid handle returns false.
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
 pub fn dpi_scale(hwnd: HWND) -> f64 {
     // SAFETY: GetDpiForWindow returns 0 for an invalid window and has no other effects.
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
@@ -305,4 +373,31 @@ pub fn owns_point(hwnd: HWND, x: i32, y: i32) -> bool {
     // SAFETY: as above.
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
     root == hwnd || hit == hwnd
+}
+
+#[cfg(test)]
+mod app_identity_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn the_current_process_is_identified_by_its_executable_and_start_time() {
+        let pid = std::process::id();
+        let identity = app_identity(pid).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let name = |path: &std::path::Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+        };
+        assert_eq!(name(Path::new(&identity.executable)), name(&exe));
+        assert_eq!(identity.pid, pid);
+        assert!(identity.package.is_none());
+        assert!(identity.same_process(&app_identity(pid).unwrap()));
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_has_no_identity() {
+        // Process ids are multiples of four; this one is never handed out.
+        assert!(app_identity(u32::MAX - 2).is_err());
+    }
 }

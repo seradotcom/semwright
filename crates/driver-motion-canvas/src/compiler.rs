@@ -47,8 +47,9 @@ fn attr(out: &mut String, name: &str, value: Value) -> Result<()> {
     out.push_str(&format!(" {name}={{{}}}", expression(&value)?));
     Ok(())
 }
-pub(crate) fn easing(value: Easing) -> &'static str {
-    match value {
+/// The upstream function behind a named easing, or `None` for a custom curve.
+pub(crate) fn easing(value: Easing) -> Option<&'static str> {
+    Some(match value {
         Easing::Linear => "linear",
         Easing::Sin => "sin",
         Easing::Cos => "cos",
@@ -82,7 +83,32 @@ pub(crate) fn easing(value: Easing) -> &'static str {
         Easing::EaseInElastic => "easeInElastic",
         Easing::EaseOutElastic => "easeOutElastic",
         Easing::EaseInOutElastic => "easeInOutElastic",
-    }
+        Easing::CubicBezier(_) | Easing::Spring(_) => return None,
+    })
+}
+fn easing_expression(value: Easing) -> Result<String> {
+    Ok(match value {
+        Easing::CubicBezier(c) => format!(
+            "cubicBezier({},{},{},{})",
+            serde_json::to_string(&c.x1)?,
+            serde_json::to_string(&c.y1)?,
+            serde_json::to_string(&c.x2)?,
+            serde_json::to_string(&c.y2)?
+        ),
+        Easing::Spring(s) => format!("spring({})", serde_json::to_string(&s.bounce)?),
+        named => easing(named)
+            .ok_or_else(|| Error::invalid("Unknown easing"))?
+            .into(),
+    })
+}
+/// Whether generated source needs the first-party motion library. Scenes that do not use
+/// it keep their earlier bytes.
+fn uses_motion_library(scene: &Scene) -> bool {
+    scene
+        .nodes
+        .iter()
+        .any(|n| !n.properties.pixel_effects.is_empty())
+        || scene.animations.iter().any(|a| easing(a.easing).is_none())
 }
 
 pub(crate) fn transition_function(value: TransitionKind) -> &'static str {
@@ -144,6 +170,7 @@ fn signal(kind: NodeKind, property: &AnimatedProperty) -> Result<String> {
             }
             return Ok(descriptor.upstream_name);
         }
+        PixelEffect(_) => return Err(Error::invalid("Pixel effects are not node signals")),
     };
     Ok(value.into())
 }
@@ -267,7 +294,7 @@ fn node_source(
             .map(|filter| format!("{}({})", filter_name(filter.kind), filter.value))
             .collect::<Vec<_>>()
             .join(",");
-        out.push_str(&format!(" filters={{[{}]}}", rendered));
+        out.push_str(&format!(" filters={{[{rendered}]}}"));
     }
     for (key, value) in [("fill", &p.fill), ("stroke", &p.stroke)] {
         if let Some(value) = value {
@@ -455,6 +482,9 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
     core_import.push_str("} from '@motion-canvas/core';\n");
     out.push_str(&core_import);
     out.push_str("import {parser as jsParser} from '@lezer/javascript';\nimport {parser as pythonParser} from '@lezer/python';\nimport {parser as rustParser} from '@lezer/rust';\n");
+    if uses_motion_library(scene) {
+        out.push_str("import {cubicBezier,spring,installPixelEffects,pixelEffectParameter} from '../semwright-motion-library';\n");
+    }
     for (index, asset) in project.assets.iter().enumerate() {
         let query = if asset.kind == AssetKind::Svg {
             "raw"
@@ -477,7 +507,18 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
     for node in scene.nodes.iter().filter(|n| n.parent.is_none()) {
         out.push_str(&node_source(scene, node, project, &indices, &assets, 4)?);
     }
-    out.push_str("  </>);\n  yield* all(\n");
+    out.push_str("  </>);\n");
+    for (index, node) in scene.nodes.iter().enumerate() {
+        let effects = &node.properties.pixel_effects;
+        if !effects.is_empty() {
+            // Decoded as data, never spliced into source as an object literal.
+            out.push_str(&format!(
+                "  installPixelEffects(n{index}(),JSON.parse({}));\n",
+                security::js_string(&serde_json::to_string(effects)?)
+            ));
+        }
+    }
+    out.push_str("  yield* all(\n");
     out.push_str(&format!(
         "    waitFor({}),\n",
         validate::seconds(scene.duration_ms)
@@ -496,9 +537,8 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
             .find(|node| node.id == animation.target)
             .expect("validated target")
             .kind;
-        let property = signal(target_kind, &animation.property)?;
         let duration = validate::seconds(end - start);
-        let timing = easing(animation.easing);
+        let timing = easing_expression(animation.easing)?;
         out.push_str(&format!(
             "    delay({}, (function* () {{\n",
             validate::seconds(start)
@@ -518,7 +558,25 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
                 let from = animation.from.as_ref().unwrap_or(&default_from);
                 out.push_str(&format!("      yield* tween({duration}, v => n{target}().text(Math.round(({}) + (({}) - ({})) * {timing}(v)).toString()));\n", animated(target_kind, from, &animation.property, &project.theme)?, animated(target_kind, &animation.to, &animation.property, &project.theme)?, animated(target_kind, from, &animation.property, &project.theme)?));
             }
+            AnimatedProperty::PixelEffect(effect) => {
+                let from = match &animation.from {
+                    Some(from) => animated(target_kind, from, &animation.property, &project.theme)?,
+                    None => "p.get()".into(),
+                };
+                let to = animated(
+                    target_kind,
+                    &animation.to,
+                    &animation.property,
+                    &project.theme,
+                )?;
+                out.push_str(&format!(
+                    "      const p = pixelEffectParameter(n{target}(),{},{}), from = {from}, ease = {timing};\n      yield* tween({duration}, v => p.set(from + (({to}) - from) * ease(v)));\n",
+                    security::js_string(&effect.effect),
+                    security::js_string(effect.parameter.name()),
+                ));
+            }
             _ => {
+                let property = signal(target_kind, &animation.property)?;
                 if let Some(from) = &animation.from {
                     out.push_str(&format!(
                         "      n{target}().{property}({});\n",
@@ -551,9 +609,20 @@ pub fn compile(project: &Project) -> Result<Generated> {
             crate::authoring::runtime_source().to_vec(),
         );
     }
+    if project.authoring.is_some() || project.scenes.iter().any(uses_motion_library) {
+        files.insert(
+            "src/semwright-motion-library.ts".into(),
+            include_bytes!("../../../integrations/composition/motion/semwright-motion-library.ts")
+                .to_vec(),
+        );
+    }
     let mut source = String::from(
         "// Generated by Semwright motion compiler v2.\nimport {makeProject} from '@motion-canvas/core';\nimport {semwrightExporterPlugin} from './semwright-exporter';\nimport '@fontsource-variable/instrument-sans';\nimport '@fontsource/ibm-plex-mono/400.css';\n",
     );
+    if let Some(css) = crate::fonts::stylesheet(project)? {
+        files.insert("src/semwright-managed-fonts.css".into(), css);
+        source.push_str("import './semwright-managed-fonts.css';\n");
+    }
     for (i, scene) in project.scenes.iter().enumerate() {
         source.push_str(&format!(
             "import s{i} from {};\n",
@@ -601,7 +670,14 @@ pub fn compile(project: &Project) -> Result<Generated> {
         br#"// Fixed Semwright exporter. Frame bytes leave the browser only through an owner-controlled Playwright binding.
 import {ObjectMetaField} from '@motion-canvas/core';
 import type {Exporter, Plugin, Project, RendererSettings} from '@motion-canvas/core';
-declare global { var __SEMWRIGHT_EXPORT_FRAME__: undefined | ((frame: {frame:number; data:string}) => Promise<void>); }
+declare global { var __SEMWRIGHT_EXPORT_FRAME__: undefined | ((frame: {frame:number; data:string; canvas_color:unknown}) => Promise<void>); }
+function observeCanvasColor(canvas: HTMLCanvasElement){
+  const context=canvas.getContext('2d');
+  if(!context||typeof context.getContextAttributes!=='function')throw new Error('native canvas color attributes unavailable');
+  const actual=context.getContextAttributes();
+  if(!actual||(actual.colorSpace!=='srgb'&&actual.colorSpace!=='display-p3')||typeof actual.alpha!=='boolean')throw new Error('native canvas color attributes unknown');
+  return {api:'CanvasRenderingContext2D.getContextAttributes',color_space:actual.colorSpace,alpha:actual.alpha,width:canvas.width,height:canvas.height};
+}
 class SemwrightImageExporter implements Exporter {
   static readonly id='@semwright/driver/image-sequence';
   static readonly displayName='Semwright image sequence';
@@ -611,7 +687,7 @@ class SemwrightImageExporter implements Exporter {
     if(signal.aborted) return;
     const send=globalThis.__SEMWRIGHT_EXPORT_FRAME__;
     if(typeof send !== 'function') throw new Error('Semwright exporter binding unavailable');
-    await send({frame,data:canvas.toDataURL('image/png')});
+    await send({frame,data:canvas.toDataURL('image/png'),canvas_color:observeCanvasColor(canvas)});
   }
 }
 export const semwrightExporterPlugin: Plugin={name:'semwright-driver-exporter-v1',exporters:()=>[SemwrightImageExporter]};
@@ -624,8 +700,8 @@ export const semwrightExporterPlugin: Plugin={name:'semwright-driver-exporter-v1
         let mut code =
             String::from_utf8(exporter.clone()).map_err(|_| Error::invalid("exporter UTF-8"))?;
         code = code.replace(
-            "await send({frame,data:canvas.toDataURL('image/png')});",
-            "const g=globalThis as unknown as {__SEMWRIGHT_NATIVE_FRAME_CLOCK__?:{frame:number;fps_num:number;fps_den:number};__SEMWRIGHT_NATIVE_CONFIG__?:{fps_num:number;fps_den:number;render_input_digest:string;native_stage_version:'3.17.2';font_evidence:import('./semwright-authoring-native').FontEvidence[]};__SEMWRIGHT_NATIVE_PROBE__?:typeof import('./semwright-authoring-native').nativeProbeType}; const config=g.__SEMWRIGHT_NATIVE_CONFIG__; if(!config||!g.__SEMWRIGHT_NATIVE_PROBE__)throw new Error('native authoring probe unavailable'); g.__SEMWRIGHT_NATIVE_FRAME_CLOCK__={frame,fps_num:config.fps_num,fps_den:config.fps_den}; const observation=await g.__SEMWRIGHT_NATIVE_PROBE__(canvas,frame,config); await (send as (payload:unknown)=>Promise<void>)({frame,data:canvas.toDataURL('image/png'),observation});"
+            "await send({frame,data:canvas.toDataURL('image/png'),canvas_color:observeCanvasColor(canvas)});",
+            "const g=globalThis as unknown as {__SEMWRIGHT_NATIVE_FRAME_CLOCK__?:{frame:number;fps_num:number;fps_den:number};__SEMWRIGHT_NATIVE_CONFIG__?:{fps_num:number;fps_den:number;render_input_digest:string;native_stage_version:'3.17.2';font_evidence:import('./semwright-authoring-native').FontEvidence[]};__SEMWRIGHT_NATIVE_PROBE__?:typeof import('./semwright-authoring-native').nativeProbeType}; const config=g.__SEMWRIGHT_NATIVE_CONFIG__; if(!config||!g.__SEMWRIGHT_NATIVE_PROBE__)throw new Error('native authoring probe unavailable'); g.__SEMWRIGHT_NATIVE_FRAME_CLOCK__={frame,fps_num:config.fps_num,fps_den:config.fps_den}; const observation=await g.__SEMWRIGHT_NATIVE_PROBE__(canvas,frame,config); await (send as (payload:unknown)=>Promise<void>)({frame,data:canvas.toDataURL('image/png'),canvas_color:observeCanvasColor(canvas),observation});"
         );
         *exporter = code.into_bytes();
     }
@@ -642,7 +718,29 @@ export const semwrightExporterPlugin: Plugin={name:'semwright-driver-exporter-v1
         "target":"ES2022","module":"ESNext","moduleResolution":"Bundler","strict":true,"skipLibCheck":true,
         "jsx":"react-jsx","jsxImportSource":"@motion-canvas/2d/lib","allowSyntheticDefaultImports":true,
         "resolveJsonModule":true},"include":["src"]}))?);
-    files.insert("vite.config.ts".into(), b"import {defineConfig} from 'vite';\nimport motionCanvasModule from '@motion-canvas/vite-plugin';\nconst motionCanvas = typeof motionCanvasModule === 'function' ? motionCanvasModule : (motionCanvasModule as unknown as {default: typeof motionCanvasModule}).default;\nexport default defineConfig({plugins:[motionCanvas({project:'./src/project.ts'})]});\n".to_vec());
+    files.insert(
+        "vite.config.ts".into(),
+        include_bytes!("../../../integrations/motion-canvas/runtime/project-vite.config.ts")
+            .to_vec(),
+    );
+    files.insert(
+        "plugin-integrity.mjs".into(),
+        include_bytes!("../../../integrations/motion-canvas/runtime/plugin-integrity.mjs").to_vec(),
+    );
+    files.insert(
+        "vendor/semwright-motion-canvas-vite-plugin-3.17.2-semwright.1.tgz".into(),
+        include_bytes!(
+            "../../../integrations/motion-canvas/runtime/vendor/semwright-motion-canvas-vite-plugin-3.17.2-semwright.1.tgz"
+        )
+        .to_vec(),
+    );
+    files.insert(
+        "vendor/motion-canvas-vite-plugin.provenance.json".into(),
+        include_bytes!(
+            "../../../integrations/motion-canvas/runtime/vendor/motion-canvas-vite-plugin.provenance.json"
+        )
+        .to_vec(),
+    );
     let mut package: Value = serde_json::from_str(include_str!(
         "../../../integrations/motion-canvas/runtime/package.json"
     ))?;

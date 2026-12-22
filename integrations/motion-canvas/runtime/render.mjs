@@ -1,10 +1,74 @@
-import fs from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import process from 'node:process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-function fail(message) { throw new Error(message); }
+// Inside the Windows AppContainer the native realpath cannot ask the mount manager for
+// the drive-letter form, and ancestors above the granted folders cannot even be lstat'ed.
+// Windows therefore walks the path itself: every component it can inspect is resolved if
+// it is a link or junction; a component the sandbox is denied (EPERM/EACCES) lies above the
+// granted folders, which sandboxed code cannot change, and is kept as spelled.
+async function windowsRealpath(value) {
+  let pending = path.resolve(String(value)).split(path.sep).filter(Boolean);
+  let current = pending.shift() + path.sep;
+  for (let hops = 0; pending.length; ) {
+    const next = path.join(current, pending.shift());
+    let stat = null;
+    try { stat = await fsPromises.lstat(next); }
+    catch (error) { if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error; }
+    if (stat?.isSymbolicLink()) {
+      if (++hops > 32) fail('path link depth exceeded');
+      const link = await fsPromises.readlink(next);
+      pending = [...path.resolve(current, link).split(path.sep).filter(Boolean), ...pending];
+      current = pending.shift() + path.sep;
+    } else current = next;
+  }
+  return current;
+}
+// fs.cp stats every ancestor of the destination, which the sandbox may not inspect. The
+// project is copied entry by entry instead; its node_modules link is replaced afterwards.
+async function windowsCopyTree(source, destination, options, depth = 0) {
+  if (depth > 64) fail('project stage depth exceeded');
+  if (depth) await fsPromises.mkdir(destination);
+  for (const entry of await fsPromises.readdir(source, {withFileTypes: true})) {
+    const from = path.join(source, entry.name), to = path.join(destination, entry.name);
+    if (entry.isDirectory()) await windowsCopyTree(from, to, options, depth + 1);
+    else if (entry.isFile()) await fsPromises.copyFile(from, to);
+    else if (!(depth === 0 && entry.name === 'node_modules')) fail('project stage: links and special files are not supported on Windows');
+  }
+}
+const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath, cp: windowsCopyTree} : fsPromises;
+// Host-private progress: only the fixed phase name, so a timed-out render shows where it stopped.
+// Inside the Windows AppContainer the NUL device cannot be opened, and libuv opens NUL for
+// every 'ignore' stdio slot. Replace those slots with pipes that are closed (stdin) or drained.
+async function installWindowsNullFreeSpawn() {
+  const {default: childProcess} = await import('node:child_process');
+  if (childProcess.spawn.semwrightNullFree) return;
+  const original = childProcess.spawn;
+  const spawn = function (command, args, options) {
+    let spawnArgs = args; let spawnOptions = options;
+    if (!Array.isArray(spawnArgs)) { spawnOptions = spawnArgs; spawnArgs = []; }
+    const stdio = spawnOptions?.stdio;
+    const slots = stdio === 'ignore' ? ['ignore', 'ignore', 'ignore'] : Array.isArray(stdio) ? stdio : null;
+    if (!slots || !slots.includes('ignore')) return original.call(this, command, spawnArgs, spawnOptions);
+    const replaced = slots.map(slot => slot === 'ignore' ? 'pipe' : slot);
+    const child = original.call(this, command, spawnArgs, {...spawnOptions, stdio: replaced});
+    slots.forEach((slot, index) => {
+      if (slot !== 'ignore') return;
+      const stream = child.stdio[index];
+      if (!stream) return;
+      if (index === 0) stream.end(); else stream.resume();
+      stream.on('error', () => {});
+    });
+    return child;
+  };
+  spawn.semwrightNullFree = true;
+  childProcess.spawn = spawn;
+}
+function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
+function noteModule() { process.stderr.write(JSON.stringify({phase:failurePhase,module:failureModule})+'\n'); }
+function fail(message) { const error = new Error(message); error.semwrightOwned = true; throw error; }
 function unicodeRanges(css) {
   const ranges=[];
   for(const match of css.matchAll(/unicode-range:\s*([^;]+);/gi)){
@@ -22,7 +86,7 @@ function unicodeRanges(css) {
 }
 async function pinnedFontEvidence(runtimeRoot){
   const specs=[
-    {family:'Instrument Sans Variable',css:'node_modules/@fontsource-variable/instrument-sans/index.css',weights:[100,200,300,400,500,600,700,800,900]},
+    {family:'Instrument Sans Variable',css:'node_modules/@fontsource-variable/instrument-sans/index.css',weights:[400,500,600,700]},
     {family:'IBM Plex Mono',css:'node_modules/@fontsource/ibm-plex-mono/400.css',weights:[400]},
   ];
   const evidence=[];
@@ -42,6 +106,65 @@ async function pinnedFontEvidence(runtimeRoot){
   }
   return evidence;
 }
+// BEGIN MANAGED FONT CONFIG V1 (pure configuration tests extract these functions).
+function validateManagedFontConfig(fonts) {
+  if (!Array.isArray(fonts) || fonts.length > 2) throw new Error('managed font budget');
+  const families = new Set();
+  const digests = new Set();
+  for (const font of fonts) {
+    if (!font || typeof font.family !== 'string' || font.family.length < 1 || font.family.length > 128
+        || /[\u0000-\u001f\u007f]/.test(font.family)
+        || ['instrument sans variable','ibm plex mono'].includes(font.family.toLowerCase())
+        || families.has(font.family.toLowerCase()) || !/^[a-f0-9]{64}$/.test(font.sha256)
+        || typeof font.path !== 'string' || !/^assets\/[a-z0-9_-]+\.(?:ttf|otf)$/.test(font.path)
+        || !Number.isSafeInteger(font.bytes) || font.bytes < 1 || font.bytes > 16*1024*1024
+        || font.face_loaded !== false) throw new Error('managed font identity differs');
+    families.add(font.family.toLowerCase());
+    // One file can serve both primary and mono roles; Rust deduplicates it.
+    if (digests.has(font.sha256)) throw new Error('managed font digest is ambiguous');
+    digests.add(font.sha256);
+    const metadata = font.metadata;
+    if (!metadata || metadata.normal !== true || !Array.isArray(metadata.family_names)
+        || !metadata.family_names.includes(font.family) || metadata.family_names.length > 16
+        || !Number.isInteger(metadata.weight_min) || !Number.isInteger(metadata.weight_max)
+        || metadata.weight_min < 1 || metadata.weight_max > 1000 || metadata.weight_min > metadata.weight_max
+        || !Number.isInteger(metadata.glyph_count) || metadata.glyph_count < 1
+        || !Number.isInteger(metadata.embedding_rights) || metadata.embedding_rights < 0
+        || metadata.embedding_rights > 65535 || (metadata.embedding_rights & 0x0200) !== 0
+        || ![0,8].includes(metadata.embedding_rights & 0x000f)) {
+      throw new Error('managed font parsed metadata differs');
+    }
+    if (!Array.isArray(font.weights) || font.weights.length < 1 || font.weights.length > 16
+        || font.weights.some((weight,index) => !Number.isInteger(weight)
+          || weight < metadata.weight_min || weight > metadata.weight_max
+          || (index > 0 && font.weights[index-1] >= weight))) {
+      throw new Error('managed font weight coverage differs');
+    }
+    if (!Array.isArray(font.codepoints) || font.codepoints.length > 256
+        || font.codepoints.some((range,index) => !Array.isArray(range) || range.length !== 2
+          || !range.every(Number.isInteger) || range[0] < 33 || range[1] < range[0] || range[1] > 0x10ffff
+          || (range[0] <= 0xdfff && range[1] >= 0xd800)
+          || (index > 0 && font.codepoints[index-1][1] >= range[0]))) {
+      throw new Error('managed font cmap coverage differs');
+    }
+    if (typeof font.sample !== 'string' || [...font.sample].length !== 1
+        || (font.codepoints.length === 0 ? font.sample !== ' '
+          : !font.codepoints.some(([a,b]) => a <= font.sample.codePointAt(0) && font.sample.codePointAt(0) <= b))) {
+      throw new Error('managed font readiness sample differs');
+    }
+  }
+  return fonts;
+}
+// END MANAGED FONT CONFIG V1.
+async function verifyManagedFontFiles(root, fonts) {
+  for (const font of validateManagedFontConfig(fonts)) {
+    const bytes = await fs.readFile(await containedFile(root,path.join(root,font.path),'managed font'));
+    if (bytes.length !== font.bytes || createHash('sha256').update(bytes).digest('hex') !== font.sha256) {
+      fail('managed font bytes changed');
+    }
+  }
+}
+
 function args() {
   const out = {};
   for (let i = 2; i < process.argv.length; i += 2) {
@@ -171,17 +294,32 @@ function boundedRendererLog(payload) {
 }
 
 // BEGIN PINNED FONT READINESS V04 (browser API mock tests extract exactly these functions).
-async function loadPinnedFontFaces(fonts, timeoutMs) {
+async function loadPinnedFontFaces(fonts, timeoutMs, managedFonts = []) {
   if (!fonts || typeof fonts.load !== 'function' || typeof fonts.check !== 'function'
       || !fonts.ready || typeof fonts.ready.then !== 'function' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000) {
     throw new Error('pinned font readiness API or deadline unavailable');
   }
   // These exact faces are imported by both compiler routes. CSS pins remain unchanged.
-  // Instrument Sans index.css declares 400..700; IBM Plex Mono400.css declares 400.
+  // Readiness evidence covers the weights requested here, not a font's full weight axis.
   const specs = [
     {family:'Instrument Sans Variable',weights:[400,500,600,700]},
     {family:'IBM Plex Mono',weights:[400]},
   ];
+  if (!Array.isArray(managedFonts) || managedFonts.length > 2) throw new Error('managed font readiness budget');
+  const managedFamilies = new Set();
+  for (const font of managedFonts) {
+    if (!font || typeof font.family !== 'string' || font.family.length < 1 || font.family.length > 128
+        || /[\u0000-\u001f\u007f]/.test(font.family)
+        || specs.some(spec => spec.family.toLowerCase() === font.family.toLowerCase())
+        || managedFamilies.has(font.family.toLowerCase()) || !/^[a-f0-9]{64}$/.test(font.sha256)
+        || !Array.isArray(font.weights) || font.weights.length < 1 || font.weights.length > 16
+        || font.weights.some((w,i) => !Number.isInteger(w) || w < 1 || w > 1000 || (i > 0 && font.weights[i-1] >= w))
+        || typeof font.sample !== 'string' || [...font.sample].length !== 1) {
+      throw new Error('managed font readiness request differs');
+    }
+    managedFamilies.add(font.family.toLowerCase());
+    specs.push({family:font.family,weights:font.weights,sample:font.sample,sha256:font.sha256});
+  }
   const sample = 'SEMWRIGHT 0123456789';
   const normalizeFamily = value => typeof value === 'string' ? value.replace(/^(['"])(.*)\1$/, '$2') : '';
   let timer;
@@ -190,9 +328,11 @@ async function loadPinnedFontFaces(fonts, timeoutMs) {
   });
   const work = (async () => {
     const requests = await Promise.all(specs.flatMap(spec => spec.weights.map(async weight => {
-      const descriptor = String(weight) + ' 16px "' + spec.family + '"';
-      const loaded = await fonts.load(descriptor, sample);
-      if (!Array.isArray(loaded) || loaded.length === 0 || loaded.length > 16) {
+      const descriptor = String(weight) + ' 16px ' + JSON.stringify(spec.family);
+      const requestedSample = spec.sample ?? sample;
+      const loaded = await fonts.load(descriptor, requestedSample);
+      if (!Array.isArray(loaded) || loaded.length === 0 || loaded.length > 16
+          || (spec.sha256 && loaded.length !== 1)) {
         throw new Error('pinned font load returned an empty or unbounded face set');
       }
       const faces = loaded.map(face => {
@@ -208,14 +348,16 @@ async function loadPinnedFontFaces(fonts, timeoutMs) {
         }
         return {family:normalizeFamily(face.family),status:face.status,weight:face.weight,style:face.style};
       });
-      if (fonts.check(descriptor, sample) !== true) throw new Error('pinned font check failed after load');
-      return {family:spec.family,requested_weight:weight,loaded_face_count:faces.length,faces,check_after_load:true};
+      if (fonts.check(descriptor, requestedSample) !== true) throw new Error('pinned font check failed after load');
+      return {family:spec.family,requested_weight:weight,sample:requestedSample,
+        ...(spec.sha256 ? {asset_sha256:spec.sha256} : {}),
+        loaded_face_count:faces.length,faces,check_after_load:true};
     })));
     await fonts.ready;
     if (fonts.status !== 'loaded') throw new Error('pinned font set remains pending');
     for (const request of requests) {
-      const descriptor = String(request.requested_weight) + ' 16px "' + request.family + '"';
-      if (fonts.check(descriptor, sample) !== true) throw new Error('pinned font check failed after ready');
+      const descriptor = String(request.requested_weight) + ' 16px ' + JSON.stringify(request.family);
+      if (fonts.check(descriptor, request.sample) !== true) throw new Error('pinned font check failed after ready');
       request.check_after_ready = true;
     }
     return {version:1,method:'actual browser FontFaceSet.load/ready/check and FontFace scalar readbacks',
@@ -226,6 +368,17 @@ async function loadPinnedFontFaces(fonts, timeoutMs) {
 }
 // END PINNED FONT READINESS V04.
 
+// The AppContainer may not create a junction to the read-only runtime, so on Windows bare
+// imports from the staged project and virtual modules resolve from the runtime itself.
+function runtimeModulesPlugin(runtimeRoot) {
+  const anchor = path.join(runtimeRoot, 'package.json');
+  const runtimeModules = path.join(runtimeRoot, 'node_modules') + path.sep;
+  return {name:'semwright-runtime-modules', enforce:'pre', async resolveId(source, importer, options) {
+    if (!/^[@A-Za-z]/.test(source) || source.includes(':')) return null;
+    if (importer && path.normalize(importer).startsWith(runtimeModules)) return null;
+    return this.resolve(source, anchor, {...options, skipSelf:true});
+  }};
+}
 function harnessPlugin(config, entry) {
   const id = '\0semwright-render-entry';
   return {
@@ -324,17 +477,21 @@ function classifyRendererStack(error){
   return null;
 }
 project.logger.onLogged.subscribe(payload=>{const classified=classifyRendererLog(payload);if(classified){state.rendererLogClass=classified;state.rendererLogDiagnostic=boundedRendererLog(payload);}});
-if(config.authoring){globalThis.__SEMWRIGHT_NATIVE_CONFIG__={fps_num:config.fpsNum,fps_den:config.fpsDen,render_input_digest:config.renderInputDigest,native_stage_version:'3.17.2',font_evidence:config.fontEvidence??[]};}
+if(config.authoring){globalThis.__SEMWRIGHT_NATIVE_CONFIG__={fps_num:config.fpsNum,fps_den:config.fpsDen,render_input_digest:config.renderInputDigest,native_stage_version:'3.17.2',font_evidence:config.fontEvidence??[],
+ ...(config.textPixelObservationFrames?{text_pixel_observation_frames:config.textPixelObservationFrames,text_pixel_background:config.alpha?null:config.background}:{})};}
 window.__SEMWRIGHT_RENDER__={state,abort:()=>renderer.abort()};
 renderer.onFrameChanged.subscribe(frame=>{state.frame=frame;state.phase='frame';});
 renderer.onFinished.subscribe(result=>{state.result=result;});
 (async()=>{
   try {
     state.phase='font_loading';
-    state.fontReadiness=await loadPinnedFontFaces(document.fonts,Math.min(config.timeoutMs,10000));
+    state.fontReadiness=await loadPinnedFontFaces(document.fonts,Math.min(config.timeoutMs,10000),config.managedFonts??[]);
     if(config.authoring){
       const binding=globalThis.__SEMWRIGHT_NATIVE_CONFIG__;
-      binding.font_evidence=binding.font_evidence.map(face=>({...face,face_loaded:face.weights.some(weight=>document.fonts.check(String(weight)+' 16px "'+face.family+'"'))}));
+      binding.font_evidence=binding.font_evidence.map(face=>({...face,
+        face_loaded:face.weights.every(weight=>state.fontReadiness.requests.some(request=>
+          request.family===face.family && request.requested_weight===weight && request.check_after_ready
+          && (!(config.managedFonts??[]).some(font=>font.family===face.family) || request.asset_sha256===face.sha256)))}));
     }
     state.phase='rendering';
     await renderer.render({
@@ -384,6 +541,7 @@ let failureDetail = null;
 const DIAGNOSTIC_PHASES = new Set(['startup','arguments','runtime_module_load','font_evidence','project_stage','vite_build','frame_export','browser_launch','page_load','render_wait','render_wait_timeout','renderer_state_authoring_model','renderer_state_authoring_protocol','renderer_state_webgl_unavailable','renderer_state_playback_protocol','renderer_state_invalid_scene','renderer_state_type_error','renderer_state_range_error','renderer_state_semwright_native','renderer_state_semwright_exporter','renderer_state_motion_core','renderer_state_motion_2d','renderer_state_before_first_frame','renderer_state_after_first_frame','renderer_state_error','renderer_log_authoring_model','renderer_log_authoring_protocol','renderer_log_webgl_unavailable','renderer_log_playback_protocol','renderer_log_invalid_scene','renderer_log_type_error','renderer_log_range_error','renderer_log_exporter_missing','renderer_log_async_property','renderer_log_error','render_result_error','render_result_aborted','render_result_unknown','render_nonzero','observation','finalize']);
 let failureOutput = null;
 let failureModule = null;
+let failurePublication = null;
 const FAILURE_JSON_MAX_BYTES = 64 * 1024;
 const FAILURE_STACK_MAX_BYTES = 16 * 1024;
 function boundedUtf8(value, maximum) {
@@ -424,11 +582,49 @@ async function writeFailureReceipt(error, errorClass, selected=failureOutput, mo
   return true;
 }
 
+function publishFailureOnce(error) {
+  if (failurePublication !== null) return failurePublication;
+  const errorClass = DIAGNOSTIC_PHASES.has(failurePhase) ? failurePhase : 'startup';
+  const selected = failureOutput;
+  const module = failureModule;
+  // Store the attempt before asynchronous filesystem work. A failed publication
+  // must not be replayed by the outer handler or replace the original exception.
+  failurePublication = Promise.resolve().then(async () => {
+    let diagnosticPersisted = false;
+    try { diagnosticPersisted = await writeFailureReceipt(error,errorClass,selected,module); } catch {}
+    return {errorClass,diagnosticPersisted};
+  });
+  return failurePublication;
+}
+
+// BEGIN NATIVE TEXT PIXEL CONFIG V1 (pure guard; no render or file operations).
+function validateTextPixelObservationConfig(config) {
+  const frames=config.textPixelObservationFrames;
+  if(frames===undefined)return;
+  if(!Array.isArray(frames)||frames.length===0||frames.length>7||config.authoring!==true
+      ||!Number.isSafeInteger(config.width)||!Number.isSafeInteger(config.height)
+      ||config.width<1||config.height<1||config.width>4096||config.height>4096
+      ||config.width*config.height>1920*1080
+      ||!Number.isSafeInteger(config.firstFrame)||!Number.isSafeInteger(config.endFrameExclusive)
+      ||frames.some((frame,index)=>!Number.isSafeInteger(frame)||frame<config.firstFrame
+        ||frame>=config.endFrameExclusive||(index>0&&frames[index-1]>=frame))) {
+    fail('native text pixel sample roster differs from admitted authoring profile');
+  }
+}
+// END NATIVE TEXT PIXEL CONFIG V1.
+
+function chromiumHeadlessShellPath(chromeExecutable) {
+  const match = /^(.*[\\/])chromium-(\d+)[\\/]chrome-win64[\\/]chrome\.exe$/.exec(chromeExecutable);
+  if (!match) fail('unexpected Chromium executable layout');
+  return path.join(`${match[1]}chromium_headless_shell-${match[2]}`, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
+}
+
 async function main() {
-  failurePhase = 'arguments';
+  failurePhase = 'arguments'; notePhase();
   const a = args();
   const config = globalThis.__SEMWRIGHT_RENDER_INPUT__;
   if(!config||config.renderInputDigest!==a.config||!/^[a-f0-9]{64}$/.test(a.config))fail('render input binding absent or changed');
+  validateTextPixelObservationConfig(config);
   const {root: outputRoot,target: output} = await childOf(a['output-root'], a['output-relative'], 'output');
   if (!/^render-[a-f0-9]{32}$/.test(a['output-relative'])
       || output !== path.join(outputRoot,a['output-relative'])
@@ -438,18 +634,28 @@ async function main() {
   // Driver Host intentionally clears ambient environment. Pin Playwright's
   // browser registry to this owner-granted runtime bundle before importing it.
   process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
-  failurePhase = 'runtime_module_load';
-  failureModule = 'vite';
-  const {build} = await import('vite');
-  failureModule = 'motion_canvas_vite_plugin';
-  const {default:motionCanvasModule} = await import('@motion-canvas/vite-plugin');
-  const motionCanvas = typeof motionCanvasModule === 'function' ? motionCanvasModule : motionCanvasModule.default;
-  failureModule = 'playwright';
-  const {firefox} = await import('playwright');
-  failureModule = null;
-  failurePhase = 'font_evidence';
+  failurePhase = 'runtime_module_load'; notePhase();
+  failureModule = 'motion_canvas_vite_plugin'; noteModule();
   const lockBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'package-lock.json'),'dependency lock'));
   if(createHash('sha256').update(lockBytes).digest('hex')!==config.dependencyLockDigest)fail('dependency lock binding changed');
+  const verifierBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'plugin-integrity.mjs'),'plugin verifier'));
+  if(verifierBytes.length>8192||createHash('sha256').update(verifierBytes).digest('hex')!=='2a7113d88066b25605dfd4638141c851a8c6b1634e7892c46a04e01a05b8a321')fail('motion plugin verifier binding changed');
+  const {verifyMotionCanvasPlugin}=await import('data:text/javascript;base64,'+verifierBytes.toString('base64'));
+  const motionPluginEntry=import.meta.resolve('@semwright/motion-canvas-vite-plugin');
+  await verifyMotionCanvasPlugin(runtimeRoot,lockBytes,motionPluginEntry);
+  failureModule = 'vite'; noteModule();
+  const {build,normalizePath} = await import('vite');
+  failureModule = 'motion_canvas_vite_plugin'; noteModule();
+  const {default:motionCanvasModule} = await import(motionPluginEntry);
+  const motionCanvas = typeof motionCanvasModule === 'function' ? motionCanvasModule : motionCanvasModule.default;
+  failureModule = 'playwright'; noteModule();
+  const {firefox, chromium} = await import('playwright');
+  // Windows renders with the Chromium headless shell, which starts inside the Driver Host LPAC
+  // once the sandbox grants registryRead and lpacCom; Linux keeps the Firefox engine its
+  // goldens were recorded on.
+  const engine = process.platform === 'win32' ? 'chromium' : 'firefox';
+  failureModule = null;
+  failurePhase = 'font_evidence'; notePhase();
   if(!Array.isArray(config.fontResourcePins)||config.fontResourcePins.length===0||config.fontResourcePins.length>128)fail('font resource pin budget');
   const resourceHash=createHash('sha256');
   for(const pin of config.fontResourcePins){
@@ -458,12 +664,23 @@ async function main() {
     if(bytes.length===0||bytes.length>16*1024*1024||createHash('sha256').update(bytes).digest('hex')!==pin.sha256)fail('font resource binding changed');
     resourceHash.update(pin.path);resourceHash.update(Buffer.from([0]));resourceHash.update(pin.sha256);resourceHash.update(Buffer.from([0]));
   }
-  if(resourceHash.digest('hex')!==config.fontResourcesDigest)fail('font resource digest binding changed');
-  if(config.authoring) config.fontEvidence=await pinnedFontEvidence(runtimeRoot);
+  const managedFonts = validateManagedFontConfig(config.managedFonts??[]);
   const {target: project} = await childOf(a['project-root'], a['project-relative'], 'project');
+  await verifyManagedFontFiles(project,managedFonts);
+  for(const font of managedFonts){
+    resourceHash.update(Buffer.from('managed-font\0'));
+    resourceHash.update(font.path);resourceHash.update(Buffer.from([0]));
+    resourceHash.update(font.sha256);resourceHash.update(Buffer.from([0]));
+  }
+  if(resourceHash.digest('hex')!==config.fontResourcesDigest)fail('font resource digest binding changed');
+  if(config.authoring) config.fontEvidence=[...await pinnedFontEvidence(runtimeRoot),...managedFonts];
   const fontconfigRoot = await fs.realpath(a['fontconfig-root']);
   if (!(await fs.stat(fontconfigRoot)).isDirectory()) fail('fontconfig root is not a directory');
-  const browser = await containedFile(runtimeRoot, firefox.executablePath(), 'Firefox executable');
+  // The full Chrome binary starts Crashpad unconditionally, and Crashpad's global named pipe is
+  // denied inside the AppContainer. The headless shell build of the same revision has no crash
+  // reporter unless asked for one, so Windows renders with it.
+  const browserPath = engine === 'chromium' ? chromiumHeadlessShellPath(chromium.executablePath()) : firefox.executablePath();
+  const browser = await containedFile(runtimeRoot, browserPath, `${engine} executable`);
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'semwright-motion-render-'));
   const dist = path.join(work, '.semwright-render-dist');
   let context; let page; let cancelling = false;
@@ -473,28 +690,23 @@ async function main() {
   const cancel = async () => { if (cancelling) return; cancelling = true; try { await page?.evaluate(() => window.__SEMWRIGHT_RENDER__?.abort()); } catch {} await cleanup(); process.exitCode = 130; };
   process.once('SIGTERM', cancel); process.once('SIGINT', cancel);
   try {
-    failurePhase = 'project_stage';
+    failurePhase = 'project_stage'; notePhase();
     await fs.cp(project, work, {recursive:true,dereference:false,errorOnExist:false});
+    await verifyManagedFontFiles(work,managedFonts);
     await fs.rm(path.join(work, 'node_modules'), {recursive:true,force:true});
-    await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), 'dir');
+    if (process.platform !== 'win32') await fs.symlink(path.join(runtimeRoot, 'node_modules'), path.join(work, 'node_modules'), 'dir');
     await fs.writeFile(path.join(work, 'semwright-render.html'), '<!doctype html><meta charset="utf-8"><script type="module" src="/semwright-entry.js"></script>');
     await fs.writeFile(path.join(work, 'semwright-entry.js'), "import 'virtual:semwright-render';\n");
     const projectEntry=path.join(work,'src/project.ts');
     const renderEntry=path.join(work,'semwright-render.html');
-    failurePhase = 'vite_build';
-    await build({root:work,configFile:false,logLevel:'error',base:'/',plugins:[motionCanvas({project:projectEntry,editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true}),harnessPlugin(config,renderEntry)],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
-    failurePhase = 'frame_export';
+    failurePhase = 'vite_build'; notePhase();
+    await build({root:work,configFile:false,logLevel:'error',base:'/',...(process.platform==='win32'?{resolve:{preserveSymlinks:true}}:{}),plugins:[motionCanvas({project:normalizePath(projectEntry),editor:path.join(runtimeRoot,'stub-editor/main.js'),buildForEditor:true,settingsFile:'.semwright-settings.json'}),harnessPlugin(config,renderEntry),...(process.platform==='win32'?[runtimeModulesPlugin(runtimeRoot)]:[])],build:{outDir:dist,emptyOutDir:true,rollupOptions:{input:renderEntry}}});
+    failurePhase = 'frame_export'; notePhase();
     await fs.mkdir(path.join(output, 'frames'), {recursive:true});
-    if (process.env.SEMWRIGHT_DRIVER_SANDBOX !== 'landlock-bwrap-v1') fail('renderer requires the Semwright Driver Host sandbox');
-    const profile = path.join(work, '.semwright-firefox-profile');
-    failurePhase = 'browser_launch';
-    context = await firefox.launchPersistentContext(profile, {
-      headless:true,
-      executablePath:browser,
-      viewport:{width:config.width,height:config.height},
-      serviceWorkers:'block',
-      firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
-      env:{
+    if (!['landlock-bwrap-v1','windows-appcontainer-job-v1'].includes(process.env.SEMWRIGHT_DRIVER_SANDBOX)) fail('renderer requires the Semwright Driver Host sandbox');
+    const profile = path.join(work, `.semwright-${engine}-profile`);
+    failurePhase = 'browser_launch'; notePhase();
+    const launchEnv = {
         ...process.env,
         FONTCONFIG_PATH:fontconfigRoot,
         FONTCONFIG_FILE:path.join(fontconfigRoot,'fonts.conf'),
@@ -505,14 +717,39 @@ async function main() {
         XDG_CONFIG_HOME:path.join(output,'.config'),
         XDG_DATA_HOME:path.join(output,'.data'),
         MOZ_ASSUME_USER_NS:'0',
-        MOZ_DISABLE_CONTENT_SANDBOX:'1'
-      },
-    });
+        MOZ_DISABLE_CONTENT_SANDBOX:'1',
+    };
+    if (process.platform === 'win32') await installWindowsNullFreeSpawn();
+    context = engine === 'chromium'
+        ? await chromium.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          // The Driver Host sandbox is the isolation boundary; the browser's own sandbox
+          // would need child processes the AppContainer forbids.
+          chromiumSandbox:false,
+          args:['--disable-gpu','--enable-features=NetworkServiceInProcess2',
+            // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
+            // treats as fatal; crash reporting has no use inside the render sandbox anyway.
+            '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',
+            '--disable-background-networking','--disable-component-update'],
+          env:{...launchEnv,CHROME_HEADLESS:'1'},
+        })
+        : await firefox.launchPersistentContext(profile, {
+          headless:true,
+          executablePath:browser,
+          viewport:{width:config.width,height:config.height},
+          serviceWorkers:'block',
+          firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
+          env:launchEnv,
+        });
     page = context.pages()[0];
-    if (!page) fail('Firefox persistent context exposed no startup page');
+    if (!page) fail('browser persistent context exposed no startup page');
     page.on('pageerror', error => note('pageerror', error));
     page.on('console', message => { if (['error','warning'].includes(message.type())) note(`console:${message.type()}`, message.text()); });
     const written = new Set();
+    const canvasColorRecords = new Map();
     let observationBytes=0;
     const observationHash=createHash('sha256');
     let observationCount=0;
@@ -526,6 +763,15 @@ async function main() {
       if (written.has(payload.frame)) fail('duplicate frame payload');
       const bytes = Buffer.from(payload.data.slice('data:image/png;base64,'.length), 'base64');
       if (bytes.length < 8 || bytes.length > 32 * 1024 * 1024 || bytes.subarray(0,8).toString('hex') !== '89504e470d0a1a0a') fail('invalid PNG payload');
+      const actual=payload.canvas_color;
+      if(!actual||typeof actual!=='object'||Array.isArray(actual)
+          ||Object.keys(actual).sort().join(',')!=='alpha,api,color_space,height,width'
+          ||actual.api!=='CanvasRenderingContext2D.getContextAttributes'
+          ||!['srgb','display-p3'].includes(actual.color_space)||typeof actual.alpha!=='boolean'
+          ||!Number.isSafeInteger(actual.width)||!Number.isSafeInteger(actual.height)
+          ||actual.width<1||actual.width>4096||actual.height<1||actual.height>4096)fail('native canvas color observation incomplete');
+      canvasColorRecords.set(payload.frame,{index:payload.frame-config.firstFrame,frame:payload.frame,
+        png_sha256:createHash('sha256').update(bytes).digest('hex'),canvas:actual});
       written.add(payload.frame);
       if(config.authoring){
         if(!payload.observation||payload.observation.frame!==payload.frame)fail('native observation/frame mismatch');
@@ -547,15 +793,14 @@ async function main() {
       try { const body = await fs.readFile(file); await route.fulfill({status:200,body,contentType:contentType(file)}); }
       catch { await route.fulfill({status:404,body:'not found',contentType:'text/plain'}); }
     });
-    failurePhase = 'page_load';
+    failurePhase = 'page_load'; notePhase();
     await page.goto('http://semwright.invalid/semwright-render.html', {waitUntil:'domcontentloaded',timeout:config.timeoutMs});
     failurePhase = 'render_wait';
     try {
       await page.waitForFunction(() => window.__SEMWRIGHT_RENDER__?.state?.done === true, undefined, {timeout:config.timeoutMs});
     } catch (error) {
-      const state = await page.evaluate(() => window.__SEMWRIGHT_RENDER__?.state ?? null).catch(()=>null);
       failurePhase='render_wait_timeout';
-      fail(`render wait failed: ${error}; state=${JSON.stringify(state)} diagnostics=${JSON.stringify(diagnostics)}`);
+      throw error;
     }
     const state = await page.evaluate(() => window.__SEMWRIGHT_RENDER__.state);
     if (state.error) {
@@ -576,11 +821,12 @@ async function main() {
     }
     failurePhase = 'observation';
     if (!state.fontReadiness || state.fontReadiness.observed_before_renderer_render !== true
-        || state.fontReadiness.status_after_ready !== 'loaded' || state.fontReadiness.requests?.length !== 5) fail('native font readiness observation incomplete');
+        || state.fontReadiness.status_after_ready !== 'loaded'
+        || state.fontReadiness.requests?.length !== 5+managedFonts.reduce((sum,font)=>sum+font.weights.length,0)) fail('native font readiness observation incomplete');
     const fontReceipt = {version:1,render_input_digest:config.renderInputDigest,
       font_resources_sha256:config.fontResourcesDigest,first_frame:config.firstFrame,
       end_frame_exclusive:config.endFrameExclusive,fps_num:config.fpsNum,fps_den:config.fpsDen,
-      authoring:config.authoring === true,readiness:state.fontReadiness,
+      authoring:config.authoring === true,readiness:state.fontReadiness,managed_fonts:managedFonts,
       scope:'actual native browser readiness; local receipt only, no reference bitmap identity claim'};
     const fontReceiptBytes=Buffer.from(JSON.stringify(fontReceipt)+'\n','utf8');
     if(fontReceiptBytes.length>32768)fail('native font readiness receipt exceeds bounds');
@@ -591,16 +837,30 @@ async function main() {
       if(observationCount!==config.endFrameExclusive-config.firstFrame)fail('native observation count incomplete');
       await fs.writeFile(path.join(output,'native-observations-receipt.json'),JSON.stringify({version:1,render_input_digest:config.renderInputDigest,font_resources_sha256:config.fontResourcesDigest,sha256:observationHash.digest('hex'),bytes:observationBytes,frames:observationCount,fps_num:config.fpsNum,fps_den:config.fpsDen}),{flag:'wx'});
     }
+    if(canvasColorRecords.size!==config.endFrameExclusive-config.firstFrame)fail('native canvas color observation count mismatch');
+    const canvasColors=Buffer.from(JSON.stringify({schema:'semwright.motion-canvas-context-color/1',
+      render_input_digest:config.renderInputDigest,
+      frames:[...canvasColorRecords.entries()].sort((a,b)=>a[0]-b[0]).map(entry=>entry[1])})+'\n','utf8');
+    if(canvasColors.length>16*1024*1024)fail('native canvas color observation exceeds bounds');
+    const canvasColorsFile=await fs.open(path.join(output,'canvas-color-observations.json'),'wx',0o600);
+    try { await canvasColorsFile.writeFile(canvasColors); await canvasColorsFile.sync(); }
+    finally { await canvasColorsFile.close(); }
     failurePhase = 'finalize';
     const files = (await fs.readdir(path.join(output,'frames'))).sort();
-    process.stdout.write(JSON.stringify({ok:true,renderer:'motion-canvas-core-renderer-v3.17.2-firefox',lastFrame:state.frame,files:files.map(file=>`frames/${file}`)})+'\n');
+    process.stdout.write(JSON.stringify({ok:true,renderer:`motion-canvas-core-renderer-v3.17.2-${engine}`,lastFrame:state.frame,files:files.map(file=>`frames/${file}`)})+'\n');
+  } catch (error) {
+    // Browser cleanup may never settle; retain the first error before entering it.
+    await publishFailureOnce(error);
+    throw error;
   } finally { await cleanup(); }
 }
 main().catch(async error => {
-  const errorClass = DIAGNOSTIC_PHASES.has(failurePhase) ? failurePhase : 'startup';
-  let diagnosticPersisted = false;
-  try { diagnosticPersisted = await writeFailureReceipt(error,errorClass); } catch {}
+  const {errorClass,diagnosticPersisted} = await publishFailureOnce(error);
   process.stdout.write(JSON.stringify({ok:false,errorClass,detail:failureDetail,diagnosticPersisted})+'\n');
-  process.stderr.write(JSON.stringify({ok:false,errorClass,diagnosticPersisted})+'\n');
+  // Host-private stderr: the renderer's own fixed check message, or only an allowlisted
+  // system error code, never paths or third-party text.
+  const ownCheck = error?.semwrightOwned === true ? String(error.message).slice(0, 160) : null;
+  const systemCode = ['ENOENT','EACCES','EPERM','EINVAL','ENOTDIR','EISDIR','ELOOP','EBUSY','UNKNOWN'].includes(error?.code) ? error.code : null;
+  process.stderr.write(JSON.stringify({ok:false,errorClass,diagnosticPersisted,ownCheck,systemCode})+'\n');
   process.exitCode = 1;
 });

@@ -215,26 +215,20 @@ impl Server {
     }
 }
 
-/// Choices shown by the client. Approving here allows one ordinary action only; the broker
-/// never lets a client grant a session permission or approve a sensitive action.
-const APPROVE_ONCE: &str = "Approve once";
+/// Choices shown by the client. A client answer cannot be attributed to a person, so the client
+/// can only decline; approving happens in the Semwright window, which is already open.
 const DECLINE: &str = "Decline";
-const OPEN_WINDOW: &str = "Open the Semwright window";
-/// Answer before the broker's own two-minute limit so it can still open its window.
-const CLIENT_ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
+const OPEN_WINDOW: &str = "Answer in the Semwright window";
+/// How long the client form stays open; the broker window is already open meanwhile.
+const CLIENT_ANSWER_TIMEOUT: Duration = Duration::from_secs(290);
 
-/// Put one approval question to the MCP client as a form. A client that cannot show it, or
-/// fails, hands the question to the broker's window; a dismissed form declines.
+/// Tell the MCP client about one approval question with a form it can decline from. A client
+/// that cannot show it, fails, or closes the form leaves the question to the broker's window.
 async fn ask_client(peer: &Peer<RoleServer>, question: ApprovalQuestion) -> ClientDecision {
     let Ok(schema) = ElicitationSchema::builder()
         .required_enum_schema(
             "decision",
-            EnumSchema::builder(vec![
-                APPROVE_ONCE.into(),
-                DECLINE.into(),
-                OPEN_WINDOW.into(),
-            ])
-            .build(),
+            EnumSchema::builder(vec![OPEN_WINDOW.into(), DECLINE.into()]).build(),
         )
         .title(question.heading.clone())
         .build()
@@ -246,26 +240,67 @@ async fn ask_client(peer: &Peer<RoleServer>, question: ApprovalQuestion) -> Clie
         message: format!("{}\n\n{}", question.heading, question.body),
         requested_schema: schema,
     };
-    match peer
-        .create_elicitation_with_timeout(params, Some(CLIENT_ANSWER_TIMEOUT))
-        .await
-    {
-        Ok(result) => client_decision(&result.action, result.content.as_ref()),
-        Err(_) => ClientDecision::UseWindow,
+    let request =
+        rmcp::model::ServerRequest::ElicitRequest(rmcp::model::ElicitRequest::new(params));
+    let options = rmcp::service::PeerRequestOptions::with_timeout(CLIENT_ANSWER_TIMEOUT);
+    let Ok(handle) = peer.send_request_with_option(request, options).await else {
+        return ClientDecision::UseWindow;
+    };
+    // If the person answers in the window first, this future is dropped: tell the client to
+    // close its form instead of leaving it open until it times out.
+    let mut open_form = CloseFormOnDrop {
+        peer: Some(peer.clone()),
+        request: handle.id.clone(),
+    };
+    let response = handle.await_response().await;
+    open_form.peer = None;
+    match response {
+        Ok(rmcp::model::ClientResult::ElicitResult(result)) => {
+            client_decision(&result.action, result.content.as_ref())
+        }
+        _ => ClientDecision::UseWindow,
     }
 }
 
-fn client_decision(action: &ElicitationAction, content: Option<&Value>) -> ClientDecision {
-    if !matches!(action, ElicitationAction::Accept) {
-        return ClientDecision::Decline;
+/// Cancels a client form that is still open when its question is settled elsewhere.
+struct CloseFormOnDrop {
+    peer: Option<Peer<RoleServer>>,
+    request: rmcp::model::RequestId,
+}
+
+impl Drop for CloseFormOnDrop {
+    fn drop(&mut self) {
+        let Some(peer) = self.peer.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let notification =
+            rmcp::model::CancelledNotification::new(rmcp::model::CancelledNotificationParam::new(
+                Some(self.request.clone()),
+                Some("Answered in the Semwright window".into()),
+            ));
+        runtime.spawn(async move {
+            let _ = peer.send_notification(notification.into()).await;
+        });
     }
-    match content
-        .and_then(|content| content.get("decision"))
-        .and_then(Value::as_str)
-    {
-        Some(APPROVE_ONCE) => ClientDecision::ApproveOnce,
-        Some(OPEN_WINDOW) => ClientDecision::UseWindow,
-        _ => ClientDecision::Decline,
+}
+
+/// Only an explicit decline decides anything; every other answer leaves the question to the
+/// window, where a person must still approve.
+fn client_decision(action: &ElicitationAction, content: Option<&Value>) -> ClientDecision {
+    match action {
+        ElicitationAction::Decline => ClientDecision::Decline,
+        ElicitationAction::Accept
+            if content
+                .and_then(|content| content.get("decision"))
+                .and_then(Value::as_str)
+                == Some(DECLINE) =>
+        {
+            ClientDecision::Decline
+        }
+        _ => ClientDecision::UseWindow,
     }
 }
 
@@ -706,32 +741,90 @@ impl ServerHandler for Server {
 }
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_question_settled_elsewhere_closes_the_client_form() {
+        use rmcp::{
+            ClientHandler, ErrorData, ServerHandler, ServiceExt,
+            model::{CancelledNotificationParam, ElicitRequestParams, ElicitResult},
+            service::{NotificationContext, RequestContext, RoleClient},
+        };
+        use tokio::sync::mpsc;
+        struct Quiet;
+        impl ServerHandler for Quiet {}
+        struct SlowForm(mpsc::UnboundedSender<&'static str>);
+        impl ClientHandler for SlowForm {
+            async fn create_elicitation(
+                &self,
+                _request: ElicitRequestParams,
+                _context: RequestContext<RoleClient>,
+            ) -> std::result::Result<ElicitResult, ErrorData> {
+                let _ = self.0.send("form shown");
+                std::future::pending().await
+            }
+            async fn on_cancelled(
+                &self,
+                _params: CancelledNotificationParam,
+                _context: NotificationContext<RoleClient>,
+            ) {
+                let _ = self.0.send("form closed");
+            }
+        }
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let client = tokio::spawn(async move { SlowForm(events).serve(client_io).await });
+        let server = Quiet.serve(server_io).await.unwrap();
+        let _client = client.await.unwrap().unwrap();
+        let peer = server.peer().clone();
+        let question = semwright_protocol::ApprovalQuestion {
+            question: "q".into(),
+            request_id: "r".into(),
+            heading: "Approve?".into(),
+            body: "body".into(),
+        };
+        let asking = tokio::spawn(async move { super::ask_client(&peer, question).await });
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(wait, seen.recv()).await.unwrap(),
+            Some("form shown")
+        );
+        // The person answers in the window: the pending client answer is dropped.
+        asking.abort();
+        assert_eq!(
+            tokio::time::timeout(wait, seen.recv()).await.unwrap(),
+            Some("form closed")
+        );
+    }
+
     #[test]
-    fn only_an_explicit_approve_once_choice_approves() {
-        use super::{APPROVE_ONCE, OPEN_WINDOW, client_decision};
+    fn a_client_answer_can_only_decline() {
+        use super::{DECLINE, OPEN_WINDOW, client_decision};
         use rmcp::model::ElicitationAction;
         use semwright_protocol::ClientDecision;
         let choice = |value: &str| serde_json::json!({ "decision": value });
         assert_eq!(
-            client_decision(&ElicitationAction::Accept, Some(&choice(APPROVE_ONCE))),
-            ClientDecision::ApproveOnce
+            client_decision(&ElicitationAction::Accept, Some(&choice(DECLINE))),
+            ClientDecision::Decline
         );
         assert_eq!(
-            client_decision(&ElicitationAction::Accept, Some(&choice(OPEN_WINDOW))),
-            ClientDecision::UseWindow
+            client_decision(&ElicitationAction::Decline, None),
+            ClientDecision::Decline
         );
-        for content in [None, Some(choice("approve")), Some(serde_json::json!({}))] {
+        // Nothing a client sends approves: approving is only possible in the window.
+        for content in [
+            None,
+            Some(choice(OPEN_WINDOW)),
+            Some(choice("Approve once")),
+            Some(serde_json::json!({})),
+        ] {
             assert_eq!(
                 client_decision(&ElicitationAction::Accept, content.as_ref()),
-                ClientDecision::Decline
+                ClientDecision::UseWindow
             );
         }
-        for action in [ElicitationAction::Decline, ElicitationAction::Cancel] {
-            assert_eq!(
-                client_decision(&action, Some(&choice(APPROVE_ONCE))),
-                ClientDecision::Decline
-            );
-        }
+        assert_eq!(
+            client_decision(&ElicitationAction::Cancel, Some(&choice("Approve once"))),
+            ClientDecision::UseWindow
+        );
     }
     #[test]
     fn iso_timestamp_matches_rfc3339_millis() {

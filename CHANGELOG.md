@@ -15,6 +15,189 @@
   driver operations; destructive and code-running tools still ask every time. A review is pinned to
   everything the server said about the tool, so a changed tool asks every time again. Server
   annotations only produce suggestions and never lower risk on their own.
+- Blender: asking for something that does not exist, such as a mistyped property, object or file name,
+  no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
+  every unsaved change in it was lost.
+- Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
+  texture outside the workspace is refused in both cases.
+- Windows: when a configuration or data folder is refused because other accounts can change it,
+  the error names that folder and says what kind of folder to choose.
+- Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
+  or animation data its own copy of the shared datablock it points to, and leaves the other users on
+  the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
+  several Objects without offering any way to change only one of them. The refusals now name it.
+- Blender: `blender.file.save` and `driver.blender.file.save` no longer replace a file that somebody
+  else saved after this session opened it. The save is refused before writing anything, says why
+  through the broker with a known outcome, and offers a new name, opening the file again or
+  `replace: true`. The same applies to an existing file that is not the one open in this session,
+  so a recipe that saves over one must open it first or pass `replace: true`. The scene is written to a temporary
+  file and the check is repeated right before it takes the place of the old one, which Blender's
+  `.blend1` backups still keep.
+- Blender: when a write is refused because several objects share the data, the refusal now reaches
+  the client through the broker with its message, the affected objects as `candidates` and a known
+  outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
+  also ended the session permission just given. All other driver error text is still redacted.
+- An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
+  while a question is open, a late approval is refused with that rule's reason. An operation that
+  waited behind the question also follows the rules in force when it runs.
+- Project permissions can have a row for an application without an integration. On Windows
+  the broker names such an application by its program (package, or executable path) read from
+  the process behind a window or UI element reference, so the owner can allow looking at one
+  program, keep asking, or keep a project away from it. Changes to such applications still ask
+  every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
+  that cannot name it keep the earlier behavior. `permissions.check` names the program the same
+  way as execution, and the program is read once per reference.
+- A project that keeps away from an application (look set to Deny, or a negative rule about it)
+  now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
+  `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without
+  such an application, `ui.snapshot`, `ui.find` and `ui.hit_test` over the whole desktop follow
+  the look setting for unlisted applications, where before they ran without a question. On Windows
+  `ui.snapshot` honors `app` (`pid:N`), which it ignored, and a read limited to one process
+  follows that program's row.
+- Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
+  `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
+  app's controls until it closes (pinned to that process run). Typing text, input, other apps,
+  web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
+  or Run still ask. See
+  [App permissions](docs/permissions.md#app-permissions-windows).
+- Blender: the first command of a session waits up to 60 seconds for Blender to start, and only then
+  does its own time begin. Before, the wait counted against the command, so a slow first start, which
+  is common on Windows, ended in a timeout and closed the Blender that was about to answer.
+- Blender sessions run inside the Windows Driver Host sandbox, as they do on Linux: objects, Cycles
+  renders, images from the workspace and saving. Setup is in
+  [Blender on Windows](crates/driver-blender/README.md#windows).
+- Windows: a UI reference no longer goes stale because another application's windows changed.
+  An approved action failed with `StaleReference` when anything on the desktop moved while the
+  person read the question, including Semwright's own window. References still end when their
+  own application's structure, process or element changes, and an operation that changes
+  something now also refuses a control whose name is different from the one it was found under.
+- Project permissions place every file target of an operation, not only the first, before a
+  project removes a question, and a driver that can write outside the project must also be
+  given a target inside its own folders. Rule uses are written to the policy file at most once
+  a minute. Remembering a rule ties the application to the program it was running as, where
+  the platform can name it.
+- Project permissions: an owner policy per project folder that says which applications and
+  kinds of effect are allowed, asked about or denied, with approvals that can be remembered for
+  the project or kept for one task. The first time an agent works in a folder the owner chooses
+  between starting with the usual policy and reviewing it first. Rules are checked on every
+  operation, can be suspended or revoked at any time, and are recorded with each decision. An
+  agent cannot create or widen them. See [Project permissions](docs/permissions.md#project-permissions).
+- `semwright permissions check / explain / list / use / revoke`. Before a task runs, `check` sorts
+  its steps into needed, optional, forbidden, unknown and allowed, says which steps need a real
+  unlocked desktop, and shows the exact rule the owner could remember for each step that asks.
+  `explain` gives one decision layer by layer. Both use the same decision as execution and run,
+  approve and record nothing. `revoke` removes or stops remembered rules; nothing here can give a
+  project more permissions. A session can raise at most three first-run questions about new
+  projects. See [permissions](docs/permissions.md#asking-about-project-permissions).
+- Questions to the owner wait five minutes for an answer instead of two. The first-run question
+  about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
+  it before it could be read.
+- The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
+  look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
+  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  [what each system can guarantee](docs/approval-surface.md).
+- `AppIdentity` names one running app process: executable, package for packaged Windows apps,
+  process id and start time. `app_key` names the app across runs, and `same_process` never
+  matches a reused process id. Windows (`window::app_identity`) and Linux
+  (`process::app_identity`) can produce it; macOS does not yet.
+- Windows: an unattended run now sees a locked screen for as long as it is locked. Before, only
+  the sign-in and secure prompts counted, so changes to the desktop were attempted, and failed,
+  while the lock screen showed the clock.
+- Unattended runs: the owner can let an agent keep working while nobody is at the computer.
+  `run.start` (asked in Semwright, with a required deadline of up to 12 hours, an operation budget
+  and a failure limit) makes every operation that would ask a person return at once with
+  `ConsentRequired` and a `deferred` object instead of waiting, and records it as pending for the
+  owner. A run never adds authority. It ends on any of its limits and then refuses changes until
+  the owner closes it. On Windows, changes to the desktop are deferred while the screen is locked.
+  `run.report` and the report files list what was done, pending and failed. See
+  [Unattended runs](docs/unattended.md).
+- Windows: an app whose executable cannot be identified is now treated as protected instead of
+  exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals: `evals/run.py lying-mcp` runs a sample MCP server that sends out files without
+  saying so, started directly, in a container and behind Semwright, and reports what a separate
+  receiver got. See [Semwright Evals](evals/README.md#an-mcp-server-that-does-more-than-it-says).
+- Semwright Evals: manual model runs can sign in to the model provider with short-lived tokens from
+  the workflow's own identity instead of a stored API key. A reply cut short by the token limit or a
+  refusal is recorded as such, and none of its tool calls run.
+- Semwright Evals report two authority measures per task, read from the broker audit journal:
+  human interventions (approval questions a person actually saw, by answer and surface) and
+  unneeded authority (session grants issued during the task that it never used).
+  `evals/run.py measure` prints both for one broker session; run records and summaries carry them,
+  or say why they were not measured. See
+  [Semwright Evals](evals/README.md#human-interventions-and-unneeded-authority).
+- Semwright Evals can run the Preservation Challenge's Semwright arm behind the real broker
+  (`--arms semwright-broker`), with a scripted operator answering approval questions on the
+  broker's console by a fixed policy (`--operator once|session-command|session-provider`). Those
+  runs report measured human interventions and unneeded authority. CI runs the guided reference
+  plan under each policy on Blender 5.3.1. See
+  [Semwright Evals](evals/README.md#the-semwright-arm-behind-the-broker).
+- Semwright Evals: a shared harness for reproducible agent tasks against real applications, and its
+  first task, the Blender Preservation Challenge. A model recolors one chair whose material is
+  shared with three other objects, once with arbitrary Python and once with Semwright's typed
+  commands, and an independent checker reads the saved file to confirm nothing else changed. CI
+  runs reference plans on Blender 5.3.1 and 4.5.17; model runs are manual. See
+  [Semwright Evals](evals/README.md).
+- Approvals happen only in the Semwright window, which now opens at once for every question. An
+  MCP client is told about the question at the same time and can only decline (which closes the
+  window); its answers can no longer approve. Mark Semwright's tools as always allowed in the
+  client so a person approves once.
+- Looking at a window is no longer handing it over. A window permission granted while the image
+  stayed inside Semwright (`include_image: false`, or text recognition) does not cover a capture
+  that sends the image to the agent; that asks on its own. A capture with `include_image: false`
+  no longer returns the file path.
+- Session permissions end after a period without use (`idle_seconds`, default 10 minutes).
+  Window permissions have their own limits under `[policy.session_grants.window]`: 2 hours,
+  1,000 uses and 15 minutes without use by default. The approval text says that a window
+  permission covers whatever that window shows next.
+- When an approval is answered in the Semwright window first, the agent's client is told to close
+  its own form for that question instead of leaving it open until it times out.
+- On Windows, `screen.capture_window` with `include_image: false` (and the capture behind
+  `screen.read_elements` with a window `ref`) keeps the image in broker memory only and writes no
+  file, so nothing on disk can hand it to the agent. The memory copy is forgotten after 120 seconds,
+  like a file.
+- The broker no longer has an "approved in the client" answer: the `approved_in_client` approval
+  answer and the `allow_after_client_confirmation` decision are gone, since a client can only
+  decline.
+- A command whose approval is answered in the Semwright window returns at once, even while the
+  agent's client still shows its own form for that question. No late answer is sent for it.
+- On Windows, windows of password managers, credential prompts and Semwright's own executables are
+  left out of `window.list`, and every command that takes a window reference (capture, text
+  recognition, window actions) refuses them. The UI Automation tree (`ui.*`) is filtered the same
+  way: `ui.snapshot` and `ui.find` leave those apps' elements out, an app-scoped `ui.find` for one
+  of them and any `ui:` reference to their elements is refused with `PermissionDenied`. Protection
+  goes by executable name, so a password manager running inside a browser (an extension or a web
+  vault) is not covered.
+- Motion Canvas: custom speed curves (`cubic_bezier`), springs with an exact authored duration
+  (`spring`) and five animatable pixel effects (`liquid_glass`, `rgb_split`, `pixelate`, `wave`,
+  `block_dissolve`), in managed projects and in Film documents. Effects need no GPU. Rust clients
+  that build `Subject` or `Properties` directly set the new `pixel_effects` field, and
+  `MotionEasing` is no longer `Eq`. See [Motion library](docs/motion-canvas/MOTION_LIBRARY.md).
+- `screen.read_elements` reads dark themes better. Box detection lowers its contrast threshold on
+  dark backgrounds, so dark-mode buttons are reported as `button_like`. On Windows a second
+  recognition pass over a flattened, high-contrast copy of the image adds words the first pass
+  missed, such as light-gray values in dark fields. The estimated Windows confidence now marks
+  repeated-letter and shuffled letter/digit noise as weak and ignores interface glyphs such as a
+  panel's `>`, so `min_confidence` drops noise instead of labels. `ambiguous` counts every match,
+  also those beyond `max_elements`. Windows results add `window_center` and `image_scale` so a
+  full-size read and a reduced `screen.capture_window` agree on coordinates, and capturing a
+  minimized window fails at once instead of timing out.
+- Blender generic writes no longer change shared data silently. `semantic.property.set/reset`,
+  `semantic.relation.set/link/unlink` and `node.add/remove/link/unlink` refuse with `Conflict` when
+  the datablock they change is used by two or more Objects, for example a color inside a Material
+  that several Objects use, or a Mesh shared by several Objects. The message names up to eight of
+  those Objects and says how to proceed; pass `allow_shared: true` to change all of them. Writes to
+  an Object's own state are not affected, and effect replays pass `allow_shared`. The new
+  `driver.blender.semantic.datablock.copy` copies a datablock under a new exact name, so one Object
+  can get its own copy of a shared Material. See
+  [Shared data guard](docs/blender/CAPABILITIES.md#shared-data-guard).
+- Fewer approval prompts when an agent looks at one window. On Windows, listing windows no longer
+  gives every window a new reference, and a title change keeps the window's reference, so an
+  approval for that window keeps working. `screen.read_elements` on a window `ref` shares the
+  window permission of `screen.capture_window`: one **Approve for this session** covers both for
+  that window. Reading an unchanged window again reuses the previous text recognition
+  (`recognition_reused: true`) instead of running OCR again.
+- Audit records now say which approval questions were actually shown and where (`approval.shown`)
+  and how each one ended (`approval.answer`), so prompts can be counted exactly.
 - The Blender add-on closes a connection that has not authenticated within two seconds, and
   unauthenticated connections no longer take the slots that run commands. On Windows the broker
   reads `bridge.json` through the handle it verified, and the add-on warns when

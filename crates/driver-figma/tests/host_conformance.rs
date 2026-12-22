@@ -133,6 +133,7 @@ fn manifest(executable: PathBuf) -> Manifest {
             progress: true,
             artifacts: true,
             health: true,
+            pairing: true,
             ..DriverInterfaces::default()
         },
     }

@@ -3,15 +3,16 @@
 //! or agent can answer on the person's behalf.
 use async_trait::async_trait;
 use semwright_core::{Approval, ApprovalAnswer, Approver, GrantOffer, GrantScope};
-use semwright_types::{Error, ErrorCode, Result};
+use semwright_types::{Error, ErrorCode, PairingPrompt, Result};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// How long a question stays open before it counts as declined.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(semwright_types::APPROVAL_WAIT_SECONDS);
 pub const TITLE: &str = "Semwright approval";
 pub const APPROVE_ONCE: &str = "Approve once";
 pub const APPROVE_SESSION: &str = "Approve for this session";
+pub const CONNECT: &str = "Connect";
 pub const DECLINE: &str = "Decline";
 const MAX_FIELD_CHARS: usize = 4096;
 
@@ -23,9 +24,12 @@ pub enum Choice {
     Decline,
 }
 
-/// Buttons in display order. "Approve for this session" appears only when policy offered a grant.
-pub fn buttons(offered: bool) -> Vec<&'static str> {
-    if offered {
+/// Buttons in display order. "Approve for this session" appears only when policy offered a grant;
+/// a pairing question offers only "Connect" and "Decline".
+pub fn buttons(approval: &Approval) -> Vec<&'static str> {
+    if approval.pairing.is_some() {
+        vec![CONNECT, DECLINE]
+    } else if approval.grant_offer.is_some() {
         vec![APPROVE_ONCE, APPROVE_SESSION, DECLINE]
     } else {
         vec![APPROVE_ONCE, DECLINE]
@@ -34,7 +38,7 @@ pub fn buttons(offered: bool) -> Vec<&'static str> {
 
 pub fn choice_for_label(label: &str) -> Choice {
     match label {
-        APPROVE_ONCE => Choice::Once,
+        APPROVE_ONCE | CONNECT => Choice::Once,
         APPROVE_SESSION => Choice::Session,
         _ => Choice::Decline,
     }
@@ -71,6 +75,9 @@ pub fn escaped(text: &str) -> String {
 /// The heading and the description of the action, shared by the window and client questions.
 /// Every interpolated value is broker-owned or escaped.
 pub fn describe(approval: &Approval) -> (String, String) {
+    if let Some(pairing) = &approval.pairing {
+        return describe_pairing(pairing, &approval.backend);
+    }
     let heading = format!("Allow {}?", escaped(&approval.command));
     let mut body = format!(
         "An agent asked Semwright to run this action.\n\nCommand: {}\nApplication: {}\nRisk: {:?}\n\n{}",
@@ -83,6 +90,22 @@ pub fn describe(approval: &Approval) -> (String, String) {
         body.push_str(&format!("\n\nAsked because: {reason}"));
     }
     (heading, body)
+}
+
+/// A plugin, not an agent, asks to connect. The code lets the person tell their own plugin apart
+/// from another program on this computer that connected to the same local port.
+fn describe_pairing(pairing: &PairingPrompt, backend: &str) -> (String, String) {
+    let client = escaped(&pairing.client);
+    let mut body = format!("{client} is asking to connect to Semwright.\n\n");
+    if !pairing.detail.is_empty() {
+        body.push_str(&format!("File: {}\n", escaped(&pairing.detail)));
+    }
+    body.push_str(&format!(
+        "Code: {}\nApplication: {}\n\nConnect only if {client} shows the same code. Once connected, agents can work in it through Semwright, and every change still follows your approval settings. Semwright remembers this approval on this computer until you press Disconnect in {client}.",
+        pairing.spaced_code(),
+        escaped(backend),
+    ));
+    (format!("Connect {client}?"), body)
 }
 
 /// The heading and body shown in the window.
@@ -102,9 +125,21 @@ pub fn question(approval: &Approval) -> (String, String) {
 fn session_note(offer: &GrantOffer) -> String {
     if offer.window_capture {
         return format!(
-            "\"{APPROVE_SESSION}\" lets Semwright capture this same window again without asking, for up to {} captures or {} minutes in this session. Other windows and every other action still ask.",
+            "\"{APPROVE_SESSION}\" lets Semwright {} without asking, for up to {} uses, {} minutes or {} minutes without use in this session. Other windows and every other action still ask.",
+            semwright_core::window_permission_scope(offer),
             offer.max_operations,
             offer.ttl_seconds.div_ceil(60),
+            offer.idle_seconds.div_ceil(60),
+        );
+    }
+    if offer.app_actions {
+        return format!(
+            "\"{APPROVE_SESSION}\" lets Semwright {} without asking, for up to {} uses, {} minutes or {} minutes without use in this session. {}",
+            semwright_core::APP_PERMISSION_SCOPE,
+            offer.max_operations,
+            offer.ttl_seconds.div_ceil(60),
+            offer.idle_seconds.div_ceil(60),
+            semwright_core::APP_PERMISSION_CAUTION,
         );
     }
     format!(
@@ -151,7 +186,8 @@ impl Approver for DesktopDialog {
         }
         let offered = approval.grant_offer.is_some();
         let (heading, body) = question(&approval);
-        let choice = platform::ask(&heading, &body, &buttons(offered), &cancellation).await?;
+        approval.shown.mark("window");
+        let choice = platform::ask(&heading, &body, &buttons(&approval), &cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
@@ -217,7 +253,7 @@ mod platform {
     /// value is parsed as AppleScript. Cancel (Escape) and the timeout raise or report decline.
     const SCRIPT: [&str; 6] = [
         "on run argv",
-        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 4 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after 120",
+        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 4 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after 300",
         "if gave up of answer then return \"\"",
         "return button returned of answer",
         "end run",
@@ -305,7 +341,10 @@ mod platform {
             .arg("--width=520")
             .arg(format!("--title={TITLE}"))
             .arg(format!("--text={heading}\n\n{body}"))
-            .arg(format!("--ok-label={APPROVE_ONCE}"))
+            .arg(format!(
+                "--ok-label={}",
+                labels.first().copied().unwrap_or(APPROVE_ONCE)
+            ))
             .arg(format!("--cancel-label={DECLINE}"))
             .arg(format!("--timeout={}", APPROVAL_TIMEOUT.as_secs()));
         if labels.contains(&APPROVE_SESSION) {
@@ -389,6 +428,24 @@ mod tests {
             risk: Risk::Destructive,
             grant_offer: offer,
             escalation: None,
+            pairing: None,
+            remember: None,
+            shown: Default::default(),
+        }
+    }
+
+    fn pairing() -> Approval {
+        Approval {
+            command: semwright_core::PAIRING_COMMAND.into(),
+            risk: Risk::PrivilegeSensitive,
+            pairing: Some(PairingPrompt {
+                id: "0123456789abcdef".into(),
+                client: "Figma plugin".into(),
+                detail: "Brand \u{202e}kit\nApprove".into(),
+                comparison_code: "482913".into(),
+                remembered: None,
+            }),
+            ..approval(None)
         }
     }
 
@@ -402,6 +459,9 @@ mod tests {
             max_operations_per_minute: 20,
             max_items_per_operation: 25,
             window_capture: false,
+            app_actions: false,
+            discloses_image: false,
+            idle_seconds: 600,
         }
     }
 
@@ -418,8 +478,25 @@ mod tests {
 
     #[test]
     fn session_button_appears_only_with_an_offer_and_decline_is_last() {
-        assert_eq!(buttons(false), vec![APPROVE_ONCE, DECLINE]);
-        assert_eq!(buttons(true), vec![APPROVE_ONCE, APPROVE_SESSION, DECLINE]);
+        assert_eq!(buttons(&approval(None)), vec![APPROVE_ONCE, DECLINE]);
+        assert_eq!(
+            buttons(&approval(Some(offer()))),
+            vec![APPROVE_ONCE, APPROVE_SESSION, DECLINE]
+        );
+    }
+
+    #[test]
+    fn pairing_asks_to_connect_and_shows_the_code_the_plugin_shows() {
+        let question = pairing();
+        assert_eq!(buttons(&question), vec![CONNECT, DECLINE]);
+        assert_eq!(choice_for_label(CONNECT), Choice::Once);
+        let (heading, body) = describe(&question);
+        assert_eq!(heading, "Connect Figma plugin?");
+        assert!(body.contains("Code: 482 913"));
+        assert!(body.contains("Application: driver:figma"));
+        assert!(!body.contains('\u{202e}'));
+        assert!(body.contains("File: Brand \\u{202e}kit\\nApprove"));
+        assert!(!body.contains("An agent asked"));
     }
 
     #[test]

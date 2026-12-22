@@ -447,6 +447,13 @@ def _require_curated_write_allowed(command, args):
         raise CommandError("PolicyDenied", "Semwright does not delete data it cannot verify")
 
 
+def allow_shared_arg(args):
+    value = args.get("allow_shared", False)
+    if not isinstance(value, bool):
+        raise CommandError("InvalidArgument", "allow_shared must be a boolean")
+    return value
+
+
 def dispatch(command, args):
     if not isinstance(command, str) or not isinstance(args, dict):
         raise CommandError("InvalidArgument", "Blender driver request is malformed")
@@ -545,22 +552,30 @@ def dispatch(command, args):
         if not set(args).issubset({"root", "name", "kind"}) or not {"root", "name"}.issubset(args):
             raise CommandError("InvalidArgument", "Datablock create requires root and name")
         return semantic.datablock_create(args["root"], args["name"], args.get("kind"))
+    if command == "driver.blender.semantic.datablock.copy":
+        if set(args) != {"ref", "name"}:
+            raise CommandError("InvalidArgument", "Datablock copy requires ref and name")
+        return semantic.datablock_copy(args["ref"], args["name"])
     if command == "driver.blender.semantic.datablock.remove":
         if set(args) != {"ref"}:
             raise CommandError("InvalidArgument", "Datablock remove requires ref")
         return semantic.datablock_remove(args["ref"])
     if command == "driver.blender.semantic.relation.link":
-        if set(args) != {"ref", "property", "target_ref"}:
+        if set(args) - {"allow_shared"} != {"ref", "property", "target_ref"}:
             raise CommandError("InvalidArgument", "Semantic relation link requires ref, property and target_ref")
-        return semantic.relation_link(args["ref"], args["property"], args["target_ref"])
+        return semantic.relation_link(args["ref"], args["property"], args["target_ref"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.semantic.relation.unlink":
-        if set(args) != {"ref", "property", "target_ref"}:
+        if set(args) - {"allow_shared"} != {"ref", "property", "target_ref"}:
             raise CommandError("InvalidArgument", "Semantic relation unlink requires ref, property and target_ref")
-        return semantic.relation_unlink(args["ref"], args["property"], args["target_ref"])
+        return semantic.relation_unlink(args["ref"], args["property"], args["target_ref"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.semantic.relation.set":
-        if set(args) != {"ref", "property", "target_ref"}:
+        if set(args) - {"allow_shared"} != {"ref", "property", "target_ref"}:
             raise CommandError("InvalidArgument", "Semantic relation write requires ref, property and target_ref")
-        return semantic.relation_set(args["ref"], args["property"], args["target_ref"])
+        return semantic.relation_set(args["ref"], args["property"], args["target_ref"], allow_shared=allow_shared_arg(args))
+    if command == "driver.blender.semantic.relation.single_user":
+        if set(args) - {"allow_shared"} != {"ref", "property", "name"}:
+            raise CommandError("InvalidArgument", "Single user requires ref, property and name")
+        return semantic.relation_single_user(args["ref"], args["property"], args["name"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.mesh.summary":
         if set(args) != {"mesh_ref"}:
             raise CommandError("InvalidArgument", "Mesh summary requires mesh_ref")
@@ -924,33 +939,33 @@ def dispatch(command, args):
             raise CommandError("InvalidArgument", "Interface item reparent requires ref, parent_ref and to_position")
         return semantic.node_interface_item_move_to_parent(args["ref"], args["parent_ref"], args["to_position"])
     if command == "driver.blender.node.add":
-        if not set(args).issubset({"tree_ref", "type", "name"}) or not {"tree_ref", "type"}.issubset(args):
+        if not set(args).issubset({"tree_ref", "type", "name", "allow_shared"}) or not {"tree_ref", "type"}.issubset(args):
             raise CommandError("InvalidArgument", "Node add requires tree_ref and type")
-        return semantic.node_add(args["tree_ref"], args["type"], args.get("name"))
+        return semantic.node_add(args["tree_ref"], args["type"], args.get("name"), allow_shared=allow_shared_arg(args))
     if command == "driver.blender.node.remove":
-        if set(args) != {"ref"}:
+        if set(args) - {"allow_shared"} != {"ref"}:
             raise CommandError("InvalidArgument", "Node remove requires ref")
-        return semantic.node_remove(args["ref"])
+        return semantic.node_remove(args["ref"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.node.link":
-        if set(args) != {"tree_ref", "from_socket_ref", "to_socket_ref"}:
+        if set(args) - {"allow_shared"} != {"tree_ref", "from_socket_ref", "to_socket_ref"}:
             raise CommandError("InvalidArgument", "Node link requires tree_ref and two socket refs")
-        return semantic.node_link(args["tree_ref"], args["from_socket_ref"], args["to_socket_ref"])
+        return semantic.node_link(args["tree_ref"], args["from_socket_ref"], args["to_socket_ref"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.node.unlink":
-        if set(args) != {"ref"}:
+        if set(args) - {"allow_shared"} != {"ref"}:
             raise CommandError("InvalidArgument", "Node unlink requires ref")
-        return semantic.node_unlink(args["ref"])
+        return semantic.node_unlink(args["ref"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.semantic.property.get":
         if set(args) != {"ref", "property"}:
             raise CommandError("InvalidArgument", "Semantic property read requires ref and property")
         return semantic.property_get(args["ref"], args["property"])
     if command == "driver.blender.semantic.property.set":
-        if set(args) != {"ref", "property", "value"}:
+        if set(args) - {"allow_shared"} != {"ref", "property", "value"}:
             raise CommandError("InvalidArgument", "Semantic property write requires ref, property and value")
-        return semantic.property_set(args["ref"], args["property"], args["value"] )
+        return semantic.property_set(args["ref"], args["property"], args["value"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.semantic.property.reset":
-        if set(args) != {"ref", "property"}:
+        if set(args) - {"allow_shared"} != {"ref", "property"}:
             raise CommandError("InvalidArgument", "Semantic property reset requires ref and property")
-        return semantic.property_reset(args["ref"], args["property"])
+        return semantic.property_reset(args["ref"], args["property"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.introspect.summary":
         if args:
             raise CommandError("InvalidArgument", "Summary accepts no arguments")
@@ -980,13 +995,94 @@ def dispatch(command, args):
     raise CommandError("Unsupported", "Command is outside the Blender driver namespace")
 
 
-if os.path.exists(socket_path) or os.path.islink(socket_path):
-    raise SystemExit(3)
+class _PipeConnection:
+    """One accepted Windows named-pipe instance with the socket calls the framing uses."""
 
-listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-listener.bind(socket_path)
-os.chmod(socket_path, 0o600)
-listener.listen(4)
+    def __init__(self, handle):
+        self.handle = handle
+
+    def recv(self, size):
+        try:
+            data, _ = _winapi.ReadFile(self.handle, size)
+        except BrokenPipeError:
+            return b""
+        return data
+
+    def sendall(self, data):
+        view = memoryview(data)
+        while view:
+            written, _ = _winapi.WriteFile(self.handle, bytes(view))
+            view = view[written:]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        # Closing the server end can discard bytes the runner has not read yet, so wait for
+        # the runner to close its end after it has the whole response.
+        try:
+            while _winapi.ReadFile(self.handle, 1)[0]:
+                pass
+        except OSError:
+            pass
+        _winapi.CloseHandle(self.handle)
+        return False
+
+
+class _PipeListener:
+    """Windows has no AF_UNIX in Blender's Python: serve a local named pipe instead.
+
+    The next instance is always created before a connected one is served, so the name is never
+    released for another process to take over between requests.
+    """
+
+    PIPE_REJECT_REMOTE_CLIENTS = 0x8
+    ERROR_PIPE_CONNECTED = 535
+
+    def __init__(self, name):
+        self.name = name
+        self.pending = self._instance(first=True)
+
+    def _instance(self, first):
+        flags = _winapi.PIPE_ACCESS_DUPLEX
+        if first:
+            flags |= _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE
+        return _winapi.CreateNamedPipe(
+            self.name,
+            flags,
+            _winapi.PIPE_WAIT | self.PIPE_REJECT_REMOTE_CLIENTS,
+            _winapi.PIPE_UNLIMITED_INSTANCES,
+            MAX_FRAME,
+            MAX_FRAME,
+            _winapi.NMPWAIT_WAIT_FOREVER,
+            _winapi.NULL,
+        )
+
+    def accept(self):
+        handle = self.pending
+        try:
+            _winapi.ConnectNamedPipe(handle)
+        except OSError as error:
+            if getattr(error, "winerror", None) != self.ERROR_PIPE_CONNECTED:
+                raise
+        self.pending = self._instance(first=False)
+        return _PipeConnection(handle), None
+
+
+if os.name == "nt":
+    import _winapi
+
+    if not socket_path.startswith("\\\\.\\pipe\\LOCAL\\"):
+        raise SystemExit(3)
+    listener = _PipeListener(socket_path)
+else:
+    if os.path.exists(socket_path) or os.path.islink(socket_path):
+        raise SystemExit(3)
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(socket_path)
+    os.chmod(socket_path, 0o600)
+    listener.listen(4)
 
 while True:
     connection, _ = listener.accept()
@@ -1001,7 +1097,15 @@ while True:
             data = dispatch(request["command"], request["args"])
             write_frame(connection, {"ok": True, "data": data})
         except (CommandError, SemanticError) as error:
-            write_frame(connection, {"ok": False, "error": {"code": error.code}})
+            failure = {"code": error.code}
+            shared = getattr(error, "shared", None)
+            if isinstance(shared, dict):
+                # Bounded structured detail; the driver validates it and writes the message.
+                failure["shared"] = shared
+            refusal = getattr(error, "file_refusal", None)
+            if refusal is not None:
+                failure["file"] = refusal
+            write_frame(connection, {"ok": False, "error": failure})
         except (ValueError, TypeError, EOFError, OSError):
             try:
                 write_frame(connection, {"ok": False, "error": {"code": "BackendFailed"}})

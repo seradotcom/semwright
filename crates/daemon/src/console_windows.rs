@@ -90,6 +90,7 @@ impl Approver for Console {
         let terminal = InputGuard(ConsoleTerminal::open()?);
         terminal.0.flush()?;
         let challenge = unique_id()[..12].to_owned();
+        approval.shown.mark("console");
         terminal.0.write(&format!(
             "\r\nSEMWRIGHT HUMAN APPROVAL\r\nCommand: {}\r\nBackend: {}\r\nRisk: {:?}\r\n{}\r\n{}Broker desktop I/O is locked while this question is pending.\r\n{}\r\n> ",
             escaped(&approval.command),
@@ -103,7 +104,7 @@ impl Approver for Console {
             approval_instructions(&challenge, approval.grant_offer.as_ref()).join("\r\n"),
         ))?;
         let answer = tokio::time::timeout(
-            Duration::from_secs(120),
+            crate::approval_dialog::APPROVAL_TIMEOUT,
             read_answer(&terminal.0, &cancellation),
         )
         .await
@@ -121,7 +122,9 @@ impl Approver for Console {
         }
         let answer = parse_approval_answer(&answer, &challenge, approval.grant_offer.is_some());
         terminal.0.write(match answer {
-            ApprovalAnswer::Once | ApprovalAnswer::ClientOnce => "Approved once.\r\n",
+            ApprovalAnswer::Once | ApprovalAnswer::Task | ApprovalAnswer::Remember => {
+                "Approved once.\r\n"
+            }
             ApprovalAnswer::Session(_) => "Approved; session permission recorded.\r\n",
             ApprovalAnswer::Declined => "Declined.\r\n",
         })?;

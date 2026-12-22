@@ -1,4 +1,5 @@
 //! Peer-authenticated local IPC, resumable bounded sessions and request cancellation.
+use crate::approval_dialog::APPROVAL_TIMEOUT;
 use crate::client_questions::ClientQuestions;
 use semwright_core::Broker;
 use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
@@ -50,6 +51,12 @@ impl Session {
 pub const DEFAULT_MAX_SESSIONS: usize = 32;
 pub const MIN_MAX_SESSIONS: usize = 4;
 pub const MAX_MAX_SESSIONS: usize = 128;
+/// Longest life of one request: a question that waits its full time for the owner, and then a
+/// command that runs for the longest time a command may declare.
+const REQUEST_LIFETIME: Duration = Duration::from_secs(APPROVAL_TIMEOUT.as_secs() + 330);
+/// A client that waits for an answer sends nothing meanwhile, so its connection outlives the
+/// request it waits for.
+const CONNECTION_IDLE_EXPIRY: Duration = Duration::from_secs(REQUEST_LIFETIME.as_secs() + 30);
 const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(1800);
 
 /// Session-scoped broker state the IPC layer must consult before forgetting a session.
@@ -385,7 +392,7 @@ where
     // Set only by this connection's own AcceptApprovalQuestions, and only when the broker offers it.
     let mut answering: Option<Arc<ClientQuestions>> = None;
     loop {
-        let message = tokio::select! {_ = local_stop.cancelled()=>break,message=tokio::time::timeout(Duration::from_secs(300),read_frame::<_,ClientMessage>(&mut read))=>match message{Ok(Ok(message))=>message,_=>break}};
+        let message = tokio::select! {_ = local_stop.cancelled()=>break,message=tokio::time::timeout(CONNECTION_IDLE_EXPIRY,read_frame::<_,ClientMessage>(&mut read))=>match message{Ok(Ok(message))=>message,_=>break}};
         match message {
             ClientMessage::Execute {
                 id: request_id,
@@ -454,7 +461,7 @@ where
                     let deadline=token.clone();
                     let envelope=tokio::select!{
                         result=broker.execute(session,request_id.clone(),request.clone(),token)=>result,
-                        _=tokio::time::sleep(Duration::from_secs(300))=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),Duration::from_secs(300),request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request lifetime exceeded five minutes").uncertain()))},
+                        _=tokio::time::sleep(REQUEST_LIFETIME)=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),REQUEST_LIFETIME,request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request exceeded its longest lifetime").uncertain()))},
                     };
                     let _=tokio::time::timeout(Duration::from_secs(5),tx.send(ServerMessage::Result{envelope:Box::new(envelope)})).await;
                 });
@@ -651,6 +658,20 @@ pub async fn serve_with_options(
     finish_server(sessions, handlers, jobs, broker).await
 }
 
+#[cfg(target_os = "windows")]
+pub struct WindowsEndpointReservation {
+    path: std::path::PathBuf,
+    listener: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(target_os = "windows")]
+pub fn reserve_windows_endpoint(path: &Path) -> Result<WindowsEndpointReservation> {
+    Ok(WindowsEndpointReservation {
+        path: path.to_path_buf(),
+        listener: semwright_platform_services::windows_pipe_server(path, true)?,
+    })
+}
+
 /// Serve the broker; when `questions` is set, clients may answer ordinary approval questions.
 #[cfg(target_os = "windows")]
 pub async fn serve_with_options(
@@ -660,13 +681,25 @@ pub async fn serve_with_options(
     stop: CancellationToken,
     max_sessions: usize,
 ) -> Result<()> {
+    let reservation = reserve_windows_endpoint(path)?;
+    serve_reserved_windows_endpoint(reservation, broker, questions, stop, max_sessions).await
+}
+
+/// Serve on an endpoint reserved before startup; when `questions` is set, clients may
+/// answer ordinary approval questions.
+#[cfg(target_os = "windows")]
+pub async fn serve_reserved_windows_endpoint(
+    reservation: WindowsEndpointReservation,
+    broker: Arc<Broker>,
+    questions: Option<Arc<ClientQuestions>>,
+    stop: CancellationToken,
+    max_sessions: usize,
+) -> Result<()> {
     let sessions = Arc::new(Sessions::with_limit(max_sessions));
     let connections = Arc::new(Semaphore::new(64));
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
-    let mut first = true;
-    let mut listener = semwright_platform_services::windows_pipe_server(path, first)?;
-    first = false;
+    let WindowsEndpointReservation { path, mut listener } = reservation;
     let mut accept_errors = AcceptErrors::default();
 
     loop {
@@ -676,16 +709,16 @@ pub async fn serve_with_options(
             connected=listener.connect()=>{
                 if let Err(error) = connected {
                     accept_errors.failure(error, &stop).await?;
-                    listener = semwright_platform_services::windows_pipe_server(path, first)?;
+                    listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                     continue;
                 }
                 accept_errors.success();
                 if semwright_platform_services::validate_windows_server_peer(&listener).is_err() {
-                    listener = semwright_platform_services::windows_pipe_server(path, first)?;
+                    listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                     continue;
                 }
                 let connected = listener;
-                listener = semwright_platform_services::windows_pipe_server(path, first)?;
+                listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
                 let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();
                 handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs,questions).await;});

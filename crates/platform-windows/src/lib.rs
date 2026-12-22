@@ -3,11 +3,12 @@
 #![cfg(target_os = "windows")]
 pub mod events;
 pub mod pixels;
+mod protection;
 pub mod roles;
 pub mod uia;
 
 use async_trait::async_trait;
-use semwright_backend_api::{Backend, Context, ProviderSignal, feature};
+use semwright_backend_api::{Backend, Context, ProviderSignal, UiActionTarget, feature};
 use semwright_platform_common::keys::{self, Key, Modifier};
 use semwright_platform_windows_sys::{capture, clipboard, geometry, input, ocr, window};
 use semwright_types::{
@@ -73,14 +74,17 @@ pub struct Windows {
     next_revision: Arc<Mutex<u64>>,
     signals: broadcast::Sender<ProviderSignal>,
     captures: pixels::CaptureStore,
+    recognitions: semwright_screen_text::cache::RecognitionCache,
 }
 
-fn hash_window(pid: u32, start: u64, hwnd: isize, title: &str) -> String {
+/// Identity of one window of one process instance. The title is deliberately left out: it
+/// changes while the same window stays open (an unsaved-changes marker, another document),
+/// and a reference or approval must keep pointing at that window.
+fn hash_window(pid: u32, start: u64, hwnd: isize) -> String {
     let mut h = Sha256::new();
     h.update(pid.to_le_bytes());
     h.update(start.to_le_bytes());
     h.update(hwnd.to_le_bytes());
-    h.update(title.as_bytes());
     let mut s = String::with_capacity(64);
     for b in h.finalize() {
         use std::fmt::Write;
@@ -88,6 +92,7 @@ fn hash_window(pid: u32, start: u64, hwnd: isize, title: &str) -> String {
     }
     s
 }
+use protection::{protected_error, protected_window};
 
 fn target(args: &Value) -> Result<NativeTarget> {
     let value = args
@@ -252,6 +257,17 @@ impl Windows {
             next_revision: Arc::new(Mutex::new(0)),
             signals,
             captures: pixels::CaptureStore::default(),
+            recognitions: Default::default(),
+        })
+    }
+
+    /// The image of a capture taken in this session, while it is still kept.
+    fn capture_image(&self, session: &str, id: &str) -> Result<pixels::CaptureImage> {
+        self.stored_capture(session, id)?.image().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "Capture image is not available any more; take a fresh screen.capture_window",
+            )
         })
     }
 
@@ -261,29 +277,45 @@ impl Windows {
         self.captures.get(session, id)
     }
 
+    /// Give a listed window its reference. A window that is still the same window (same
+    /// handle, process and process start) keeps its revision across listings, so listing
+    /// windows never invalidates a reference or an approval pinned to it. A new revision is
+    /// issued only the first time a window is seen, or after it disappeared from a listing
+    /// (see [`Self::forget_missing`]), which covers a handle reused by the same process.
     fn remember_window(&self, w: &window::NativeWindow) -> Result<NativeTarget> {
         let start = window::process_creation_time(w.pid)?;
-        let id = format!(
-            "win:{}",
-            hash_window(w.pid, start, w.hwnd.0 as isize, &w.title)
-        );
-        let mut r = self
-            .next_revision
+        let hwnd = w.hwnd.0 as isize;
+        let id = format!("win:{}", hash_window(w.pid, start, hwnd));
+        let mut windows = self
+            .windows
             .lock()
             .map_err(|_| Error::new(ErrorCode::Internal, "Windows ref lock poisoned"))?;
-        *r = r.saturating_add(1);
-        let revision = *r;
-        let stamp = WindowStamp {
-            hwnd: w.hwnd.0 as isize,
-            pid: w.pid,
-            process_start: start,
-            title: w.title.clone(),
-            revision,
+        let revision = match windows.get_mut(&id) {
+            Some(stamp) if stamp.hwnd == hwnd && stamp.pid == w.pid => {
+                stamp.title.clone_from(&w.title);
+                stamp.revision
+            }
+            _ => {
+                let mut r = self
+                    .next_revision
+                    .lock()
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Windows ref lock poisoned"))?;
+                *r = r.saturating_add(1);
+                let revision = *r;
+                windows.insert(
+                    id.clone(),
+                    WindowStamp {
+                        hwnd,
+                        pid: w.pid,
+                        process_start: start,
+                        title: w.title.clone(),
+                        revision,
+                    },
+                );
+                revision
+            }
         };
-        self.windows
-            .lock()
-            .map_err(|_| Error::new(ErrorCode::Internal, "Windows ref lock poisoned"))?
-            .insert(id.clone(), stamp);
+        drop(windows);
         Ok(NativeTarget {
             kind: "win".into(),
             identity: id.clone(),
@@ -317,20 +349,42 @@ impl Windows {
         let hwnd = HWND(stamp.hwnd as *mut core::ffi::c_void);
         let live = window::enumerate()?
             .into_iter()
-            .find(|w| w.hwnd == hwnd && w.pid == stamp.pid && w.title == stamp.title)
+            .find(|w| w.hwnd == hwnd && w.pid == stamp.pid)
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::StaleReference,
                     "Windows HWND was destroyed or reused",
                 )
             })?;
-        let _ = live;
+        if protected_window(&live) {
+            return Err(protected_error());
+        }
         Ok(hwnd)
+    }
+
+    /// Drop references to windows that are no longer listed. If the process later reuses the
+    /// same handle for another window, that window gets a new revision and old references to
+    /// the closed window stay stale.
+    fn forget_missing(&self, listed: &[window::NativeWindow]) -> Result<()> {
+        let live: std::collections::BTreeSet<(isize, u32)> =
+            listed.iter().map(|w| (w.hwnd.0 as isize, w.pid)).collect();
+        self.windows
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Windows ref lock poisoned"))?
+            .retain(|_, stamp| live.contains(&(stamp.hwnd, stamp.pid)));
+        Ok(())
     }
 
     fn list_windows(&self) -> Result<Value> {
         let mut out = Vec::new();
-        for w in window::enumerate()? {
+        let listed = window::enumerate()?;
+        self.forget_missing(&listed)?;
+        for w in listed {
+            // Password managers, credential prompts and Semwright's own windows are never
+            // listed, so their titles do not reach the agent either.
+            if protected_window(&w) {
+                continue;
+            }
             // A window whose process exited during the listing, or whose process is
             // protected, cannot be given a stable reference; leave it out instead of
             // failing the whole list.
@@ -546,6 +600,27 @@ impl Backend for Windows {
                 let scoped = args
                     .get("_target")
                     .and_then(|v| serde_json::from_value::<NativeTarget>(v.clone()).ok());
+                // A snapshot scoped to one application walks only that application's windows.
+                let app = args.get("app").and_then(Value::as_str);
+                if let (None, Some(app)) = (&scoped, app) {
+                    if uia::app_pid(app).is_none() {
+                        return Err(Error::invalid(
+                            "Name the application as window.list reports it (pid:N)",
+                        ));
+                    }
+                    let selector = Selector {
+                        app: Some(app.to_string()),
+                        ..Selector::default()
+                    };
+                    let found = self.uia.find_candidates(selector, max_nodes, max_depth)?;
+                    // The search also reports how it was done, which the published snapshot
+                    // output does not have.
+                    return Ok(json!({
+                        "nodes": found["nodes"],
+                        "revision": found["revision"],
+                        "partial": found["partial"],
+                    }));
+                }
                 match scoped {
                     Some(reference) if reference.identity.starts_with("win:") => {
                         let hwnd = self.resolve_window(&reference)?;
@@ -669,6 +744,8 @@ impl Backend for Windows {
                     ));
                 }
                 let raw = self.resolve_window(&t)?.0 as isize;
+                // A capture the agent did not ask to see stays inside Semwright: the agent gets
+                // its id (for text recognition and clicks), and no file is written.
                 pixels::capture_window(&self.captures, &self.artifacts, ctx, &t, raw, args).await
             }
             "clipboard.read" => {
@@ -741,6 +818,34 @@ impl Backend for Windows {
     async fn validate(&self, target: &NativeTarget) -> Result<()> {
         self.validate_sync(target)
     }
+    async fn app_identity(
+        &self,
+        target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        // A reference that is still valid belongs to the process it was issued for: its
+        // stamp holds that process's start time, so a reused process id fails here.
+        self.validate_sync(target)?;
+        self.app_named(&target.app).await
+    }
+    async fn app_named(&self, app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        let Some(pid) = uia::app_pid(app) else {
+            return Ok(None);
+        };
+        match window::app_identity(pid) {
+            Ok(identity) => Ok(Some(identity)),
+            // A process that refuses to be identified (protected system processes) has no
+            // name to give; the caller treats the app as not listed.
+            Err(error) if error.code == ErrorCode::PermissionDenied => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    async fn ui_action_target(&self, target: &NativeTarget) -> Result<Option<UiActionTarget>> {
+        if target.kind == "ui" && target.identity.starts_with("uia:") {
+            self.uia.action_target(target.clone())
+        } else {
+            Ok(None)
+        }
+    }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         if target.identity.starts_with("uia:") {
             self.uia.focused(target.clone())
@@ -774,7 +879,10 @@ impl Windows {
             .unwrap_or(false);
         // Where the image comes from, and the capture id clicks can be aimed with.
         let mut capture_id: Option<String> = None;
-        let (path, caller_owned) = if let Some(reference) = args.get("ref") {
+        // Window and image digest of a broker-owned capture, so an unchanged window is not
+        // recognized again.
+        let mut cache_source: Option<(String, String)> = None;
+        let (source, caller_owned) = if let Some(reference) = args.get("ref") {
             if args.get("capture").is_some() {
                 return Err(Error::invalid("Pass either ref or capture, not both"));
             }
@@ -801,21 +909,29 @@ impl Windows {
             )
             .await?;
             capture_id = captured["capture"].as_str().map(str::to_owned);
-            let path = captured["path"]
-                .as_str()
-                .map(PathBuf::from)
-                .ok_or_else(|| Error::new(ErrorCode::Internal, "Capture path missing"))?;
-            // The capture store owns this image and deletes it on its own schedule.
-            (path, true)
+            if let Some(digest) = captured["sha256"].as_str() {
+                cache_source = Some((t.identity.clone(), digest.to_owned()));
+            }
+            let id = capture_id
+                .as_deref()
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "Capture id missing"))?;
+            // The capture store owns this image, in memory only, and forgets it on its own
+            // schedule.
+            (self.capture_image(&ctx.session, id)?, true)
         } else {
             match args.get("capture").and_then(Value::as_str) {
                 Some(id) if id.starts_with("cap:") => {
                     let stored = self.stored_capture(&ctx.session, id)?;
                     capture_id = Some(id.to_owned());
-                    (stored.path, true)
+                    cache_source = Some((stored.window.clone(), stored.sha256.clone()));
+                    (self.capture_image(&ctx.session, id)?, true)
                 }
                 Some(given) => (
-                    owned_capture_path(&self.artifacts, given, &["capture-"])?,
+                    pixels::CaptureImage::File(owned_capture_path(
+                        &self.artifacts,
+                        given,
+                        &["capture-"],
+                    )?),
                     true,
                 ),
                 None => {
@@ -835,16 +951,35 @@ impl Windows {
                             "Windows capture worker terminated unexpectedly",
                         )
                     })??;
-                    (artifact.path, false)
+                    (pixels::CaptureImage::File(artifact.path), false)
                 }
             }
         };
         let discard = !caller_owned && !keep_image;
-        let work_path = path.clone();
+        let work_source = source.clone();
         let languages = options.languages.clone();
+        let cache_key =
+            cache_source.map(
+                |(window, image_sha256)| semwright_screen_text::cache::CacheKey {
+                    session: ctx.session.clone(),
+                    window,
+                    image_sha256,
+                    languages: languages.clone(),
+                },
+            );
+        let cached = cache_key
+            .as_ref()
+            .and_then(|key| self.recognitions.get(key, std::time::Instant::now()));
+        let reused = cached.is_some();
         let outcome = tokio::task::spawn_blocking(move || {
-            let raster = Raster::from_png_file(&work_path)?;
-            let recognition = ocr::recognize(&raster, &languages)?;
+            let raster = match &work_source {
+                pixels::CaptureImage::File(path) => Raster::from_png_file(path)?,
+                pixels::CaptureImage::Memory(png) => Raster::from_png(png)?,
+            };
+            let recognition = match cached {
+                Some(recognition) => recognition,
+                None => ocr::recognize(&raster, &languages)?,
+            };
             Ok::<_, Error>((raster, recognition))
         })
         .await
@@ -854,9 +989,13 @@ impl Windows {
                 "Text recognition worker stopped unexpectedly",
             )
         });
-        if discard {
-            let _ = tokio::fs::remove_file(&path).await;
-        } else if !caller_owned {
+        if let pixels::CaptureImage::File(path) = &source
+            && discard
+        {
+            let _ = tokio::fs::remove_file(path).await;
+        } else if let pixels::CaptureImage::File(path) = &source
+            && !caller_owned
+        {
             let cleanup = path.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -865,12 +1004,39 @@ impl Windows {
         }
         let (raster, recognition) = outcome??;
         ctx.check_cancelled()?;
+        if let Some(key) = cache_key
+            && !reused
+        {
+            self.recognitions
+                .put(key, recognition.clone(), std::time::Instant::now());
+        }
         let mut result = build_elements(&recognition, Some(&raster), &options);
+        result["recognition_reused"] = json!(reused);
         if let Some(id) = capture_id {
             // Pass this id with an element's center to pointer.click_at.
             result["capture"] = json!({"id": id});
             result["coordinate_space"] = json!("capture_image_pixels");
-        } else if !discard {
+            // The same point in window frame pixels, which pointer.click_at also takes without
+            // a capture id. A capture reduced by screen.capture_window (image_scale < 1) and a
+            // full-size read then agree on where an element is.
+            let mapping = self.stored_capture(&ctx.session, &id)?.mapping;
+            result["image_scale"] = json!(mapping.image_scale());
+            if let Some(elements) = result["elements"].as_array_mut() {
+                for element in elements {
+                    let (Some(x), Some(y)) = (
+                        element["center"]["x"].as_f64(),
+                        element["center"]["y"].as_f64(),
+                    ) else {
+                        continue;
+                    };
+                    if let Ok((wx, wy)) = mapping.image_to_window(x, y) {
+                        element["window_center"] = json!({"x": wx, "y": wy});
+                    }
+                }
+            }
+        } else if let pixels::CaptureImage::File(path) = &source
+            && !discard
+        {
             result["capture"] = json!({"artifact": path});
         }
         result["scope"] = json!(if args.get("ref").is_some() {

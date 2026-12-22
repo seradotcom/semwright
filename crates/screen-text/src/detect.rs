@@ -8,8 +8,21 @@
 //! a control", never "is a control".
 use crate::{Rect, raster::Raster};
 
-/// Luma difference that counts as "not background".
+/// Luma difference that counts as "not background" on a light or mid-tone background.
 const CONTRAST: i16 = 24;
+/// Floor for dark backgrounds. Dark themes draw controls as a fill or border only 10-20 luma
+/// steps away from the panel (Blender, VS Code, Windows dark mode), so a fixed 24 finds none.
+const DARK_CONTRAST: i16 = 8;
+
+/// Contrast threshold for a background luma: fixed on light backgrounds, proportional below
+/// mid-gray where the eye (and the theme designer) uses smaller steps.
+fn contrast_for(bg: u8) -> i16 {
+    if bg >= 128 {
+        CONTRAST
+    } else {
+        (bg as i16 / 8 + 4).clamp(DARK_CONTRAST, CONTRAST)
+    }
+}
 /// Share of a scan line that must differ from the background to be an edge.
 const EDGE_SHARE: f64 = 0.85;
 /// Share of the full box edge that must differ for the box to count as a rectangle.
@@ -18,13 +31,14 @@ const RECT_SHARE: f64 = 0.7;
 const RING_SHARE: f64 = 0.7;
 
 fn share(raster: &Raster, points: impl Iterator<Item = (i64, i64)>, bg: u8) -> Option<f64> {
+    let contrast = contrast_for(bg);
     let (mut total, mut differ) = (0usize, 0usize);
     for (x, y) in points {
         if x < 0 || y < 0 || x >= raster.width as i64 || y >= raster.height as i64 {
             return None;
         }
         total += 1;
-        if (raster.get(x as u32, y as u32) as i16 - bg as i16).abs() > CONTRAST {
+        if (raster.get(x as u32, y as u32) as i16 - bg as i16).abs() > contrast {
             differ += 1;
         }
     }
@@ -67,9 +81,10 @@ pub fn find_enclosing_box(raster: &Raster, text: &Rect) -> Option<Rect> {
         .collect();
     values.sort_unstable();
     let bg = values[values.len() / 2];
+    let contrast = contrast_for(bg);
     let uniform = values
         .iter()
-        .filter(|v| (**v as i16 - bg as i16).abs() <= CONTRAST)
+        .filter(|v| (**v as i16 - bg as i16).abs() <= contrast)
         .count() as f64
         / values.len() as f64;
     if uniform < RING_SHARE {
@@ -178,6 +193,37 @@ mod tests {
         // A separator line under the label closes only one side.
         fill(&mut r, 0, 60, 300, 1, 100);
         assert_eq!(find_enclosing_box(&r, &text), None);
+    }
+
+    #[test]
+    fn dark_theme_button_with_a_subtle_fill_is_detected() {
+        // Blender / Windows dark mode: panel 48, button fill 61, border 71, light label.
+        let mut r = canvas(240, 100, 48);
+        fill(&mut r, 60, 30, 90, 26, 61);
+        outline(&mut r, 60, 30, 90, 26, 71);
+        let text = Rect::new(84.0, 37.0, 42.0, 12.0);
+        let mut x = 84;
+        while x < 124 {
+            fill(&mut r, x, 37, 2, 12, 220);
+            x += 6;
+        }
+        let found = find_enclosing_box(&r, &text).unwrap();
+        for (got, want) in [
+            (found.x, 60.0),
+            (found.y, 30.0),
+            (found.width, 90.0),
+            (found.height, 26.0),
+        ] {
+            assert!((got - want).abs() <= 2.0, "{found:?}");
+        }
+        // The same label straight on the dark panel is not a button.
+        let mut plain = canvas(240, 100, 48);
+        let mut x = 84;
+        while x < 124 {
+            fill(&mut plain, x, 37, 2, 12, 220);
+            x += 6;
+        }
+        assert_eq!(find_enclosing_box(&plain, &text), None);
     }
 
     #[test]

@@ -878,6 +878,7 @@ impl<M: Model> Driver for NativeApp<M> {
             health: true,
             native_refs: true,
             host_tools: false,
+            pairing: false,
         }
     }
     async fn capabilities(&mut self) -> Result<Vec<Capability>> {

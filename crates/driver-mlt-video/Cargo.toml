@@ -36,15 +36,20 @@ test-tools = []
 hex.workspace = true
 async-trait.workspace = true
 libc.workspace = true
+semwright-audio-domain.workspace = true
 semwright-driver-sdk.workspace = true
+semwright-driver-motion-canvas = { path = "../driver-motion-canvas", version = "=1.1.0" }
 semwright-types.workspace = true
 semwright-video-domain.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_System_JobObjects"] }
+
 [dev-dependencies]
 semwright-backend-api.workspace = true
-semwright-driver-host.workspace = true
+semwright-driver-host = { workspace = true, features = ["tool-failure-diagnostics"] }
 semwright-policy.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

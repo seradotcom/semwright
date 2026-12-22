@@ -1,10 +1,28 @@
 //! Sandboxed persistent application-driver host. Drivers are mounted into the broker as Providers.
 #[cfg(any(unix, windows))]
 mod loopback;
-#[cfg(target_os = "linux")]
+mod native_mux;
+mod operation_permits;
+mod profile_observation;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod runtime_stderr;
+mod startup_stderr;
+mod stdin_custody;
+mod voice_alignment;
+#[cfg(any(target_os = "linux", test))]
+mod voice_profile_scripts;
+pub use profile_observation::HostProfileObservation;
+pub use startup_stderr::{DriverStartupStderrCustody, DriverStartupStderrSnapshot};
+
+pub use stdin_custody::{
+    HostChildCompletion, HostStdinCapture, HostStdinCustody, HostStdinCustodyLosses,
+    HostStdinCustodyReceiver, HostStdinTerminalUnavailable, HostStdinWriteTerminal,
+};
+#[cfg(any(unix, windows))]
+mod owner_workspace_mounts;
 
 use async_trait::async_trait;
+use semwright_backend_api::provider::OwnerOperationAuthority;
 use semwright_backend_api::{
     Context, ProvidedCapability, Provider, ProviderInterfaces, ProviderSignal,
 };
@@ -66,6 +84,7 @@ impl Drop for StagedFile {
 #[cfg(unix)]
 struct SealedTool {
     name: String,
+    sha256: String,
     // Own the immutable sealed memfd for the full provider lifetime.
     _file: std::fs::File,
     // Read-only descriptor inherited only by Bubblewrap so --file can
@@ -234,6 +253,13 @@ enum HostToolArgs {
 }
 
 fn redact_host_tool_error(error: Error, message: &'static str) -> Error {
+    // Test builds of live driver suites can opt in to see the original Host class
+    // and fixed message before redaction. Product builds never enable this feature.
+    #[cfg(feature = "tool-failure-diagnostics")]
+    eprintln!(
+        "host tool failure before redaction: code={:?} outcome_known={} message={}",
+        error.code, error.outcome_known, error.message
+    );
     let mut redacted = Error::new(error.code, message);
     redacted.outcome_known = error.outcome_known;
     redacted
@@ -266,7 +292,9 @@ fn prepare_host_tool_args(
                         })?);
                     }
                     RuntimeToolArg::ToolPath { tool } => {
-                        if !contract.dependencies.contains(&tool) {
+                        if !voice_alignment::is_ordinary_tool(&tool)
+                            || !contract.dependencies.contains(&tool)
+                        {
                             return Err(Error::new(
                                 ErrorCode::PolicyDenied,
                                 "Runtime-tool dependency argument exceeds the tool dependency allowlist",
@@ -296,6 +324,7 @@ trait HostToolExecutor: Send + Sync {
         detached: bool,
         cancellation: CancellationToken,
         charged_cpu_seconds: Arc<Mutex<u64>>,
+        stdin_custody: Option<stdin_custody::StdinWriteTicket>,
     ) -> Result<ToolExecutionOutput>;
 
     async fn start_session(
@@ -319,6 +348,8 @@ struct HostToolJobEntry {
     owner_session: String,
     cancellation: CancellationToken,
     status: Arc<Mutex<RuntimeToolJobStatus>>,
+    native_mux: Option<Arc<native_mux::Observation>>,
+    voice_alignment: Option<Arc<voice_alignment::Observation>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -507,6 +538,7 @@ impl HostToolExecutor for HostToolBroker {
         detached: bool,
         cancellation: CancellationToken,
         charged_cpu_seconds: Arc<Mutex<u64>>,
+        _stdin_custody: Option<stdin_custody::StdinWriteTicket>,
     ) -> Result<ToolExecutionOutput> {
         match &args {
             HostToolArgs::Raw(raw) => {
@@ -622,6 +654,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -707,16 +740,31 @@ impl HostToolExecutor for HostToolBroker {
             },
         });
 
-        let mut child = semwright_platform_services::sandbox_spawn(&spec)?;
+        let stderr = Arc::new(runtime_stderr::RuntimeToolStderr::default());
+        let mut child = semwright_platform_services::sandbox_spawn_with_stderr_observer(
+            &spec,
+            Some(stderr.clone()),
+        )?;
         let cpu_accounting = child.cpu_accounting();
         let mut child_stdin = child.take_stdin()?;
         let child_stdout = child.take_stdout()?;
 
         let execution = async {
-            if !stdin_bytes.is_empty() {
-                child_stdin.write_all(&stdin_bytes).await?;
+            // A tool may exit, or close its stdin, before it has read the whole
+            // program. That is the tool's own outcome: report its exit code and
+            // stdout rather than an opaque Host pipe failure.
+            let written = async {
+                if !stdin_bytes.is_empty() {
+                    child_stdin.write_all(&stdin_bytes).await?;
+                }
+                child_stdin.shutdown().await
             }
-            child_stdin.shutdown().await?;
+            .await;
+            match written {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(error.into()),
+            }
             drop(child_stdin);
 
             let mut stdout = Vec::new();
@@ -735,10 +783,24 @@ impl HostToolExecutor for HostToolBroker {
                     "Host-mediated sealed tool did not expose an exit code",
                 )
             })?;
+            let captured_stderr = stderr.finish().await?;
+            #[cfg(feature = "tool-failure-diagnostics")]
+            if exit_code != 0 {
+                let tail = |bytes: &[u8]| {
+                    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]).into_owned()
+                };
+                eprintln!(
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stdout_tail=\n{}\nstderr_tail=\n{}",
+                    exit_code as u32,
+                    stdout.len(),
+                    tail(&stdout),
+                    tail(&captured_stderr)
+                );
+            }
             let output = ToolExecutionOutput {
                 exit_code,
                 stdout,
-                stderr: Vec::new(),
+                stderr: captured_stderr,
             };
             output.validate()?;
             Ok(output)
@@ -752,6 +814,7 @@ impl HostToolExecutor for HostToolBroker {
         let completion = tokio::select! {
             biased;
             _ = cancellation.cancelled() => ToolCompletion::Cancelled,
+            error = stderr.failure() => ToolCompletion::Finished(Err(error)),
             result = execution => ToolCompletion::Finished(result),
             _ = tokio::time::sleep(timeout) => ToolCompletion::TimedOut,
         };
@@ -769,6 +832,15 @@ impl HostToolExecutor for HostToolBroker {
                 ))
             }
             ToolCompletion::TimedOut => {
+                #[cfg(feature = "tool-failure-diagnostics")]
+                {
+                    let captured = stderr.snapshot();
+                    let tail = &captured[captured.len().saturating_sub(4096)..];
+                    eprintln!(
+                        "host tool timed out; stderr so far=\n{}",
+                        String::from_utf8_lossy(tail)
+                    );
+                }
                 let _ = child.kill().await;
                 Err(Error::new(
                     ErrorCode::Timeout,
@@ -869,6 +941,7 @@ impl HostToolExecutor for HostToolBroker {
                 .collect::<Result<Vec<_>>>()?,
         );
         spec.mounts = selected_mounts;
+        spec.windows_lpac = contract.windows_lpac.clone();
         spec.environment.clear();
         spec.environment.push((
             semwright_platform_api::launch::SANDBOX_HOST_TOOL_CHILD_ENV.into(),
@@ -966,6 +1039,7 @@ struct LinuxHostToolBroker {
     template: SandboxSpec,
     operation_cpu_seconds: u64,
     nvidia_gpu: bool,
+    voice_profile_scripts: voice_profile_scripts::VoiceProfileMount,
 }
 
 #[cfg(target_os = "linux")]
@@ -977,6 +1051,7 @@ impl LinuxHostToolBroker {
         system_config: &[SystemConfigMount],
         operation_cpu_seconds: u64,
         nvidia_gpu: bool,
+        voice_profile_scripts: voice_profile_scripts::VoiceProfileMount,
     ) -> Result<Self> {
         let mut by_name = BTreeMap::new();
         for tool in tools {
@@ -1035,6 +1110,7 @@ impl LinuxHostToolBroker {
             template,
             operation_cpu_seconds,
             nvidia_gpu,
+            voice_profile_scripts,
         })
     }
 }
@@ -1060,7 +1136,11 @@ impl HostToolExecutor for LinuxHostToolBroker {
         detached: bool,
         cancellation: CancellationToken,
         _charged_cpu_seconds: Arc<Mutex<u64>>,
+        mut stdin_custody: Option<stdin_custody::StdinWriteTicket>,
     ) -> Result<ToolExecutionOutput> {
+        if let Some(ticket) = stdin_custody.as_mut() {
+            ticket.linux_broker_entered();
+        }
         match &args {
             HostToolArgs::Raw(raw) => {
                 if detached {
@@ -1128,16 +1208,23 @@ impl HostToolExecutor for LinuxHostToolBroker {
         spec.args = prepared_args;
         spec.nvidia_gpu = self.nvidia_gpu && contract.nvidia_gpu;
         apply_linux_gpu_tool_resources(&mut spec, contract)?;
+        let voice_profile = self.voice_profile_scripts.for_tool(name)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
             .map(|mount| {
-                self.workspace_mounts.get(mount).cloned().ok_or_else(|| {
+                let mut selected = self.workspace_mounts.get(mount).cloned().ok_or_else(|| {
                     Error::new(
                         ErrorCode::PolicyDenied,
                         "Linux Host-tool mount authority disappeared",
                     )
-                })
+                })?;
+                if let Some(source) =
+                    voice_profile.and_then(|profile| profile.source_for_mount(mount))
+                {
+                    selected.source = source.to_owned();
+                }
+                Ok(selected)
             })
             .collect::<Result<Vec<_>>>()?;
         selected_mounts.extend(
@@ -1229,13 +1316,16 @@ impl HostToolExecutor for LinuxHostToolBroker {
             Some(stderr.clone()),
         )
         .await?;
+        let child_completion = stdin_custody
+            .as_mut()
+            .and_then(stdin_custody::StdinWriteTicket::take_child_completion);
         let execution = async {
-            // Once launched, missing handles are also uncertain outcomes.
+            // Every failure after a child has been returned crosses the same
+            // uncertain-outcome boundary, including missing pipe handles.
             let mut child_stdin = child.take_stdin()?;
             let child_stdout = child.take_stdout()?;
-            if !stdin_bytes.is_empty() {
-                child_stdin.write_all(&stdin_bytes).await?;
-            }
+            stdin_custody::write_all_observed(&mut child_stdin, &stdin_bytes, stdin_custody)
+                .await?;
             child_stdin.shutdown().await?;
             drop(child_stdin);
 
@@ -1277,9 +1367,16 @@ impl HostToolExecutor for LinuxHostToolBroker {
             result = execution => ToolCompletion::Finished(result),
         };
         match completion {
-            ToolCompletion::Finished(Ok(output)) => Ok(output),
+            ToolCompletion::Finished(Ok(output)) => {
+                if let Some(ticket) = child_completion {
+                    ticket.finish(&output);
+                }
+                Ok(output)
+            }
             ToolCompletion::Finished(Err(error)) => {
                 let _ = child.kill().await;
+                // Output/read/wait failure cannot roll back effects of a tool
+                // that has already started. Keep its code and uncertainty.
                 Err(error.uncertain())
             }
             ToolCompletion::Cancelled => {
@@ -1460,7 +1557,7 @@ fn seal_verified_tool(path: &Path, digest: &str, name: &str, state: &Path) -> Re
     Ok(SealedTool {
         name: name.to_owned(),
         staged,
-        sha256: digest.to_ascii_lowercase(),
+        sha256: profile_observation::sha256_bytes(&bytes),
     })
 }
 
@@ -1526,6 +1623,7 @@ fn seal_verified_tool(path: &Path, digest: &str, name: &str) -> Result<SealedToo
         name: name.to_owned(),
         _file: file,
         data_file,
+        sha256: profile_observation::sha256_bytes(&bytes),
     })
 }
 
@@ -1870,6 +1968,12 @@ fn validate_owner_permissions(
         }
         validate_secret_source(&grant.path)?;
     }
+    if manifest.interfaces.pairing && manifest.protocol < 9 {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Plugin pairing approval requires driver protocol v9",
+        ));
+    }
     #[cfg(target_os = "windows")]
     if !manifest.tools.is_empty() && (manifest.protocol < 4 || !manifest.interfaces.host_tools) {
         return Err(Error::new(
@@ -1930,10 +2034,14 @@ struct Io {
 
 struct PendingResponse {
     sender: oneshot::Sender<Response>,
+    expects_shutdown: bool,
     allows_host_tools: bool,
+    owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     session: Option<String>,
     cancellation: CancellationToken,
     charged_tool_cpu_seconds: Arc<Mutex<u64>>,
+    native_mux: Option<Arc<native_mux::Observation>>,
+    voice_alignment: Option<Arc<voice_alignment::Observation>>,
 }
 
 struct V2Io {
@@ -1949,6 +2057,35 @@ enum ProtocolIo {
 
 impl V2Io {
     async fn begin(&self, request: &Request, id: &str) -> Result<oneshot::Receiver<Response>> {
+        self.begin_with_owner_scope(request, id, None).await
+    }
+
+    async fn begin_with_owner_scope(
+        &self,
+        request: &Request,
+        id: &str,
+        owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+    ) -> Result<oneshot::Receiver<Response>> {
+        self.begin_observed(request, id, owner_scope, None, None)
+            .await
+    }
+
+    async fn begin_observed(
+        &self,
+        request: &Request,
+        id: &str,
+        owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+        native_mux: Option<Arc<native_mux::Observation>>,
+        voice_alignment: Option<Arc<voice_alignment::Observation>>,
+    ) -> Result<oneshot::Receiver<Response>> {
+        if owner_scope.is_some()
+            && !matches!(request, Request::Execute { id: request_id, .. } if request_id == id)
+        {
+            return Err(Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Owner operation scope requires the original Execute request",
+            ));
+        }
         let (sender, receiver) = oneshot::channel();
         let cancellation = CancellationToken::new();
         let (allows_host_tools, session) = match request {
@@ -1966,24 +2103,26 @@ impl V2Io {
                     "Driver protocol has too many pending requests",
                 ));
             }
-            if pending
-                .insert(
-                    id.to_owned(),
-                    PendingResponse {
-                        sender,
-                        allows_host_tools,
-                        session,
-                        cancellation,
-                        charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
-                    },
-                )
-                .is_some()
-            {
+            if pending.contains_key(id) {
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     "Driver protocol request ID is already pending",
                 ));
             }
+            pending.insert(
+                id.to_owned(),
+                PendingResponse {
+                    sender,
+                    expects_shutdown: matches!(request, Request::Shutdown { id: request_id } if request_id == id),
+                    allows_host_tools,
+                    owner_scope,
+                    session,
+                    cancellation,
+                    charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
+                    native_mux,
+                    voice_alignment,
+                },
+            );
         }
         let result = {
             let mut input = self.input.lock().await;
@@ -2018,6 +2157,89 @@ impl V2Io {
     }
 }
 
+async fn observe_owned_process_exit(
+    child: &mut SandboxProcess,
+    terminate: &CancellationToken,
+    owner: &operation_permits::OwnerOperations,
+) {
+    let natural = tokio::select! {
+        biased;
+        result = child.wait_exit_code() => Some(result),
+        _ = terminate.cancelled() => None,
+    };
+    let clean = match natural {
+        // A normal wait can return a nonzero code or None (signal/unknown).
+        // It is already reaped; never attempt a second kill in this branch.
+        Some(Ok(code)) => Some(code == Some(0)),
+        _ => {
+            // Failed emergency cleanup still permits a bounded OS wait.
+            // Only a confirmed wait discharges custody, never clean authority.
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+                child.wait_exit_code().await
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|_| false)
+        }
+    };
+    if let Some(clean) = clean {
+        let _ = owner.confirmed_physical_exit(clean);
+    }
+}
+
+async fn shutdown_owned_driver(
+    io: &V2Io,
+    owner: &operation_permits::OwnerOperations,
+    closed: &CancellationToken,
+    terminate: &CancellationToken,
+) -> Result<()> {
+    let graceful = async {
+        // Preserve the owner contract: an already-closed provider cannot
+        // acknowledge this new release, even when its OS exit was clean.
+        if closed.is_cancelled() {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Owned driver exited before authenticated shutdown",
+            )
+            .uncertain());
+        }
+        let id = unique_id();
+        let response = io
+            .request(
+                &Request::Shutdown { id: id.clone() },
+                &id,
+                Duration::from_secs(3),
+            )
+            .await?;
+        if !matches!(response, Response::Shutdown { id: response_id } if response_id == id)
+            || !owner.shutdown_acknowledged()?
+        {
+            return Err(Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Owned driver shutdown acknowledgement mismatch",
+            )
+            .uncertain());
+        }
+        tokio::time::timeout(Duration::from_secs(4), owner.wait_graceful_shutdown())
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "Owned driver did not complete graceful shutdown",
+                )
+                .uncertain()
+            })?
+    }
+    .await;
+    if graceful.is_err() {
+        // Emergency cleanup never upgrades this original failed result.
+        terminate.cancel();
+    }
+    graceful.map_err(Error::uncertain)
+}
+
 fn provider_interfaces(interfaces: DriverInterfaces) -> ProviderInterfaces {
     ProviderInterfaces {
         dynamic_capabilities: interfaces.dynamic_capabilities,
@@ -2042,6 +2264,8 @@ fn response_id(response: &Response) -> Option<&str> {
         | Response::Shutdown { id } => Some(id),
         Response::Ready { .. }
         | Response::Event { .. }
+        | Response::PairingRequest { .. }
+        | Response::PairingForget { .. }
         | Response::CapabilitiesChanged
         | Response::Progress { .. }
         | Response::ToolExecute { .. }
@@ -2052,7 +2276,9 @@ fn response_id(response: &Response) -> Option<&str> {
         | Response::ToolJobCancel { .. }
         | Response::ToolSessionStartV8 { .. }
         | Response::ToolSessionRequest { .. }
-        | Response::ToolSessionClose { .. } => None,
+        | Response::ToolSessionClose { .. }
+        | Response::OperationPermitAcquire { .. }
+        | Response::OperationPermitRelease { .. } => None,
     }
 }
 
@@ -2075,6 +2301,20 @@ fn host_tool_parent(
     })
 }
 
+fn ordinary_host_tool_parent(
+    pending: &BTreeMap<String, PendingResponse>,
+    tool_id: &str,
+    parent: &str,
+) -> Option<(CancellationToken, Arc<Mutex<u64>>, Option<String>)> {
+    if pending
+        .get(parent)
+        .is_some_and(|entry| entry.voice_alignment.is_some())
+    {
+        return None;
+    }
+    host_tool_parent(pending, tool_id, parent)
+}
+
 fn register_host_tool_call(
     calls: &mut BTreeSet<String>,
     parents: &mut BTreeSet<String>,
@@ -2089,30 +2329,100 @@ fn register_host_tool_call(
     true
 }
 
+struct V2ReaderProtocol {
+    interfaces: DriverInterfaces,
+    version: u32,
+}
+
 fn spawn_v2_reader(
     mut output: SandboxStdout,
     input: Arc<Mutex<SandboxStdin>>,
     pending: Arc<Mutex<BTreeMap<String, PendingResponse>>>,
     signals: broadcast::Sender<ProviderSignal>,
-    interfaces: DriverInterfaces,
-    protocol: u32,
+    reader_protocol: V2ReaderProtocol,
     tool_broker: Option<Arc<dyn HostToolExecutor>>,
+    stdin_custody: Option<stdin_custody::BoundHostStdinCustody>,
+    owner_operations: Arc<operation_permits::OwnerOperations>,
     closed: CancellationToken,
     terminate: CancellationToken,
 ) {
+    let V2ReaderProtocol {
+        interfaces,
+        version: protocol,
+    } = reader_protocol;
     let tool_calls = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     let tool_parents = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     let host_tool_jobs = Arc::new(Mutex::new(BTreeMap::<String, HostToolJobEntry>::new()));
     let host_tool_sessions = Arc::new(Mutex::new(BTreeMap::<String, HostToolSessionEntry>::new()));
     tokio::spawn(async move {
+        let mut clean_shutdown_eof = false;
         loop {
-            let response = match read_frame::<_, Response>(&mut output).await {
+            // Only EOF before a new frame is a clean stream end. Reuse the
+            // bounded parser for the first byte and the rest of each frame.
+            let mut first = [0u8; 1];
+            match output.read(&mut first).await {
+                Ok(0) => {
+                    clean_shutdown_eof =
+                        protocol >= 9 && owner_operations.shutdown_acknowledged().unwrap_or(false);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let mut framed = first.as_slice().chain(&mut output);
+            let response = match read_frame::<_, Response>(&mut framed).await {
                 Ok(response) => response,
                 Err(_) => {
                     break;
                 }
             };
             match response {
+                Response::OperationPermitAcquire { id, parent } => {
+                    if protocol < 9
+                        || !operation_permits::valid_id(&id)
+                        || !operation_permits::valid_id(&parent)
+                        || id == parent
+                    {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                    let authority = {
+                        let mut pending = pending.lock().await;
+                        if pending.contains_key(&id) {
+                            terminate.cancel();
+                            closed.cancel();
+                            break;
+                        }
+                        // The marker means original Execute, not host_tools capability.
+                        pending
+                            .get_mut(&parent)
+                            .filter(|entry| {
+                                entry.allows_host_tools && !entry.cancellation.is_cancelled()
+                            })
+                            .and_then(|entry| entry.owner_scope.take())
+                    };
+                    if owner_operations
+                        .acquire_and_reply(id, parent, authority, input.clone(), terminate.clone())
+                        .await
+                        .is_err()
+                    {
+                        closed.cancel();
+                        break;
+                    }
+                }
+                Response::OperationPermitRelease { id, parent, permit } => {
+                    if protocol < 9
+                        || !operation_permits::valid_id(&id)
+                        || !operation_permits::valid_id(&parent)
+                        || !operation_permits::valid_id(&permit)
+                        || owner_operations.release(&parent, &permit).is_err()
+                    {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                }
                 Response::Event { kind, payload } => {
                     if !interfaces.events {
                         terminate.cancel();
@@ -2120,6 +2430,22 @@ fn spawn_v2_reader(
                         break;
                     }
                     let _ = signals.send(ProviderSignal::Event { kind, payload });
+                }
+                Response::PairingRequest { prompt } => {
+                    if protocol < 9 || !interfaces.pairing || prompt.validate().is_err() {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                    let _ = signals.send(ProviderSignal::PairingRequested(prompt));
+                }
+                Response::PairingForget { token } => {
+                    if protocol < 9 || !interfaces.pairing || token.validate().is_err() {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                    let _ = signals.send(ProviderSignal::PairingForgotten(token));
                 }
                 Response::CapabilitiesChanged => {
                     if !interfaces.dynamic_capabilities {
@@ -2163,10 +2489,11 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= if cwd.is_some() { 5 } else { 4 }
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_execute_request(
                             &name,
                             &args,
@@ -2213,6 +2540,7 @@ fn spawn_v2_reader(
                                             false,
                                             execution_cancellation.clone(),
                                             charged_cpu_seconds,
+                                            None,
                                         )
                                         .await
                                 }
@@ -2261,7 +2589,7 @@ fn spawn_v2_reader(
                                 ),
                             },
                         };
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
                         let request = match runtime_stderr::bounded_reply(request) {
                             Ok(request) => request,
                             Err(_) => {
@@ -2288,10 +2616,11 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 7
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_args(&args).is_ok()
                         && validate_runtime_tool_execute_request(
                             &name,
@@ -2339,6 +2668,7 @@ fn spawn_v2_reader(
                                             false,
                                             execution_cancellation.clone(),
                                             charged_cpu_seconds,
+                                            None,
                                         )
                                         .await
                                 }
@@ -2387,7 +2717,7 @@ fn spawn_v2_reader(
                                 ),
                             },
                         };
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
                         let request = match runtime_stderr::bounded_reply(request) {
                             Ok(request) => request,
                             Err(_) => {
@@ -2414,13 +2744,14 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let parent_session = parent_state
                         .as_ref()
                         .and_then(|(_, _, session)| session.clone());
                     let valid = protocol >= 6
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_job_start(
                             &name,
                             &args,
@@ -2479,6 +2810,8 @@ fn spawn_v2_reader(
                                                 owner_session: owner_session.clone(),
                                                 cancellation: cancellation.clone(),
                                                 status: status.clone(),
+                                                native_mux: None,
+                                                voice_alignment: None,
                                             },
                                         )
                                         .is_none()
@@ -2506,6 +2839,7 @@ fn spawn_v2_reader(
                                                 true,
                                                 cancellation_task,
                                                 Arc::new(Mutex::new(0)),
+                                                None,
                                             )
                                             .await;
                                         let next = match result {
@@ -2565,9 +2899,16 @@ fn spawn_v2_reader(
                     timeout_ms,
                     cwd,
                 } => {
-                    let parent_state = {
+                    let (parent_state, native_mux, voice_alignment) = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        let entry = pending.get(&parent);
+                        (
+                            host_tool_parent(&pending, &id, &parent),
+                            entry
+                                .filter(|entry| !entry.cancellation.is_cancelled())
+                                .and_then(|entry| entry.native_mux.clone()),
+                            entry.and_then(|entry| entry.voice_alignment.clone()),
+                        )
                     };
                     let parent_session = parent_state
                         .as_ref()
@@ -2599,9 +2940,29 @@ fn spawn_v2_reader(
 
                     let owner_session =
                         parent_session.expect("validated typed runtime-tool job parent session");
+                    let voice_alignment_parent = voice_alignment.as_ref().and_then(|_| {
+                        parent_state
+                            .as_ref()
+                            .map(|(cancellation, _, _)| cancellation.clone())
+                    });
+                    if !voice_alignment::authorize_tool_job(
+                        voice_alignment.as_deref(),
+                        &name,
+                        &args,
+                        &stdin,
+                        timeout_ms,
+                        cwd.as_ref(),
+                    ) {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
+                    let native_mux =
+                        native_mux.filter(|mux| mux.start(&name, &args, &stdin, cwd.as_ref()));
                     let input = input.clone();
                     let pending = pending.clone();
                     let broker = tool_broker.clone();
+                    let stdin_custody = stdin_custody.clone();
                     let tool_calls = tool_calls.clone();
                     let tool_parents = tool_parents.clone();
                     let host_tool_jobs = host_tool_jobs.clone();
@@ -2620,7 +2981,12 @@ fn spawn_v2_reader(
                                 let job = RuntimeToolJob {
                                     id: format!("tool-job-{}", unique_id()),
                                 };
-                                let cancellation = CancellationToken::new();
+                                // Alignment is proved only inside its original Execute.
+                                // Ordinary detached jobs keep their existing lifetime.
+                                let cancellation = voice_alignment_parent
+                                    .as_ref()
+                                    .map(CancellationToken::child_token)
+                                    .unwrap_or_default();
                                 let status = Arc::new(Mutex::new(RuntimeToolJobStatus::Running));
                                 let inserted = {
                                     let mut jobs = host_tool_jobs.lock().await;
@@ -2633,11 +2999,16 @@ fn spawn_v2_reader(
                                                 owner_session: owner_session.clone(),
                                                 cancellation: cancellation.clone(),
                                                 status: status.clone(),
+                                                native_mux,
+                                                voice_alignment: voice_alignment.clone(),
                                             },
                                         )
                                         .is_none()
                                     }
                                 };
+                                if inserted && let Some(trace) = &voice_alignment {
+                                    trace.bind_job(&job.id);
+                                }
                                 if !inserted {
                                     Request::ToolJobFailure {
                                         id: id.clone(),
@@ -2647,6 +3018,19 @@ fn spawn_v2_reader(
                                         ),
                                     }
                                 } else {
+                                    // Job and parent/session are already Host-validated.
+                                    // Observe the exact Vec before its original broker move.
+                                    let stdin_custody =
+                                        stdin_custody.as_ref().and_then(|custody| {
+                                            custody.capture(
+                                                &job,
+                                                &id,
+                                                &parent,
+                                                &owner_session,
+                                                &name,
+                                                &stdin,
+                                            )
+                                        });
                                     let status_task = status.clone();
                                     let cancellation_task = cancellation.clone();
                                     tokio::spawn(async move {
@@ -2660,6 +3044,7 @@ fn spawn_v2_reader(
                                                 true,
                                                 cancellation_task,
                                                 Arc::new(Mutex::new(0)),
+                                                stdin_custody,
                                             )
                                             .await;
                                         let next = match result {
@@ -2737,17 +3122,43 @@ fn spawn_v2_reader(
 
                     let caller_session =
                         caller_session.expect("validated runtime-tool job caller session");
+                    let alignment_owner = pending
+                        .lock()
+                        .await
+                        .get(&parent)
+                        .filter(|entry| !entry.cancellation.is_cancelled())
+                        .and_then(|entry| entry.voice_alignment.clone());
                     let entry = host_tool_jobs.lock().await.get(&job.id).cloned();
                     let request = match entry {
-                        Some(entry) if entry.owner_session == caller_session => {
+                        Some(entry)
+                            if entry.owner_session == caller_session
+                                && voice_alignment::same_operation(
+                                    entry.voice_alignment.as_ref(),
+                                    alignment_owner.as_ref(),
+                                ) =>
+                        {
                             let status = entry.status.lock().await.clone();
                             let terminal = status.terminal();
+                            if terminal && let Some(trace) = &entry.voice_alignment {
+                                trace.collect(&job.id, &status);
+                            }
+                            if terminal && let Some(mux) = &entry.native_mux {
+                                let owner = pending
+                                    .lock()
+                                    .await
+                                    .get(&parent)
+                                    .filter(|entry| !entry.cancellation.is_cancelled())
+                                    .and_then(|entry| entry.native_mux.clone());
+                                if owner.is_some_and(|owner| Arc::ptr_eq(&owner, mux)) {
+                                    mux.collect(&status);
+                                }
+                            }
                             let request = Request::ToolJobState {
                                 id: id.clone(),
                                 job: job.clone(),
                                 status,
                             };
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
                             let request = match runtime_stderr::bounded_reply(request) {
                                 Ok(request) => request,
                                 Err(_) => {
@@ -2812,9 +3223,24 @@ fn spawn_v2_reader(
 
                     let caller_session =
                         caller_session.expect("validated runtime-tool job caller session");
+                    let alignment_owner = pending
+                        .lock()
+                        .await
+                        .get(&parent)
+                        .filter(|entry| !entry.cancellation.is_cancelled())
+                        .and_then(|entry| entry.voice_alignment.clone());
                     let entry = host_tool_jobs.lock().await.get(&job.id).cloned();
                     let request = match entry {
-                        Some(entry) if entry.owner_session == caller_session => {
+                        Some(entry)
+                            if entry.owner_session == caller_session
+                                && voice_alignment::same_operation(
+                                    entry.voice_alignment.as_ref(),
+                                    alignment_owner.as_ref(),
+                                ) =>
+                        {
+                            if let Some(trace) = &entry.voice_alignment {
+                                trace.reject();
+                            }
                             let mut status = entry.status.lock().await;
                             if matches!(*status, RuntimeToolJobStatus::Running) {
                                 *status = RuntimeToolJobStatus::Cancelling;
@@ -2828,7 +3254,7 @@ fn spawn_v2_reader(
                                 job: job.clone(),
                                 status: observed,
                             };
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
                             let request = match runtime_stderr::bounded_reply(request) {
                                 Ok(request) => request,
                                 Err(_) => {
@@ -2876,10 +3302,11 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
+                        && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_args(&args).is_ok()
                         && cwd.as_ref().is_none_or(|cwd| cwd.validate().is_ok())
                         && (1..=MAX_HOST_TOOL_SESSION_LIFETIME_MS).contains(&lifetime_ms)
@@ -3051,7 +3478,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3168,7 +3595,7 @@ fn spawn_v2_reader(
                 } => {
                     let parent_state = {
                         let pending = pending.lock().await;
-                        host_tool_parent(&pending, &id, &parent)
+                        ordinary_host_tool_parent(&pending, &id, &parent)
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3227,12 +3654,30 @@ fn spawn_v2_reader(
                         closed.cancel();
                         break;
                     };
+                    if protocol >= 9
+                        && pending_response.expects_shutdown
+                        && matches!(&other, Response::Shutdown { id: response_id } if response_id == &id)
+                        && owner_operations.confirm_shutdown_acknowledgement().is_err()
+                    {
+                        terminate.cancel();
+                        closed.cancel();
+                        break;
+                    }
                     pending_response.cancellation.cancel();
                     let _ = pending_response.sender.send(other);
                 }
             }
         }
-        terminate.cancel();
+        if protocol >= 9
+            && owner_operations
+                .finish_shutdown_stream(clean_shutdown_eof)
+                .is_err()
+        {
+            clean_shutdown_eof = false;
+        }
+        if !clean_shutdown_eof {
+            terminate.cancel();
+        }
         closed.cancel();
         let pending_responses = {
             let mut pending = pending.lock().await;
@@ -3369,6 +3814,7 @@ fn sandbox_spec(
         sealed_tools: sealed_tools.iter().map(SealedTool::sandbox_mount).collect(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -3496,6 +3942,7 @@ fn sandbox_spec_windows(
         sealed_tools: Vec::new(),
         network: manifest.network,
         nvidia_gpu: false,
+        windows_lpac: Vec::new(),
         limits: Some(ResourceLimits {
             open_files: manifest.resources.open_files,
             processes: manifest.resources.processes,
@@ -3507,6 +3954,8 @@ fn sandbox_spec_windows(
 }
 
 pub struct DriverProvider {
+    profile_observation: Option<Arc<HostProfileObservation>>,
+    workspace_mounts: Result<Vec<Arc<dyn semwright_platform_api::launch::WorkspaceMountBinding>>>,
     identity: ProviderIdentity,
     manifest: Manifest,
     capabilities: StdRwLock<Vec<ProvidedCapability>>,
@@ -3519,11 +3968,12 @@ pub struct DriverProvider {
     process_id: u32,
     cpu_accounting: Option<Arc<dyn SandboxCpuAccounting>>,
     operation_cpu_gate: Mutex<()>,
+    _owner_operations: Arc<operation_permits::OwnerOperations>,
     _staged: Arc<StagedFile>,
     #[cfg(any(unix, windows))]
     _loopback: Option<Arc<loopback::LoopbackProxy>>,
     #[cfg(any(unix, target_os = "windows"))]
-    _tools: Vec<SealedTool>,
+    _tools: Arc<Vec<SealedTool>>,
 }
 
 impl DriverProvider {
@@ -3546,8 +3996,115 @@ impl DriverProvider {
         allow_network: bool,
         allow_nvidia_gpu: bool,
     ) -> Result<Arc<Self>> {
+        Self::connect_with_gpu_and_stdin_custody(
+            manifest,
+            state,
+            helper,
+            roots,
+            allow_network,
+            allow_nvidia_gpu,
+            None,
+        )
+        .await
+    }
+
+    /// Explicit trusted-owner observation sink for an existing V7 Host tool.
+    /// The default constructors disable it. This adds no execution permission,
+    /// wire fields, public logs, or file destination. Pipe-write terminals are
+    /// currently observed only in the Linux broker; other paths remain NotObserved.
+    pub async fn connect_with_gpu_and_stdin_custody(
+        manifest: Manifest,
+        state: &Path,
+        helper: &Path,
+        roots: &[FilesystemGrant],
+        allow_network: bool,
+        allow_nvidia_gpu: bool,
+        stdin_custody: Option<HostStdinCustody>,
+    ) -> Result<Arc<Self>> {
+        Self::connect_with_gpu_and_observations(
+            manifest,
+            state,
+            helper,
+            roots,
+            allow_network,
+            allow_nvidia_gpu,
+            (None, stdin_custody, None),
+        )
+        .await
+    }
+
+    /// Trusted owner bootstrap retaining the same bounded original manifest input.
+    /// The pair is validated before any launch; it grants no execution readiness.
+    pub async fn connect_with_gpu_and_retained_manifest(
+        retained_manifest: (Manifest, Arc<[u8]>),
+        state: &Path,
+        helper: &Path,
+        roots: &[FilesystemGrant],
+        allow_network: bool,
+        allow_nvidia_gpu: bool,
+        stdin_custody: Option<HostStdinCustody>,
+    ) -> Result<Arc<Self>> {
+        let (manifest, original) = retained_manifest;
+        let retained = profile_observation::validate_retained_manifest(&manifest, original)?;
+        Self::connect_with_gpu_and_observations(
+            manifest,
+            state,
+            helper,
+            roots,
+            allow_network,
+            allow_nvidia_gpu,
+            (Some(retained), stdin_custody, None),
+        )
+        .await
+    }
+
+    /// Explicit private stderr selection for the existing retained-manifest
+    /// launch. It adds no authority and does not alter the default constructor.
+    pub async fn connect_with_gpu_and_retained_manifest_observed(
+        retained_manifest: (Manifest, Arc<[u8]>),
+        state: &Path,
+        helper: &Path,
+        roots: &[FilesystemGrant],
+        allow_network: bool,
+        allow_nvidia_gpu: bool,
+        observations: (Option<HostStdinCustody>, DriverStartupStderrCustody),
+    ) -> Result<Arc<Self>> {
+        let (manifest, original) = retained_manifest;
+        let retained = profile_observation::validate_retained_manifest(&manifest, original)?;
+        Self::connect_with_gpu_and_observations(
+            manifest,
+            state,
+            helper,
+            roots,
+            allow_network,
+            allow_nvidia_gpu,
+            (Some(retained), observations.0, Some(observations.1)),
+        )
+        .await
+    }
+
+    async fn connect_with_gpu_and_observations(
+        manifest: Manifest,
+        state: &Path,
+        helper: &Path,
+        roots: &[FilesystemGrant],
+        allow_network: bool,
+        allow_nvidia_gpu: bool,
+        observations: (
+            Option<profile_observation::ValidatedManifestInput>,
+            Option<HostStdinCustody>,
+            Option<DriverStartupStderrCustody>,
+        ),
+    ) -> Result<Arc<Self>> {
+        let (retained_manifest, stdin_custody, startup_stderr) = observations;
         validate_owner_permissions(&manifest, roots, allow_network)?;
         validate_nvidia_gpu_permission(&manifest, allow_nvidia_gpu)?;
+        if let Some(custody) = stdin_custody.as_ref() {
+            custody.validate_manifest(&manifest)?;
+        }
+        if let Some(custody) = startup_stderr.as_ref() {
+            custody.validate_manifest(&manifest)?;
+        }
         #[cfg(target_os = "windows")]
         {
             semwright_protocol::private_directory(state)?;
@@ -3586,6 +4143,18 @@ impl DriverProvider {
                     seal_verified_tool(&grant.path, &tool.sha256, &tool.name, state)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let prepared_profile = retained_manifest
+                .map(|input| {
+                    profile_observation::prepare_profile_observation(
+                        input,
+                        &manifest,
+                        &identity,
+                        &bytes,
+                        &sealed_tools,
+                        None,
+                    )
+                })
+                .transpose()?;
             let loopback = match manifest.loopback_port {
                 Some(port) => Some(loopback::start(state, port).await?),
                 None => None,
@@ -3608,7 +4177,13 @@ impl DriverProvider {
             } else {
                 None
             };
-            let mut child = semwright_platform_services::sandbox_spawn(&spec)?;
+            let mut child = match startup_stderr.as_ref() {
+                Some(custody) => semwright_platform_services::sandbox_spawn_with_stderr_observer(
+                    &spec,
+                    Some(custody.observer()?),
+                )?,
+                None => semwright_platform_services::sandbox_spawn(&spec)?,
+            };
             let process_id = child
                 .id()
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "Driver child has no PID"))?;
@@ -3786,6 +4361,12 @@ impl DriverProvider {
                 }
             }
 
+            let workspace_mounts = owner_workspace_mounts::owner_workspace_mount_bindings(
+                &manifest,
+                &spec,
+                None,
+                child.workspace_mount_bindings(),
+            );
             let closed = CancellationToken::new();
             let terminate = CancellationToken::new();
             let interfaces = if manifest.protocol >= 2 {
@@ -3796,6 +4377,7 @@ impl DriverProvider {
                     ..Default::default()
                 }
             };
+            let owner_operations = Arc::new(operation_permits::OwnerOperations::default());
             let (protocol_io, signals) = if manifest.protocol >= 2 {
                 let (signals, _) = broadcast::channel(128);
                 let pending = Arc::new(Mutex::new(BTreeMap::new()));
@@ -3806,9 +4388,15 @@ impl DriverProvider {
                     input.clone(),
                     pending.clone(),
                     signals.clone(),
-                    manifest.interfaces,
-                    manifest.protocol,
+                    V2ReaderProtocol {
+                        interfaces: manifest.interfaces,
+                        version: manifest.protocol,
+                    },
                     tool_broker,
+                    stdin_custody
+                        .as_ref()
+                        .map(|custody| custody.bind(identity.clone(), process_id)),
+                    owner_operations.clone(),
                     closed.clone(),
                     terminate.clone(),
                 );
@@ -3820,12 +4408,23 @@ impl DriverProvider {
             let monitor_terminate = terminate.clone();
             let monitor_staged = staged.clone();
             let monitor_loopback = loopback.clone();
+            let monitor_owner_operations = owner_operations.clone();
+            let strict_owner_lifecycle = manifest.protocol >= 9;
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = monitor_terminate.cancelled() => {
-                        let _ = child.kill().await;
+                if strict_owner_lifecycle {
+                    observe_owned_process_exit(
+                        &mut child,
+                        &monitor_terminate,
+                        &monitor_owner_operations,
+                    )
+                    .await;
+                } else {
+                    tokio::select! {
+                        _ = monitor_terminate.cancelled() => {
+                            let _ = child.kill().await;
+                        }
+                        _ = child.wait() => {}
                     }
-                    _ = child.wait() => {}
                 }
                 if let Some(proxy) = monitor_loopback {
                     proxy.shutdown();
@@ -3834,7 +4433,12 @@ impl DriverProvider {
                 drop(monitor_staged);
             });
 
+            let sealed_tools = Arc::new(sealed_tools);
+            let profile_observation = prepared_profile
+                .map(|profile| profile.retain(staged.clone(), sealed_tools.clone()));
             Ok(Arc::new(Self {
+                profile_observation,
+                workspace_mounts,
                 identity,
                 manifest,
                 capabilities: StdRwLock::new(provided),
@@ -3847,6 +4451,7 @@ impl DriverProvider {
                 process_id,
                 cpu_accounting,
                 operation_cpu_gate: Mutex::new(()),
+                _owner_operations: owner_operations,
                 _staged: staged,
                 _loopback: loopback,
                 _tools: sealed_tools,
@@ -3882,6 +4487,30 @@ impl DriverProvider {
                     seal_verified_tool(&grant.path, &tool.sha256, &tool.name)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            #[cfg(target_os = "linux")]
+            let voice_profile_scripts = voice_profile_scripts::VoiceProfileMount::prepare(
+                &manifest,
+                roots,
+                state,
+                retained_manifest.is_some(),
+            )
+            .await?;
+            #[cfg(target_os = "linux")]
+            let voice_resources = voice_profile_scripts.identity();
+            #[cfg(not(target_os = "linux"))]
+            let voice_resources = None;
+            let prepared_profile = retained_manifest
+                .map(|input| {
+                    profile_observation::prepare_profile_observation(
+                        input,
+                        &manifest,
+                        &identity,
+                        &bytes,
+                        &sealed_tools,
+                        voice_resources,
+                    )
+                })
+                .transpose()?;
             #[cfg(target_os = "linux")]
             let broker_tools = if manifest.protocol >= 5 && manifest.interfaces.host_tools {
                 manifest
@@ -3944,13 +4573,20 @@ impl DriverProvider {
                         &manifest.system_config,
                         manifest.resources.operation_cpu_seconds,
                         manifest.nvidia_gpu && allow_nvidia_gpu,
+                        voice_profile_scripts,
                     )?))
                 } else {
                     None
                 };
             #[cfg(not(target_os = "linux"))]
             let tool_broker: Option<Arc<dyn HostToolExecutor>> = None;
-            let mut child = semwright_platform_services::sandbox_spawn(&spec)?;
+            let mut child = match startup_stderr.as_ref() {
+                Some(custody) => semwright_platform_services::sandbox_spawn_with_stderr_observer(
+                    &spec,
+                    Some(custody.observer()?),
+                )?,
+                None => semwright_platform_services::sandbox_spawn(&spec)?,
+            };
             let process_id = child
                 .id()
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "Driver child has no PID"))?;
@@ -4110,6 +4746,14 @@ impl DriverProvider {
                 }
             }
 
+            let workspace_mounts = owner_workspace_mounts::owner_workspace_mount_bindings(
+                &manifest,
+                &spec,
+                loopback
+                    .as_deref()
+                    .map(|proxy| (loopback::MOUNT_NAME, proxy.directory())),
+                child.workspace_mount_bindings(),
+            );
             let closed = CancellationToken::new();
             let terminate = CancellationToken::new();
             let interfaces = if manifest.protocol >= 2 {
@@ -4120,6 +4764,7 @@ impl DriverProvider {
                     ..Default::default()
                 }
             };
+            let owner_operations = Arc::new(operation_permits::OwnerOperations::default());
             let (protocol_io, signals) = if manifest.protocol >= 2 {
                 let (signals, _) = broadcast::channel(128);
                 let pending = Arc::new(Mutex::new(BTreeMap::new()));
@@ -4130,9 +4775,15 @@ impl DriverProvider {
                     input.clone(),
                     pending.clone(),
                     signals.clone(),
-                    manifest.interfaces,
-                    manifest.protocol,
+                    V2ReaderProtocol {
+                        interfaces: manifest.interfaces,
+                        version: manifest.protocol,
+                    },
                     tool_broker,
+                    stdin_custody
+                        .as_ref()
+                        .map(|custody| custody.bind(identity.clone(), process_id)),
+                    owner_operations.clone(),
                     closed.clone(),
                     terminate.clone(),
                 );
@@ -4144,12 +4795,23 @@ impl DriverProvider {
             let monitor_terminate = terminate.clone();
             let monitor_staged = staged.clone();
             let monitor_loopback = loopback.clone();
+            let monitor_owner_operations = owner_operations.clone();
+            let strict_owner_lifecycle = manifest.protocol >= 9;
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = monitor_terminate.cancelled() => {
-                        let _ = child.kill().await;
+                if strict_owner_lifecycle {
+                    observe_owned_process_exit(
+                        &mut child,
+                        &monitor_terminate,
+                        &monitor_owner_operations,
+                    )
+                    .await;
+                } else {
+                    tokio::select! {
+                        _ = monitor_terminate.cancelled() => {
+                            let _ = child.kill().await;
+                        }
+                        _ = child.wait() => {}
                     }
-                    _ = child.wait() => {}
                 }
                 if let Some(proxy) = monitor_loopback {
                     proxy.shutdown();
@@ -4158,7 +4820,12 @@ impl DriverProvider {
                 drop(monitor_staged);
             });
 
+            let sealed_tools = Arc::new(sealed_tools);
+            let profile_observation = prepared_profile
+                .map(|profile| profile.retain(staged.clone(), sealed_tools.clone()));
             Ok(Arc::new(Self {
+                profile_observation,
+                workspace_mounts,
                 identity,
                 manifest,
                 capabilities: StdRwLock::new(provided),
@@ -4171,6 +4838,7 @@ impl DriverProvider {
                 process_id,
                 cpu_accounting,
                 operation_cpu_gate: Mutex::new(()),
+                _owner_operations: owner_operations,
                 _staged: staged,
                 _loopback: loopback,
                 _tools: sealed_tools,
@@ -4180,6 +4848,20 @@ impl DriverProvider {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// The same immutable Host capture retained by this concrete provider instance.
+    /// Ordinary constructors deliberately provide no source provenance.
+    pub fn profile_observation(&self) -> Option<Arc<HostProfileObservation>> {
+        self.profile_observation.clone()
+    }
+
+    /// Produced only by this instance's platform child after the real driver handshake.
+    /// The error is retained when a platform cannot attest mounts; no path fallback is used.
+    pub fn workspace_mount_bindings(
+        &self,
+    ) -> Result<Vec<Arc<dyn semwright_platform_api::launch::WorkspaceMountBinding>>> {
+        self.workspace_mounts.clone()
     }
 
     async fn exchange(
@@ -4276,103 +4958,67 @@ impl DriverProvider {
         Ok(provided)
     }
 
-    fn execution_result(response: Response, id: &str) -> Result<Value> {
-        match response {
-            Response::Result {
-                id: response_id,
-                value,
-            } if response_id == id => Ok(value),
-            Response::Failure {
-                id: response_id,
-                error,
-            } if response_id == id => {
-                // Retain existing text redaction. Only a fixed typed, bounded
-                // compatibility field crosses this boundary; it grants no authority.
-                let mut public = Error::new(
-                    error.code,
-                    "Driver reported an error; untrusted payload was redacted",
-                )
-                .uncertain();
-                public.native_diagnostic = error.native_diagnostic.filter(|d| d.is_valid());
-                Err(public)
-            }
-            _ => Err(Error::new(
-                ErrorCode::ProtocolMismatch,
-                "Driver returned an unexpected execution response",
-            )
-            .uncertain()),
-        }
-    }
-}
-
-#[async_trait]
-impl Provider for DriverProvider {
-    fn identity(&self) -> &ProviderIdentity {
-        &self.identity
-    }
-    fn supports(&self, command: &str) -> bool {
-        self.descriptor_digests
-            .read()
-            .map(|digests| digests.contains_key(command))
-            .unwrap_or(false)
-    }
-    async fn capabilities(&self) -> Result<Vec<ProvidedCapability>> {
-        if self.interfaces.dynamic_capabilities {
-            self.refresh_capabilities().await
-        } else {
-            self.capabilities
-                .read()
-                .map(|capabilities| capabilities.clone())
-                .map_err(|_| Error::new(ErrorCode::Internal, "Driver capability cache poisoned"))
-        }
-    }
-    async fn probe(&self) -> Vec<Feature> {
-        let capabilities = self
-            .capabilities
-            .read()
-            .map(|capabilities| capabilities.clone())
-            .unwrap_or_default();
-        capabilities
-            .iter()
-            .map(|capability| Feature {
-                backend: self.identity.id.clone(),
-                capability: capability.descriptor.name.clone(),
-                status: if self.closed.is_cancelled() {
-                    CapabilityStatus::Unavailable
-                } else {
-                    CapabilityStatus::Supported
-                },
-                reason: if self.closed.is_cancelled() {
-                    "Driver process disconnected".into()
-                } else {
-                    "Pinned sandboxed driver is connected".into()
-                },
-                remediation: if self.closed.is_cancelled() {
-                    "Restart the owner-configured driver".into()
-                } else {
-                    String::new()
-                },
-            })
-            .collect()
-    }
-    fn operation_feature(&self, command: &str) -> Option<String> {
-        self.supports(command).then(|| command.to_owned())
-    }
-    fn interfaces(&self) -> ProviderInterfaces {
-        self.interfaces
-    }
-    fn events(&self) -> Option<broadcast::Receiver<ProviderSignal>> {
-        self.signals.as_ref().map(broadcast::Sender::subscribe)
-    }
-    fn closed(&self) -> Option<CancellationToken> {
-        Some(self.closed.clone())
-    }
-    async fn execute(
+    /// Asserts only the Host-sealed executable set and its matching mux child.
+    /// The digest does not attest transitive libraries or the complete runtime mount.
+    pub async fn execute_observed_native_mux(
         &self,
         context: &Context,
         descriptor: &CommandDescriptor,
         args: &Value,
+        owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+    ) -> Result<(Value, Option<String>)> {
+        let observation = (self.identity.id == "driver:mlt-video"
+            && descriptor.name == native_mux::COMMAND)
+            .then(|| descriptor_digest(descriptor))
+            .transpose()?
+            .map(|digest| Arc::new(native_mux::Observation::new(&digest, args)));
+        let output = self
+            .execute_owned(context, descriptor, args, owner_scope, observation.clone())
+            .await?;
+        let digest = observation
+            .filter(|observation| observation.matches_result(&output))
+            .and_then(|_| self.native_mux_tool_digest());
+        Ok((output, digest))
+    }
+
+    fn native_mux_tool_digest(&self) -> Option<String> {
+        #[cfg(any(unix, target_os = "windows"))]
+        {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            digest.update(b"semwright.host-mlt-sealed-tools/1\0");
+            digest.update(hex::decode(&self.manifest.sha256).ok()?);
+            for name in native_mux::TOOLS {
+                let tool = self._tools.iter().find(|tool| tool.name == name)?;
+                digest.update(name.as_bytes());
+                digest.update(b"\0");
+                digest.update(hex::decode(&tool.sha256).ok()?);
+            }
+            Some(hex::encode(digest.finalize()))
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        None
+    }
+
+    async fn execute_owned(
+        &self,
+        context: &Context,
+        descriptor: &CommandDescriptor,
+        args: &Value,
+        owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+        native_mux: Option<Arc<native_mux::Observation>>,
     ) -> Result<Value> {
+        if owner_scope.is_some()
+            && (self.manifest.protocol < 9
+                || !self.interfaces.native_refs
+                || !operation_permits::valid_id(&context.request_id)
+                || context.session.is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "This invocation cannot transport an owner operation scope",
+            ));
+        }
         if self.closed.is_cancelled() {
             return Err(Error::unavailable("Driver process is disconnected"));
         }
@@ -4425,6 +5071,41 @@ impl Provider for DriverProvider {
         } else {
             None
         };
+        if owner_scope.is_some() && native_target.is_none() {
+            return Err(Error::new(
+                ErrorCode::StaleReference,
+                "Owner operation scope requires the admitted native target",
+            ));
+        }
+        let voice_alignment = if descriptor.name == voice_alignment::COMMAND {
+            if self.identity.id != "driver:audio-analysis"
+                || !cfg!(target_os = "linux")
+                || self.manifest.protocol < 7
+                || !self.manifest.interfaces.host_tools
+                || context.session.is_empty()
+            {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Voice alignment requires the admitted Linux Host runtime",
+                ));
+            }
+            self.profile_observation
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unsupported,
+                        "Voice alignment requires a retained runtime profile",
+                    )
+                })?
+                .require_execution_readiness()?;
+            Some(Arc::new(
+                voice_alignment::Observation::new(&child_args).ok_or_else(|| {
+                    Error::invalid("Voice alignment request cannot be bound to its Host tool")
+                })?,
+            ))
+        } else {
+            None
+        };
         let request_context = (self.manifest.protocol >= 3).then(|| DriverRequestContext {
             session: context.session.clone(),
             native_target,
@@ -4454,7 +5135,15 @@ impl Provider for DriverProvider {
                     }
                 }
                 ProtocolIo::V2(io) => {
-                    let receiver = io.begin(&execute, &id).await?;
+                    let receiver = io
+                        .begin_observed(
+                            &execute,
+                            &id,
+                            owner_scope,
+                            native_mux,
+                            voice_alignment.clone(),
+                        )
+                        .await?;
                     let response_future = async {
                         match tokio::time::timeout(timeout, receiver).await {
                             Ok(Ok(response)) => Ok(response),
@@ -4557,12 +5246,187 @@ impl Provider for DriverProvider {
         };
 
         match response {
-            Ok(response) => Self::execution_result(response, &id),
+            Ok(response) => {
+                let value = Self::execution_result(response, &id)?;
+                if voice_alignment
+                    .as_ref()
+                    .is_some_and(|trace| !trace.matches_result(&value))
+                {
+                    return Err(Error::new(
+                        ErrorCode::BackendFailed,
+                        "Voice alignment result does not match its original Host child",
+                    )
+                    .uncertain());
+                }
+                Ok(value)
+            }
             Err(error) => {
                 self.terminate.cancel();
                 Err(error.uncertain())
             }
         }
+    }
+    fn execution_result(response: Response, id: &str) -> Result<Value> {
+        match response {
+            Response::Result {
+                id: response_id,
+                value,
+            } if response_id == id => Ok(value),
+            Response::Failure {
+                id: response_id,
+                error,
+            } if response_id == id => {
+                // Live driver test suites can opt in to see the driver's own class and
+                // message before redaction. Product builds never enable this feature.
+                #[cfg(feature = "tool-failure-diagnostics")]
+                eprintln!(
+                    "driver failure before redaction: code={:?} message={}",
+                    error.code, error.message
+                );
+                // A typed refusal happens before the driver changes anything, so its outcome is
+                // known. The message is rebuilt here from bounded names or a fixed reason; the
+                // driver's own text still does not cross.
+                if error.code == ErrorCode::Conflict && error.outcome_known {
+                    let refusal = match error.file_refusal {
+                        Some(reason) => Some(reason.into_error()),
+                        None => error.shared_data.and_then(|detail| detail.into_error()),
+                    };
+                    if let Some(mut refusal) = refusal {
+                        refusal.shared_data = None;
+                        refusal.file_refusal = None;
+                        return Err(refusal);
+                    }
+                }
+                // Retain existing text redaction. Only a fixed typed, bounded
+                // compatibility field crosses this boundary; it grants no authority.
+                let mut public = Error::new(
+                    error.code,
+                    "Driver reported an error; untrusted payload was redacted",
+                )
+                .uncertain();
+                public.native_diagnostic = error.native_diagnostic.filter(|d| d.is_valid());
+                Err(public)
+            }
+            _ => Err(Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Driver returned an unexpected execution response",
+            )
+            .uncertain()),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for DriverProvider {
+    fn identity(&self) -> &ProviderIdentity {
+        &self.identity
+    }
+    fn supports(&self, command: &str) -> bool {
+        self.descriptor_digests
+            .read()
+            .map(|digests| digests.contains_key(command))
+            .unwrap_or(false)
+    }
+    async fn capabilities(&self) -> Result<Vec<ProvidedCapability>> {
+        if self.interfaces.dynamic_capabilities {
+            self.refresh_capabilities().await
+        } else {
+            self.capabilities
+                .read()
+                .map(|capabilities| capabilities.clone())
+                .map_err(|_| Error::new(ErrorCode::Internal, "Driver capability cache poisoned"))
+        }
+    }
+    async fn probe(&self) -> Vec<Feature> {
+        let capabilities = self
+            .capabilities
+            .read()
+            .map(|capabilities| capabilities.clone())
+            .unwrap_or_default();
+        capabilities
+            .iter()
+            .map(|capability| Feature {
+                backend: self.identity.id.clone(),
+                capability: capability.descriptor.name.clone(),
+                status: if self.closed.is_cancelled() {
+                    CapabilityStatus::Unavailable
+                } else {
+                    CapabilityStatus::Supported
+                },
+                reason: if self.closed.is_cancelled() {
+                    "Driver process disconnected".into()
+                } else {
+                    "Pinned sandboxed driver is connected".into()
+                },
+                remediation: if self.closed.is_cancelled() {
+                    "Restart the owner-configured driver".into()
+                } else {
+                    String::new()
+                },
+            })
+            .collect()
+    }
+    fn operation_feature(&self, command: &str) -> Option<String> {
+        self.supports(command).then(|| command.to_owned())
+    }
+    fn interfaces(&self) -> ProviderInterfaces {
+        self.interfaces
+    }
+    fn events(&self) -> Option<broadcast::Receiver<ProviderSignal>> {
+        self.signals.as_ref().map(broadcast::Sender::subscribe)
+    }
+    fn closed(&self) -> Option<CancellationToken> {
+        Some(self.closed.clone())
+    }
+    fn supports_owner_operation_permits(&self) -> bool {
+        self.manifest.protocol >= 9
+    }
+    async fn pairing_decision(
+        &self,
+        id: &str,
+        answer: semwright_types::PairingAnswer,
+    ) -> Result<()> {
+        if self.closed.is_cancelled() {
+            return Err(Error::unavailable("Driver process is disconnected"));
+        }
+        let ProtocolIo::V2(io) = &self.io else {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Driver protocol v1 cannot receive pairing decisions",
+            ));
+        };
+        if self.manifest.protocol < 9 || !self.manifest.interfaces.pairing {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Driver did not negotiate plugin pairing",
+            ));
+        }
+        answer.validate()?;
+        let decision = Request::PairingDecision {
+            id: id.to_owned(),
+            answer,
+        };
+        let mut input = io.input.lock().await;
+        write_frame(&mut *input, &decision).await
+    }
+    async fn execute(
+        &self,
+        context: &Context,
+        descriptor: &CommandDescriptor,
+        args: &Value,
+    ) -> Result<Value> {
+        self.execute_owned(context, descriptor, args, None, None)
+            .await
+    }
+    async fn execute_with_owner_scope(
+        &self,
+        context: &Context,
+        descriptor: &CommandDescriptor,
+        args: &Value,
+        owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
+    ) -> Result<Value> {
+        self.execute_owned(context, descriptor, args, owner_scope, None)
+            .await
     }
     fn emits_native_refs(&self) -> bool {
         self.interfaces.native_refs
@@ -4605,6 +5469,22 @@ impl Provider for DriverProvider {
         }
     }
     async fn shutdown(&self) -> Result<()> {
+        if self.manifest.protocol >= 9 {
+            let ProtocolIo::V2(io) = &self.io else {
+                return Err(Error::new(
+                    ErrorCode::ProtocolMismatch,
+                    "Owned driver shutdown requires protocol v2 transport",
+                )
+                .uncertain());
+            };
+            return shutdown_owned_driver(
+                io,
+                &self._owner_operations,
+                &self.closed,
+                &self.terminate,
+            )
+            .await;
+        }
         if self.closed.is_cancelled() {
             return Ok(());
         }
@@ -4717,6 +5597,195 @@ pub async fn conformance(
     })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod owned_shutdown_tests {
+    use super::*;
+    use std::process::Stdio;
+
+    // Real child/process and the production Host transport; this intentionally
+    // makes no claim about a sandbox, SDK negotiation or an application Store.
+    const CHILD: &str = r#"
+import json, os, signal, struct, sys, time
+mode = sys.argv[1]
+if mode.startswith("before-ack-"):
+    sys.exit(int(mode.rsplit("-", 1)[1]))
+header = sys.stdin.buffer.read(4)
+assert len(header) == 4
+size = struct.unpack(">I", header)[0]
+assert 0 < size < 4096
+request = json.loads(sys.stdin.buffer.read(size))
+assert request["type"] == "shutdown"
+reply = {"type": "shutdown", "id": "wrong-id" if mode == "wrong-ack" else request["id"]}
+raw = json.dumps(reply).encode()
+sys.stdout.buffer.write(struct.pack(">I", len(raw)) + raw)
+sys.stdout.buffer.flush()
+if mode == "truncated-header":
+    sys.stdout.buffer.write(b"\x00")
+elif mode == "truncated-body":
+    sys.stdout.buffer.write(struct.pack(">I", 20) + b"{")
+elif mode == "malformed-body":
+    sys.stdout.buffer.write(struct.pack(">I", 1) + b"{")
+sys.stdout.buffer.flush()
+if mode == "signal":
+    os.kill(os.getpid(), signal.SIGTERM)
+if mode == "stall":
+    time.sleep(30)
+sys.exit(23 if mode == "nonzero" else 0)
+"#;
+
+    struct ChildFixture {
+        io: V2Io,
+        owner: Arc<operation_permits::OwnerOperations>,
+        closed: CancellationToken,
+        terminate: CancellationToken,
+        monitor: tokio::task::JoinHandle<()>,
+    }
+
+    impl ChildFixture {
+        fn spawn(mode: &str) -> Self {
+            let child = Command::new("/usr/bin/python3")
+                .args(["-c", CHILD, mode])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("real bounded shutdown child");
+            let mut child = SandboxProcess::from_tokio_child(child).unwrap();
+            let input = Arc::new(Mutex::new(child.take_stdin().unwrap()));
+            let output = child.take_stdout().unwrap();
+            let pending = Arc::new(Mutex::new(BTreeMap::new()));
+            let owner = Arc::new(operation_permits::OwnerOperations::default());
+            let closed = CancellationToken::new();
+            let terminate = CancellationToken::new();
+            let (signals, _) = broadcast::channel(8);
+            spawn_v2_reader(
+                output,
+                input.clone(),
+                pending.clone(),
+                signals,
+                V2ReaderProtocol {
+                    interfaces: DriverInterfaces::default(),
+                    version: 9,
+                },
+                None,
+                None,
+                owner.clone(),
+                closed.clone(),
+                terminate.clone(),
+            );
+            let monitor_owner = owner.clone();
+            let monitor_closed = closed.clone();
+            let monitor_terminate = terminate.clone();
+            let monitor = tokio::spawn(async move {
+                observe_owned_process_exit(&mut child, &monitor_terminate, &monitor_owner).await;
+                monitor_closed.cancel();
+            });
+            Self {
+                io: V2Io { input, pending },
+                owner,
+                closed,
+                terminate,
+                monitor,
+            }
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            tokio::time::timeout(
+                Duration::from_secs(9),
+                shutdown_owned_driver(&self.io, &self.owner, &self.closed, &self.terminate),
+            )
+            .await
+            .expect("bounded production shutdown")
+        }
+
+        async fn reaped(&mut self) {
+            tokio::time::timeout(Duration::from_secs(5), &mut self.monitor)
+                .await
+                .expect("bounded child monitor")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), self.owner.wait_physical_exit())
+                .await
+                .expect("actual child exit retained independently of graceful outcome");
+        }
+    }
+
+    impl Drop for ChildFixture {
+        fn drop(&mut self) {
+            self.terminate.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn real_child_ack_eof_zero_exit_is_graceful() {
+        let mut child = ChildFixture::spawn("zero");
+        child.shutdown().await.unwrap();
+        assert!(child.owner.shutdown_acknowledged().unwrap());
+        assert!(
+            !child.terminate.is_cancelled(),
+            "clean EOF must not force a kill"
+        );
+        child.reaped().await;
+    }
+
+    #[tokio::test]
+    async fn real_child_exit_without_ack_is_not_graceful() {
+        for mode in ["before-ack-0", "before-ack-23"] {
+            let mut child = ChildFixture::spawn(mode);
+            child.reaped().await;
+            let error = child.shutdown().await.unwrap_err();
+            assert!(!error.outcome_known, "{mode}: {error:?}");
+            assert!(!child.owner.shutdown_acknowledged().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn real_child_nonzero_or_signal_after_ack_is_not_graceful() {
+        for mode in ["nonzero", "signal"] {
+            let mut child = ChildFixture::spawn(mode);
+            let error = child.shutdown().await.unwrap_err();
+            assert!(!error.outcome_known, "{mode}: {error:?}");
+            assert!(child.owner.shutdown_acknowledged().unwrap(), "{mode}");
+            child.reaped().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn real_child_wrong_ack_or_truncated_frame_is_not_graceful() {
+        for mode in [
+            "wrong-ack",
+            "truncated-header",
+            "truncated-body",
+            "malformed-body",
+        ] {
+            let mut child = ChildFixture::spawn(mode);
+            let error = child.shutdown().await.unwrap_err();
+            assert!(!error.outcome_known, "{mode}: {error:?}");
+            assert_eq!(
+                child.owner.shutdown_acknowledged().unwrap(),
+                mode != "wrong-ack"
+            );
+            child.reaped().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn real_child_ack_without_exit_requires_emergency_cleanup() {
+        let mut child = ChildFixture::spawn("stall");
+        let error = child.shutdown().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(!error.outcome_known);
+        assert!(child.owner.shutdown_acknowledged().unwrap());
+        assert!(child.terminate.is_cancelled());
+        child.reaped().await;
+        let after_cleanup = child.shutdown().await.unwrap_err();
+        assert!(
+            !after_cleanup.outcome_known,
+            "cleanup cannot upgrade the failed shutdown"
+        );
+    }
+}
+
 #[cfg(test)]
 mod host_tool_protocol_tests {
     use super::*;
@@ -4725,10 +5794,14 @@ mod host_tool_protocol_tests {
         let (sender, _receiver) = oneshot::channel();
         PendingResponse {
             sender,
+            expects_shutdown: false,
             allows_host_tools,
+            owner_scope: None,
             session: allows_host_tools.then(|| "session-a".into()),
             cancellation: CancellationToken::new(),
             charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
+            native_mux: None,
+            voice_alignment: None,
         }
     }
 
@@ -4828,6 +5901,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn driver_failures_are_redacted_except_a_typed_shared_data_refusal() {
+        let failure = |error: Error| {
+            DriverProvider::execution_result(
+                Response::Failure {
+                    id: "1".into(),
+                    error,
+                },
+                "1",
+            )
+            .unwrap_err()
+        };
+        let refusal = semwright_types::SharedDataRefusal {
+            rna_type: "Material".into(),
+            name: "Wood".into(),
+            objects: vec!["Chair.001".into(), "Chair.002".into()],
+            count: 2,
+            complete: true,
+            hint: semwright_types::SharedDataHint::Copy,
+        };
+
+        // The message is rebuilt from the typed detail, not copied from the driver.
+        let mut sent = refusal.clone().into_error().unwrap();
+        let expected = sent.message.clone();
+        sent.message = "driver text".into();
+        sent.candidates = vec!["driver candidate".into()];
+        let public = failure(sent.clone());
+        assert_eq!(public.code, ErrorCode::Conflict);
+        assert_eq!(public.message, expected);
+        assert_eq!(public.candidates, ["Chair.001", "Chair.002"]);
+        assert!(public.outcome_known);
+        assert!(public.shared_data.is_none());
+
+        // A refused save says why, also without the driver's text.
+        let reason = semwright_types::FileRefusal::ChangedOnDisk;
+        let mut sent_file = reason.into_error();
+        sent_file.message = "driver text".into();
+        let public = failure(sent_file.clone());
+        assert_eq!(public.code, ErrorCode::Conflict);
+        assert_eq!(public.message, reason.into_error().message);
+        assert!(public.outcome_known);
+        assert!(public.file_refusal.is_none());
+        let mut file_other_code = sent_file.clone();
+        file_other_code.code = ErrorCode::BackendFailed;
+
+        // Everything else stays redacted with an uncertain outcome.
+        let mut other_code = sent.clone();
+        other_code.code = ErrorCode::BackendFailed;
+        let mut out_of_bounds = sent.clone();
+        out_of_bounds.shared_data.as_mut().unwrap().count = 5000;
+        for error in [
+            Error::new(ErrorCode::Conflict, "driver text"),
+            other_code,
+            out_of_bounds,
+            sent.uncertain(),
+            file_other_code,
+            sent_file.uncertain(),
+        ] {
+            let public = failure(error);
+            assert_eq!(
+                public.message,
+                "Driver reported an error; untrusted payload was redacted"
+            );
+            assert!(public.candidates.is_empty());
+            assert!(!public.outcome_known);
+            assert!(public.shared_data.is_none());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_host_tool_cpu_limit_respects_sandbox_floor_without_changing_wall_deadline() {
@@ -4909,6 +6051,7 @@ mod tests {
             dependencies: vec![],
             nvidia_gpu: true,
             resources: Some(resources),
+            windows_lpac: Vec::new(),
         };
         assert!(apply_linux_gpu_tool_resources(&mut spec, &contract).is_err());
         assert_eq!(
@@ -5226,5 +6369,97 @@ mod tests {
         assert!(verify_owned_executable(&path, &hex::encode(Sha256::digest(body))).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(verify_owned_executable(&path, &"0".repeat(64)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod owner_operation_pending_tests {
+    use super::*;
+    struct NoGrant;
+    impl OwnerOperationAuthority for NoGrant {
+        fn acquire(&self) -> Result<Box<dyn semwright_backend_api::provider::OwnerOperationLease>> {
+            Err(Error::new(
+                ErrorCode::Unsupported,
+                "test authority does not grant",
+            ))
+        }
+    }
+    #[tokio::test]
+    async fn duplicate_pending_request_keeps_original_owner_and_receiver() {
+        let (writer, _reader) = tokio::io::duplex(8192);
+        let input: SandboxStdin = Box::new(writer);
+        let io = V2Io {
+            input: Arc::new(Mutex::new(input)),
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        let owner: Arc<dyn OwnerOperationAuthority> = Arc::new(NoGrant);
+        let request = Request::Execute {
+            id: id.into(),
+            command: "fixture.apply".into(),
+            descriptor_sha256: "0".repeat(64),
+            args: serde_json::json!({}),
+            context: Some(DriverRequestContext {
+                session: "fedcba9876543210fedcba9876543210".into(),
+                native_target: None,
+            }),
+        };
+        let mut first = io
+            .begin_with_owner_scope(&request, id, Some(owner.clone()))
+            .await
+            .unwrap();
+        let duplicate = io
+            .begin_with_owner_scope(&request, id, Some(Arc::new(NoGrant)))
+            .await;
+        assert!(matches!(duplicate, Err(ref e) if e.code == ErrorCode::Conflict));
+        assert!(matches!(
+            first.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        {
+            let pending = io.pending.lock().await;
+            let original = pending.get(id).unwrap();
+            assert!(original.allows_host_tools);
+            assert!(Arc::ptr_eq(original.owner_scope.as_ref().unwrap(), &owner));
+        }
+        io.cancel_pending(id).await;
+        assert!(first.await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod pending_request_custody_regression_tests {
+    use super::*;
+    #[tokio::test]
+    async fn duplicate_pending_request_keeps_original_receiver() {
+        let (writer, _reader) = tokio::io::duplex(8192);
+        let input: SandboxStdin = Box::new(writer);
+        let io = V2Io {
+            input: Arc::new(Mutex::new(input)),
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        let request = Request::Execute {
+            id: id.into(),
+            command: "fixture.apply".into(),
+            descriptor_sha256: "0".repeat(64),
+            args: serde_json::json!({}),
+            context: Some(DriverRequestContext {
+                session: "fedcba9876543210fedcba9876543210".into(),
+                native_target: None,
+            }),
+        };
+        let mut first = io.begin(&request, id).await.unwrap();
+        let duplicate = io.begin(&request, id).await;
+        assert!(matches!(duplicate, Err(ref error) if error.code == ErrorCode::Conflict));
+        match first.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                panic!("duplicate admission closed the original response channel");
+            }
+            Ok(_) => panic!("a response appeared without any peer response"),
+        }
+        io.cancel_pending(id).await;
+        assert!(first.await.is_err());
     }
 }
