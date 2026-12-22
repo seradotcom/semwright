@@ -1,7 +1,7 @@
 use crate::{
-    ApiSchema, CollectionSchema, ContractError, Digest, MAX_ARRAY_ELEMENTS, MAX_BULK_BYTES,
-    MAX_STRING_VALUE_BYTES, MemberId, MemberIdentity, NodeAddress, PropertyClass, PropertySchema,
-    Result, ValueKind, ValueSpec, check, content_key, identifier, invalid,
+    ApiSchema, CollectionSchema, ConstructorSchema, ContractError, Digest, MAX_ARRAY_ELEMENTS,
+    MAX_BULK_BYTES, MAX_STRING_VALUE_BYTES, MemberId, MemberIdentity, NodeAddress, PropertyClass,
+    PropertySchema, Result, ValueKind, ValueSpec, check, content_key, identifier, invalid,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -45,10 +45,17 @@ pub enum EffectOp {
         /// `None` clears the relation.
         target: Option<NodeAddress>,
     },
+    /// Creates a document-level node with one of the root's derived constructors.
+    /// Applications that need related content at creation time (an object and its data)
+    /// pass it as constructor arguments. Without `constructor`, the root's first one.
     CreateNode {
         root: String,
         key: String,
         kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        constructor: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, ParamValue>,
     },
     RemoveNode {
         root: String,
@@ -204,29 +211,29 @@ impl EffectOp {
                 )?;
                 Ok(key(app, &format!("{node_type}.{property}"), "relate"))
             }
-            Self::CreateNode { root, key: k, kind } | Self::RemoveNode { root, key: k, kind } => {
-                content_key(k, "node key")?;
-                let collection = schema
-                    .root(root)
-                    .ok_or_else(|| invalid(format!("unknown root {root}")))?;
-                check(
-                    schema.type_schema(kind).is_some()
-                        && schema.is_subtype(kind, &collection.element_type),
-                    format!("{kind} cannot live in root {root}"),
-                )?;
-                let creating = matches!(self, Self::CreateNode { .. });
-                if creating {
-                    check(
-                        !collection.constructors.is_empty(),
-                        format!("root {root} has no derived constructor"),
-                    )?;
-                } else {
-                    check(
-                        collection.removable,
-                        format!("root {root} is not removable"),
-                    )?;
+            Self::CreateNode {
+                root,
+                key: k,
+                kind,
+                constructor,
+                params,
+            } => {
+                let collection = root_for(schema, root, k, kind)?;
+                let ctor = match constructor {
+                    Some(id) => collection.constructors.iter().find(|c| &c.id == id),
+                    None => collection.constructors.first(),
                 }
-                Ok(key(app, kind, if creating { "create" } else { "remove" }))
+                .ok_or_else(|| invalid(format!("root {root} has no such derived constructor")))?;
+                let verb = constructor_arguments(ctor, params, "create")?;
+                Ok(key(app, kind, &verb))
+            }
+            Self::RemoveNode { root, key: k, kind } => {
+                let collection = root_for(schema, root, k, kind)?;
+                check(
+                    collection.removable,
+                    format!("root {root} is not removable"),
+                )?;
+                Ok(key(app, kind, "remove"))
             }
             Self::AddMember {
                 collection,
@@ -250,32 +257,7 @@ impl EffectOp {
                     (MemberIdentity::Positional, None) => {}
                     _ => return Err(invalid("member key must match collection identity")),
                 }
-                for name in params.keys() {
-                    check(
-                        ctor.params.iter().any(|p| &p.id == name),
-                        format!("{constructor}: unknown parameter {name}"),
-                    )?;
-                }
-                for param in &ctor.params {
-                    let at = format!("{constructor}({})", param.id);
-                    match (params.get(&param.id), &param.value, &param.reference) {
-                        (None, _, _) => check(!param.required, format!("{at}: required"))?,
-                        (Some(ParamValue::Value(v)), Some(spec), None) => {
-                            check_value(spec, v, &at)?
-                        }
-                        (Some(ParamValue::Reference(address)), None, Some(_)) => {
-                            address.validate()?
-                        }
-                        _ => return Err(invalid(format!("{at}: wrong argument form"))),
-                    }
-                }
-                let verb = match &ctor.variant_param {
-                    Some(variant) => match params.get(variant) {
-                        Some(ParamValue::Value(Value::String(v))) => format!("add[{v}]"),
-                        _ => return Err(invalid(format!("{constructor}: variant missing"))),
-                    },
-                    None => "add".to_owned(),
-                };
+                let verb = constructor_arguments(ctor, params, "add")?;
                 Ok(key(
                     app,
                     &format!("{}.{}", collection.owner_type, collection.collection),
@@ -367,6 +349,55 @@ impl EffectOp {
     }
 }
 
+fn root_for<'a>(
+    schema: &'a ApiSchema,
+    root: &str,
+    node_key: &str,
+    kind: &str,
+) -> Result<&'a CollectionSchema> {
+    content_key(node_key, "node key")?;
+    let collection = schema
+        .root(root)
+        .ok_or_else(|| invalid(format!("unknown root {root}")))?;
+    check(
+        schema.type_schema(kind).is_some() && schema.is_subtype(kind, &collection.element_type),
+        format!("{kind} cannot live in root {root}"),
+    )?;
+    Ok(collection)
+}
+
+/// Checks arguments against a derived constructor and returns the operation verb,
+/// qualified by the variant parameter when the constructor declares one.
+fn constructor_arguments(
+    ctor: &ConstructorSchema,
+    params: &BTreeMap<String, ParamValue>,
+    verb: &str,
+) -> Result<String> {
+    let constructor = &ctor.id;
+    for name in params.keys() {
+        check(
+            ctor.params.iter().any(|p| &p.id == name),
+            format!("{constructor}: unknown parameter {name}"),
+        )?;
+    }
+    for param in &ctor.params {
+        let at = format!("{constructor}({})", param.id);
+        match (params.get(&param.id), &param.value, &param.reference) {
+            (None, _, _) => check(!param.required, format!("{at}: required"))?,
+            (Some(ParamValue::Value(v)), Some(spec), None) => check_value(spec, v, &at)?,
+            (Some(ParamValue::Reference(address)), None, Some(_)) => address.validate()?,
+            _ => return Err(invalid(format!("{at}: wrong argument form"))),
+        }
+    }
+    match &ctor.variant_param {
+        Some(variant) => match params.get(variant) {
+            Some(ParamValue::Value(Value::String(v))) => Ok(format!("{verb}[{v}]")),
+            _ => Err(invalid(format!("{constructor}: variant missing"))),
+        },
+        None => Ok(verb.to_owned()),
+    }
+}
+
 fn key(app: &str, subject: &str, verb: &str) -> OperationKey {
     OperationKey(format!("{app}:{subject}:{verb}"))
 }
@@ -450,6 +481,19 @@ fn check_array(
     }
 }
 
+/// Integer bounds are validated as integral and within 64 bits, so the cast is exact.
+fn integral_bound(bound: f64, at: &str) -> Result<i128> {
+    check(
+        bound.fract() == 0.0 && bound.abs() <= INTEGER_BOUND_LIMIT,
+        format!("{at}: integer bound must be integral and within 64 bits"),
+    )?;
+    Ok(bound as i128)
+}
+
+/// 2^64: every integral f64 up to it converts to i128 exactly, and every i64 or u64
+/// value lies within it.
+pub(crate) const INTEGER_BOUND_LIMIT: f64 = 18_446_744_073_709_551_616.0;
+
 fn check_scalar(spec: &ValueSpec, kind: ValueKind, value: &Value, at: &str) -> Result<()> {
     let number = match kind {
         ValueKind::Bool => {
@@ -459,8 +503,23 @@ fn check_scalar(spec: &ValueSpec, kind: ValueKind, value: &Value, at: &str) -> R
         ValueKind::Int => {
             let n = value
                 .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
                 .ok_or_else(|| invalid(format!("{at}: expected integer")))?;
-            Some(n as f64)
+            // Compared as integers: an f64 cannot tell neighbours apart above 2^53.
+            if let Some(min) = spec.min {
+                check(
+                    n >= integral_bound(min, at)?,
+                    format!("{at}: below minimum {min}"),
+                )?;
+            }
+            if let Some(max) = spec.max {
+                check(
+                    n <= integral_bound(max, at)?,
+                    format!("{at}: above maximum {max}"),
+                )?;
+            }
+            None
         }
         ValueKind::Float => Some(
             value
