@@ -2,6 +2,7 @@
 
 use semwright_backend_api::{Backend, Context};
 use semwright_platform_windows::Windows;
+use semwright_registry::Registry;
 use semwright_types::{ErrorCode, NativeTarget, unique_id};
 use serde_json::{Value, json};
 use std::{sync::mpsc, thread, time::Duration};
@@ -455,6 +456,22 @@ fn native_ref(value: &Value) -> NativeTarget {
     serde_json::from_value(value["ref"]["$ref"].clone()).expect("native target marker")
 }
 
+/// `value` as a client gets it: the broker replaces each native reference with a public one.
+fn with_public_refs(value: &Value) -> Value {
+    match value {
+        Value::Object(map) if map.contains_key("$ref") => {
+            json!(format!("ui:{}", "0".repeat(32)))
+        }
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), with_public_refs(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Value::Array(items) => items.iter().map(with_public_refs).collect(),
+        other => other.clone(),
+    }
+}
+
 fn find_node(snapshot: &Value, predicate: impl Fn(&Value) -> bool) -> &Value {
     snapshot["nodes"]
         .as_array()
@@ -491,6 +508,25 @@ async fn real_win32_fixture_exercises_uia_without_pixel_fallback() {
     let (snapshot, hit_point) =
         snapshot_with_owned_hit_point(&backend, &ctx, &window_target, hwnd).await;
     assert_eq!(snapshot["partial"], false);
+
+    let registry = Registry::builtin().expect("registry");
+    registry
+        .validate_output("ui.snapshot", &with_public_refs(&snapshot))
+        .expect("a window snapshot keeps the published contract");
+    let of_application = backend
+        .execute(
+            &ctx,
+            "ui.snapshot",
+            &json!({"app":format!("pid:{}", std::process::id())}),
+        )
+        .await
+        .expect("snapshot of one application");
+    find_node(&of_application, |node| {
+        node["role"] == "button" && node["name"] == "Invoke me"
+    });
+    registry
+        .validate_output("ui.snapshot", &with_public_refs(&of_application))
+        .expect("an application snapshot keeps the published contract");
 
     let button = find_node(&snapshot, |node| {
         node["role"] == "button" && node["name"] == "Invoke me"
