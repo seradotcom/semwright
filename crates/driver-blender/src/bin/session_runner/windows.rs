@@ -36,6 +36,7 @@ use windows_sys::Win32::{
 const MAX_FRAME: usize = 1_048_576;
 const MAX_BLENDER_EXECUTABLE: u64 = 1024 * 1024 * 1024;
 const NATIVE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(300);
+const KEEP_TIMEOUT: Duration = Duration::from_secs(60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -663,5 +664,11 @@ pub fn run() -> io::Result<()> {
             return Err(error);
         }
     }
+    // Nobody uses this Blender any more. It keeps a copy of what was not saved.
+    send_pipe_frame_until(
+        &staged.pipe,
+        super::KEEP_UNSAVED,
+        Instant::now() + KEEP_TIMEOUT,
+    )?;
     Ok(())
 }

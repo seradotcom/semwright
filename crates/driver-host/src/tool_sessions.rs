@@ -4,7 +4,8 @@
 //! Ending one loses the work that was never saved in it, so it ends only when the user sessions that
 //! used it are over, when the driver closes it, when its process breaks, or when it no longer
 //! answers. A command that is cancelled or takes too long does not end it, except after the person
-//! stopped all work: then it has [`STOP_FINISH`] left.
+//! stopped all work: then it has [`STOP_FINISH`] left. When nobody uses it any more, the application
+//! first gets the chance to keep that work somewhere.
 
 use super::{
     Error, ErrorCode, Request, Result, RuntimeToolSession, SandboxProcess, SandboxStdin,
@@ -19,7 +20,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{Mutex, Semaphore},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Sessions one driver may hold at once, each with its own application process.
@@ -53,6 +58,8 @@ struct Session {
     over: CancellationToken,
     /// Counts up when a request starts and when it has finished, so it is odd in between.
     work: AtomicU64,
+    /// The request the person stopped, by that count, and when it has to be done.
+    stopped: StdMutex<Option<(u64, Instant)>>,
 }
 
 impl Session {
@@ -64,11 +71,41 @@ impl Session {
         *lock(&self.ends)
     }
     async fn reap(&self) {
+        self.end(None).await;
+    }
+    /// Stop the process. With `grace`, it hears first that its input is over, and has that long to
+    /// finish what it is doing, keep what was not saved, and exit by itself.
+    async fn end(&self, grace: Option<Duration>) {
+        // Read first: a request that lets go of the channel counts as finished.
+        let work = self.work.load(Ordering::SeqCst);
+        let stopped = lock(&self.stopped).filter(|(at_work, _)| *at_work == work);
         // Whoever waits for an answer lets go of the channel first.
         self.over.cancel();
         let mut channel = self.channel.lock().await;
-        let _ = channel.process.kill().await;
-        let _ = channel.process.wait().await;
+        let Channel {
+            process,
+            stdin,
+            stdout,
+        } = &mut *channel;
+        if let Some(grace) = grace {
+            *stdin = Box::new(tokio::io::sink());
+            let _ = tokio::time::timeout(grace, async {
+                // A request the person stopped has no more time than before. Its answer says it is done.
+                if let Some((_, until)) = stopped
+                    && tokio::time::timeout_at(until, stdout.read_u8())
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                // An answer that nobody reads must not hold it up.
+                let _ = tokio::io::copy(stdout, &mut tokio::io::sink()).await;
+                let _ = process.wait().await;
+            })
+            .await;
+        }
+        let _ = process.kill().await;
+        let _ = process.wait().await;
     }
 }
 
@@ -108,6 +145,9 @@ pub(super) struct Sessions {
     ended: StdMutex<VecDeque<String>>,
     /// Why the Host itself turned a request down, for the caller to read.
     refused: StdMutex<BTreeMap<String, Error>>,
+    /// Applications that may take their time to end. They no longer count as open, so one user
+    /// session after the other could otherwise leave any number of them behind.
+    ending: Arc<Semaphore>,
     /// The driver's input, to tell it which sessions are over.
     driver: Arc<Mutex<SandboxStdin>>,
     runtime: tokio::runtime::Handle,
@@ -120,6 +160,7 @@ impl Sessions {
             entries: StdMutex::default(),
             ended: StdMutex::default(),
             refused: StdMutex::default(),
+            ending: Arc::new(Semaphore::new(MAX_SESSIONS)),
             driver,
             runtime: tokio::runtime::Handle::current(),
         })
@@ -200,6 +241,7 @@ impl Sessions {
             users: StdMutex::new(user.iter().cloned().collect()),
             over: CancellationToken::new(),
             work: AtomicU64::new(0),
+            stopped: StdMutex::default(),
         });
         let (inserted, ended) = {
             let mut entries = lock(&self.entries);
@@ -370,7 +412,16 @@ impl Sessions {
         user.is_some_and(|user| lock(&self.ended).iter().any(|ended| ended == user))
     }
 
-    /// A user session is over: stop the applications that only it was using, and tell the driver.
+    /// Nobody uses this application any more. It may finish and keep its work before it ends.
+    fn retire(&self, session: Arc<Session>) {
+        let ending = self.ending.clone();
+        self.runtime.spawn(async move {
+            let place = ending.try_acquire();
+            session.end(place.is_ok().then_some(FINISH)).await;
+        });
+    }
+
+    /// A user session is over: end the applications that only it was using, and tell the driver.
     pub fn end_user(&self, user: &str) {
         let mut ended = Vec::new();
         let mut entries = lock(&self.entries);
@@ -392,9 +443,9 @@ impl Sessions {
         });
         drop(entries);
         for (id, session) in ended {
+            self.retire(session);
             let driver = self.driver.clone();
             self.runtime.spawn(async move {
-                session.reap().await;
                 // A driver that asked for no close ignores the unknown request ID.
                 let notice = Request::ToolSessionClosed {
                     id: unique_id(),
@@ -418,8 +469,11 @@ impl Sessions {
                 continue;
             }
             let session = session.clone();
+            let until = Instant::now() + STOP_FINISH;
+            // For when its chat ends before that.
+            *lock(&session.stopped) = Some((work, until));
             self.runtime.spawn(async move {
-                tokio::time::sleep(STOP_FINISH).await;
+                tokio::time::sleep_until(until).await;
                 // Its entry stays, so the next request of the driver hears what was lost.
                 if session.work.load(Ordering::SeqCst) == work {
                     session.reap().await;
@@ -447,7 +501,7 @@ async fn end_when_idle(sessions: Weak<Sessions>, id: String, mut at: Instant) {
             entries.remove(&id)
         };
         if let Some(session) = ended {
-            session.reap().await;
+            sessions.retire(session);
         }
         return;
     }

@@ -49,6 +49,28 @@ def _document_opened(*_):
 
 bpy.app.handlers.load_post.append(_document_opened)
 
+
+class Unsaved:
+    """Whether the scene changed after it was last opened or saved. Blender keeps no such mark while
+    it runs in the background, and saves nothing when it ends there."""
+
+    def __init__(self):
+        self.path = None
+        self.settled = semantic.generation
+
+    def settle(self, path):
+        self.path = path
+        self.settled = semantic.generation
+
+    def keep(self):
+        """Copy the unsaved scene to the recovery folder. Nothing is written when all is saved."""
+        if self.settled == semantic.generation:
+            return None
+        return commands.keep_unsaved(self.path)
+
+
+unsaved = Unsaved()
+
 # Fixed professional operations: command -> (method, required args, optional args).
 OPERATION_COMMANDS = {
     "driver.blender.modifier.apply": (operations.modifier_apply, {"ref"}, set()),
@@ -429,6 +451,7 @@ def summary():
         "available_addons": len(modules),
         "enabled_addons": len(enabled),
         "features": features(),
+        "recovery_copies": commands.recovery_copies()[:5],
         "arbitrary_python": False,
         "generic_operator_invoke": False,
     }
@@ -472,6 +495,8 @@ def dispatch(command, args):
         raise CommandError("InvalidArgument", "Blender driver request is malformed")
     if command.startswith("driver.blender._authoring."):
         return authoring.dispatch(command[len("driver.blender._authoring."):], args)
+    if command == "driver.blender._session.keep":
+        return {"kept": unsaved.keep()}
     if command == "driver.blender._session.opened":
         return still_opens.tried(args["result"])
     if command == "driver.blender.file.still_opens":
@@ -1014,6 +1039,15 @@ def dispatch(command, args):
             "driver.blender.file.open",
         }:
             semantic.changed()
+        if command in {
+            "driver.blender.file.open", "driver.blender.file.save",
+            "driver.blender.file.save_current", "driver.blender.file.save_new",
+        }:
+            unsaved.settle(args["path"])
+        if command == "driver.blender.file.open":
+            newer = commands.recovery_copies(args["path"])
+            if newer:
+                data["recovery_copy"] = newer[0]
         return data
     raise CommandError("Unsupported", "Command is outside the Blender driver namespace")
 

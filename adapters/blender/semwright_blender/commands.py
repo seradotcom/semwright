@@ -5,15 +5,23 @@ import hashlib
 import struct
 import tempfile
 import os
+import re
 import secrets
 import shutil
 import stat
+import time
 from pathlib import Path
 
 from .validation import CommandError, ensure_nodes, validate
 from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
+
+# Copies of work that nobody saved go here, inside the workspace. Semwright never deletes one, so it
+# writes no more of them once they take this much space.
+RECOVERY_FOLDER = "semwright-recovery"
+RECOVERY_BYTES = 2 << 30
+RECOVERY_NAME = re.compile(r"(.+)-\d{8}-\d{6}Z-[0-9a-f]{4}\.blend", re.DOTALL)
 
 
 def canonical_existing(path):
@@ -666,6 +674,39 @@ class Commands:
             scene.render.image_settings.file_format = previous_format
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary)
+
+    def keep_unsaved(self, path):
+        """Save the open scene, which came from `path` if from any file, to the recovery folder."""
+        folder = self.workspace.root / RECOVERY_FOLDER
+        folder.mkdir(exist_ok=True)
+        name = Path(path).name if path else "untitled.blend"
+        copied = RECOVERY_NAME.fullmatch(name)
+        stem = copied.group(1) if copied else Path(name).stem
+        stem = stem.encode()[:120].decode(errors="ignore")
+        when = time.strftime("%Y%m%d-%H%M%SZ", time.gmtime())
+        args = {"path": f"{RECOVERY_FOLDER}/{stem}-{when}-{secrets.token_hex(2)}.blend"}
+        self.workspace.path(args["path"], ".blend")
+        if sum(entry.stat(follow_symlinks=False).st_size for entry in os.scandir(folder)) >= RECOVERY_BYTES:
+            raise CommandError("ResourceExhausted", "The recovery folder is full")
+        # The copies belong in no Git history, and Godot must not import them.
+        for name, text in ((".gitignore", "*\n"), (".gdignore", "")):
+            with contextlib.suppress(FileExistsError), open(folder / name, "x") as marker:
+                marker.write(text)
+        return self.save_new(args)["path"]
+
+    def recovery_copies(self, path=None):
+        """The copies in the recovery folder, newest first. With `path`, those of a file with that
+        name that are newer than it."""
+        found = []
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(self.workspace.root / RECOVERY_FOLDER):
+                copied = RECOVERY_NAME.fullmatch(entry.name)
+                if copied and (path is None or copied.group(1) == Path(path).stem):
+                    found.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name))
+            if path is not None:
+                saved = os.stat(self.workspace.root / path).st_mtime_ns
+                found = [copy for copy in found if copy[0] > saved]
+        return [f"{RECOVERY_FOLDER}/{name}" for _, name in sorted(found, reverse=True)]
 
     def export_glb(self, args):
         """One fixed exporter, a closed collection and a new atomic artifact."""

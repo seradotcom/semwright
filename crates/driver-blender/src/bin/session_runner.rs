@@ -10,6 +10,10 @@ mod second_blender;
 #[path = "session_runner/windows.rs"]
 mod windows;
 
+/// Only this runner sends it, when the Host ends its input. The driver has no such command.
+#[cfg(any(target_os = "linux", windows))]
+const KEEP_UNSAVED: &[u8] = br#"{"command":"driver.blender._session.keep","args":{}}"#;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::second_blender::{self, Tried};
@@ -424,6 +428,7 @@ mod linux {
     const NATIVE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(300);
     const NATIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+    const KEEP_TIMEOUT: Duration = Duration::from_secs(60);
 
     fn socket_remaining(deadline: Instant) -> io::Result<Duration> {
         deadline
@@ -794,6 +799,8 @@ mod linux {
                 return Err(error);
             }
         }
+        // Nobody uses this Blender any more. It keeps a copy of what was not saved.
+        send_socket_frame_until(&socket, super::KEEP_UNSAVED, Instant::now() + KEEP_TIMEOUT)?;
         Ok(())
     }
     #[cfg(test)]
