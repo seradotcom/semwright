@@ -51,10 +51,16 @@ other datablocks:
   it reaches the client while other driver error text stays redacted. Nothing was changed, so the
   outcome is known and a session permission stays active.
 
+The guard covers these generic writes. Some commands with one purpose, such as `vertex_group.add`,
+`shape_key.add` and `mesh.geometry.replace`, still change shared data without a refusal.
+
 The numbers that hold a mesh or a set of curves together (which corners a face has, which vertices
-an edge joins, where each curve starts) are refused by `semantic.property.set/reset`: Blender does
-not check them, and a file saved with a wrong one may not open again. Change geometry with the mesh
-and curve commands. Flags that Blender only uses while it runs are refused too.
+an edge joins, where each curve starts and of which type it is) are refused by
+`semantic.property.set/reset`: Blender does not check them, and a file saved with a wrong one may not
+open again. Change geometry with the mesh and curve commands. The attributes `resolution`,
+`nurbs_order` and `knots_mode` of hair curves only take numbers that Blender can use, and no other
+attribute can be renamed to one of these names. Flags that Blender only uses while it runs are
+refused too.
 
 Data linked from another .blend file is never changed, also when the ref starts at a local Object
 that uses it.

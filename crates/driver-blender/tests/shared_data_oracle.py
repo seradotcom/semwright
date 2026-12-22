@@ -612,6 +612,33 @@ def test_geometry_structure_is_not_written_number_by_number():
     offsets = child(ref("hair_curves", "Fur"), "curve_offset_data")
     expect_error("Unsupported", store.property_set, offsets, "value", 9)
     assert [offset.value for offset in curves.curve_offset_data] == [0, 4, 8]
+    # The type of each curve also decides which numbers Blender keeps for it. The others have a range.
+    store.hair_curves_set_types(ref("hair_curves", "Fur"), "NURBS", [0, 1])
+    value = lambda name: child(child(ref("hair_curves", "Fur"), "attributes", name), "data")
+    before = [item.value for item in curves.attributes["curve_type"].data]
+    for number in (0, 9, -1):
+        expect_error("Unsupported", store.property_set, value("curve_type"), "value", number)
+    expect_error("Unsupported", store.property_reset, value("curve_type"), "value")
+    assert [item.value for item in curves.attributes["curve_type"].data] == before
+    for name, kind, good, wrong in (
+        ("nurbs_order", "INT8", 4, (-1, 0, 100)), ("knots_mode", "INT8", 2, (-1, 4)), ("resolution", "INT", 24, (-1, 0, 2**31 - 1)),
+    ):
+        if curves.attributes.get(name) is None:
+            curves.attributes.new(name, kind, "CURVE")
+        store.changed()
+        store.property_set(value(name), "value", good)
+        for number in wrong:
+            expect_error("InvalidArgument", store.property_set, value(name), "value", number)
+        assert curves.attributes[name].data[0].value == good
+    curves.attributes.remove(curves.attributes["knots_mode"])
+    curves.attributes.new("mine", "INT8", "CURVE")
+    store.changed()
+    mine = child(ref("hair_curves", "Fur"), "attributes", "mine")
+    for name in ("curve_type", "knots_mode"):
+        expect_error("Unsupported", store.rename, mine, name)
+        expect_error("Unsupported", store.property_set, mine, "name", name)
+    store.rename(mine, "yours")
+    assert curves.attributes.get("yours") is not None and curves.attributes.get("knots_mode") is None
 
     # Ordinary content of the same parts is still written.
     store.property_set(child(mesh(), "polygons"), "use_smooth", True, allow_shared=True)
@@ -641,7 +668,7 @@ def test_linked_data_is_not_changed_through_an_object():
     store.changed()
     assert armature.library is not None and crate.library is not None
     before = dump(armature), dump(crate)
-    rig, box = lambda: ref("objects", "Rig.001"), lambda: ref("objects", "Crate.001")
+    box = lambda: ref("objects", "Crate.001")
     lid = lambda: child(box(), "vertex_groups", "Lid")
     denied = lambda *call: expect_error("PolicyDenied", *call)
     denied(store.rename, pose_bone(), "Skull")

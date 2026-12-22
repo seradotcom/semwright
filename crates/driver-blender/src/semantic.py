@@ -83,7 +83,10 @@ GEOMETRY_STRUCTURE = {
     ("MeshEdge", "vertices"), ("MeshLoop", "edge_index"), ("MeshLoop", "vertex_index"),
     ("MeshPolygon", "loop_start"), ("MeshPolygon", "loop_total"), ("MeshPolygon", "vertices"),
 }
-GEOMETRY_STRUCTURE_ATTRIBUTES = {".corner_edge", ".corner_vert", ".edge_verts"}
+GEOMETRY_STRUCTURE_ATTRIBUTES = {".corner_edge", ".corner_vert", ".edge_verts", "curve_type"}
+# Numbers of curves that Blender uses without checking them, with the first and the last that it can
+# use. Any other can close Blender when the curves are drawn or saved.
+CURVE_ATTRIBUTE_LIMITS = {"knots_mode": (0, 3), "nurbs_order": (1, 64), "resolution": (1, 1024)}
 GEOMETRY_STRUCTURE_RELATIONS = {"curve_offset_data", "curve_offsets"}
 UNCOPYABLE_ROOTS = {
     "objects": "Object copies need collection membership; use driver.blender.semantic.object.create",
@@ -766,6 +769,7 @@ class SemanticStore:
             if existing is not None and existing is not item:
                 raise SemanticError("Conflict", "Datablock name already exists; implicit suffixing is forbidden")
         old_name = str(getattr(item, "name", ""))
+        _require_free_attribute_name(path, old_name, new_name)
         try:
             item.name = new_name
         except Exception as error:
@@ -3374,7 +3378,7 @@ class SemanticStore:
         return {"ref": self._ref(root, name, path), "property": property_id, "value": value, "descriptor": _property_descriptor(prop, owner_identifier, item, self.bpy)}
 
     def property_set(self, reference, property_id, value):
-        _require_not_geometry_structure(self, reference, property_id)
+        _require_not_geometry_structure(self, reference, property_id, value)
         root, name, path, item = self._resolve(reference)
         rna = getattr(item, "bl_rna", None)
         prop = rna.properties.get(property_id) if rna is not None else None
@@ -3394,7 +3398,7 @@ class SemanticStore:
         return {"ref": self._ref(root, name, path), "property": property_id, "value": _serialize(getattr(item, property_id), prop), "changed": True, "generation": self.generation}
 
     def property_reset(self, reference, property_id):
-        _require_not_geometry_structure(self, reference, property_id)
+        _require_not_geometry_structure(self, reference, property_id, 0)
         root, name, path, item = self._resolve(reference)
         rna = getattr(item, "bl_rna", None)
         prop = rna.properties.get(property_id) if rna is not None else None
@@ -4375,19 +4379,30 @@ def _write_owner(store, reference, property_id=None):
     return owner, None
 
 
-def _require_not_geometry_structure(store, reference, property_id):
-    """Refuse a raw write to the numbers that hold a mesh or a set of curves together."""
-    item = None
+def _require_not_geometry_structure(store, reference, property_id, value):
+    """Refuse a raw write to the numbers that hold a mesh or a set of curves together, and one that
+    curves cannot use."""
+    item = attribute = None
     structural = False
     for step, item in _walk(store, reference):
-        if step is not None and (
-            step[1] in GEOMETRY_STRUCTURE_RELATIONS
-            or (step[1] == "attributes" and _text(getattr(item, "name", ""), 64) in GEOMETRY_STRUCTURE_ATTRIBUTES)
-        ):
-            structural = True
+        if step is not None and step[1] == "attributes":
+            attribute = _text(getattr(item, "name", ""), 64)
+        structural |= step is not None and step[1] in GEOMETRY_STRUCTURE_RELATIONS
     kind = getattr(getattr(item, "bl_rna", None), "identifier", "")
-    if structural or (kind, property_id) in GEOMETRY_STRUCTURE:
+    if structural or attribute in GEOMETRY_STRUCTURE_ATTRIBUTES or (kind, property_id) in GEOMETRY_STRUCTURE:
         raise SemanticError("Unsupported", "The structure of a mesh or of curves changes only through their geometry commands")
+    if attribute is not None and property_id == "name":
+        raise SemanticError("Unsupported", "Attributes are renamed with driver.blender.semantic.rename")
+    if attribute in CURVE_ATTRIBUTE_LIMITS and property_id == "value" and isinstance(item.id_data, _rna_type(store, "Curves")):
+        first, last = CURVE_ATTRIBUTE_LIMITS[attribute]
+        if isinstance(value, (int, float)) and not first <= value <= last:
+            raise SemanticError("InvalidArgument", f"Curves can only use a {attribute} from {first} to {last}")
+
+
+def _require_free_attribute_name(path, old_name, new_name):
+    """Refuse to turn an attribute into one of those above, or one of those into another."""
+    if path and path[-1][1] == "attributes" and {old_name, new_name} & {*GEOMETRY_STRUCTURE_ATTRIBUTES, *CURVE_ATTRIBUTE_LIMITS}:
+        raise SemanticError("Unsupported", "Blender gives this attribute name a meaning of its own")
 
 
 def _affected_objects(store, owner):
