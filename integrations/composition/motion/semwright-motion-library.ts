@@ -4,7 +4,7 @@
  * pixels, so they need neither WebGL nor a GPU inside the render sandbox.
  */
 import type {Node} from '@motion-canvas/2d';
-import {createSignal} from '@motion-canvas/core';
+import {BBox,createSignal} from '@motion-canvas/core';
 import type {TimingFunction} from '@motion-canvas/core';
 
 function check(value:unknown,message:string):asserts value{if(!value)throw new Error(message);}
@@ -287,7 +287,12 @@ function runEffects(node:Node,context:CanvasRenderingContext2D,canvas:HTMLCanvas
  return result;
 }
 
-type Hooks={requiresCache:()=>boolean;renderFromSource:(context:CanvasRenderingContext2D,source:HTMLCanvasElement,x:number,y:number)=>void};
+/** How far past the frame, in authored pixels, an effect needs its source to be drawn. */
+function reach(kind:PixelEffectKind,v:Values){return kind==='liquid_glass'?v.bezel:spill(kind,v);}
+/** Bounds the extra buffer that a zoomed effect can request, in canvas pixels per side. */
+const MAX_OVERSCAN=1024;
+
+type Hooks={requiresCache:()=>boolean;worldSpaceCacheBBox:()=>BBox;renderFromSource:(context:CanvasRenderingContext2D,source:HTMLCanvasElement,x:number,y:number)=>void};
 /** Attach a validated effect stack to one node; the first entry runs first. */
 export function installPixelEffects(node:Node,effects:readonly PixelEffect[]){
  check(effects.length>0&&effects.length<=4&&!installations.has(node),'invalid pixel effect stack');
@@ -302,15 +307,24 @@ export function installPixelEffects(node:Node,effects:readonly PixelEffect[]){
  }
  installations.set(node,stack);
  const installed=[...stack.values()];
- const padding=node.cachePadding();
- node.cachePadding(()=>padding.addScalar(installed.reduce((sum,effect)=>{
+ const total=(measure:(kind:PixelEffectKind,values:Values)=>number)=>installed.reduce((sum,effect)=>{
   const values:Values={};for(const name in effect.values)values[name]=effect.values[name]();
-  return sum+spill(effect.kind,values);
- },0)));
- // Both methods are part of the pinned 3.17.2 Node render path.
+  return sum+measure(effect.kind,values);
+ },0);
+ const padding=node.cachePadding();
+ node.cachePadding(()=>padding.addScalar(total(spill)));
+ // These methods are part of the pinned 3.17.2 Node render path.
  const hooks=node as unknown as Hooks,draw=hooks.renderFromSource;
- check(typeof draw==='function'&&typeof hooks.requiresCache==='function','native cached render path changed');
+ check(typeof draw==='function'&&typeof hooks.requiresCache==='function'&&typeof hooks.worldSpaceCacheBBox==='function','native cached render path changed');
  hooks.requiresCache=()=>true;
+ // The native box is cut at the frame, which would leave effects sampling empty pixels
+ // when the node continues past it. This is the same box with room for the effects.
+ hooks.worldSpaceCacheBBox=()=>{
+  const view=node.view(),world=node.localToWorld(),scale=Math.sqrt(Math.abs(world.a*world.d-world.b*world.c));
+  const frame=BBox.fromPoints(...BBox.fromSizeCentered(view.size()).expand(view.cachePadding()).transformCorners(view.localToWorld()));
+  const own=BBox.fromPoints(...node.cacheBBox().transformCorners(world));
+  return frame.expand(Math.min(MAX_OVERSCAN,Math.ceil(total(reach)*scale))).intersection(own).pixelPerfect.expand(2);
+ };
  hooks.renderFromSource=(context,source,x,y)=>draw.call(node,context,runEffects(node,context,source,x,y,installed),x,y);
 }
 /** Current value and bounded setter of one parameter. Overshooting curves clamp. */
