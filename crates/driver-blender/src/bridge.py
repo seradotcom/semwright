@@ -31,17 +31,20 @@ from semwright_blender_runtime import semantic as semantic_module  # noqa: E402
 from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa: E402
 from semwright_blender_runtime.operations import ProfessionalOperations  # noqa: E402
 from semwright_blender_runtime.parts import Parts  # noqa: E402
+from semwright_blender_runtime.still_opens import StillOpens  # noqa: E402
 
 commands = Commands(bpy, workspace)
 semantic = SemanticStore(bpy, commands.workspace.root)
 authoring = AuthoringRuntime(bpy, commands, semantic)
 operations = ProfessionalOperations(bpy, semantic)
 parts = Parts(bpy, semantic)
+still_opens = StillOpens(bpy, commands, parts, runtime)
 
 
 @bpy.app.handlers.persistent
 def _document_opened(*_):
     parts.document_opened()
+    still_opens.document_opened()
 
 
 bpy.app.handlers.load_post.append(_document_opened)
@@ -469,6 +472,12 @@ def dispatch(command, args):
         raise CommandError("InvalidArgument", "Blender driver request is malformed")
     if command.startswith("driver.blender._authoring."):
         return authoring.dispatch(command[len("driver.blender._authoring."):], args)
+    if command == "driver.blender._session.opened":
+        return still_opens.tried(args["result"])
+    if command == "driver.blender.file.still_opens":
+        if set(args) != {"path"}:
+            raise CommandError("InvalidArgument", "Still-opens check requires only path")
+        return still_opens.ask(args["path"])
     if command in OPERATION_COMMANDS:
         return run_operation(command, args)
     if command == "driver.blender.semantic.summary":
@@ -1108,7 +1117,8 @@ while True:
                 or set(request) != {"command", "args"}
             ):
                 raise CommandError("InvalidArgument", "Malformed Blender driver frame")
-            data = dispatch(request["command"], request["args"])
+            with parts.running(request["command"], request["args"]):
+                data = dispatch(request["command"], request["args"])
             write_frame(connection, {"ok": True, "data": data})
         except (CommandError, SemanticError) as error:
             failure = {"code": error.code}

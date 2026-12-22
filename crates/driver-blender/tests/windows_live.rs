@@ -363,6 +363,59 @@ async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
     let blend = std::fs::read(workspace.path().join("windows-scene.blend")).unwrap();
     assert!(blend.starts_with(b"BLENDER"), "save wrote a .blend file");
 
+    // Two of these save in no time, and no Blender has the memory to open the file again.
+    let still_opens = "driver.blender.file.still_opens";
+    let project = json!({"path":"windows-scene.blend"});
+    let before = std::fs::read(workspace.path().join("windows-scene.blend")).unwrap();
+    let answer = must(&provider, &caps, still_opens, project.clone()).await;
+    assert_eq!(answer["still_opens"], "yes");
+    must(
+        &provider,
+        &caps,
+        "driver.blender.object.create",
+        json!({"name":"SemwrightHeavy","primitive":"cube"}),
+    )
+    .await;
+    for name in ["First", "Second"] {
+        let found = must(
+            &provider,
+            &caps,
+            "driver.blender.semantic.objects",
+            json!({"root":"objects","query":"SemwrightHeavy"}),
+        )
+        .await;
+        let modifier = must(
+            &provider,
+            &caps,
+            "driver.blender.modifier.add",
+            json!({"object_ref":found["items"][0]["ref"],"name":name,"type":"SUBSURF"}),
+        )
+        .await;
+        must(
+            &provider,
+            &caps,
+            "driver.blender.semantic.property.set",
+            json!({"ref":modifier["ref"],"property":"levels","value":11}),
+        )
+        .await;
+    }
+    let answer = must(&provider, &caps, still_opens, project.clone()).await;
+    assert_eq!(answer["still_opens"], "no");
+    // Trying it wrote nothing, and this Blender goes on without the heavy part.
+    assert_eq!(
+        std::fs::read(workspace.path().join("windows-scene.blend")).unwrap(),
+        before
+    );
+    must(
+        &provider,
+        &caps,
+        "driver.blender.object.delete",
+        json!({"name":"SemwrightHeavy"}),
+    )
+    .await;
+    let answer = must(&provider, &caps, still_opens, project).await;
+    assert_eq!(answer["still_opens"], "yes");
+
     if let Some(evidence) = std::env::var_os("SEMWRIGHT_TEST_BLENDER_EVIDENCE") {
         let evidence = PathBuf::from(evidence);
         std::fs::create_dir_all(&evidence).unwrap();

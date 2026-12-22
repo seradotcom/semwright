@@ -552,18 +552,24 @@ class Commands:
             return answer
         raise CommandError("Unsupported", "Unimplemented host command")
 
+    def write_copy(self, path):
+        """Write the scene to a file of our own. The open document keeps its name and its file."""
+        try:
+            result = self.bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False, copy=True)
+            if "FINISHED" not in result:
+                raise CommandError("BackendFailed", "Save did not finish")
+            os.chmod(path, 0o600)
+        except RuntimeError as error:
+            raise FileRefusal("not_written") from error
+        finally:
+            self.seen.forget(path)
+
     @contextlib.contextmanager
     def written_copy(self, target):
         """The scene saved under a temporary name next to `target`, removed if it is still there."""
         temporary = os.path.join(os.path.dirname(target), f".semwright-save-{secrets.token_hex(8)}.blend")
         try:
-            try:
-                result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
-            except RuntimeError as error:
-                raise FileRefusal("not_written") from error
-            if "FINISHED" not in result:
-                raise CommandError("BackendFailed", "Save did not finish")
-            os.chmod(temporary, 0o600)
+            self.write_copy(temporary)
             yield temporary
         finally:
             for leftover in (temporary, temporary + "1"):
@@ -571,7 +577,6 @@ class Commands:
                     os.unlink(leftover)
                 except FileNotFoundError:
                     pass
-            self.seen.forget(temporary)
 
     def save(self, args, own_versions=True):
         target = self.workspace.path(args["path"], ".blend")

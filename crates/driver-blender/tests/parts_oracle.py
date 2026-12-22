@@ -6,7 +6,8 @@ Run with: blender --background --factory-startup --disable-autoexec --python-exi
 
 One house with an Attic and a Study, each the work of a different task. Every case asks what a
 change reaches outside the Attic, then makes that change and compares the whole Study before and
-after: whatever really changed there must have been named.
+after: whatever really changed there must have been named. Four more scenes show pieces of the
+house. The ones that look different after a change must be among the scenes it can have altered.
 """
 import importlib.util
 import json
@@ -80,6 +81,7 @@ def build():
     new_object("Attic Chair", chair, attic)
     new_object("Study Chair", chair, study)
     new_object("Study Table", mesh("Study Table", oak), study)
+    new_object("Study Vase", mesh("Study Vase"), study)
     new_object("Beam", mesh("Beam"), attic, study)
     lamp = D.lights.new("Study Lamp", "POINT")
     new_object("Study Lamp", lamp, study)
@@ -153,6 +155,11 @@ def build():
     bpy.context.view_layer.objects.active = None
     D.objects["Attic Chair"].vertex_groups.new(name="Back")
     scene.world = D.worlds.new("Sky")
+    views = {name: D.scenes.new(name) for name in ("Attic View", "Study View", "Vase View", "Backdrop")}
+    views["Attic View"].collection.children.link(attic)
+    views["Study View"].collection.children.link(study)
+    views["Vase View"].collection.objects.link(D.objects["Study Vase"])
+    views["Backdrop"].background_set = views["Attic View"]
     del floor
     bpy.ops.wm.save_as_mainfile(filepath=str(house))
 
@@ -198,6 +205,22 @@ def material_facts(material):
     return facts
 
 
+def look(scene):
+    """What the scene shows, the one behind it included."""
+    if scene is None:
+        return []
+    scene.view_layers[0].update()
+    graph, facts = scene.view_layers[0].depsgraph, [look(scene.background_set), scene.frame_end, len(scene.timeline_markers)]
+    for item in sorted(scene.objects, key=lambda item: item.session_uid):
+        shown = item.evaluated_get(graph)
+        facts.append([
+            item.session_uid, [[round(value, 5) for value in row] for row in shown.matrix_world], shown.hide_render,
+            [[round(value, 5) for value in vertex.co] for vertex in shown.data.vertices] if shown.type == "MESH" else None,
+            shown.data.energy if shown.type == "LIGHT" else None, [material_facts(slot.material) for slot in item.material_slots],
+        ])
+    return facts
+
+
 def study():
     """Everything a person would see of the Study, plus the settings of the file."""
     bpy.context.view_layer.update()
@@ -235,20 +258,26 @@ STUDY = [item.name for item in D.collections["Study"].objects if item.name != "B
 FREE = object()
 
 
-def case(command, args, run, outside, setup=None):
-    """`outside` is what must be named: exact names, or FREE when only the check below applies."""
+def case(command, args, run, outside, setup=None, scenes=None):
+    """`outside` is what must be named: exact names, or FREE when only the check below applies.
+    `scenes` is what the change can alter, when that matters."""
     reopen()
     if setup:
         setup()
         store.changed()
     values = args() if callable(args) else args
-    before = study()
+    before, looked = study(), {scene.name: look(scene) for scene in D.scenes}
     answer = part.outside(command, values, ["Attic"])
     assert set(answer) == {"known", "outside", "count"}, answer
     assert answer["known"] is True, (command, answer)
     named = [item["name"] for item in answer["outside"]]
-    run(values)
-    after = study()
+    with part.running(command, values):
+        run(values)
+    after, altered = study(), part.altered_scenes()
+    other = {name for name, facts in looked.items() if facts != look(D.scenes[name])}
+    assert other <= set(altered), f"{command} {values}: {sorted(other)} look different, only {altered} would be played"
+    if scenes is not None:
+        assert altered == scenes, f"{command} {values}: {altered} would be played, expected {scenes}"
     changed = {name for name in before if before[name] != after.get(name)}
     names = {"Scene": bpy.context.scene.name}
     missed = {names.get(name, name) for name in changed} - set(named)
@@ -556,6 +585,46 @@ store.changed()
 refused("StaleReference", SET, {"ref": stale, "property": "location", "value": [0, 0, 0]}, ["Attic"])
 for collections in ([], "Attic", [""], [3], ["Attic"] * 65):
     refused("InvalidArgument", MOVE, {"name": "Trunk"}, collections)
+
+# Which scenes a change can alter: the ones that show it, directly, by what follows it, or behind.
+ATTIC, EVERY = ["Attic View", "Backdrop", "Scene"], ["Attic View", "Backdrop", "Scene", "Study View"]
+case(MOVE, {"name": "Attic Floor", "location": [5, 5, 5]}, move("Attic Floor"), [], scenes=ATTIC)
+case(SET, prop("lights", "Attic Lamp", "energy", 5.0), set_property, [], scenes=ATTIC)
+case(MOVE, {"name": "Hook", "location": [5, 5, 5]}, move("Hook"), ["Study Mobile"], scenes=EVERY)
+case(MOVE, {"name": "Study Vase", "location": [5, 5, 5]}, move("Study Vase"), ["Study Vase"], scenes=["Scene", "Study View", "Vase View"])
+case(SET, prop("scenes", "Vase View", "frame_end", 10), set_property, ["Vase View"], scenes=["Vase View"])
+case(NEW, CUBE, add_cube, [], activate(None), scenes=["Scene"])
+case("driver.blender.material.create", {}, lambda _: D.materials.new("Unused"), [], scenes=[])
+case(LINK, lambda: {"ref": ref("scenes", "Vase View", [("p", "collection")]), "property": "children", "target_ref": ref("collections", "Attic Props")},
+     lambda a: store.relation_link(a["ref"], a["property"], a["target_ref"]), ["Vase View"], scenes=[*ATTIC, "Vase View"])
+
+# Changes add up. One that nobody asked about, or that is not understood, can alter any scene. One
+# that was asked about and did not run alters none.
+FLOOR, VASE = ({"name": name, "location": [5, 5, 5]} for name in ("Attic Floor", "Study Vase"))
+
+
+def ran(command, values, asked=None):
+    if asked is not None:
+        part.outside(command, asked, ["Attic"])
+    with part.running(command, values):
+        store.changed()
+    return part.altered_scenes()
+
+
+reopen()
+assert part.altered_scenes() == []
+part.outside(MOVE, VASE, ["Attic"])
+assert part.altered_scenes() == []
+assert ran(MOVE, FLOOR, FLOOR) == ATTIC
+assert ran(MOVE, VASE, VASE) == [*EVERY, "Vase View"]
+assert ran(MOVE, FLOOR) is None
+assert ran(MOVE, FLOOR, FLOOR) is None
+reopen()
+assert ran(MOVE, VASE, FLOOR) is None
+reopen()
+assert ran("driver.blender.composition.apply", {"path": "house.blend"}, {"path": "house.blend"}) is None
+reopen()
+assert ran("driver.blender.file.open", {"path": "house.blend"}) == []
 
 # A long answer stays bounded and says how much there is.
 reopen()
