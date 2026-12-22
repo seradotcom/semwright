@@ -204,6 +204,38 @@ async fn a_read_that_waited_is_about_the_program_that_has_the_process_now() {
 }
 
 #[tokio::test]
+async fn an_answer_about_one_program_does_not_cover_another() {
+    let f = Fixture::new();
+    // Reading asks for this editor and for every other program.
+    f.set_editor(Setting::Ask, Setting::Ask);
+    let projects = f.broker.projects().unwrap();
+    let mut policy = (*projects.active(&f.session).unwrap().policy).clone();
+    policy.other_apps.look = Setting::Ask;
+    projects.confirm(&policy).unwrap();
+    let look_at = json!({"app":format!("pid:{}", f.editor.pid)});
+
+    let (looked, ()) = tokio::join!(f.call("ui.snapshot", look_at.clone()), async {
+        f.owner.asked.notified().await;
+        f.desktop.set_program(Some(AppIdentity {
+            executable: "/tmp/other/program".into(),
+            ..f.editor.clone()
+        }));
+        f.owner.answer.notify_one();
+    });
+    assert!(looked.data.is_none(), "{looked:?}");
+    let error = looked.error.unwrap();
+    assert_eq!(error.code, ErrorCode::ConsentRequired, "{error:?}");
+
+    // The same answer is enough while the program stays the same.
+    let (looked, ()) = tokio::join!(f.call("ui.snapshot", look_at), async {
+        f.owner.asked.notified().await;
+        f.owner.answer.notify_one();
+    });
+    assert!(looked.ok, "{looked:?}");
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_operation_that_waited_behind_a_question_follows_the_rules_of_now() {
     for (look, code) in [
         (Setting::Deny, ErrorCode::PolicyDenied),
