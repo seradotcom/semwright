@@ -25,7 +25,7 @@ use semwright_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -45,6 +45,49 @@ pub struct FilesystemGrant {
     pub read: bool,
     #[serde(default)]
     pub write: bool,
+}
+/// Locations where a write grant would hand an agent credentials, login-time code
+/// execution or a binary on the user's PATH. Relative to the user's home directory.
+const SENSITIVE_HOME_LOCATIONS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".netrc",
+    ".git-credentials",
+    ".config/autostart",
+    ".config/systemd",
+    ".config/environment.d",
+    ".config/gcloud",
+    ".config/gh",
+    ".local/bin",
+    ".local/share/applications",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+];
+
+impl FilesystemGrant {
+    /// The location under the canonical `home` that this grant would expose, if any.
+    /// Write grants may neither sit inside nor contain such a location. Read grants may not
+    /// cover a whole sensitive location or an ancestor of one; a read-only grant of a single
+    /// file inside one (for example a driver key file) stays possible.
+    pub fn sensitive_location(&self, home: &Path) -> Option<&'static str> {
+        SENSITIVE_HOME_LOCATIONS.iter().copied().find(|location| {
+            let sensitive = home.join(location);
+            // `contains` includes the location itself as well as every ancestor of it.
+            let contains = sensitive.starts_with(&self.path);
+            let inside = self.path.starts_with(&sensitive);
+            let directory_inside = inside && !self.path.is_file();
+            contains || directory_inside || (self.write && inside)
+        })
+    }
 }
 /// Exact owner-selected association. Native resource IDs and canonical Graph
 /// project IDs are separate namespaces; no request or provider may infer one.
@@ -78,6 +121,10 @@ pub struct PolicyConfig {
     pub apps: BTreeSet<String>,
     #[serde(default)]
     pub filesystem: Vec<FilesystemGrant>,
+    /// Names of `filesystem` grants that only application drivers may use. Generic file
+    /// commands, such as `filesystem.write` and `artifact.handoff`, cannot read or write them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub driver_only: BTreeSet<String>,
     /// Trusted owner configuration only; never accepted as an execute argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_resource_reads: Vec<NativeProviderReadPolicy>,
@@ -149,6 +196,11 @@ impl Policy {
                     "Filesystem roots must be absolute and cannot be /",
                 ));
             }
+        }
+        if config.driver_only.iter().any(|name| !names.contains(name)) {
+            return Err(Error::invalid(
+                "driver_only must name configured filesystem roots",
+            ));
         }
         if config.native_resource_reads.len() > 64 {
             return Err(Error::invalid(
@@ -260,6 +312,11 @@ impl Policy {
                 let (operation, argument) =
                     filesystem.split_once(':').unwrap_or((filesystem, "root"));
                 let root = args.get(argument).and_then(Value::as_str);
+                if root.is_some_and(|root| self.config.driver_only.contains(root)) {
+                    return Decision::Deny(
+                        "This folder is reserved for its application driver; use the driver's commands",
+                    );
+                }
                 let matching = self
                     .config
                     .filesystem
@@ -488,6 +545,42 @@ mod tests {
             ),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn generic_file_commands_cannot_use_a_driver_only_root() {
+        let grant = |name: &str| FilesystemGrant {
+            name: name.into(),
+            path: PathBuf::from("/tmp").join(name),
+            read: true,
+            write: true,
+        };
+        let mut config = PolicyConfig {
+            allow: ["filesystem.read".into(), "filesystem.write".into()].into(),
+            filesystem: vec![grant("game"), grant("notes")],
+            driver_only: ["game".into()].into(),
+            ..Default::default()
+        };
+        let policy = Policy::new(config.clone()).unwrap();
+        for capability in ["filesystem.read", "filesystem.write"] {
+            let decision = |root: &str| {
+                policy.check(
+                    &descriptor(capability, Risk::ReadOnly),
+                    &serde_json::json!({"root": root}),
+                    None,
+                )
+            };
+            assert!(matches!(decision("game"), Decision::Deny(_)));
+            assert_eq!(decision("notes"), Decision::Allow);
+        }
+        let handoff = descriptor("filesystem.write:destination_root", Risk::ReadOnly);
+        let args = serde_json::json!({"destination_root": "game"});
+        assert!(matches!(
+            policy.check(&handoff, &args, None),
+            Decision::Deny(_)
+        ));
+        config.driver_only.insert("typo".into());
+        assert!(Policy::new(config).is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Bounded length-prefixed JSON over local IPC with platform peer checks. TCP is deliberately absent.
+pub mod broker_control;
 use semwright_types::{
     Envelope, Error, ErrorCode, EventEnvelope, ExecuteRequest, MAX_FRAME, PROTOCOL_VERSION, Result,
 };

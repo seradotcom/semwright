@@ -14,7 +14,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -205,12 +205,60 @@ pub fn state_directory(fake: bool, runtime: &Path) -> Result<PathBuf> {
     private_directory(&directory)?;
     Ok(directory)
 }
-/// Grants exposed to generic filesystem consumers must be directory-backed.
+/// Set aside `driver_only` grants whose path no longer exists, for example after the owner moved
+/// or deleted a connected project, and return their names. Only the drivers that need them stay
+/// off; every other missing grant still stops the broker.
+pub fn set_aside_missing_driver_grants(config: &mut Config) -> BTreeSet<String> {
+    let reserved = &config.policy.driver_only;
+    let missing: BTreeSet<String> = config
+        .policy
+        .filesystem
+        .iter()
+        .filter(|grant| reserved.contains(&grant.name))
+        .filter(|grant| {
+            std::fs::symlink_metadata(&grant.path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(|grant| grant.name.clone())
+        .collect();
+    config
+        .policy
+        .filesystem
+        .retain(|grant| !missing.contains(&grant.name));
+    config
+        .policy
+        .driver_only
+        .retain(|name| !missing.contains(name));
+    missing
+}
+
+/// The first grant in `missing` that `manifest` needs.
+pub fn missing_driver_grant<'a>(
+    manifest: &DriverManifest,
+    missing: &'a BTreeSet<String>,
+) -> Option<&'a str> {
+    let needed = manifest
+        .mounts
+        .iter()
+        .map(|mount| &mount.root)
+        .chain(manifest.secrets.iter().map(|secret| &secret.root))
+        .chain(manifest.tools.iter().map(|tool| &tool.root));
+    needed
+        .filter_map(|root| missing.get(root))
+        .map(String::as_str)
+        .next()
+}
+
+/// Grants exposed to generic filesystem consumers must be directory-backed and not reserved for
+/// application drivers.
 pub fn directory_filesystem_grants(
     config: &Config,
 ) -> Result<Vec<semwright_policy::FilesystemGrant>> {
     let mut grants = Vec::new();
     for grant in &config.policy.filesystem {
+        if config.policy.driver_only.contains(&grant.name) {
+            continue;
+        }
         if std::fs::metadata(&grant.path)?.is_dir() {
             grants.push(grant.clone());
         }
@@ -269,56 +317,19 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
-/// Locations where a write grant would hand an agent credentials, login-time code
-/// execution or a binary on the user's PATH. Relative to the user's home directory.
-const SENSITIVE_HOME_LOCATIONS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".azure",
-    ".kube",
-    ".docker",
-    ".password-store",
-    ".netrc",
-    ".git-credentials",
-    ".config/autostart",
-    ".config/systemd",
-    ".config/environment.d",
-    ".config/gcloud",
-    ".config/gh",
-    ".local/bin",
-    ".local/share/applications",
-    ".bashrc",
-    ".bash_profile",
-    ".profile",
-    ".zshrc",
-    ".zprofile",
-    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
-];
 
 /// Refuse grants that would expose credential, autostart or PATH locations under `home`.
-/// Write grants may neither sit inside nor contain such a location. Read grants may not
-/// cover a whole sensitive location or an ancestor of one; a read-only grant of a single
-/// file inside one (for example a driver key file) stays possible.
 pub fn confine_sensitive_grants(config: &Config, home: &Path) -> Result<()> {
     let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     for grant in &config.policy.filesystem {
-        let root = grant.path.as_path();
-        for location in SENSITIVE_HOME_LOCATIONS {
-            let sensitive = home.join(location);
-            // `contains` includes the location itself as well as every ancestor of it.
-            let contains = sensitive.starts_with(root);
-            let inside = root.starts_with(&sensitive);
-            let directory_inside = inside && !root.is_file();
-            if contains || directory_inside || (grant.write && inside) {
-                return Err(Error::new(
-                    ErrorCode::PolicyDenied,
-                    format!(
-                        "Filesystem grant {:?} covers the sensitive location ~/{location}; grant a separate project directory instead",
-                        grant.name
-                    ),
-                ));
-            }
+        if let Some(location) = grant.sensitive_location(&home) {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "Filesystem grant {:?} covers the sensitive location ~/{location}; grant a separate project directory instead",
+                    grant.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -327,6 +338,58 @@ pub fn confine_sensitive_grants(config: &Config, home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_driver_folder_is_set_aside_and_any_other_grant_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let grant = |name: &str, path: PathBuf| semwright_policy::FilesystemGrant {
+            name: name.into(),
+            path,
+            read: true,
+            write: false,
+        };
+        let mut config = Config::default();
+        config.policy.filesystem = vec![
+            grant("game", temp.path().join("moved")),
+            grant("other-game", temp.path().to_path_buf()),
+            grant("notes", temp.path().join("gone")),
+        ];
+        config.policy.driver_only = ["game".into(), "other-game".into()].into();
+        let missing = set_aside_missing_driver_grants(&mut config);
+        assert_eq!(missing, ["game".to_owned()].into());
+        let left: Vec<_> = config.policy.filesystem.iter().map(|g| &g.name).collect();
+        assert_eq!(left, ["other-game", "notes"]);
+        semwright_policy::Policy::new(config.policy.clone()).unwrap();
+        // The other missing folder still stops the broker.
+        assert!(directory_filesystem_grants(&config).is_err());
+
+        let manifest = include_str!("../../driver-godot/driver.manifest.example.json")
+            .replace("godot-project", "game");
+        let manifest: DriverManifest = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(missing_driver_grant(&manifest, &missing), Some("game"));
+        assert_eq!(missing_driver_grant(&manifest, &BTreeSet::new()), None);
+    }
+
+    #[test]
+    fn generic_file_commands_do_not_see_driver_only_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        for name in ["game", "notes"] {
+            config
+                .policy
+                .filesystem
+                .push(semwright_policy::FilesystemGrant {
+                    name: name.into(),
+                    path: temp.path().to_path_buf(),
+                    read: true,
+                    write: true,
+                });
+        }
+        config.policy.driver_only = ["game".into()].into();
+        let generic = directory_filesystem_grants(&config).unwrap();
+        assert_eq!(generic.len(), 1);
+        assert_eq!(generic[0].name, "notes");
+    }
 
     #[cfg(unix)]
     #[test]

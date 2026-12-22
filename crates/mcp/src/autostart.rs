@@ -6,6 +6,7 @@
 //! verifies that the command is the sibling `semwrightd`, and starts it detached.
 //! An existing owner configuration is used unchanged. No approval console is
 //! attached, so sensitive actions keep failing with `ConsentRequired`.
+use semwright_protocol::broker_control;
 use semwright_types::{Error, ErrorCode, Result};
 use serde_json::Value;
 use std::{
@@ -83,13 +84,11 @@ impl Autostart {
             return Ok(false);
         }
         #[cfg(unix)]
-        if std::fs::symlink_metadata(socket).is_ok() && !remove_dead_socket(socket)? {
+        if std::fs::symlink_metadata(socket).is_ok() && !broker_control::remove_dead_socket(socket)?
+        {
             // A live endpoint, or one we cannot prove dead and ours. The broker
             // never replaces it, and neither do we.
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "Broker endpoint exists but is not answering. Stop the old broker or inspect the stale socket before retrying",
-            ));
+            return Err(broker_control::unanswered_endpoint());
         }
         #[cfg(not(unix))]
         let _ = socket;
@@ -110,20 +109,10 @@ impl Autostart {
         }
         let report: Value = serde_json::from_slice(&setup.stdout)?;
         let (program, config) = broker_command(&report, &self.bin_dir)?;
-        let mut command = std::process::Command::new(&program);
         // A broker started for an MCP client has no terminal; approvals go to its own desktop
-        // window, which the client cannot answer.
-        command
-            .arg("--config")
-            .arg(&config)
-            .arg("--approval-dialog")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log_file()?);
-        detach(&mut command);
-        // The child is intentionally not awaited: it outlives this MCP session
-        // like a user service and is reused by every later client.
-        let child = command.spawn()?;
+        // window, which the client cannot answer. The child is intentionally not awaited: it
+        // outlives this MCP session like a user service and is reused by every later client.
+        let child = broker_control::spawn(&program, &config)?;
         // Bind this session's connections to the broker it started. If the handle
         // cannot be retained, connections still get the same-user, same-session check.
         #[cfg(target_os = "windows")]
@@ -132,79 +121,6 @@ impl Autostart {
         Ok(true)
     }
 }
-
-/// Remove a socket left behind by a broker that crashed, and only that.
-///
-/// Returns `true` when the endpoint was proven dead and removed: the socket and
-/// its parent directory are owned by this user, the parent is private (0700),
-/// and connecting is refused because nothing listens on it. Anything else is
-/// left untouched and reported by the caller.
-#[cfg(unix)]
-fn remove_dead_socket(socket: &Path) -> Result<bool> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    let uid = semwright_protocol::current_uid();
-    let Some(parent) = socket.parent() else {
-        return Ok(false);
-    };
-    let directory = std::fs::symlink_metadata(parent)?;
-    let file = std::fs::symlink_metadata(socket)?;
-    let private = directory.is_dir()
-        && directory.uid() == uid
-        && directory.permissions().mode() & 0o077 == 0
-        && file.file_type().is_socket()
-        && file.uid() == uid;
-    if !private {
-        return Ok(false);
-    }
-    match std::os::unix::net::UnixStream::connect(socket) {
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-            // Re-check that the same inode is still there before removing it.
-            let again = std::fs::symlink_metadata(socket)?;
-            if again.ino() != file.ino() || again.dev() != file.dev() {
-                return Ok(false);
-            }
-            std::fs::remove_file(socket)?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
-}
-
-/// Broker diagnostics go to an owner-only log beside the broker endpoint.
-fn log_file() -> Result<Stdio> {
-    let dir = semwright_protocol::runtime_directory()?;
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("broker-autostart.log");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(&path)?;
-    // Keep the log bounded: restart it once it grows past 1 MiB.
-    if file.metadata()?.len() > 1024 * 1024 {
-        file.set_len(0)?;
-    }
-    Ok(Stdio::from(file))
-}
-
-#[cfg(unix)]
-fn detach(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // Own process group: closing the MCP client does not signal the broker.
-    command.process_group(0);
-}
-#[cfg(target_os = "windows")]
-fn detach(command: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-}
-#[cfg(not(any(unix, target_os = "windows")))]
-fn detach(_command: &mut std::process::Command) {}
 
 #[cfg(test)]
 mod tests {

@@ -39,6 +39,13 @@ an ancestor or for writing; a read-only grant of one file inside one remains pos
 FD-relative resolution and atomic writes; it does not merely compare string prefixes.
 See [security](security.md) for trusted-root and application-path limitations.
 
+`driver_only`, a list of grant names under `[policy]`, reserves those folders for application
+drivers. Generic file commands such as `filesystem.write` and `artifact.handoff`, browser uploads
+and plugins cannot use them, so an agent works on a project only through the commands that know its
+protection rules. `semwright godot connect` reserves each project it connects. If a reserved folder
+no longer exists, the broker starts without the drivers that need it; any other missing grant still
+stops it.
+
 Risk classes `destructive`, `secret_access`, `code_execution` and `privilege_sensitive`
 always need human approval after capability checks. `confirm_mutations=true` adds a gate
 for ordinary mutations. The broker asks the person at the desktop in one of two ways:
