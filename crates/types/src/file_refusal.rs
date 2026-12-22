@@ -17,6 +17,8 @@ pub enum FileRefusal {
     InUse,
     /// The scene open in the editor changed after the session looked at it.
     SceneChanged,
+    /// The command only makes new files and there is already one with this name.
+    Exists,
 }
 
 impl FileRefusal {
@@ -33,6 +35,9 @@ impl FileRefusal {
             }
             Self::SceneChanged => {
                 "Nothing was changed: the open scene changed after this session looked at it, by the user or another session. Inspect it again, check that the change still makes sense, and send it with the new stamp"
+            }
+            Self::Exists => {
+                "Nothing was changed: there is already a file with this name, and this command does not replace files it did not make. Choose a new name"
             }
         }
     }
@@ -56,6 +61,7 @@ mod tests {
             ("not_opened", FileRefusal::NotOpened),
             ("in_use", FileRefusal::InUse),
             ("scene_changed", FileRefusal::SceneChanged),
+            ("exists", FileRefusal::Exists),
         ] {
             assert_eq!(
                 serde_json::from_value::<FileRefusal>(word.into()).unwrap(),

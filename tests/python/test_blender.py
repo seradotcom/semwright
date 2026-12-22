@@ -806,6 +806,7 @@ class DispatcherTests(unittest.TestCase):
         with self.assertRaises(CommandError) as caught:
             self.commands("blender.file.save_new", {"path": "task.blend"})
         self.assertEqual(caught.exception.code, "Conflict")
+        self.assertEqual(caught.exception.file_refusal, "exists")
         self.assertEqual(calls, [])
         self.assertEqual((self.root / "task.blend").read_bytes(), b"keep")
 
@@ -820,6 +821,39 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "Conflict")
         self.assertEqual((self.root / "task.blend").read_bytes(), b"other writer")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
+
+    def test_render_replaces_only_its_own_pictures(self):
+        render, during = self.bpy.context.scene.render, []
+
+        def write(write_still):
+            self.assertTrue(write_still)
+            Path(render.filepath).write_bytes(b"picture %d" % len(during))
+            for step in during:
+                step()
+            return {"FINISHED"}
+        self.bpy.ops.render = types.SimpleNamespace(render=write)
+
+        def refused(name):
+            with self.assertRaises(CommandError) as caught:
+                self.commands("blender.render", {"path": name})
+            self.assertEqual((caught.exception.code, caught.exception.file_refusal), ("Conflict", "exists"))
+
+        photo, ours = self.root / "photo.png", self.root / "ours.png"
+        photo.write_bytes(b"the client's photo")
+        refused("photo.png")
+        self.commands("blender.render", {"path": "ours.png"})
+        self.commands("blender.render", {"path": "ours.png"})
+        self.assertEqual(ours.read_bytes(), b"picture 0")
+        # Someone puts another picture there, before or while the next one is rendered.
+        ours.write_bytes(b"retouched by hand")
+        refused("ours.png")
+        during.append(lambda: (self.root / "late.png").write_bytes(b"arrived first"))
+        refused("late.png")
+        self.assertEqual(photo.read_bytes(), b"the client's photo")
+        self.assertEqual(ours.read_bytes(), b"retouched by hand")
+        self.assertEqual((self.root / "late.png").read_bytes(), b"arrived first")
+        self.assertEqual(render.filepath, "")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["late.png", "ours.png", "photo.png"])
 
     def writer(self, before_finish=None):
         """A fake Blender whose saves write a new version; `before_finish` runs during the write."""

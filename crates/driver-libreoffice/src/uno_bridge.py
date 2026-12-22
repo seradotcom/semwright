@@ -89,7 +89,7 @@ try:
     elif operation == "writer_create":
         path = args["path"]
         if os.path.exists(path):
-            fail("Conflict")
+            fail("Exists")
         else:
             doc = desktop.loadComponentFromURL(
                 "private:factory/swriter",
@@ -118,7 +118,7 @@ try:
     elif operation == "calc_create":
         path = args["path"]
         if os.path.exists(path):
-            fail("Conflict")
+            fail("Exists")
         else:
             doc = desktop.loadComponentFromURL(
                 "private:factory/scalc",
@@ -198,7 +198,7 @@ try:
         if not os.path.isfile(source):
             fail("NotFound")
         elif os.path.exists(output):
-            fail("Conflict")
+            fail("Exists")
         else:
             doc = load(desktop, source, True)
             try:
