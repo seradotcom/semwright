@@ -319,10 +319,7 @@ fn ensure_source(path: &Path) -> Result<()> {
 
 fn ensure_new_target(path: &Path) -> Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "LibreOffice output already exists",
-        ));
+        return Err(FileRefusal::Exists.into_error());
     }
     let parent = path
         .parent()
@@ -425,6 +422,7 @@ fn decode_uno_response(bytes: &[u8]) -> Result<Value> {
     }
     let code = match response.get("code").and_then(Value::as_str) {
         Some("InUse") => return Err(FileRefusal::InUse.into_error()),
+        Some("Exists") => return Err(FileRefusal::Exists.into_error()),
         Some("NotFound") => ErrorCode::NotFound,
         Some("Conflict") => ErrorCode::Conflict,
         Some("InvalidArgument") => ErrorCode::InvalidArgument,
@@ -777,6 +775,8 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(error.file_refusal, Some(FileRefusal::InUse));
         assert!(error.outcome_known);
+        let error = decode_uno_response(br#"{"ok":false,"code":"Exists"}"#).unwrap_err();
+        assert_eq!(error.file_refusal, Some(FileRefusal::Exists));
         let error = decode_uno_response(br#"{"ok":false,"code":"Conflict"}"#).unwrap_err();
         assert!(error.file_refusal.is_none());
     }
