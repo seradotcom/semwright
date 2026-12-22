@@ -7,7 +7,7 @@ use semwright_backend_api::{Context, ProvidedCapability, Provider};
 use semwright_driver_host::{DriverProvider, DriverStartupStderrCustody};
 use semwright_driver_sdk::{
     ApplicationMatch, DriverInterfaces, DriverMount, DriverResources, DriverToolMount, Manifest,
-    Transport,
+    Transport, WindowsLpacCapability,
 };
 use semwright_policy::FilesystemGrant;
 use serde_json::{Value, json};
@@ -82,6 +82,7 @@ fn tool(
         dependencies: dependencies.iter().map(|value| (*value).into()).collect(),
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }
 }
 
@@ -110,13 +111,20 @@ fn manifest(executable: PathBuf, runner: &Path, blender: &Path, series: &str) ->
         system_config: vec![],
         secrets: vec![],
         tools: vec![
-            tool(
-                "blender-session-runner",
-                "blender-session-runner",
-                digest(runner),
-                &["workspace", "blender-runtime", "scratch", "font-config"],
-                &["blender"],
-            ),
+            {
+                // Blender runs under the runner's token. Only registryRead is declared: the MLT
+                // runner, which starts its tools the same way, fails without it, and Blender
+                // parses untrusted files, so it gets no COM activation.
+                let mut runner = tool(
+                    "blender-session-runner",
+                    "blender-session-runner",
+                    digest(runner),
+                    &["workspace", "blender-runtime", "scratch", "font-config"],
+                    &["blender"],
+                );
+                runner.windows_lpac = vec![WindowsLpacCapability::RegistryRead];
+                runner
+            },
             tool("blender-executable", "blender", digest(blender), &[], &[]),
         ],
         network: false,
