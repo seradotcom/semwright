@@ -118,19 +118,31 @@ At startup Semwright verifies that the executable:
 - negotiates MCP successfully;
 - matches an expected server name/version when those pins are configured.
 
-The spawned child receives an empty environment, uses `/` as its working directory and
-does not get a stderr channel into Semwright logs.
+## Sandbox boundary
 
-## Important trust boundary
+**The upstream runs in the platform sandbox, not just behind a pinned digest.**
 
-**Digest pinning and Semwright policy do not sandbox the upstream process.**
+Semwright stages the pinned executable and launches it through the same platform sandbox the
+drivers use (`SandboxKind::ExternalMcp`). If the sandbox helper is unavailable the upstream does
+not start: there is no unsandboxed fallback. The child gets:
 
-A trusted stdio MCP executable still runs as the same Unix user and can potentially access
-resources available to that UID. Only configure executables you independently trust.
+- an **empty environment** (no daemon secrets, tokens or `HOME`), `/` as working directory and no
+  stderr channel into Semwright logs;
+- **no network** unless the owner sets both the upstream's `network` flag and the daemon-wide
+  `mcp_network` gate; otherwise network is denied;
+- **only the filesystem the owner declared** as `mounts`, each at `/workspace/<name>`, read-only
+  unless marked writable, and never executable. Nothing else of the user's files is visible. On
+  Windows the external-MCP profile currently requires zero mounts.
+- bounded CPU, memory, open files, processes and output file size.
 
-Semwright mediates which imported tools the agent may call; it does not claim that this
-first stdio launcher confines malicious upstream implementation code. A future sandboxed
-upstream/driver launch mode must be separately implemented and negative-tested.
+So a malicious or compromised upstream cannot read files outside its declared mounts (private keys,
+documents, other projects) or reach the network to exfiltrate what it does see. Digest pinning and
+the per-tool policy are a second layer: they decide which imported tools the agent may call, on top
+of the sandbox that confines the process itself.
+
+**Residual risk.** If the owner grants an upstream network access, it can still send out whatever
+data the agent hands it or that lives in its declared mounts. Semwright limits what else it can
+reach; it does not make a network-enabled upstream safe. Trust the executables you configure.
 
 ## Discovery
 
@@ -223,7 +235,6 @@ The first federation pass intentionally does not claim:
 
 - remote MCP transports;
 - an agent-callable upstream installer or policy-grant operation;
-- sandboxing of arbitrary stdio upstream executables;
 - MCP input-required rounds;
 - MCP task-result bridging into Semwright jobs;
 - automatic trust of `ToolAnnotations`;
