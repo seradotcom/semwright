@@ -1939,6 +1939,20 @@ fn shared_data_conflict(value: &Value) -> Result<Error> {
         })
 }
 
+/// Fixed text for a refused call. The bridge sends only a code, so nothing from the file is quoted.
+const REJECTED_MESSAGE: &str = "Blender rejected the typed operation";
+const STALE_REFERENCE_MESSAGE: &str = "A reference or plan in this call is out of date because the Blender file changed after it was read. Look it up again and use the new one";
+
+fn bridge_error(code: &str) -> Error {
+    let code = bridge_error_code(code);
+    let message = if code == ErrorCode::StaleReference {
+        STALE_REFERENCE_MESSAGE
+    } else {
+        REJECTED_MESSAGE
+    };
+    Error::new(code, message)
+}
+
 fn bridge_error_code(value: &str) -> ErrorCode {
     match value {
         "NotFound" => ErrorCode::NotFound,
@@ -2080,10 +2094,7 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
                     "Blender error response exceeds its fixed schema",
                 ));
             }
-            Err(Error::new(
-                bridge_error_code(code),
-                "Blender rejected the typed operation",
-            ))
+            Err(bridge_error(code))
         }
         _ => Err(Error::new(
             ErrorCode::ProtocolMismatch,
@@ -3322,6 +3333,18 @@ mod tests {
         ] {
             assert!(decode_bridge_response(malformed).is_err());
         }
+    }
+
+    #[test]
+    fn an_out_of_date_reference_says_to_look_it_up_again() {
+        let failure = |code: &str| {
+            let reply = json!({"ok": false, "error": {"code": code}});
+            decode_bridge_response(&serde_json::to_vec(&reply).unwrap()).unwrap_err()
+        };
+        let stale = failure("StaleReference");
+        assert_eq!(stale.code, ErrorCode::StaleReference);
+        assert_eq!(stale.message, STALE_REFERENCE_MESSAGE);
+        assert_eq!(failure("NotFound").message, REJECTED_MESSAGE);
     }
 
     #[test]
