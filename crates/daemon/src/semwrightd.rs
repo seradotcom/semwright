@@ -21,9 +21,12 @@ use semwright_federation::{
 use semwright_platform_common::{artifact::ArtifactHandoff, filesystem::Filesystem};
 use semwright_plugin_host::Host;
 use semwright_policy::Policy;
+use semwright_protocol::{
+    broker_control::{self, BrokerRecord, DriverOff},
+    default_endpoint, runtime_directory,
+};
 #[cfg(unix)]
 use semwright_protocol::{current_uid, private_directory};
-use semwright_protocol::{default_endpoint, runtime_directory};
 use semwright_types::*;
 use std::{
     collections::BTreeSet,
@@ -135,12 +138,17 @@ async fn run(args: Args) -> Result<()> {
         .map(semwright_platform_services::retain_private_setup_directory)
         .transpose()?;
     let runtime = runtime_directory()?;
+    // Owner tools look for the broker on the default endpoint only.
+    let on_default_endpoint = args.socket.is_none() && !args.fake;
     #[cfg(not(target_os = "windows"))]
     let socket = match args.socket {
         Some(path) => path,
         None => default_endpoint(if args.fake { "fake" } else { "broker" })?,
     };
-    let config = config::load(args.config.as_deref())?;
+    let started_ms = broker_control::now_ms();
+    let mut config = config::load(args.config.as_deref())?;
+    let missing_grants = config::set_aside_missing_driver_grants(&mut config);
+    let config = config;
     let max_sessions = config.max_sessions;
     #[cfg(feature = "private-host-stdin-custody")]
     let mut stdin_custody =
@@ -354,6 +362,13 @@ async fn run(args: Args) -> Result<()> {
         }
         let stop = CancellationToken::new();
         let mut recovery_tasks = Vec::new();
+        // Capturing a driver's startup needs its failure to reach the caller. Otherwise one
+        // driver that cannot start must not take every other application down with it.
+        let drivers_are_required = cfg!(any(
+            feature = "private-host-stdin-custody",
+            feature = "private-driver-startup-stderr"
+        ));
+        let mut drivers_off = Vec::new();
         for path in &config.drivers {
             #[cfg(feature = "private-driver-startup-stderr")]
             let retained = startup_stderr
@@ -375,6 +390,18 @@ async fn run(args: Args) -> Result<()> {
                     retained
                 }
             };
+            let driver_id = retained.parsed().id.clone();
+            if let Some(grant) =
+                config::missing_driver_grant(retained.parsed(), &missing_grants)
+            {
+                let reason = format!("its folder or file `{grant}` no longer exists");
+                tracing::warn!(driver = %driver_id, %reason, "driver left off");
+                drivers_off.push(DriverOff {
+                    id: driver_id,
+                    reason,
+                });
+                continue;
+            }
             // Folders this driver can write to, for placing its work inside a project.
             let writable_folders: Vec<std::path::PathBuf> = retained
                 .parsed()
@@ -438,7 +465,18 @@ async fn run(args: Args) -> Result<()> {
             if observes_startup && let Some(custody) = &startup_stderr {
                 custody.connection_result(&connected);
             }
-            let provider = connected?;
+            let provider = match connected {
+                Ok(provider) => provider,
+                Err(error) if drivers_are_required => return Err(error),
+                Err(error) => {
+                    tracing::error!(driver = %driver_id, %error, "driver left off: it could not start");
+                    drivers_off.push(DriverOff {
+                        id: driver_id,
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
+            };
             broker.mount_driver_provider(provider.clone()).await?;
             if let Some(projects) = broker.projects() {
                 use semwright_backend_api::Provider;
@@ -510,6 +548,34 @@ async fn run(args: Args) -> Result<()> {
             }
             signal.cancel();
         });
+        let pid = std::process::id();
+        if on_default_endpoint {
+            let record = BrokerRecord {
+                version: 1,
+                pid,
+                config: args.config.as_deref().map(std::path::absolute).transpose()?,
+                respawnable: args.approval_dialog
+                    && args.config.is_some()
+                    && args.mcp_upstreams.is_none()
+                    && args.log_format == "pretty",
+                started_ms,
+                drivers_off,
+            };
+            if let Err(error) = broker_control::publish(&runtime, &record) {
+                tracing::warn!(%error, "owner tools cannot restart this broker");
+            }
+            let runtime = runtime.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                while !stop.is_cancelled() {
+                    if broker_control::take_stop_request(&runtime, pid) {
+                        tracing::info!("stopping: an owner tool changed the configuration");
+                        stop.cancel();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            });
+        }
         tracing::info!(
             fake = args.fake,
             "broker ready; authorization defaults deny side effects"
@@ -528,6 +594,9 @@ async fn run(args: Args) -> Result<()> {
             server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions)
                 .await;
         stop.cancel();
+        if on_default_endpoint && let Err(error) = broker_control::retract(&runtime, pid) {
+            tracing::warn!(%error, "broker record left behind");
+        }
         for task in recovery_tasks {
             task.abort();
         }
