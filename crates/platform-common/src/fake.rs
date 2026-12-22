@@ -594,6 +594,14 @@ impl Backend for FakeDesktop {
             s.program.clone()
         }))
     }
+    async fn app_named(&self, app: &str) -> Result<Option<AppIdentity>> {
+        Ok(self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.program.clone())
+            .filter(|program| app == format!("pid:{}", program.pid)))
+    }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         Ok(target.identity == "window"
             && self

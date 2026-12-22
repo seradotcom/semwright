@@ -130,7 +130,7 @@ jobs:
           PY
       - name: Bounded semantic security and adversarial refs
         run: |
-          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py
+          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py crates/driver-blender/tests/authoring_hostile.py
           python3 crates/driver-blender/tests/semantic_security.py
       - name: Effect snapshot oracle with real Blender
         run: |
@@ -158,6 +158,13 @@ jobs:
             --python crates/driver-blender/tests/shared_data_oracle.py \
             2>&1 | tee verification/blender-semantic/shared-data-oracle.log
           grep -q "blender shared data oracle: ok" verification/blender-semantic/shared-data-oracle.log
+      - name: Hostile GLB export fixtures with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/authoring_hostile.py \
+            2>&1 | tee verification/blender-semantic/hostile-export.log
+          grep -q '^BLENDER_AUTHORING_HOSTILE .*"passed": true' verification/blender-semantic/hostile-export.log
       - name: Build semantic driver and sandbox
         run: |
           cargo build --locked -p semwright-driver-blender \
