@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blender: when a write is refused because several objects share the data, the refusal now reaches
+  the client through the broker with its message, the affected objects as `candidates` and a known
+  outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
+  also ended the session permission just given. All other driver error text is still redacted.
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
