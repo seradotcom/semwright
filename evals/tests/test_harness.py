@@ -11,7 +11,7 @@ from harness import agent, evidence  # noqa: E402
 from harness.schema import SchemaError, validate  # noqa: E402
 from blender import runtime, toolsets  # noqa: E402
 
-MAIN_RS = EVALS.parent / "crates/driver-blender/src/main.rs"
+SHARED_DATA_RS = EVALS.parent / "crates/types/src/shared_data.rs"
 
 
 class SchemaTests(unittest.TestCase):
@@ -49,7 +49,7 @@ class ToolsetTests(unittest.TestCase):
         self.assertIn("allow_shared", tools["driver.blender.semantic.property.set"].input_schema["properties"])
 
     def test_shared_hints_match_the_driver(self):
-        source = MAIN_RS.read_text()
+        source = SHARED_DATA_RS.read_text()
         for hint in toolsets.SHARED_HINTS.values():
             self.assertIn(json.dumps(hint), source)
 
