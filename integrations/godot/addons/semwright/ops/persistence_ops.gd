@@ -129,13 +129,21 @@ static func inherited_from(root: Node, node: Node) -> String:
     if not (packed is PackedScene):
         return ""
     var wanted := str(root.get_path_to(node))
-    var state: SceneState = packed.get_state().get_base_scene_state()
+    var state: SceneState = base_state(packed.get_state())
     while state != null:
         for index in range(state.get_node_count()):
             if str(state.get_node_path(index)).trim_prefix("./") == wanted:
                 return state.get_path()
-        state = state.get_base_scene_state()
+        state = base_state(state)
     return ""
+
+# The scene this one inherits from, or null. SceneState.get_base_scene_state() is new in Godot 4.5;
+# the root of an inheriting scene has always carried its base as an instance.
+static func base_state(state: SceneState) -> SceneState:
+    if state.has_method("get_base_scene_state"):
+        return state.call("get_base_scene_state")
+    var base: PackedScene = state.get_node_instance(0) if state.get_node_count() > 0 else null
+    return null if base == null else base.get_state()
 
 static func _held_resources(op: String, node: Node, args: Dictionary) -> Array[Resource]:
     var held: Array[Resource] = []
