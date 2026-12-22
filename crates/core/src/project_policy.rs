@@ -123,6 +123,34 @@ pub trait ProjectSetup: Send + Sync {
 /// no opinion on them; the global policy still decides.
 const NARROWING_COMMANDS: [&str; 2] = ["permissions.revoke", "permissions.suspend"];
 
+/// Broker reads that can return the content of any application on the desktop. Listing
+/// applications and windows is not among them: it is how a client gets the reference that
+/// names one, and it reports titles, not content.
+const DESKTOP_READS: [&str; 7] = [
+    "ui.snapshot",
+    "ui.find",
+    "ui.hit_test",
+    "screen.capture",
+    "screen.read_elements",
+    "screen.stream.start",
+    "screen.stream.capture",
+];
+
+/// Whether this read is not tied to one application the broker can name, so its result may
+/// come from every application. A reference ties it; an application named in the arguments
+/// ties it unless it is a process the backend could not identify.
+fn reads_whole_desktop(
+    descriptor: &CommandDescriptor,
+    metadata: &Metadata,
+    args: &Value,
+    application: Option<&str>,
+) -> bool {
+    metadata.source == SourceKind::Builtin
+        && DESKTOP_READS.contains(&descriptor.name.as_str())
+        && args.get("ref").is_none()
+        && application.is_none_or(|app| app.starts_with("pid:"))
+}
+
 /// Most rules one session keeps for its own duration.
 const MAX_TASK_RULES: usize = 64;
 
@@ -728,6 +756,23 @@ impl ProjectPolicies {
                 resolve: None,
             };
         }
+        // A read of the whole desktop would also show the applications the owner keeps this
+        // project away from, so it cannot run while there is one.
+        let whole_desktop = reads_whole_desktop(descriptor, metadata, args, application);
+        if whole_desktop
+            && outcome.verdict != Verdict::Deny
+            && let Some((app, source)) = active.policy.kept_away()
+        {
+            outcome = Outcome {
+                verdict: Verdict::Deny,
+                source,
+                reason: format!(
+                    "This project keeps away from {}, and this operation may show every application; name one application or window instead",
+                    app_label(app)
+                ),
+                resolve: None,
+            };
+        }
         // Looking that touches no application (the broker's own catalog, plans, status and
         // permission reports) is not what the row for unlisted applications is about.
         // The same holds for the broker's own commands that can only remove authority: asking
@@ -736,6 +781,7 @@ impl ProjectPolicies {
             && NARROWING_COMMANDS.contains(&descriptor.name.as_str());
         if outcome.verdict == Verdict::Ask
             && application.is_none()
+            && !whole_desktop
             && ((outcome.source == Source::OtherApps && descriptor.risk == Risk::ReadOnly)
                 || only_narrows)
         {

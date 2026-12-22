@@ -12739,7 +12739,7 @@
     ],
     "risk": "read_only",
     "idempotency": "idempotent",
-    "timeout_ms": 10000,
+    "timeout_ms": 330000,
     "dry_run": false,
     "interactive_consent": false,
     "backends": [

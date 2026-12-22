@@ -77,6 +77,14 @@ errors, shared-data refusals, tokens, wall time, tested commit, file digests), `
 `verdict.json`, `result.blend` and the Blender log. The summary reports counts and medians per arm,
 prompt and model. It does not compute a score.
 
+A run that the provider's own safety filter ends before the task is done has the status `STOPPED`,
+not `FAIL`, and the summary counts it in its own column: it says nothing about how the arm works.
+Damage it did before that still counts as collateral damage. No other model takes over such a run.
+
+Input tokens count the whole prompt of every turn. Anthropic requests use prompt caching, so
+`cache_read_tokens` and `cache_write_tokens` say how much of that input was read from or written to
+the cache, which is billed at different prices.
+
 In CI, `.github/workflows/evals.yml` runs the unit tests and the reference plans on Blender 5.3.1
 and 4.5.17 for every relevant pull request. Model runs are manual (`workflow_dispatch`).
 For Anthropic models no key is stored: the job exchanges its GitHub identity token for an access

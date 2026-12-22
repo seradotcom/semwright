@@ -182,6 +182,12 @@ impl Film {
                                 || self.version == AUTHORING_BLEND_VERSION,
                             "non-normal subject blending requires Film version 2",
                         )?;
+                        validate_pixel_effects(&subject.pixel_effects)?;
+                        ensure(
+                            subject.pixel_effects.is_empty()
+                                || !matches!(subject.content, SubjectContent::Camera { .. }),
+                            "pixel effects require a drawable subject, not a camera",
+                        )?;
                         subjects.insert(subject.id.as_str(), subject);
                         text(&subject.role, 128)?;
                         count += 1;
@@ -441,6 +447,7 @@ impl Film {
                             "duplicate motion invocation",
                         )?;
                         id(&invocation.span_id)?;
+                        invocation.easing.validate()?;
                         invocation.primitive.validate(shot)?;
                         invocation_count += 1;
                     }

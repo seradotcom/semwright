@@ -220,7 +220,7 @@ impl Server {
 const DECLINE: &str = "Decline";
 const OPEN_WINDOW: &str = "Answer in the Semwright window";
 /// How long the client form stays open; the broker window is already open meanwhile.
-const CLIENT_ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
+const CLIENT_ANSWER_TIMEOUT: Duration = Duration::from_secs(290);
 
 /// Tell the MCP client about one approval question with a form it can decline from. A client
 /// that cannot show it, fails, or closes the form leaves the question to the broker's window.
