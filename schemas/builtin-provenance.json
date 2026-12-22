@@ -826,7 +826,22 @@
     ],
     "untrusted_metadata": false
   },
-  "permissions.project.use": {
+  "permissions.part.use": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "permissions",
+      "part",
+      "use",
+      "blender",
+      "policy"
+    ],
+    "untrusted_metadata": false
+  },  "permissions.project.use": {
     "aliases": [],
     "app": null,
     "object_types": [],
