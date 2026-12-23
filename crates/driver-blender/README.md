@@ -50,14 +50,19 @@ change by its effect. `plan` takes two workspace files, a base and a target prod
 (for example by a script run against a copy), and replays the difference on an unsaved copy of the
 base using only typed semantic mutations: datablock and object creation, property and pointer
 sets, collection link/unlink and datablock removal. It repeats until the replay stops changing and
-reports the typed changes, what remains opaque (geometry, node trees, modifiers, read-only
-relations, rejected values, budget gaps), and digests of the replayed and target states. It
+reports the typed changes, what remains opaque (geometry, node trees, modifiers, custom
+properties, text datablocks, read-only relations, rejected values), and digests of the replayed
+and target states. A snapshot that could not read everything (a failed read, a value it cannot
+represent, a traversal budget, a data root it does not read) is incomplete, and the plan then
+carries a `coverage` entry whose sections name each gap and where it is, up to 16. Text
+datablocks are compared by content only and never become typed changes. It
 replaces the session's open document and never writes a file (`mutating`).
 
 `apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the
 typed changes, and compares the result with the plan's `replay_state` before saving. A different
-base or a change that no longer applies is a `Conflict` and nothing is saved; a file larger than
-the snapshot budget is refused with `ResourceExhausted`, since its digest would cover only part of it; a digest mismatch returns `verified: false` without saving. After saving, the file is
+base or a change that no longer applies is a `Conflict` and nothing is saved; a file the snapshot
+cannot read completely is refused with `ResourceExhausted`, naming the first gap, since its digest
+would cover only part of it; a digest mismatch returns `verified: false` without saving. After saving, the file is
 reopened and `persisted` reports whether the saved state still matches (`destructive`).
 
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python

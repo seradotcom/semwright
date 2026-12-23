@@ -29,7 +29,9 @@ def snapshot(detail=None):
     elapsed = time.monotonic() - started
     encoded = json.dumps(state, separators=(",", ":"))
     assert len(encoded.encode("utf-8")) < 1_048_576, "snapshot exceeds the driver frame budget"
-    print(f"snapshot ids={len(state['ids'])} bytes={len(encoded)} seconds={elapsed:.3f} complete={state['complete']}")
+    print(f"snapshot ids={len(state['ids'])} bytes={len(encoded)} seconds={elapsed:.3f} complete={state['complete']} gaps={state['gaps']}")
+    # A snapshot is incomplete exactly when it names what it could not read.
+    assert state["complete"] == (not state["gaps"] and all(entry["complete"] for entry in state["ids"])), state["gaps"]
     return state
 
 
@@ -73,8 +75,8 @@ if material.node_tree is None:  # Blender 4.x; Blender 5 materials always have n
 body.data.materials.append(material)
 
 base = snapshot()
-assert base["schema"] == "blender-semantic-state/v1"
-assert base["complete"], "baseline scene must be fully covered"
+assert base["schema"] == "blender-semantic-state/v2"
+assert base["complete"], f"baseline scene must be fully covered: {base['gaps']}"
 assert all("ref" not in entry for entry in base["ids"]), "snapshot entries must not carry refs"
 assert changed(base, snapshot()) == {}, "two reads of the same state must be identical"
 
@@ -132,6 +134,54 @@ assert changed(base, step) == {("materials", "Extra"): {"added"}}, changed(base,
 bpy.data.materials.remove(bpy.data.materials["Extra"])
 assert changed(base, snapshot()) == {}
 
+# 6b. Custom (ID) properties are not RNA properties, but a change to one is a content change.
+base = snapshot()
+body["delivery_status"] = "staging"
+step = snapshot()
+assert changed(base, step) == {("objects", "Body"): {"content"}}, changed(base, step)
+detail = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
+assert "custom_properties" in detail["content"], sorted(detail["content"])
+base = step
+body["delivery_status"] = "final"
+assert changed(base, snapshot()) == {("objects", "Body"): {"content"}}
+base = snapshot()
+scene["pipeline"] = {"stage": 1, "weights": [0.5, 0.25]}
+step = snapshot()
+assert changed(base, step) == {("scenes", scene.name): {"content"}}, changed(base, step)
+base = step
+scene["pipeline"]["weights"] = [0.5, 0.75]
+assert changed(base, snapshot()) == {("scenes", scene.name): {"content"}}, "nested custom values are read"
+
+# 6c. Text datablocks are read by content only: an added text and an edited body are both seen.
+base = snapshot()
+notes = bpy.data.texts.new("DeliveryNotes")
+notes.write("Draft 2")
+notes.use_fake_user = True
+step = snapshot()
+assert changed(base, step) == {("texts", "DeliveryNotes"): {"added"}}, changed(base, step)
+base = step
+notes.write(" and 3")
+assert changed(base, snapshot()) == {("texts", "DeliveryNotes"): {"content"}}, "a text body edit is a content change"
+detail = snapshot([{"root": "texts", "name": "DeliveryNotes"}])["details"][0]
+assert detail["properties"] == {} and detail["pointers"] == {}, "texts never yield typed values or relations"
+assert "body" in detail["content"]
+
+# 6d. A matrix value has no typed form, but changing it is still seen.
+base = snapshot()
+body.matrix_parent_inverse = ((1, 0, 0, 0.5), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
+step = snapshot()
+assert ("objects", "Body") in changed(base, step), "matrix_parent_inverse changes must be visible"
+
+# 6e. A budget that runs out makes the snapshot incomplete and names the limit and the place.
+long_curve = bpy.data.curves.new("LongPath", "CURVE")
+long_curve.splines.new("POLY").points.add(semantic.STATE_MAX_COLLECTION_ITEMS)
+over = snapshot()
+assert not over["complete"], "an oversized collection cannot be fully read"
+expected = f"collection_items at curves/LongPath.splines[0].points ({semantic.STATE_MAX_COLLECTION_ITEMS + 1})"
+assert expected in over["gaps"], over["gaps"]
+bpy.data.curves.remove(long_curve)
+assert snapshot()["complete"]
+
 # 7. A saved file reloads to the same snapshot: digests are portable across files and sessions.
 before_save = snapshot()
 every = [{"root": entry["root"], "name": entry["name"]} for entry in before_save["ids"]]
@@ -163,7 +213,7 @@ if delta:
     raise AssertionError(f"reload changed the snapshot: {delta} {report}")
 
 # 8. Detail requests are validated.
-for invalid in ([{"root": "texts", "name": "x"}], [{"root": "objects"}], [{"root": "objects", "name": "Body"}] * 2, [{"root": "objects", "name": f"o{i}"} for i in range(9)]):
+for invalid in ([{"root": "screens", "name": "x"}], [{"root": "objects"}], [{"root": "objects", "name": "Body"}] * 2, [{"root": "objects", "name": f"o{i}"} for i in range(9)]):
     try:
         store.state(invalid)
     except semantic.SemanticError as error:

@@ -3402,17 +3402,42 @@ class SemanticStore:
 #   values    - generically managed scalar properties (the `semantic.property.set` vocabulary);
 #   relations - top-level pointers/collections whose targets are persistent IDs;
 #   content   - everything else reachable through bounded RNA traversal (nested structs, geometry,
-#               node trees, path-bearing strings). Content has no generic typed mutation.
+#               node trees, path-bearing strings, custom properties). Content has no generic
+#               typed mutation.
 # Read-only scalars are excluded: they are derived or session-local (user counts, session ids)
 # and would otherwise report effects that no script produced.
+#
+# A snapshot never claims more than it read. Every read that fails, every value it cannot
+# represent and every budget it reaches marks the snapshot incomplete and names the gap, so a plan
+# built on it can say what it could not see instead of looking complete.
 
-STATE_SCHEMA = "blender-semantic-state/v1"
+STATE_SCHEMA = "blender-semantic-state/v2"
 STATE_MAX_IDS = 1024
 STATE_MAX_DETAILS = 8
 STATE_MAX_DEPTH = 8
 STATE_MAX_NODES = 200_000
 STATE_MAX_COLLECTION_ITEMS = 4096
 STATE_MAX_GEOMETRY = 4_000_000
+STATE_MAX_ARRAY = 4096
+STATE_MAX_PROPERTIES = 1024
+STATE_MAX_IDPROP_ITEMS = 65_536
+STATE_MAX_TEXT_BYTES = 16 * 1024 * 1024
+# Gaps named in one snapshot; the snapshot is incomplete whatever the count.
+STATE_MAX_GAPS = 16
+STATE_MAX_GAP_TEXT = 256
+
+# Read for change detection only. Their datablocks never become typed operations: texts hold code,
+# so a change to one is always left for the owner to judge.
+STATE_CONTENT_ROOTS = {"texts": "Text"}
+# Data the snapshot leaves out on purpose: user interface layout, and the libraries that linked
+# data comes from (linked data is never an effect target). Any other non-empty root of
+# `bpy.data` that the snapshot does not read is a gap.
+STATE_UNREAD_ROOTS = {"libraries", "screens", "window_managers", "workspaces"}
+# Editor cursor and per-line structs of a text; its body is hashed as one string instead.
+TEXT_EDITOR_PROPERTIES = {
+    "lines", "current_line", "select_end_line", "current_character", "select_end_character",
+    "current_line_index", "select_end_line_index",
+}
 
 ID_TYPE_ROOTS = {
     "ACTION": "actions", "ARMATURE": "armatures", "BRUSH": "brushes", "CACHEFILE": "cache_files",
@@ -3436,6 +3461,9 @@ DERIVED_VALUES = {
     ("Object", "matrix_local"),
     ("Object", "matrix_basis"),
     ("Object", "dimensions"),
+    # Pose matrices follow the bone's location, rotation and scale and its constraints.
+    ("PoseBone", "matrix"),
+    ("PoseBone", "matrix_basis"),
 }
 
 # Runtime-only flags that are not saved and would differ between a file and its reload.
@@ -3517,6 +3545,18 @@ class _Hasher:
         return self._digest.hexdigest()
 
 
+class _Gaps:
+    """What one snapshot could not read, in order, without repeats and within a fixed bound."""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, text):
+        text = text.replace("\x00", "")[:STATE_MAX_GAP_TEXT]
+        if text not in self.items and len(self.items) < STATE_MAX_GAPS:
+            self.items.append(text)
+
+
 class _Walk:
     """Bounded deterministic RNA traversal for content digests.
 
@@ -3524,15 +3564,27 @@ class _Walk:
     states in different files produce equal digests.
     """
 
-    def __init__(self):
+    def __init__(self, label="", gaps=None):
         self.nodes = 0
         self.complete = True
         self.seen = {}
+        self.label = label
+        self.gaps = gaps if gaps is not None else _Gaps()
+        self.exhausted = False
+
+    def gap(self, kind, path="", count=None):
+        """Record what was not read; the datablock is then incomplete."""
+        self.complete = False
+        where = f"{self.label}.{path}" if path else self.label
+        suffix = f" ({count})" if count is not None else ""
+        self.gaps.add(f"{kind} at {where}{suffix}")
 
     def spend(self, count=1):
         self.nodes += count
         if self.nodes > STATE_MAX_NODES:
-            self.complete = False
+            if not self.exhausted:
+                self.exhausted = True
+                self.gap("node_budget", "", STATE_MAX_NODES)
             return False
         return True
 
@@ -3554,15 +3606,20 @@ class _Walk:
         rna = getattr(value, "bl_rna", None)
         if rna is None:
             hasher.add(["opaque-struct", path])
+            self.gap("unreadable_struct", path)
             return
         if str(getattr(rna, "identifier", "")) in SKIPPED_STRUCTS:
             return
         hasher.add(["struct", path, _text(getattr(rna, "identifier", ""), 256)])
         if depth >= STATE_MAX_DEPTH:
-            self.complete = False
+            self.gap("depth", path, STATE_MAX_DEPTH)
             return
-        for prop in list(rna.properties)[:1024]:
+        properties = list(rna.properties)
+        if len(properties) > STATE_MAX_PROPERTIES:
+            self.gap("property_count", path, len(properties))
+        for prop in properties[:STATE_MAX_PROPERTIES]:
             self.prop(hasher, value, prop, path, depth, top_level=False)
+        _custom_properties(hasher, value, rna, path, self)
 
     def prop(self, hasher, owner, prop, path, depth, top_level):
         identifier = str(getattr(prop, "identifier", ""))
@@ -3572,11 +3629,12 @@ class _Walk:
         if (owner_rna, identifier) in SKIPPED_PROPERTIES:
             return
         ptype = str(getattr(prop, "type", ""))
-        child = f"{path}.{identifier}"
+        child = f"{path}.{identifier}" if path else identifier
         try:
             value = getattr(owner, identifier)
         except Exception:
             hasher.add(["unreadable", child])
+            self.gap("unreadable", child)
             return
         if ptype in {"BOOLEAN", "INT", "FLOAT", "ENUM", "STRING"}:
             if bool(getattr(prop, "is_readonly", False)):
@@ -3584,9 +3642,10 @@ class _Walk:
             if top_level and _value_property(owner, prop):
                 return
             try:
-                hasher.add(["value", child, _content_value(value, prop)])
+                hasher.add(["value", child, _portable(value, prop)])
             except Exception:
                 hasher.add(["unrepresentable", child])
+                self.gap("unrepresentable", child)
             return
         if ptype == "POINTER":
             if value is None:
@@ -3605,9 +3664,13 @@ class _Walk:
                 items = list(value)
             except Exception:
                 hasher.add(["unreadable", child])
+                self.gap("unreadable", child)
                 return
-            if len(items) > STATE_MAX_COLLECTION_ITEMS or not self.spend(len(items)):
-                self.complete = False
+            if len(items) > STATE_MAX_COLLECTION_ITEMS:
+                hasher.add(["truncated", child, len(items)])
+                self.gap("collection_items", child, len(items))
+                return
+            if not self.spend(len(items)):
                 hasher.add(["truncated", child, len(items)])
                 return
             hasher.add(["collection", child, len(items)])
@@ -3622,16 +3685,112 @@ class _Walk:
                     self.struct(hasher, item, f"{child}[{index}]", depth + 1)
 
 
-def _content_value(value, prop):
+def _flatten(value):
+    """Items of an RNA array in order; matrices and other multi-dimensional arrays are flattened."""
+    out = []
+    for item in value:
+        if isinstance(item, str) or not hasattr(item, "__len__"):
+            out.append(item)
+        else:
+            out.extend(_flatten(item))
+    return out
+
+
+def _portable_scalar(value, ptype):
+    # Digests need every value, including those a typed operation cannot carry: whole strings, and
+    # non-finite floats as text, since JSON has no form for them.
+    if ptype == "BOOLEAN":
+        return bool(value)
+    if ptype == "INT":
+        return int(value)
+    if ptype == "FLOAT":
+        number = float(value)
+        return number if math.isfinite(number) else ["float", repr(number)]
+    if ptype in {"ENUM", "STRING"}:
+        return str(value or "")
+    raise ValueError("unsupported RNA value kind")
+
+
+def _portable(value, prop):
+    """Lossless form of an RNA scalar or array, for digests only."""
     length = int(getattr(prop, "array_length", 0) or 0)
     ptype = str(getattr(prop, "type", ""))
     if length:
-        if length > 4096:
+        if length > STATE_MAX_ARRAY:
             raise ValueError("array too large")
-        return [_serialize_scalar(item, ptype) for item in list(value)[:length]]
+        items = _flatten(value)
+        if len(items) != length:
+            raise ValueError("array shape differs from its declared length")
+        return [_portable_scalar(item, ptype) for item in items]
     if ptype == "ENUM" and isinstance(value, (set, frozenset)):
-        return sorted(_text(item, 256) for item in value)
-    return _serialize_scalar(value, ptype)
+        return sorted(str(item) for item in value)
+    return _portable_scalar(value, ptype)
+
+
+def _idprop_value(value, walk, path, budget):
+    """Canonical form of an ID property value; nested groups and arrays are expanded."""
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise OverflowError("custom property budget")
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", value]
+    if isinstance(value, float):
+        return ["float", value if math.isfinite(value) else repr(value)]
+    if isinstance(value, str):
+        return ["str", value]
+    if isinstance(value, (bytes, bytearray)):
+        import hashlib
+
+        return ["bytes", len(value), hashlib.sha256(bytes(value)).hexdigest()]
+    if _is_id(value):
+        return ["id", _id_target(value)]
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict) or hasattr(value, "keys"):
+        keys = sorted(str(key) for key in value.keys())
+        return ["group", [[key, _idprop_value(value[key], walk, f"{path}.{key}", budget)] for key in keys]]
+    to_list = getattr(value, "to_list", None)
+    if callable(to_list):
+        value = to_list()
+    if isinstance(value, (list, tuple)):
+        return ["list", [_idprop_value(item, walk, path, budget) for item in value]]
+    raise ValueError("unsupported custom property value")
+
+
+def _custom_properties(hasher, owner, rna, path, walk):
+    """Hash custom (ID) properties, which RNA does not list.
+
+    Keys that a registered RNA property already reads are skipped: that property is hashed with
+    the rest of the struct, and Blender creates its storage lazily, so it is not stable here.
+    """
+    keys = getattr(owner, "keys", None)
+    if not callable(keys):
+        return
+    try:
+        names = sorted(str(key) for key in keys())
+    except TypeError:
+        # This struct type cannot hold custom properties.
+        return
+    except Exception:
+        hasher.add(["unreadable", f"{path}[custom]"])
+        walk.gap("unreadable_custom_properties", path)
+        return
+    registered = {str(getattr(prop, "identifier", "")) for prop in getattr(rna, "properties", ())}
+    names = [name for name in names if name not in registered]
+    if not names:
+        return
+    budget = [STATE_MAX_IDPROP_ITEMS]
+    for name in names:
+        try:
+            hasher.add(["custom", path, name, _idprop_value(owner[name], walk, f"{path}[{name}]", budget)])
+        except OverflowError:
+            hasher.add(["truncated", f"{path}[custom]"])
+            walk.gap("custom_property_items", path, STATE_MAX_IDPROP_ITEMS)
+            return
+        except Exception:
+            hasher.add(["unrepresentable", f"{path}[{name}]"])
+            walk.gap("unrepresentable_custom_property", f"{path}[{name}]")
 
 
 def _mesh_geometry(hasher, mesh, walk):
@@ -3640,14 +3799,15 @@ def _mesh_geometry(hasher, mesh, walk):
 
     def bulk(collection, field, count, typecode, label):
         if count > STATE_MAX_GEOMETRY:
-            walk.complete = False
             hasher.add(["truncated", label, count])
+            walk.gap("geometry_elements", label, count)
             return
         buffer = array.array(typecode, bytes(array.array(typecode).itemsize * count))
         try:
             collection.foreach_get(field, buffer)
         except Exception:
             hasher.add(["unreadable", label])
+            walk.gap("unreadable", label)
             return
         hasher.add(["bulk", label, count], buffer.tobytes())
 
@@ -3659,48 +3819,87 @@ def _mesh_geometry(hasher, mesh, walk):
     bulk(mesh.polygons, "loop_start", polygons, "i", "polygons.loop_start")
     bulk(mesh.polygons, "material_index", polygons, "i", "polygons.material_index")
     bulk(mesh.polygons, "use_smooth", polygons, "b", "polygons.use_smooth")
-    attributes = sorted(list(mesh.attributes), key=lambda attribute: str(attribute.name))
-    hasher.add(["attributes", len(attributes)])
+    # An attribute wrapper points into the mesh's layer storage, which a read can reallocate
+    # (Blender materializes some layers lazily). Names and types are copied first, each one read
+    # through a fresh wrapper, and every attribute is looked up again right before its data is
+    # read. A name that cannot be read is a gap, not a failed snapshot.
+    descriptors = []
+    for position in range(len(mesh.attributes)):
+        try:
+            attribute = mesh.attributes[position]
+            descriptors.append((str(attribute.name), str(getattr(attribute, "domain", "")), str(getattr(attribute, "data_type", ""))))
+        except Exception:
+            hasher.add(["unreadable", f"attributes[{position}]"])
+            walk.gap("unreadable_attribute", f"attributes[{position}]")
+    descriptors.sort()
+    hasher.add(["attributes", len(descriptors)])
     widths = {"FLOAT": ("value", 1, "f"), "INT": ("value", 1, "i"), "BOOLEAN": ("value", 1, "b"),
               "FLOAT_VECTOR": ("vector", 3, "f"), "FLOAT2": ("vector", 2, "f"), "FLOAT_COLOR": ("color", 4, "f"),
               "BYTE_COLOR": ("color", 4, "f"), "INT8": ("value", 1, "i"), "INT32_2D": ("value", 2, "i"),
               "QUATERNION": ("value", 4, "f"), "FLOAT4X4": ("value", 16, "f")}
-    for attribute in attributes:
-        name = _text(attribute.name, MAX_NAME)
-        data_type = str(getattr(attribute, "data_type", ""))
-        hasher.add(["attribute", name, str(getattr(attribute, "domain", "")), data_type])
+    for name, domain, data_type in descriptors:
+        hasher.add(["attribute", name, domain, data_type])
         shape = widths.get(data_type)
         if shape is None:
             hasher.add(["unsupported-attribute", name])
-            walk.complete = False
+            walk.gap("unsupported_attribute", f"attribute.{name}:{data_type}")
+            continue
+        try:
+            attribute = mesh.attributes.get(name)
+            stable = attribute is not None and str(attribute.data_type) == data_type and str(attribute.domain) == domain
+            data = attribute.data if stable else None
+        except Exception:
+            data = None
+        if data is None:
+            hasher.add(["unreadable", f"attribute.{name}"])
+            walk.gap("unreadable_attribute", f"attribute.{name}")
             continue
         field, width, typecode = shape
-        bulk(attribute.data, field, len(attribute.data) * width, typecode, f"attribute.{name}")
+        bulk(data, field, len(data) * width, typecode, f"attribute.{name}")
 
 
 class _StateReader:
     def __init__(self, store):
         self.store = store
+        self.gaps = _Gaps()
 
     def entry(self, root, item, detail):
         rna = getattr(item, "bl_rna", None)
         owner = _text(getattr(rna, "identifier", ""), 256)
         values, relations, content = _Hasher(), _Hasher(), _Hasher()
-        walk = _Walk()
+        walk = _Walk(f"{root}/{_text(getattr(item, 'name', ''), MAX_NAME)}", self.gaps)
         properties, pointers, collections, sections = {}, {}, {}, {}
-        for prop in list(rna.properties)[:1024] if rna is not None else []:
+        # Content-only roots never yield typed values or relations, so nothing typed is proposed.
+        content_only = root in STATE_CONTENT_ROOTS
+        all_properties = list(rna.properties) if rna is not None else []
+        if rna is None:
+            walk.gap("unreadable_struct")
+        if len(all_properties) > STATE_MAX_PROPERTIES:
+            walk.gap("property_count", "", len(all_properties))
+        for prop in all_properties[:STATE_MAX_PROPERTIES]:
             identifier = str(getattr(prop, "identifier", ""))
             if identifier in {"rna_type", "name"} or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
                 continue
             if (owner, identifier) in SKIPPED_PROPERTIES:
                 continue
+            if content_only and root == "texts" and identifier in TEXT_EDITOR_PROPERTIES:
+                continue
             ptype = str(getattr(prop, "type", ""))
             status = _property_status(prop)[0]
-            if _value_property(item, prop):
+            if not content_only and _value_property(item, prop):
                 try:
-                    value = _serialize(getattr(item, identifier), prop)
+                    raw = getattr(item, identifier)
+                    value = _serialize(raw, prop)
+                    if ptype == "STRING" and value != str(raw or ""):
+                        # A shortened string would let a change past the bound go unseen.
+                        raise ValueError("string exceeds the typed value bound")
                 except Exception:
-                    content.add(["unrepresentable", identifier])
+                    # Not a typed value, but still observed: its whole value goes to content.
+                    section = _Hasher()
+                    walk.prop(section, item, prop, "", 0, top_level=False)
+                    content.add([identifier, section.hex()])
+                    if detail:
+                        sections[identifier] = section.hex()
                     continue
                 values.add([identifier, value])
                 if detail:
@@ -3711,11 +3910,12 @@ class _StateReader:
             if root == "meshes" and identifier in MESH_GEOMETRY:
                 continue
             section = _Hasher()
-            if ptype == "POINTER" and _targets_id(prop):
+            if not content_only and ptype == "POINTER" and _targets_id(prop):
                 try:
                     target = getattr(item, identifier)
                 except Exception:
                     target = None
+                    walk.gap("unreadable", identifier)
                 if target is None or _id_target(target) != "embedded":
                     portable = None if target is None else _id_target(target)
                     relations.add([identifier, portable])
@@ -3723,7 +3923,7 @@ class _StateReader:
                         writable = status == "relation" and not bool(getattr(prop, "is_readonly", False)) and (owner, identifier) not in DOMAIN_SPECIFIC_POINTERS
                         pointers[identifier] = {"target": portable, "writable": writable}
                     continue
-            if ptype == "COLLECTION" and _targets_id(prop):
+            if not content_only and ptype == "COLLECTION" and _targets_id(prop):
                 try:
                     relation = getattr(item, identifier)
                     members = list(relation)
@@ -3736,12 +3936,33 @@ class _StateReader:
                         linkable = status == "relation" and callable(getattr(relation, "link", None)) and callable(getattr(relation, "unlink", None))
                         collections[identifier] = {"members": portable, "linkable": linkable}
                     continue
-                walk.complete = walk.complete and members is not None and len(members) <= STATE_MAX_COLLECTION_ITEMS
-            walk.prop(section, item, prop, identifier, 0, top_level=True)
+                # Unreadable or oversized relations are read as content below, which names the gap.
+            walk.prop(section, item, prop, "", 0, top_level=True)
             digest = section.hex()
             content.add([identifier, digest])
             if detail:
                 sections[identifier] = digest
+        custom = _Hasher()
+        _custom_properties(custom, item, rna, "", walk)
+        content.add(["custom_properties", custom.hex()])
+        if detail:
+            sections["custom_properties"] = custom.hex()
+        if root == "texts":
+            body = _Hasher()
+            try:
+                text = item.as_string()
+            except Exception:
+                text = None
+                walk.gap("unreadable", "body")
+            if text is not None:
+                encoded = text.encode("utf-8", "surrogatepass")
+                if len(encoded) > STATE_MAX_TEXT_BYTES:
+                    walk.gap("text_bytes", "body", len(encoded))
+                else:
+                    body.add(encoded)
+            content.add(["body", body.hex()])
+            if detail:
+                sections["body"] = body.hex()
         if root == "meshes":
             geometry = _Hasher()
             _mesh_geometry(geometry, item, walk)
@@ -3797,10 +4018,34 @@ def _settle_mesh(store, reader, mesh):
     settled.add(identity)
 
 
+def _state_roots():
+    return sorted(set(ROOTS) | set(STATE_CONTENT_ROOTS))
+
+
+def _unread_roots(data, gaps):
+    """Name every non-empty root of `bpy.data` that the snapshot does not read."""
+    complete = True
+    rna = getattr(data, "bl_rna", None)
+    read = set(ROOTS) | set(STATE_CONTENT_ROOTS) | STATE_UNREAD_ROOTS
+    for prop in list(getattr(rna, "properties", ())):
+        identifier = str(getattr(prop, "identifier", ""))
+        if str(getattr(prop, "type", "")) != "COLLECTION" or identifier in read or identifier == "rna_type":
+            continue
+        try:
+            count = len(getattr(data, identifier))
+        except Exception:
+            count = None
+        if count != 0:
+            complete = False
+            gaps.add(f"unread_root at {identifier}" + (f" ({count})" if count is not None else ""))
+    return complete
+
+
 def _state(store, detail_requests):
     reader = _StateReader(store)
     ids, complete = [], True
-    for root in sorted(ROOTS):
+    complete = _unread_roots(store.bpy.data, reader.gaps)
+    for root in _state_roots():
         source = getattr(store.bpy.data, root, None)
         if source is None:
             continue
@@ -3812,6 +4057,7 @@ def _state(store, detail_requests):
                 continue
             if len(ids) >= STATE_MAX_IDS:
                 complete = False
+                reader.gaps.add(f"datablock_count ({STATE_MAX_IDS})")
                 break
             if root == "meshes":
                 _settle_mesh(store, reader, item)
@@ -3825,7 +4071,7 @@ def _state(store, detail_requests):
         item = next(
             (
                 candidate
-                for candidate in store._root(request["root"])
+                for candidate in (getattr(store.bpy.data, request["root"], None) or ())
                 if getattr(candidate, "library", None) is None and not _runtime_only(request["root"], candidate) and _text(getattr(candidate, "name", ""), MAX_NAME) == request["name"]
             ),
             None,
@@ -3840,6 +4086,7 @@ def _state(store, detail_requests):
         "complete": complete,
         "ids": ids,
         "details": details,
+        "gaps": list(reader.gaps.items),
     }
 
 
@@ -3853,7 +4100,7 @@ def _state_detail_requests(detail):
         if not isinstance(entry, dict) or set(entry) != {"root", "name"}:
             raise SemanticError("InvalidArgument", "State detail request requires root and name")
         root, name = entry["root"], entry["name"]
-        if root not in ROOTS or not isinstance(name, str) or not name or len(name) > MAX_NAME or "\x00" in name:
+        if (root not in ROOTS and root not in STATE_CONTENT_ROOTS) or not isinstance(name, str) or not name or len(name) > MAX_NAME or "\x00" in name:
             raise SemanticError("InvalidArgument", "State detail request is invalid")
         if (root, name) in seen:
             raise SemanticError("InvalidArgument", "State detail request is duplicated")
