@@ -182,7 +182,7 @@ jobs:
           "$GODOT" --version | tee verification/godot-authoring/godot-version.txt
           curl -fL --retry 4 --retry-delay 2             "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_export_templates.tpz"             -o "$RUNNER_TEMP/export-templates.tpz"
           echo "f298490b8d44d934be425a5a65a51bf15f422428b229a06a6e11d9ffea248011  $RUNNER_TEMP/export-templates.tpz" | sha256sum -c -
-          unzip -j -q "$RUNNER_TEMP/export-templates.tpz"             "templates/linux_release.x86_64" -d "$RUNNER_TEMP/export-templates"
+          unzip -j -q "$RUNNER_TEMP/export-templates.tpz"             "templates/linux_release.x86_64" "templates/version.txt" -d "$RUNNER_TEMP/export-templates"
           rm "$RUNNER_TEMP/export-templates.tpz"
           chmod 0755 "$RUNNER_TEMP/export-templates/linux_release.x86_64"
           test -x "$RUNNER_TEMP/export-templates/linux_release.x86_64"
@@ -418,7 +418,7 @@ jobs:
           sudo apt-get install -y bubblewrap apparmor-profiles apparmor-utils libpipewire-0.3-dev
           mkdir -p verification/godot-persistence
           bash scripts/dev/ci-driver-bwrap-profile.sh verification/godot-persistence/sandbox-setup.log
-      - name: Install pinned Godot 4.7.2
+      - name: Install pinned Godot 4.7.2 and 4.8
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/godot"
@@ -430,6 +430,14 @@ jobs:
           echo "8d106cbe6144c2dc7e881d61d2429c1a8a76e6b22ef48bd5e48dcf934953f71e  $GODOT" | sha256sum -c -
           "$GODOT" --version | tee verification/godot-persistence/godot-version.txt
           echo "GODOT_BIN=$GODOT" >> "$GITHUB_ENV"
+          curl -fL --retry 4 --retry-delay 2 \
+            "https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip" \
+            -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          GODOT="$RUNNER_TEMP/godot/Godot_v4.8-stable_linux.x86_64"
+          echo "282e94c68452b889e85f8ce42bc08ddc3bab8fce0633c567ddd4856c02e1942a  $GODOT" | sha256sum -c -
+          "$GODOT" --version | tee -a verification/godot-persistence/godot-version.txt
+          echo "GODOT_4_8_BIN=$GODOT" >> "$GITHUB_ENV"
       - name: Native #171 scene-only persistence contract
         run: |
           set -euo pipefail
@@ -452,10 +460,12 @@ jobs:
           SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
         run: |
           set -euo pipefail
-          cargo test --locked -p semwright-driver-godot --test authoring_host \
-            persistence_lane_reopens_in_fresh_process_and_preserves_dependencies \
-            -- --ignored --exact --nocapture \
-            2>&1 | tee verification/godot-persistence/persistence-host.log
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            GODOT_BIN="$godot" cargo test --locked -p semwright-driver-godot --test authoring_host \
+              persistence_lane_reopens_in_fresh_process_and_preserves_dependencies \
+              -- --ignored --exact --nocapture \
+              2>&1 | tee -a verification/godot-persistence/persistence-host.log
+          done
       - name: Persistence evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -508,7 +518,7 @@ jobs:
             -o "$RUNNER_TEMP/export-templates.tpz"
           echo "f298490b8d44d934be425a5a65a51bf15f422428b229a06a6e11d9ffea248011  $RUNNER_TEMP/export-templates.tpz" | sha256sum -c -
           unzip -j -q "$RUNNER_TEMP/export-templates.tpz" \
-            "templates/linux_release.x86_64" -d "$RUNNER_TEMP/export-templates"
+            "templates/linux_release.x86_64" "templates/version.txt" -d "$RUNNER_TEMP/export-templates"
           rm "$RUNNER_TEMP/export-templates.tpz"
           chmod 0755 "$RUNNER_TEMP/export-templates/linux_release.x86_64"
           echo "GODOT_BIN=$GODOT" >> "$GITHUB_ENV"

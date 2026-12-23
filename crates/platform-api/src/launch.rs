@@ -89,7 +89,7 @@ pub const SANDBOX_HOST_TOOL_TYPED_ARGS_ENV: &str = "SEMWRIGHT_HOST_TOOL_TYPED_AR
 pub const HOST_TOOL_ARG_PREFIX: &str = "__SEMWRIGHT_INTERNAL_TOOL_ARG_V1__";
 
 /// A Windows LPAC capability that a Host-mediated tool declares in its owner-pinned driver
-/// manifest. LPAC withholds both by default; a tool receives only what it declares, so a media
+/// manifest. LPAC withholds all of them by default; a tool receives only what it declares, so a media
 /// tool that parses untrusted files does not inherit what a browser-hosting renderer needs.
 /// Other platforms ignore the declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -101,6 +101,9 @@ pub enum WindowsLpacCapability {
     /// Activation of the system COM servers ordinary AppContainers reach. Chromium needs it to
     /// start.
     ComActivation,
+    /// Creating a window. Windows ends an LPAC process that opens its first window without it,
+    /// which a game engine recording a movie does.
+    WindowCreation,
 }
 const MAX_MATERIALIZED_MOUNTS: usize = 32;
 const MAX_MOUNT_ENV_BYTES: usize = 16 * 1024;
@@ -1309,6 +1312,9 @@ mod tests {
             .push((SANDBOX_HOST_TOOL_CHILD_ENV.into(), "1".into()));
         assert!(spec.validate().is_ok());
         spec.windows_lpac.push(WindowsLpacCapability::ComActivation);
+        assert!(spec.validate().is_ok());
+        spec.windows_lpac
+            .push(WindowsLpacCapability::WindowCreation);
         assert!(spec.validate().is_ok());
         spec.windows_lpac.push(WindowsLpacCapability::RegistryRead);
         assert!(spec.validate().is_err());

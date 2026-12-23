@@ -52,6 +52,50 @@ pub(crate) const BROWSER_EXECUTABLES: &[&str] = &[
     "zen.exe",
 ];
 
+/// System processes that own windows of other programs: one process id there does not stand for
+/// one application.
+const SHARED_HOSTS: &[&str] = &["applicationframehost.exe", "dllhost.exe", "rundll32.exe"];
+
+/// Programs that run what is typed into them: terminals, and the shell with its Run box and
+/// address bar.
+const INPUT_RUNNERS: &[&str] = &[
+    "windowsterminal.exe",
+    "openconsole.exe",
+    "conhost.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "powershell_ise.exe",
+    "pwsh.exe",
+    "wsl.exe",
+    "bash.exe",
+    "mintty.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+    "kitty.exe",
+    "putty.exe",
+    "explorer.exe",
+    "taskmgr.exe",
+    "mmc.exe",
+    "regedit.exe",
+];
+
+fn listed(list: &[&str], image: &Path) -> bool {
+    image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| list.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+/// Whether one process hosts content of several origins or programs, judged by its executable.
+pub(crate) fn shared_process(image: &Path) -> bool {
+    listed(BROWSER_EXECUTABLES, image) || listed(SHARED_HOSTS, image)
+}
+
+/// Whether text typed into this program can run.
+pub(crate) fn runs_input(image: &Path) -> bool {
+    listed(INPUT_RUNNERS, image)
+}
+
 /// UI Automation framework ids of web content: Chromium (browsers, Electron, WebView2) and
 /// Gecko (Firefox).
 const WEB_FRAMEWORKS: &[&str] = &["chrome", "gecko"];
@@ -146,6 +190,19 @@ impl ProtectedProcesses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts_of_other_content_and_programs_that_run_input_are_known() {
+        let shared = |name: &str| shared_process(Path::new(name));
+        assert!(shared(r"C:\Windows\System32\ApplicationFrameHost.exe"));
+        assert!(shared(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(!shared(r"C:\Windows\notepad.exe"));
+        assert!(runs_input(Path::new(r"C:\Windows\System32\cmd.exe")));
+        assert!(runs_input(Path::new(r"C:\Windows\Explorer.EXE")));
+        assert!(!runs_input(Path::new(r"C:\Windows\notepad.exe")));
+    }
 
     #[test]
     fn web_content_and_browsers_never_get_an_app_permission() {

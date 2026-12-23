@@ -43,6 +43,10 @@ const MAX_TOOL_ARG_BYTES: usize = 4 * 1024;
 const MAX_TOOL_STDIN_BYTES: usize = 64 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_TOOL_SESSION_FRAME_BYTES: usize = 256 * 1024;
+/// How long the Host may take to start a session. Before the program runs, Windows gives the
+/// sandbox access to every file of its folders, thousands for one application, and a slow disk
+/// needs many seconds for that. The request that needs the session still ends at its own limit.
+const TOOL_SESSION_START: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_TOOL_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_TOOL_SESSION_REQUEST_TIMEOUT_MS: u64 = 300_000;
 const MAX_TOOL_JOB_TIMEOUT_MS: u64 = 3_600_000;
@@ -2433,7 +2437,7 @@ impl DriverExecutionContext {
                     cwd,
                 },
                 false,
-                std::time::Duration::from_secs(5),
+                TOOL_SESSION_START,
             )
             .await?;
         match reply {
@@ -4221,10 +4225,14 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn runtime_tool_session_roundtrip_is_bounded_and_cleanup_survives_cancel() {
-        let cancellation = CancellationToken::new();
-        let (output, mut receiver) = mpsc::unbounded_channel();
+    fn session_context(
+        cancellation: &CancellationToken,
+    ) -> (
+        DriverExecutionContext,
+        mpsc::UnboundedReceiver<Response>,
+        ToolSessionWaiters,
+    ) {
+        let (output, receiver) = mpsc::unbounded_channel();
         let tool_sessions = Arc::new(Mutex::new(BTreeMap::new()));
         let context = DriverExecutionContext {
             request_id: "runtime-session-test".into(),
@@ -4242,10 +4250,57 @@ mod tests {
             tool_sessions: tool_sessions.clone(),
             operation_permit: PermitInvocation::new(
                 "runtime-session-test",
-                &cancellation,
+                cancellation,
                 Arc::new(PermitChannel::default()),
             ),
         };
+        (context, receiver, tool_sessions)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_session_start_is_waited_for_and_can_be_cancelled() {
+        let cancellation = CancellationToken::new();
+        let (context, mut receiver, tool_sessions) = session_context(&cancellation);
+        let start = |context: DriverExecutionContext| {
+            tokio::spawn(async move {
+                context
+                    .start_runtime_tool_session_args(
+                        "probe",
+                        Vec::new(),
+                        std::time::Duration::from_secs(60),
+                        None,
+                    )
+                    .await
+            })
+        };
+
+        let slow = start(context.clone());
+        let Some(Response::ToolSessionStartV8 { id, .. }) = receiver.recv().await else {
+            panic!("the session was not asked for");
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+        let session = RuntimeToolSession {
+            id: "tool-session-1".into(),
+        };
+        let waiter = tool_sessions.lock().await.remove(&id);
+        waiter
+            .expect("still waiting for the Host")
+            .send(Ok(ToolSessionReply::Started(session.clone())))
+            .expect("deliver session start");
+        assert_eq!(slow.await.unwrap().unwrap(), session);
+
+        let abandoned = start(context);
+        receiver.recv().await.expect("a second session start");
+        cancellation.cancel();
+        let error = abandoned.await.unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(tool_sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_tool_session_roundtrip_is_bounded_and_cleanup_survives_cancel() {
+        let cancellation = CancellationToken::new();
+        let (context, mut receiver, tool_sessions) = session_context(&cancellation);
 
         let start_context = context.clone();
         let start = tokio::spawn(async move {

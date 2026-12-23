@@ -11,10 +11,12 @@
 //!
 //! AppKit only works on the program's main thread; see [`with_desktop`].
 use crate::{
-    Appearance, CardContent, ClickProof, DesktopEvent, IconImage,
+    Appearance, CardContent, ClickProof, DesktopEvent, IconImage, Indicator, STOP_SHORTCUT,
     card::{Click, Point, Press},
     model::Model,
     text::Fonts,
+    tray::Status,
+    tray_macos::Tray,
 };
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{
@@ -23,7 +25,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSScreen, NSStatusWindowLevel,
+    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSScreen, NSStatusWindowLevel,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
@@ -123,7 +125,7 @@ fn start(events: Events) -> Result<Desktop> {
     // No Dock icon and no menu bar of its own.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let shortcut = register_stop_shortcut();
-    let ui = Ui::new(mtm, events, model);
+    let ui = Ui::new(mtm, events, model, Tray::new(mtm, shortcut));
     UI.with(|slot| *slot.borrow_mut() = Some(ui));
     watch_activity();
     Ok(Desktop { shortcut })
@@ -136,7 +138,7 @@ thread_local! {
 
 /// Run `job` with the card. Nothing inside it may call back into AppKit in a way that sends
 /// this view events; a job that finds the card busy is skipped.
-fn with_ui(job: impl FnOnce(&mut Ui)) {
+pub(crate) fn with_ui(job: impl FnOnce(&mut Ui)) {
     UI.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut()
             && let Some(ui) = slot.as_mut()
@@ -160,6 +162,31 @@ impl Desktop {
     pub fn reports_person_input(&self) -> bool {
         true
     }
+
+    /// Whether the menu bar has the status icon, and with it the menu to pause and stop. macOS
+    /// hides icons it has no room for, and does not say so.
+    pub fn status_icon_placed(&self) -> bool {
+        true
+    }
+
+    /// What the status icon says and shows.
+    pub fn set_status(&self, summary: &str, indicator: Indicator, paused: bool) {
+        let status = Status {
+            summary: summary.to_owned(),
+            indicator,
+            paused,
+        };
+        self.send(Box::new(move |ui| ui.tray.set(&status)));
+    }
+
+    /// How the person presses the stop shortcut, or `None` when another program owns it.
+    pub fn shortcut(&self) -> Option<String> {
+        self.shortcut
+            .then(|| STOP_SHORTCUT.replace("Alt", "Option"))
+    }
+
+    /// For the desktops that have to be asked. Here the shortcut is registered from the start.
+    pub fn request_shortcut(&self) {}
 
     fn send(&self, job: Job) {
         DispatchQueue::main().exec_async(move || with_ui(job));
@@ -206,10 +233,11 @@ impl Desktop {
     }
 }
 
-struct Ui {
+pub(crate) struct Ui {
     mtm: MainThreadMarker,
     events: Events,
     model: Model,
+    tray: Tray,
     panel: Retained<NSPanel>,
     view: Retained<CardView>,
     /// Pixels for each point, on the screen the card is on.
@@ -222,7 +250,7 @@ struct Ui {
 }
 
 impl Ui {
-    fn new(mtm: MainThreadMarker, events: Events, model: Model) -> Self {
+    fn new(mtm: MainThreadMarker, events: Events, model: Model, tray: Tray) -> Self {
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -246,11 +274,19 @@ impl Ui {
         );
         let view = CardView::new(mtm, frame);
         view.setWantsLayer(true);
+        // Round, like the system's own dialogs. The shadow follows what is drawn.
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        if let Some(layer) = view.layer() {
+            layer.setCornerRadius(10.0);
+            layer.setMasksToBounds(true);
+        }
         panel.setContentView(Some(&view));
         Self {
             mtm,
             events,
             model,
+            tray,
             panel,
             view,
             scale: 1.0,
@@ -258,6 +294,10 @@ impl Ui {
             own_input: None,
             timer: 0,
         }
+    }
+
+    pub fn emit(&self, event: DesktopEvent) {
+        (self.events)(event);
     }
 
     /// The screen that holds `corner`, or the one with the keyboard focus.
@@ -301,6 +341,8 @@ impl Ui {
         // Shows the panel without making this program active.
         self.panel.orderFrontRegardless();
         CATransaction::flush();
+        // The shadow follows the drawn corners, and the size may have changed.
+        self.panel.invalidateShadow();
         // Events carry the same clock: the time since the computer started.
         let shown = uptime();
         if let Some(card) = &mut self.model.card {
@@ -325,7 +367,7 @@ impl Ui {
         }
         self.model.draw();
         if let (Some(frame), Some(layer)) = (&self.model.frame, self.view.layer())
-            && let Some(image) = image(frame)
+            && let Some(image) = image(frame, false)
         {
             layer.setContentsScale(self.scale);
             let contents: &AnyObject = image.as_ref();
@@ -489,12 +531,17 @@ fn from_hardware(event: &NSEvent) -> bool {
             == i64::from(CGEventSourceStateID::HIDSystemState.0)
 }
 
-/// The picture as an image the system can show.
-fn image(frame: &tiny_skia::Pixmap) -> Option<CFRetained<CGImage>> {
+/// The picture as an image the system can show. `clear` keeps what is transparent in it.
+pub(crate) fn image(frame: &tiny_skia::Pixmap, clear: bool) -> Option<CFRetained<CGImage>> {
     let (width, height) = (frame.width() as usize, frame.height() as usize);
     let data = CFData::from_bytes(frame.data());
     let provider = CGDataProvider::with_cf_data(Some(&data))?;
     let colors = CGColorSpace::new_device_rgb()?;
+    let alpha = if clear {
+        CGImageAlphaInfo::PremultipliedLast
+    } else {
+        CGImageAlphaInfo::NoneSkipLast
+    };
     // SAFETY: the provider holds `height` rows of `width` RGBA pixels, and no decode array is
     // passed.
     unsafe {
@@ -505,7 +552,7 @@ fn image(frame: &tiny_skia::Pixmap) -> Option<CFRetained<CGImage>> {
             32,
             width * 4,
             Some(&colors),
-            CGBitmapInfo(CGImageAlphaInfo::NoneSkipLast.0),
+            CGBitmapInfo(alpha.0),
             Some(&provider),
             std::ptr::null(),
             false,
@@ -739,7 +786,7 @@ mod tests {
     #[test]
     fn a_picture_becomes_an_image_of_the_same_size() {
         let picture = tiny_skia::Pixmap::new(12, 7).unwrap();
-        let image = image(&picture).unwrap();
+        let image = image(&picture, false).unwrap();
         assert_eq!(CGImage::width(Some(&image)), 12);
         assert_eq!(CGImage::height(Some(&image)), 7);
     }
