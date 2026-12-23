@@ -89,6 +89,9 @@
 - Blender: the first command of a session waits up to 60 seconds for Blender to start, and only then
   does its own time begin. Before, the wait counted against the command, so a slow first start, which
   is common on Windows, ended in a timeout and closed the Blender that was about to answer.
+- Blender and LibreOffice: the Host has up to 60 seconds to prepare the sandbox of a session. Before,
+  it had five, and a slow Windows computer needs more to give the sandbox access to every file of
+  the application, so the first command ended in a timeout and nothing opened.
 - Blender sessions run inside the Windows Driver Host sandbox, as they do on Linux: objects, Cycles
   renders, images from the workspace and saving. Setup is in
   [Blender on Windows](crates/driver-blender/README.md#windows).
