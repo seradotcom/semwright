@@ -96,8 +96,9 @@ static func save_scene_only(ctx, root: Node, dry_run: bool) -> Dictionary:
         return ctx._error("resource_exhausted", "scene-only save deadline exceeded after write; inspect scene bytes before retry")
     return {"applied":true,"path":path,"external_resources":hashes.size(),"node_count":nodes.size()}
 
+# Before Godot 4.6 an add-on cannot set edited resources aside, so the scene's file is written here.
 static func _is_open(root: Node) -> bool:
-    return Engine.is_editor_hint() and EditorInterface.get_edited_scene_root() == root
+    return Engine.is_editor_hint() and EditorInterface.get_edited_scene_root() == root and EditorInterface.has_method("set_object_edited")
 
 # The editor writes the scene it has open. After any other write Godot takes the file for changed
 # outside, offers to reload it, and a reload drops all work not saved yet. The editor's save also
@@ -105,18 +106,45 @@ static func _is_open(root: Node) -> bool:
 static func _save_open_scene(ctx, root: Node, path: String, dry_run: bool) -> Dictionary:
     var refused := LostSettingsOps.guard([root])
     if not refused.is_empty(): return refused
+    var before := PersistenceOps.file_times()
+    if before.size() >= PersistenceOps.MAX_FILES:
+        return ctx._error("resource_exhausted", "the project has too many files to keep this save to the scene; nothing was saved")
+    var set_aside := _edited_in_other_files(path)
+    var code := _unsaved_code(set_aside, path)
+    if not code.is_empty(): return PersistenceOps.as_error({"reason": "unsaved_code", "subject": path, "names": code})
     var result := {"applied":not dry_run,"path":path}
     if dry_run: return result
-    var before := PersistenceOps.file_times()
-    var set_aside := _edited_in_other_files(path)
-    for resource in set_aside: EditorInterface.set_object_edited(resource, false)
+    # Godot writes the project's default environment with every scene, edited or not.
+    var world := EditorInterface.get_base_control().get_tree().root.world_3d
+    var environment := world.fallback_environment
+    world.fallback_environment = null
+    for resource in set_aside: EditorInterface.call("set_object_edited", resource, false)
     var error := EditorInterface.save_scene()
-    for resource in set_aside: EditorInterface.set_object_edited(resource, true)
+    world.fallback_environment = environment
+    for resource in set_aside: EditorInterface.call("set_object_edited", resource, true)
     if error != OK: return ctx._error("backend_failed", "scene-only save failed; inspect scene bytes before retry")
     var others := PersistenceOps.rewritten_files(before, path)
     if not others.is_empty():
         return ctx._error("backend_failed", "Godot also wrote other files during the scene-only save: %s" % ", ".join(others))
     return result
+
+# Files of scripts and shaders with unsaved changes. Godot's own editors write what a person has
+# typed there with any scene, edited or not.
+static func _unsaved_code(edited: Array[Resource], scene: String) -> Array[String]:
+    var files: Array[String] = []
+    for resource in edited:
+        if resource is Shader or resource is ShaderInclude: files.append(resource.resource_path)
+    var scripts := EditorInterface.get_script_editor()
+    if not scripts.has_method("get_unsaved_files"):
+        # Godot 4.6 does not say which files they are.
+        for open in scripts.get_open_script_editors():
+            var text := open.get_base_editor() as TextEdit
+            if text != null and text.get_version() != text.get_saved_version(): files.append("a file open in the script editor")
+        return files
+    for file in scripts.call("get_unsaved_files"):
+        # A script stored in this scene belongs to the scene's own file.
+        if not file in files and not file.begins_with(scene + "::"): files.append(file)
+    return files
 
 # Resources with unsaved edits that Godot has loaded from other files of the project, and the
 # resources stored inside them.
@@ -133,7 +161,7 @@ static func _edited_in_other_files(scene: String) -> Array[Resource]:
         # Godot never writes another scene here.
         elif value is Resource and not value is PackedScene and not seen.has(value.get_instance_id()):
             seen[value.get_instance_id()] = true
-            if EditorInterface.is_object_edited(value): edited.append(value)
+            if EditorInterface.call("is_object_edited", value): edited.append(value)
             for property in value.get_property_list():
                 if int(property.get("usage", 0)) & PROPERTY_USAGE_STORAGE != 0: pending.append(value.get(str(property.name)))
     return edited

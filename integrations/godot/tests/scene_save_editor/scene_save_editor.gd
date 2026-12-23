@@ -30,9 +30,32 @@ func offers_to_reload() -> bool:
         if node is ConfirmationDialog and node.visible: return true
         pending.append_array(node.get_children(true))
     return false
+# A person who types in Godot's own script or shader editor and has not saved yet.
+func check_half_typed(root: Node, file: String) -> void:
+    var code := load(FOLDER.path_join(file))
+    if code is Script: EditorInterface.edit_script(code)
+    else: EditorInterface.edit_resource(code)
+    await wait(0.5)
+    var typed: CodeEdit
+    for editor in EditorInterface.get_base_control().find_children("*", "CodeEdit", true, false):
+        if editor.text.contains("MARK"): typed = editor
+    check(typed != null, "%s is open" % file)
+    if typed == null: return
+    typed.insert_text_at_caret("\n")
+    await wait(0.5)
+    var hashes := [FOLDER.path_join(file), str(root.scene_file_path)].map(FileAccess.get_sha256)
+    var refused := SaveOps.save_scene_only(Context.new(), root, false)
+    check(refused.get("_refusal", {}).get("names") == [FOLDER.path_join(file)], "half typed %s refuses the save: %s" % [file, refused])
+    check(hashes == [FOLDER.path_join(file), str(root.scene_file_path)].map(FileAccess.get_sha256), "neither %s nor the scene is written" % file)
+    typed.undo()
+    await wait(0.5)
+    EditorInterface.set_object_edited(code, false)
 func run() -> void:
     DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(FOLDER))
     write("paint.tres", "[gd_resource type=\"StandardMaterial3D\" load_steps=2 format=3]\n\n[sub_resource type=\"GradientTexture1D\" id=\"T\"]\nwidth = 32\n\n[resource]\nroughness = 0.7\nalbedo_texture = SubResource(\"T\")\n")
+    write("sky.tres", "[gd_resource type=\"Environment\" format=3]\n\n[resource]\n")
+    write("half.gd", "extends Node3D\n# MARK\n")
+    write("half.gdshader", "shader_type spatial;\n// MARK\n")
     write("lamp.tscn", "[gd_scene format=3]\n\n[node name=\"Lamp\" type=\"Node3D\"]\n\n[node name=\"Bulb\" type=\"Node3D\" parent=\".\"]\n")
     write("scene.tscn", "[gd_scene load_steps=3 format=3]\n\n[ext_resource type=\"Material\" path=\"" + FOLDER + "/paint.tres\" id=\"1\"]\n[ext_resource type=\"PackedScene\" path=\"" + FOLDER + "/lamp.tscn\" id=\"2\"]\n\n[node name=\"Root\" type=\"Node3D\"]\n\n[node name=\"Box\" type=\"MeshInstance3D\" parent=\".\"]\nmaterial_override = ExtResource(\"1\")\n\n[node name=\"Lamp\" parent=\".\" instance=ExtResource(\"2\")]\n")
     var path := FOLDER + "/scene.tscn"
@@ -45,9 +68,17 @@ func run() -> void:
     check(root != null and root.scene_file_path == path, "the editor opened the scene")
     if root != null and root.scene_file_path == path:
         check(not await offers_to_reload(), "nothing to reload before the save")
+        for file in ["half.gd", "half.gdshader"]:
+            await check_half_typed(root, file)
         var paint: StandardMaterial3D = root.get_node("Box").material_override
         var paint_hash := FileAccess.get_sha256(paint_file)
         var lamp_hash := FileAccess.get_sha256(FOLDER + "/lamp.tscn")
+        # The project's default environment, which Godot writes with every scene.
+        var sky: Environment = load(FOLDER + "/sky.tres")
+        var sky_hash := FileAccess.get_sha256(FOLDER + "/sky.tres")
+        get_tree().root.world_3d.fallback_environment = sky
+        sky.ambient_light_energy = 0.5
+        EditorInterface.set_object_edited(sky, true)
         root.position.x = 5
         root.get_node("Lamp").position.y = 3
         EditorInterface.mark_scene_as_unsaved()
@@ -64,6 +95,8 @@ func run() -> void:
         check(FileAccess.get_sha256(paint_file) == paint_hash, "the material's file is not written")
         check(EditorInterface.is_object_edited(paint) and EditorInterface.is_object_edited(paint.albedo_texture), "the material still counts as edited")
         check(is_equal_approx(paint.roughness, 0.2), "the material's edit is still open")
+        check(FileAccess.get_sha256(FOLDER + "/sky.tres") == sky_hash, "the default environment's file is not written")
+        check(EditorInterface.is_object_edited(sky) and get_tree().root.world_3d.fallback_environment == sky, "the default environment is in place and still counts as edited")
         await wait(1.2)
         check(not await offers_to_reload(), "Godot does not offer to reload its own save")
         # The person's normal save writes what was set aside.
@@ -71,6 +104,7 @@ func run() -> void:
         EditorInterface.mark_scene_as_unsaved()
         check(EditorInterface.save_scene() == OK, "a normal save succeeds")
         check(FileAccess.get_file_as_string(paint_file).contains("roughness = 0.2"), "a normal save writes the material")
+        check(FileAccess.get_sha256(FOLDER + "/sky.tres") != sky_hash, "a normal save writes the default environment")
     if failures.is_empty():
         print("SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS: known to the editor, nothing to reload, external edits kept and not written")
     else:
