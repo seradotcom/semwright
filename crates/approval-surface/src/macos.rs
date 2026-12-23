@@ -25,7 +25,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSScreen, NSStatusWindowLevel,
+    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSScreen, NSStatusWindowLevel,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
@@ -274,6 +274,13 @@ impl Ui {
         );
         let view = CardView::new(mtm, frame);
         view.setWantsLayer(true);
+        // Round, like the system's own dialogs. The shadow follows what is drawn.
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        if let Some(layer) = view.layer() {
+            layer.setCornerRadius(10.0);
+            layer.setMasksToBounds(true);
+        }
         panel.setContentView(Some(&view));
         Self {
             mtm,
@@ -334,6 +341,8 @@ impl Ui {
         // Shows the panel without making this program active.
         self.panel.orderFrontRegardless();
         CATransaction::flush();
+        // The shadow follows the drawn corners, and the size may have changed.
+        self.panel.invalidateShadow();
         // Events carry the same clock: the time since the computer started.
         let shown = uptime();
         if let Some(card) = &mut self.model.card {

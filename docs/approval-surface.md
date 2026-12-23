@@ -1,7 +1,7 @@
 # Approval card on macOS and Linux
 
 `crates/approval-surface` draws Semwright's approval card on macOS and Linux with the same
-layout, colors and rules as the card on Windows. **The broker does not use it yet**: until it
+layout and rules as the card on Windows, and colors and buttons like each system's own dialogs. **The broker does not use it yet**: until it
 does, macOS and Linux keep the approval window described in
 [permissions](permissions.md).
 
@@ -10,6 +10,9 @@ press through the accessibility interface, waits 0.7 seconds before its buttons 
 an answer only when press and release are on the same button. It can be dragged, and the next
 card opens where the person left the last one. On Linux it reads the installed fonts through
 `libfontconfig`, which desktops include; without fonts there is no card.
+
+A question that nobody answers in time counts as declined, so the time left is shown on the button
+that declines. Without a time limit the button just has its name.
 
 ## What each system lets the card guarantee
 
@@ -103,5 +106,6 @@ On a Mac, also check:
     through, such as a screen annotation tool, draw over a button, and click it. Record whether the
     card answers.
 12. No Dock icon, and nothing new in the menu bar but the status icon, while a card is open.
+13. The shadow must follow the rounded corners, also after **Details** opens and closes.
 
 Record the system version, the processor, the screens and their scale, and the result of each step.

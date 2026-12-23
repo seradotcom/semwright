@@ -25,7 +25,7 @@ pub(crate) enum Style {
 impl Style {
     fn size(self) -> (f32, FontWeight) {
         match self {
-            Self::Title => (20.0, FontWeight::SEMI_BOLD),
+            Self::Title => (17.0, FontWeight::SEMI_BOLD),
             Self::Text => (14.0, FontWeight::NORMAL),
             Self::Small => (12.0, FontWeight::NORMAL),
             Self::SmallBold => (12.0, FontWeight::SEMI_BOLD),
