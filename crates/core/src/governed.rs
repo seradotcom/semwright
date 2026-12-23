@@ -511,15 +511,28 @@ impl GovernedBlender {
             .take(MAX_SUMMARY_OPAQUE)
             .map(|entry| json!({"id": entry["id"], "kind": entry["kind"]}))
             .collect();
-        Ok(json!({
+        let mut summary = json!({
             "replace": plan.blend,
             "with_shadow_sha256": plan.target_sha256,
             "typed_changes": plan.typed.as_array().map_or(0, Vec::len),
+            "typed_listed": false,
             "opaque_changes": opaque.len(),
             "opaque": listed,
             "opaque_listed": listed.len(),
-        })
-        .to_string())
+        });
+        // The typed changes are listed by datablock when the list fits the question; the count
+        // is always shown.
+        if let Some(typed) = crate::effect_summary::typed_changes(&plan.typed) {
+            let mut listed = summary.clone();
+            listed["typed"] = Value::Object(typed);
+            listed["typed_listed"] = json!(true);
+            if semwright_policy::displayed_summary_len(&listed.to_string())
+                <= semwright_policy::MAX_APPROVAL_SUMMARY_CHARS
+            {
+                summary = listed;
+            }
+        }
+        Ok(summary.to_string())
     }
 
     pub async fn adopt(
@@ -1045,6 +1058,12 @@ mod tests {
         assert_eq!(
             summary["opaque"],
             json!([{"id": {"root": "meshes", "name": "Cube"}, "kind": "content"}])
+        );
+        // The owner reads each typed change by datablock, not only how many there are.
+        assert_eq!(summary["typed_listed"], true);
+        assert_eq!(
+            summary["typed"],
+            json!({"objects/Cube": {"set": {"location": [5.0, 0.0, 0.0]}}})
         );
         let adopted = governed
             .adopt(&fake, "s1", &args, CancellationToken::new())

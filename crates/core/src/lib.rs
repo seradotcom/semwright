@@ -1,6 +1,7 @@
 //! The single authorization and execution authority used by every frontend.
 pub mod audit;
 mod catalog;
+mod effect_summary;
 pub mod governed;
 mod jobs;
 mod project_graph;
@@ -2563,6 +2564,10 @@ impl Broker {
                         unattended::START_NOTICE,
                         confirmation_summary(&request.command, &request.args)
                     )
+                } else if request.command == effect_summary::EFFECT_APPLY {
+                    // The owner reads the changes by datablock, not the operation list.
+                    effect_summary::apply_summary(&request.args)
+                        .unwrap_or_else(|| confirmation_summary(&request.command, &request.args))
                 } else {
                     confirmation_summary(&request.command, &request.args)
                 };
