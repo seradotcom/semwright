@@ -5257,11 +5257,13 @@ impl DriverProvider {
                 }
                 // Retain existing text redaction. Only a fixed typed, bounded
                 // compatibility field crosses this boundary; it grants no authority.
-                let mut public = Error::new(
-                    error.code,
-                    "Driver reported an error; untrusted payload was redacted",
-                )
-                .uncertain();
+                // The wording depends only on the error code, never on what the driver wrote.
+                let message = if error.code == ErrorCode::StaleReference {
+                    "Something this call refers to is out of date. Look it up again and use the new reference; the driver's own text was redacted"
+                } else {
+                    "Driver reported an error; untrusted payload was redacted"
+                };
+                let mut public = Error::new(error.code, message).uncertain();
                 public.native_diagnostic = error.native_diagnostic.filter(|d| d.is_valid());
                 Err(public)
             }
@@ -5947,6 +5949,13 @@ mod tests {
             assert!(public.shared_data.is_none());
             assert!(public.scene_refusal.is_none());
         }
+
+        // An out-of-date reference says what to do next, still without the driver's text.
+        let public = failure(Error::new(ErrorCode::StaleReference, "driver text"));
+        assert_eq!(public.code, ErrorCode::StaleReference);
+        assert!(public.message.contains("Look it up again"));
+        assert!(!public.message.contains("driver text"));
+        assert!(!public.outcome_known);
     }
 
     #[cfg(target_os = "linux")]

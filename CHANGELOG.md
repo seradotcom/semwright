@@ -72,6 +72,9 @@
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
   also ended the session permission just given. All other driver error text is still redacted.
+- When a driver refuses a call because a reference is out of date, the error now says to look the
+  item up again and use the new reference. Before, it only said that the operation was rejected or
+  that the driver reported an error. The driver's own text is still redacted.
 - An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
   while a question is open, a late approval is refused with that rule's reason. An operation that
   waited behind the question also follows the rules in force when it runs.

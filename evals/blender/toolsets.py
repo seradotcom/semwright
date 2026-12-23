@@ -73,6 +73,11 @@ def tools_for(arm: str) -> list[Tool]:
     return {"semwright": semwright_tools, "semwright-broker": semwright_tools, "plain": plain_tools}[arm]()
 
 
+# The driver's fixed texts (crates/driver-blender/src/main.rs); a test keeps them equal.
+REJECTED_MESSAGE = "Blender rejected the typed operation"
+STALE_MESSAGE = "A reference or plan in this call is out of date because the Blender file changed after it was read. Look it up again and use the new one"
+
+
 def shared_message(detail: dict) -> str:
     names = ", ".join(detail["objects"])
     if detail["count"] > len(detail["objects"]):
@@ -112,7 +117,7 @@ def invoke(arm_process, tool: Tool, args: dict) -> ToolOutcome:
             return ToolOutcome(_clip({"error": {"code": "Conflict", "message": message, "candidates": failure["shared"]["objects"]}}), "refused_shared")
         if failure.get("file") in FILE_REFUSALS:
             return ToolOutcome(_clip({"error": {"code": "Conflict", "message": FILE_REFUSALS[failure["file"]]}}), "error")
-        return ToolOutcome(_clip({"error": {"code": failure.get("code", "BackendFailed"), "message": "Blender rejected the typed operation"}}), "error")
+        return ToolOutcome(_clip({"error": {"code": failure.get("code", "BackendFailed"), "message": STALE_MESSAGE if failure.get("code") == "StaleReference" else REJECTED_MESSAGE}}), "error")
     return ToolOutcome(_clip({"error": failure}), "error")
 
 
