@@ -532,6 +532,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         mutate("driver.godot.node.patch", {"target": "Bulb", "properties": [{"name": "position", "value": V2(9, 9)}]})
         for name, extra in (
             ("driver.godot.scene.save", {}),
+            ("driver.godot.scene.save", {"save_external_resources": False}),
             ("driver.godot.editor.run.start", {"mode": "current"}),
             ("driver.godot.scene.save.drop_lost", {"count": 2}),
         ):
@@ -543,7 +544,11 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         mutate("driver.godot.scene.save.drop_lost", {"count": 1})
         desk_after = desk.read_text()
         assert "Shade" not in desk_after and "Vector2(9, 9)" in desk_after, desk_after
-        mutate("driver.godot.scene.save", {})
+        # Saving only the scene works for one that inherits another, like this one.
+        mutate("driver.godot.node.patch", {"target": "Bulb", "properties": [{"name": "position", "value": V2(5, 6)}]})
+        saved = mutate("driver.godot.scene.save", {"save_external_resources": False})
+        assert saved["affected"] == ["res://adopted/desk.tscn"], saved
+        assert "Vector2(5, 6)" in desk.read_text(), desk.read_text()
 
         # A large scene is read whole, in pages, and a change a person makes anywhere in it ends the
         # stamp an edit was planned with.

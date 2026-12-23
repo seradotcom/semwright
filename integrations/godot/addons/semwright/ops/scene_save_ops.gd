@@ -2,6 +2,7 @@
 extends RefCounted
 
 const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
+const LostSettingsOps = preload("res://addons/semwright/ops/lost_settings_ops.gd")
 
 # Explicit conservative mode: only the existing scene file is saved.
 const MAX_NODES := 4000
@@ -17,6 +18,7 @@ static func save_scene_only(ctx, root: Node, dry_run: bool) -> Dictionary:
     if not ctx._safe_res(path) or not path.ends_with(".tscn") or path.contains("::"):
         return ctx._error("invalid_argument", "scene-only save requires an existing canonical scene .tscn path")
     if not FileAccess.file_exists(path): return ctx._error("not_found", "scene-only save requires an existing scene file")
+    if _is_open(root): return _save_open_scene(ctx, root, path, dry_run)
     var started := Time.get_ticks_msec()
     var nodes: Array[Node] = [root]
     var values: Array = []
@@ -84,7 +86,8 @@ static func save_scene_only(ctx, root: Node, dry_run: bool) -> Dictionary:
             return ctx._error("unsupported", "scene-only save does not support scene instances or placeholders")
     if Time.get_ticks_msec() - started > MAX_ELAPSED_MS: return ctx._error("resource_exhausted", "scene pack time budget exceeded; no file save attempted")
     if dry_run: return {"applied":false,"path":path,"external_resources":hashes.size(),"node_count":nodes.size()}
-    var error := _write(root, packed, path)
+    # Flags0: no bundling, external save, UID rewrite, or resource-path takeover.
+    var error := ResourceSaver.save(packed, path, 0)
     if error != OK: return ctx._error("backend_failed", "scene-only save failed; inspect scene bytes before retry")
     for resource_path in hashes:
         if FileAccess.get_sha256(resource_path) != hashes[resource_path]:
@@ -93,18 +96,27 @@ static func save_scene_only(ctx, root: Node, dry_run: bool) -> Dictionary:
         return ctx._error("resource_exhausted", "scene-only save deadline exceeded after write; inspect scene bytes before retry")
     return {"applied":true,"path":path,"external_resources":hashes.size(),"node_count":nodes.size()}
 
+static func _is_open(root: Node) -> bool:
+    return Engine.is_editor_hint() and EditorInterface.get_edited_scene_root() == root
+
 # The editor writes the scene it has open. After any other write Godot takes the file for changed
 # outside, offers to reload it, and a reload drops all work not saved yet. The editor's save also
 # writes every edited resource kept in a file of its own, so those are set aside while it saves.
-static func _write(root: Node, packed: PackedScene, path: String) -> Error:
-    if not Engine.is_editor_hint() or EditorInterface.get_edited_scene_root() != root:
-        # Flags0: no bundling, external save, UID rewrite, or resource-path takeover.
-        return ResourceSaver.save(packed, path, 0)
+static func _save_open_scene(ctx, root: Node, path: String, dry_run: bool) -> Dictionary:
+    var refused := LostSettingsOps.guard([root])
+    if not refused.is_empty(): return refused
+    var result := {"applied":not dry_run,"path":path}
+    if dry_run: return result
+    var before := PersistenceOps.file_times()
     var set_aside := _edited_in_other_files(path)
     for resource in set_aside: EditorInterface.set_object_edited(resource, false)
     var error := EditorInterface.save_scene()
     for resource in set_aside: EditorInterface.set_object_edited(resource, true)
-    return error
+    if error != OK: return ctx._error("backend_failed", "scene-only save failed; inspect scene bytes before retry")
+    var others := PersistenceOps.rewritten_files(before, path)
+    if not others.is_empty():
+        return ctx._error("backend_failed", "Godot also wrote other files during the scene-only save: %s" % ", ".join(others))
+    return result
 
 # Resources with unsaved edits that Godot has loaded from other files of the project, and the
 # resources stored inside them.
