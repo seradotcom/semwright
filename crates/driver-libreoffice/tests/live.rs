@@ -299,7 +299,7 @@ async fn real_libreoffice_driver_runs_inside_sandbox() {
     let lock = workspace_path.join(".~lock.sheet.ods#");
     std::fs::write(
         &lock,
-        ",person,desk,01.01.2026 10:00,file:///home/person/.config;",
+        ",person,desk,01.01.2026 10:00,file:///home/user/.config;",
     )
     .unwrap();
     let mode = |mode| std::fs::set_permissions(&sheet, std::fs::Permissions::from_mode(mode));
