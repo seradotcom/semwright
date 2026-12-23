@@ -364,10 +364,13 @@ async fn run(args: Args) -> Result<()> {
         let mut recovery_tasks = Vec::new();
         // Capturing a driver's startup needs its failure to reach the caller. Otherwise one
         // driver that cannot start must not take every other application down with it.
-        let drivers_are_required = cfg!(any(
-            feature = "private-host-stdin-custody",
-            feature = "private-driver-startup-stderr"
-        ));
+        let drivers_are_required = [
+            #[cfg(feature = "private-host-stdin-custody")]
+            stdin_custody.is_some(),
+            #[cfg(feature = "private-driver-startup-stderr")]
+            startup_stderr.is_some(),
+        ]
+        .contains(&true);
         let mut drivers_off = Vec::new();
         for path in &config.drivers {
             #[cfg(feature = "private-driver-startup-stderr")]
