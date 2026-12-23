@@ -93,6 +93,16 @@ def owner(base):
     return environment, data / "runtime", data / "config/daemon.toml", home / "Local/Semwright/godot"
 
 
+def explain(runtime, *folders):
+    """Print what the owner's programs do not say: the broker's log and who may open the files."""
+    log = runtime / "broker-autostart.log"
+    if log.exists():
+        print(log.read_text(errors="replace"), file=sys.stderr)
+    if WINDOWS:
+        for folder in filter(pathlib.Path.exists, folders):
+            subprocess.run(["icacls", str(folder), "/t", "/c"], stdout=sys.stderr, check=False)
+
+
 def main():
     # A program that is still closing can hold a file for a moment on Windows.
     with tempfile.TemporaryDirectory(
@@ -118,11 +128,7 @@ def main():
             if fails:
                 assert done.returncode != 0 and fails in done.stdout + done.stderr, done
                 return None
-            if done.returncode != 0:
-                log = runtime / "broker-autostart.log"
-                if log.exists():
-                    print(log.read_text(errors="replace"), file=sys.stderr)
-                raise AssertionError(done)
+            assert done.returncode == 0, done
             return json.loads(done.stdout)
 
         def execute(command, arguments):
@@ -203,6 +209,9 @@ def main():
             assert semwright("godot", "status")["projects"] == []
             assert not private.exists()
             print("connect_real=PASS")
+        except BaseException:
+            explain(runtime, private, project)
+            raise
         finally:
             if editor:
                 stop(editor)

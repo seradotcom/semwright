@@ -1230,18 +1230,32 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn the_driver_configuration_follows_the_access_of_its_folder() {
-        let setup = setup();
-        setup.store.write_driver(&setup.record).unwrap();
-        let inherited = |path: &Path| {
+        let icacls = |path: &Path, arguments: &[&str]| {
             let output = std::process::Command::new("icacls")
                 .arg(path)
+                .args(arguments)
                 .output()
                 .unwrap();
-            assert!(output.status.success());
-            String::from_utf8_lossy(&output.stdout).contains("(I)")
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(output.status.success(), "{text}");
+            text
         };
-        assert!(inherited(&setup.store.driver_config().join("config.json")));
-        assert!(!inherited(&setup.store.secret(&setup.record.projects[0])));
+        let setup = setup();
+        setup.store.write_driver(&setup.record).unwrap();
+        let folder = setup.store.driver_config();
+        let secret = setup.store.secret(&setup.record.projects[0]);
+        // Everyone stands for the driver, whose identity exists only while it runs.
+        for folder in [folder.as_path(), secret.parent().unwrap()] {
+            icacls(folder, &["/grant", "*S-1-1-0:(OI)(CI)R"]);
+        }
+        let config = folder.join("config.json");
+        let (folder, config, secret) = (
+            icacls(&folder, &[]),
+            icacls(&config, &[]),
+            icacls(&secret, &[]),
+        );
+        assert!(config.contains("(I)(R)"), "{folder}{config}");
+        assert!(!secret.contains("(I)"), "{secret}");
     }
 
     #[test]
