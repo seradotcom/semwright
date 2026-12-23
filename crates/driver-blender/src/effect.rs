@@ -717,7 +717,6 @@ pub const NOT_OBSERVED: &[&str] = &[
     "image pixel buffers (Image.pixels) and preview thumbnails",
     "runtime-only images (render results, compositor viewers)",
     "data linked from other files",
-    "datablocks nothing uses, which Blender does not save",
     "values derived from other state (object and pose bone matrices, object dimensions)",
     "runtime flags and storage layout that are not authored (tag, is_runtime_data, storage_type)",
     "user interface layout (screens, workspaces, windows)",

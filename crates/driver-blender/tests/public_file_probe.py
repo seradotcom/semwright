@@ -140,6 +140,12 @@ def probe(path, label):
             key = f"{entry['root']}/{entry['name']}"
             old, new = original_raw.get(key, {}), raw(entry)
             fields.extend(f"{key}{name}: {old.get(name)} -> {new.get(name)}"[:300] for name in sorted(set(old) | set(new)) if old.get(name) != new.get(name))
+        # A datablock that a save dropped: what kept it in memory before.
+        for line in moved:
+            key, _, change = line.partition(": ")
+            if change == "removed":
+                old = original_raw.get(key, {})
+                fields.append(f"{key}: users={old.get('.users')} use_fake_user={old.get('.use_fake_user')} is_missing={old.get('.is_missing')}")
         record["reopened_fields"] = fields[:32]
     except Exception as error:
         record["errors"].append({"step": "read", "type": type(error).__name__, "message": str(error)[:512], "trace": traceback.format_exc()[-2048:]})

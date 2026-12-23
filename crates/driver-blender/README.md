@@ -70,7 +70,6 @@ would cover only part of it; a digest mismatch returns `verified: false` without
 reopened and `persisted` reports whether the saved state still matches (`destructive`). When it
 does not, `changed_on_save` names the datablocks that read differently: Blender itself can change
 a file as it saves and loads it, for example by filling in settings an older file lacked.
-Datablocks nothing uses are left out of every snapshot, since Blender does not save them.
 
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
