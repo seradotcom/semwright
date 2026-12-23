@@ -93,6 +93,14 @@ fn gone() -> Error {
     )
 }
 
+/// The command of the driver that a session request belongs to.
+pub(super) struct Parent<'a> {
+    pub request: &'a str,
+    pub user: Option<&'a str>,
+    /// Cancelled as soon as whoever sent the command stops it. The driver may not know yet.
+    pub caller: &'a CancellationToken,
+}
+
 pub(super) struct Sessions {
     entries: StdMutex<BTreeMap<String, Arc<Session>>>,
     /// The last user sessions that ended. A request of theirs that is still on its way must not
@@ -225,14 +233,18 @@ impl Sessions {
     pub async fn exchange<F: Future<Output = ()>>(
         &self,
         id: &str,
-        parent: (&str, Option<&str>),
+        parent: Parent<'_>,
         payload: Vec<u8>,
         timeout: Duration,
         cancelled: &CancellationToken,
         reply: impl FnOnce(Result<Vec<u8>>) -> F,
     ) {
         let deadline = Instant::now() + timeout;
-        let (request, user) = parent;
+        let Parent {
+            request,
+            user,
+            caller,
+        } = parent;
         let session = {
             let entries = lock(&self.entries);
             match entries.get(id) {
@@ -261,8 +273,14 @@ impl Sessions {
                 return reply(Err(self.refuse(request, busy))).await;
             }
         };
-        session.touch(timeout + FINISH);
         session.work.fetch_add(1, Ordering::SeqCst);
+        // Counted first, looked at second: `stop_user` finds either this request at work or, when it
+        // came too early for that, its command already cancelled here.
+        if caller.is_cancelled() {
+            session.work.fetch_add(1, Ordering::SeqCst);
+            return reply(Err(left())).await;
+        }
+        session.touch(timeout + FINISH);
         let usable = {
             let Channel { stdin, stdout, .. } = &mut *channel;
             let mut answer = std::pin::pin!(async {
@@ -390,6 +408,9 @@ impl Sessions {
     /// The person stopped all work of a user session that goes on. Its applications stay open. One
     /// that is still working on a request gets [`STOP_FINISH`] and is closed after that. The Host
     /// counts the time, so nobody has to wait or stay connected for it.
+    ///
+    /// The commands of the user session must be cancelled before this. One that has not reached the
+    /// application yet is then refused by [`Sessions::exchange`], so it needs no limit.
     pub fn stop_user(&self, user: &str) {
         for session in lock(&self.entries).values() {
             let work = session.work.load(Ordering::SeqCst);
@@ -429,5 +450,87 @@ async fn end_when_idle(sessions: Weak<Sessions>, id: String, mut at: Instant) {
             session.reap().await;
         }
         return;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semwright_platform_api::launch::SandboxChildControl;
+
+    struct NoProcess;
+
+    #[async_trait::async_trait]
+    impl SandboxChildControl for NoProcess {
+        fn id(&self) -> Option<u32> {
+            None
+        }
+        async fn kill(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn wait(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The person stops after the driver got a command and before it asks the application.
+    #[tokio::test]
+    async fn a_stopped_command_never_reaches_the_application() {
+        let sessions = Sessions::new(Arc::new(Mutex::new(Box::new(tokio::io::sink()))));
+        let (stdin, mut requests) = tokio::io::duplex(1024);
+        let (mut answers, stdout) = tokio::io::duplex(1024);
+        let no_pipe = || Box::new(tokio::io::empty());
+        let channel = Channel {
+            process: SandboxProcess::from_parts(
+                Box::new(tokio::io::sink()),
+                no_pipe(),
+                Box::new(NoProcess),
+            ),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+        };
+        let user = Some("chat".to_owned());
+        let hour = Duration::from_secs(3_600);
+        sessions
+            .insert("open", "app".into(), channel, user, hour)
+            .await
+            .unwrap();
+        // The application answers every request with the request itself.
+        tokio::spawn(async move { tokio::io::copy(&mut requests, &mut answers).await });
+
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        sessions.stop_user("chat");
+        for (caller, payload) in [(stopped, "too late"), (CancellationToken::new(), "next")] {
+            let mut answer = None;
+            sessions
+                .exchange(
+                    "app",
+                    Parent {
+                        request: payload,
+                        user: Some("chat"),
+                        caller: &caller,
+                    },
+                    payload.into(),
+                    Duration::from_secs(5),
+                    // The Host cancels this one only after the driver has answered.
+                    &CancellationToken::new(),
+                    async |result| answer = Some(result),
+                )
+                .await;
+            match answer.unwrap() {
+                Err(error) => {
+                    assert!(caller.is_cancelled(), "{error:?}");
+                    assert_eq!(error.code, ErrorCode::Cancelled);
+                }
+                // The first frame the application got is the one from after the stop.
+                Ok(answer) => assert_eq!(answer, b"next"),
+            }
+        }
+        assert!(sessions.has_user("chat"));
+        let idle = sessions.entries.lock().unwrap()["app"]
+            .work
+            .load(Ordering::SeqCst);
+        assert!(idle.is_multiple_of(2), "nothing counts as running");
     }
 }

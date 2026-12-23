@@ -155,6 +155,15 @@ jobs:
           cargo test --locked -p semwright-driver-host --features test-tools \
             --test runtime_tools_linux linux_stop_keeps_applications_open_and_limits_the_running_command \
             -- --ignored --exact --nocapture
+      - name: Linux session end leaves a shared application alone
+        env:
+          SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
+          SEMWRIGHT_TEST_FIXTURES: ${{ github.workspace }}/target/debug
+        run: |
+          cargo build --locked -p semwright-driver-host --features test-tools --bins
+          cargo test --locked -p semwright-core \
+            --test shared_application_linux ending_one_session_leaves_the_running_command_of_the_other \
+            -- --ignored --exact --nocapture
 
   windows-v5-host:
     needs: [sdk]

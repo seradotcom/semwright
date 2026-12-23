@@ -751,7 +751,8 @@ pub async fn serve_with_options(
 }
 
 /// Let the person's desktop stop end the unattended run, cancel every request and revoke every
-/// session's grants. Applications stay open: their sessions go on. The run ends first, so nothing starts under it while the rest is undone.
+/// session's grants. Applications stay open: their sessions go on. The run ends first, so nothing
+/// starts under it while the rest is undone.
 fn register_stop<O: SessionOwner + Send + Sync + 'static>(
     safety: &Safety,
     sessions: &Arc<Sessions>,
