@@ -194,6 +194,7 @@ assert ("objects", "Body") in changed(base, step), "matrix_parent_inverse change
 
 # 6e. A budget that runs out makes the snapshot incomplete and names the limit and the place.
 long_curve = bpy.data.curves.new("LongPath", "CURVE")
+long_curve.use_fake_user = True  # an unused datablock is not part of the state
 long_curve.splines.new("POLY").points.add(semantic.STATE_MAX_COLLECTION_ITEMS)
 over = snapshot()
 assert not over["complete"], "an oversized collection cannot be fully read"
