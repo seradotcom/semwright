@@ -73,8 +73,12 @@ def dump(value, path, depth, out):
                 out[f"{path}.{identifier}"] = repr(getattr(item, "name", item))
         elif prop.type == "COLLECTION":
             out[f"{path}.{identifier}"] = f"<{len(item)} items>"
+        elif isinstance(item, (set, frozenset)):
+            out[f"{path}.{identifier}"] = repr(sorted(item))
+        elif hasattr(item, "__len__") and not isinstance(item, str):
+            out[f"{path}.{identifier}"] = repr(list(item))[:256]
         else:
-            out[f"{path}.{identifier}"] = repr(item[:] if hasattr(item, "__len__") and not isinstance(item, str) else item)
+            out[f"{path}.{identifier}"] = repr(item)
 
 
 def raw(entry):
