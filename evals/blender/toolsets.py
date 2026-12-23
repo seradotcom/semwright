@@ -30,6 +30,7 @@ SHARED_HINTS = {
 FILE_REFUSALS = {
     "changed_on_disk": "Nothing was saved: the file changed on disk after this session last read it, so saving would erase someone else's work. Tell the user. Save under a new name with file.save_new, or open the file again and repeat the changes on it. Pass replace: true only if the user agrees to lose what is on disk",
     "not_opened": "Nothing was saved: a file with this name already exists and it is not the one open in this session. Choose a new name, or open that file first. Pass replace: true only if the user agrees to lose what is on disk",
+    "exists": "Nothing was changed: there is already a file with this name, and this command does not replace files it did not make. Choose a new name",
 }
 MAX_RESULT = 24_000
 

@@ -5,6 +5,9 @@
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
+- Blender: a render no longer replaces a picture that this session did not render itself. It is
+  refused with a known outcome, like a save, an export or a new LibreOffice document whose name is
+  taken, and all of them now say so instead of a redacted `Conflict`.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Godot 4.8 is certified on Linux next to 4.7.2.
@@ -43,6 +46,11 @@
   so a recipe that saves over one must open it first or pass `replace: true`. The scene is written to a temporary
   file and the check is repeated right before it takes the place of the old one, which Blender's
   `.blend1` backups still keep.
+- Godot and LibreOffice: a change refused because somebody else got there first now says so, with a
+  known outcome: the open scene changed since the session looked at it, the spreadsheet is open in
+  another program, or it is read-only. Before, they were a bare error with an uncertain outcome,
+  which also ended the session permission, so the owner was asked the same question again after
+  every collision.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
