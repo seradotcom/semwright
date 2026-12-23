@@ -257,4 +257,22 @@ for end in (20, 5):
         raise AssertionError(f"effect end {end} at or before its start accepted")
 assert "SpanBad20" not in strips and "SpanBad5" not in strips
 
+# What a save keeps, through the save path effect.apply uses: a copy written next to the file,
+# then reopened. Recorded for both cases, so a datablock a save drops is known by name.
+created_unused = bpy.data.materials.new("CreatedUnused")
+last_user_taken = bpy.data.materials.new("LastUserTaken")
+holder = bpy.data.meshes.new("Holder")
+holder.use_fake_user = True
+holder.materials.append(last_user_taken)
+holder.materials.pop()
+before_save = {
+    name: (int(bpy.data.materials[name].users), bool(bpy.data.materials[name].use_fake_user))
+    for name in ("CreatedUnused", "LastUserTaken")
+}
+kept_path = workspace / "kept.blend"
+bpy.ops.wm.save_as_mainfile(filepath=str(kept_path), check_existing=False, copy=True)
+bpy.ops.wm.open_mainfile(filepath=str(kept_path), load_ui=False, use_scripts=False)
+for name, (users, fake) in before_save.items():
+    print(f"SAVE_KEEPS {name}: users={users} use_fake_user={fake} kept={name in bpy.data.materials}")
+
 print("semantic state oracle passed")
