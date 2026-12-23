@@ -1,6 +1,6 @@
 //! Deterministic fake desktop. Instantiated only by explicit fake-mode daemon/tests.
 use async_trait::async_trait;
-use semwright_backend_api::{Backend, Context, UiActionTarget, feature};
+use semwright_backend_api::{AppRun, Backend, Context, UiActionTarget, feature};
 use semwright_types::*;
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -28,6 +28,8 @@ struct State {
     identity_queries: u64,
     /// Which run of the fixture app is open; see [`FakeDesktop::restart_app`].
     run: u64,
+    shared: bool,
+    runs_input: bool,
 }
 pub struct FakeDesktop {
     state: Mutex<State>,
@@ -61,6 +63,8 @@ impl FakeDesktop {
                 program: None,
                 identity_queries: 0,
                 run: 1,
+                shared: false,
+                runs_input: false,
                 nodes: vec![
                     node("root", "frame", "Fixture Editor", vec![], None),
                     node("filename", "entry", "Filename", vec![], Some("root")),
@@ -88,6 +92,13 @@ impl FakeDesktop {
     pub fn set_program(&self, program: Option<AppIdentity>) {
         if let Ok(mut s) = self.state.lock() {
             s.program = program;
+        }
+    }
+    /// What kind of program the fixture app is; see [`AppRun`].
+    pub fn set_app_kind(&self, shared: bool, runs_input: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.shared = shared;
+            s.runs_input = runs_input;
         }
     }
     /// Rename a node, as an app does when it relabels a control.
@@ -601,6 +612,19 @@ impl Backend for FakeDesktop {
             .ok()
             .and_then(|s| s.program.clone())
             .filter(|program| app == format!("pid:{}", program.pid)))
+    }
+    async fn app_run(&self, app: &str) -> Result<Option<AppRun>> {
+        Ok(self.state.lock().ok().and_then(|s| {
+            let named = app == "org.semwright.Fixture"
+                || s.program
+                    .as_ref()
+                    .is_some_and(|program| app == format!("pid:{}", program.pid));
+            named.then(|| AppRun {
+                process: format!("pid:7@{}", s.run),
+                shared: s.shared,
+                runs_input: s.runs_input,
+            })
+        }))
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         Ok(target.identity == "window"

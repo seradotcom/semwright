@@ -54,7 +54,14 @@ fn session_loop(prefix: Option<String>) -> std::io::Result<()> {
         }
         let mut payload = vec![0u8; length];
         input.read_exact(&mut payload)?;
-        let response = if let Some(prefix) = &prefix {
+        let response = if payload == b"slow" {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            payload
+        } else if payload == b"answer-too-large" {
+            vec![b'x'; MAX_FRAME + 1]
+        } else if payload == b"crash" {
+            std::process::exit(18);
+        } else if let Some(prefix) = &prefix {
             let mut response = prefix.as_bytes().to_vec();
             response.push(b'|');
             response.extend_from_slice(&payload);

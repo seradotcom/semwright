@@ -13,6 +13,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-motion-canvas/**'
+      - 'crates/motion-authoring/**'
+      - 'integrations/composition/motion/**'
       - 'crates/driver-host/**'
       - 'crates/platform-windows-sys/**'
       - 'crates/platform-host/**'

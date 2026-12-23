@@ -5,6 +5,7 @@
 //! the Host-sealed copy itself cannot run), keeps it in a kill-on-close Job Object, and relays
 //! Host frames to the fixed bridge over a local named pipe, since Blender's Python on Windows has
 //! no AF_UNIX sockets.
+use semwright_driver_blender::BLENDER_STARTUP_LIMIT;
 use semwright_types::{NativeFailurePhase, unique_id};
 use std::{
     fs::{self, File, OpenOptions},
@@ -33,7 +34,6 @@ use windows_sys::Win32::{
 const MAX_FRAME: usize = 1_048_576;
 const MAX_BLENDER_EXECUTABLE: u64 = 1024 * 1024 * 1024;
 const NATIVE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(300);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -476,7 +476,7 @@ fn send_pipe_frame_until(pipe: &str, payload: &[u8], deadline: Instant) -> io::R
 }
 
 fn wait_until_ready(child: &mut BlenderChild, pipe: &str) -> io::Result<()> {
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let deadline = Instant::now() + BLENDER_STARTUP_LIMIT;
     let probe = br#"{"command":"driver.blender.introspect.summary","args":{}}"#;
     loop {
         if Instant::now() >= deadline {

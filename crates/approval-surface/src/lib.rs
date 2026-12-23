@@ -18,6 +18,13 @@ mod theme;
 mod linux;
 mod model;
 #[cfg(target_os = "linux")]
+mod services;
+mod tray;
+#[cfg(target_os = "linux")]
+mod tray_linux;
+#[cfg(target_os = "macos")]
+mod tray_macos;
+#[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -41,11 +48,23 @@ pub use theme::Appearance;
 pub enum DesktopEvent {
     /// A card button was pressed by a person.
     Pressed { card: u64, button: usize },
-    /// The stop shortcut.
+    /// The stop shortcut, or the stop item in the status icon's menu.
     Stop,
+    /// The pause or resume item in the status icon's menu.
+    TogglePause,
     /// Real keyboard or mouse button input outside Semwright's own windows. Reported at most
     /// every 250 ms.
     PersonInput,
+}
+
+/// What the status icon shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Indicator {
+    Idle,
+    Working,
+    /// A question waits for an answer.
+    Waiting,
+    Paused,
 }
 
 /// How well the system lets the card tell a person's click from one another program made.
@@ -90,6 +109,9 @@ pub struct CardContent {
     pub buttons: Vec<String>,
     /// The button drawn as the usual answer, if any.
     pub primary: Option<usize>,
-    /// How long the question stays open, shown as a countdown. Only the caller ends it.
+    /// The button that says no. Running out of time counts as the same answer, so the time left
+    /// is shown on it.
+    pub decline: Option<usize>,
+    /// How long the question stays open. Only the caller ends it. Needs `decline`.
     pub expires_in: Option<Duration>,
 }
