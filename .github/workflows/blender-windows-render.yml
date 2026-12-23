@@ -1,7 +1,9 @@
 name: Blender Windows render
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-blender/**'
       - 'adapters/blender/semwright_blender/**'
@@ -33,6 +35,7 @@ env:
 
 jobs:
   windows-render:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: windows-2025
     timeout-minutes: 75
     steps:
