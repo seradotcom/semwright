@@ -1,4 +1,5 @@
 name: Godot driver integration
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -17,6 +18,7 @@ on:
       - "scripts/dev/ci-driver-bwrap-profile.sh"
       - ".github/workflows/godot-integration.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/driver-godot/**"
       - "integrations/godot/**"
@@ -40,7 +42,7 @@ env:
 
 jobs:
   conformance:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -80,7 +82,7 @@ jobs:
           retention-days: 14
 
   real-godot:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:

@@ -1,6 +1,8 @@
 name: Runtime tools portability
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   workflow_call:
+  workflow_dispatch:
   push:
     branches: [feat/runtime-tools-portability]
     paths:
@@ -17,6 +19,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-sdk/**'
       - 'crates/driver-host/**'
@@ -37,11 +40,13 @@ defaults:
     shell: bash
 jobs:
   source-boundary:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: python3 scripts/verify-driver-runtime-tools.py
   sdk:
+    if: ${{ github.event.pull_request.draft != true }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -71,7 +76,7 @@ jobs:
 
   linux-v5-host:
     needs: [sdk]
-    if: ${{ always() && !cancelled() && (true) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (true)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -146,7 +151,7 @@ jobs:
 
   windows-v5-host:
     needs: [sdk]
-    if: ${{ always() && !cancelled() && (true) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (true)) }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
