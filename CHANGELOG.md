@@ -80,6 +80,11 @@
   the look setting for unlisted applications, where before they ran without a question. On Windows
   `ui.snapshot` honors `app` (`pid:N`), which it ignored, and a read limited to one process
   follows that program's row.
+- Godot on Windows: the driver validates projects, records movies (`movie.capture`) and exports packs
+  inside the Windows driver sandbox. Movie capture stays off until the owner sets `runner.display`
+  to `windows`. `windows_lpac` in a tool manifest accepts a third value, `window_creation`, which
+  lets that tool open a window; the `godot` tool needs it for movie capture. A full Windows build
+  with export templates has not been run in the sandbox yet.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,
