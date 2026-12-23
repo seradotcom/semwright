@@ -66,7 +66,7 @@ jobs:
   # A failed scheduled run notifies the owner. The age comes from our copy of the
   # image, because KDE's registry refuses hosted runners at times.
   kde-image-age:
-    if: ${{ github.event_name == 'schedule' && vars.SEMWRIGHT_PAUSE_MAIN_CI != 'true' }}
+    if: ${{ github.event.pull_request.draft != true && github.event_name == 'schedule' && vars.SEMWRIGHT_PAUSE_MAIN_CI != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
