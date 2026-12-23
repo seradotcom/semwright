@@ -33,7 +33,8 @@ func offers_to_reload() -> bool:
 func run() -> void:
     DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(FOLDER))
     write("paint.tres", "[gd_resource type=\"StandardMaterial3D\" load_steps=2 format=3]\n\n[sub_resource type=\"GradientTexture1D\" id=\"T\"]\nwidth = 32\n\n[resource]\nroughness = 0.7\nalbedo_texture = SubResource(\"T\")\n")
-    write("scene.tscn", "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Material\" path=\"" + FOLDER + "/paint.tres\" id=\"1\"]\n\n[node name=\"Root\" type=\"Node3D\"]\n\n[node name=\"Box\" type=\"MeshInstance3D\" parent=\".\"]\nmaterial_override = ExtResource(\"1\")\n")
+    write("lamp.tscn", "[gd_scene format=3]\n\n[node name=\"Lamp\" type=\"Node3D\"]\n\n[node name=\"Bulb\" type=\"Node3D\" parent=\".\"]\n")
+    write("scene.tscn", "[gd_scene load_steps=3 format=3]\n\n[ext_resource type=\"Material\" path=\"" + FOLDER + "/paint.tres\" id=\"1\"]\n[ext_resource type=\"PackedScene\" path=\"" + FOLDER + "/lamp.tscn\" id=\"2\"]\n\n[node name=\"Root\" type=\"Node3D\"]\n\n[node name=\"Box\" type=\"MeshInstance3D\" parent=\".\"]\nmaterial_override = ExtResource(\"1\")\n\n[node name=\"Lamp\" parent=\".\" instance=ExtResource(\"2\")]\n")
     var path := FOLDER + "/scene.tscn"
     var paint_file := FOLDER + "/paint.tres"
     while EditorInterface.get_resource_filesystem().is_scanning(): await get_tree().process_frame
@@ -46,7 +47,9 @@ func run() -> void:
         check(not await offers_to_reload(), "nothing to reload before the save")
         var paint: StandardMaterial3D = root.get_node("Box").material_override
         var paint_hash := FileAccess.get_sha256(paint_file)
+        var lamp_hash := FileAccess.get_sha256(FOLDER + "/lamp.tscn")
         root.position.x = 5
+        root.get_node("Lamp").position.y = 3
         EditorInterface.mark_scene_as_unsaved()
         paint.roughness = 0.2
         EditorInterface.set_object_edited(paint, true)
@@ -55,6 +58,8 @@ func run() -> void:
         var saved := SaveOps.save_scene_only(Context.new(), root, false)
         check(saved.get("applied", false), "scene-only save succeeds: %s" % [saved])
         check(FileAccess.get_file_as_string(path).contains("5, 0, 0)"), "the change is in the scene file")
+        check(FileAccess.get_file_as_string(path).contains("3, 0)"), "the change to the instance is in the scene file")
+        check(FileAccess.get_sha256(FOLDER + "/lamp.tscn") == lamp_hash, "the instanced scene's file is not written")
         check(not path in EditorInterface.get_unsaved_scenes(), "the editor knows that the scene is saved")
         check(FileAccess.get_sha256(paint_file) == paint_hash, "the material's file is not written")
         check(EditorInterface.is_object_edited(paint) and EditorInterface.is_object_edited(paint.albedo_texture), "the material still counts as edited")
