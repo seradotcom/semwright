@@ -25,6 +25,7 @@ pub(super) const MAX_IDLE_MS: u64 = 7 * 24 * 3_600_000;
 /// Processor time of a session's process over its whole life, the most a driver manifest can state.
 /// The manifest's own `cpu_seconds` is sized for one operation: a session renders and edits for
 /// hours, and stopping its process takes unsaved work with it. Every request has its own time limit.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(super) const CPU_SECONDS: u64 = 86_400;
 /// How long the application may still take to finish a request nobody waits for any more. After
 /// that it counts as hung.
