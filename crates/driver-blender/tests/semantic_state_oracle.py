@@ -128,11 +128,15 @@ assert changed(base, step) == {("materials", "Paint"): {"content"}}, changed(bas
 
 # 6. Additions and removals are identities, not digests.
 base = step
-bpy.data.materials.new("Extra")
+bpy.data.materials.new("Extra").use_fake_user = True
 step = snapshot()
 assert changed(base, step) == {("materials", "Extra"): {"added"}}, changed(base, step)
 bpy.data.materials.remove(bpy.data.materials["Extra"])
 assert changed(base, snapshot()) == {}
+# A datablock nothing uses is not written when the file is saved, so it is not part of the state.
+bpy.data.materials.new("Orphan")
+assert changed(base, snapshot()) == {}, "an unused datablock would vanish on save"
+bpy.data.materials.remove(bpy.data.materials["Orphan"])
 
 # 6b. Custom (ID) properties are not RNA properties, but a change to one is a content change.
 base = snapshot()

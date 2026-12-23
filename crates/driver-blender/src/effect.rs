@@ -717,6 +717,7 @@ pub const NOT_OBSERVED: &[&str] = &[
     "image pixel buffers (Image.pixels) and preview thumbnails",
     "runtime-only images (render results, compositor viewers)",
     "data linked from other files",
+    "datablocks nothing uses, which Blender does not save",
     "values derived from other state (object and pose bone matrices, object dimensions)",
     "runtime flags and storage layout that are not authored (tag, is_runtime_data, storage_type)",
     "user interface layout (screens, workspaces, windows)",
@@ -729,6 +730,58 @@ pub struct EffectApplyReport {
     pub verified: bool,
     pub persisted: bool,
     pub observed_state: String,
+    /// When `persisted` is false after a save: the datablocks that read differently once the
+    /// file was reopened, with the aspects that changed. Blender itself can change data as it
+    /// saves or loads a file (filling in settings an older file lacked), and this names where.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_on_save: Vec<String>,
+}
+
+/// Datablocks named in `changed_on_save`; the count of the rest is given in one more line.
+const MAX_CHANGED_ON_SAVE: usize = 16;
+
+/// What reads differently after a save and reopen, as `root/name: aspect,...` lines.
+fn changed_on_save(before: &StateSnapshot, after: &StateSnapshot) -> Vec<String> {
+    let Ok(delta) = compare(before, after) else {
+        return vec!["the reopened file could not be compared".into()];
+    };
+    let mut lines: Vec<String> = delta
+        .added
+        .iter()
+        .map(|id| format!("{}/{}: added", id.root, id.name))
+        .chain(
+            delta
+                .removed
+                .iter()
+                .map(|id| format!("{}/{}: removed", id.root, id.name)),
+        )
+        .chain(delta.changed.iter().map(|change| {
+            let aspects: Vec<&str> = change
+                .aspects
+                .iter()
+                .map(|aspect| match aspect {
+                    Aspect::Values => "values",
+                    Aspect::Relations => "relations",
+                    Aspect::Content => "content",
+                })
+                .collect();
+            format!(
+                "{}/{}: {}",
+                change.id.root,
+                change.id.name,
+                aspects.join(",")
+            )
+        }))
+        .collect();
+    if !delta.complete {
+        lines.push("the reopened file could not be read completely".into());
+    }
+    if lines.len() > MAX_CHANGED_ON_SAVE {
+        let rest = lines.len() - MAX_CHANGED_ON_SAVE;
+        lines.truncate(MAX_CHANGED_ON_SAVE);
+        lines.push(format!("and {rest} more"));
+    }
+    lines
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -973,6 +1026,7 @@ pub async fn apply(
             verified: false,
             persisted: false,
             observed_state: observed,
+            changed_on_save: vec![],
         });
     }
     bridge
@@ -981,12 +1035,18 @@ pub async fn apply(
     open(bridge, path).await?;
     let saved = read_state(bridge, &[]).await?;
     let reopened = state_digest(&saved)?;
+    let persisted = fully_read(&saved) && reopened == expected_state;
     Ok(EffectApplyReport {
         path: path.into(),
         applied: typed.len(),
         verified: true,
-        persisted: fully_read(&saved) && reopened == expected_state,
+        persisted,
         observed_state: reopened,
+        changed_on_save: if persisted {
+            vec![]
+        } else {
+            changed_on_save(&result, &saved)
+        },
     })
 }
 
@@ -1042,6 +1102,26 @@ mod tests {
             collections: BTreeMap::new(),
             content: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_save_that_changes_the_file_names_what_changed() {
+        let before = snapshot(vec![
+            entry("scenes", "Scene", 'a', 'b', 'c'),
+            entry("texts", "notes.py", 'a', 'b', 'c'),
+        ]);
+        // Blender filled in a setting the older file lacked and dropped an unused text.
+        let after = snapshot(vec![entry("scenes", "Scene", 'a', 'b', 'd')]);
+        assert_eq!(
+            changed_on_save(&before, &after),
+            vec!["texts/notes.py: removed", "scenes/Scene: content"]
+        );
+        let many: Vec<StateEntry> = (0..20)
+            .map(|index| entry("objects", &format!("O{index:02}"), 'a', 'b', 'c'))
+            .collect();
+        let lines = changed_on_save(&snapshot(vec![]), &snapshot(many));
+        assert_eq!(lines.len(), MAX_CHANGED_ON_SAVE + 1);
+        assert_eq!(lines.last().unwrap(), "and 4 more");
     }
 
     #[test]

@@ -12,7 +12,12 @@
   `not_observed` the data no snapshot reads by design. The snapshot schema is now
   `blender-semantic-state/v2`.
 - Blender: mesh attributes are looked up by name right before they are read, and a name that
-  cannot be read is reported as a gap instead of failing the whole snapshot.
+  cannot be read is reported as a gap instead of failing the whole snapshot. Reading a file that
+  Blender 4.5 had saved again could fail with a UTF-8 decode error on an attribute name; it no
+  longer does. Custom normals are now read.
+- Blender: when `effect.apply` saves a file and it reads differently after reopening,
+  `changed_on_save` names the datablocks that changed. Datablocks nothing uses are no longer part
+  of a snapshot, since Blender does not save them.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.

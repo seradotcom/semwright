@@ -67,7 +67,10 @@ typed changes, and compares the result with the plan's `replay_state` before sav
 base or a change that no longer applies is a `Conflict` and nothing is saved; a file the snapshot
 cannot read completely is refused with `ResourceExhausted`, naming the first gap, since its digest
 would cover only part of it; a digest mismatch returns `verified: false` without saving. After saving, the file is
-reopened and `persisted` reports whether the saved state still matches (`destructive`).
+reopened and `persisted` reports whether the saved state still matches (`destructive`). When it
+does not, `changed_on_save` names the datablocks that read differently: Blender itself can change
+a file as it saves and loads it, for example by filling in settings an older file lacked.
+Datablocks nothing uses are left out of every snapshot, since Blender does not save them.
 
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
