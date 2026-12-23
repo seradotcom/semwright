@@ -4775,6 +4775,14 @@ impl DriverProvider {
         }
     }
 
+    /// The person stopped all work, but this user session goes on: its application processes stay
+    /// open, except one that is still working when its time to finish is over.
+    pub fn stop_user_session(&self, session: &str) {
+        if let ProtocolIo::V2(io) = &self.io {
+            io.tool_sessions.stop_user(session);
+        }
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }

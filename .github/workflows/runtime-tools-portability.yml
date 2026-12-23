@@ -148,6 +148,13 @@ jobs:
           cargo test --locked -p semwright-driver-host --features test-tools \
             --test runtime_tools_linux linux_v8_runtime_tool_sessions_are_provider_scoped_and_reaped \
             -- --ignored --exact --nocapture
+      - name: Linux stop keeps applications open
+        env:
+          SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
+        run: |
+          cargo test --locked -p semwright-driver-host --features test-tools \
+            --test runtime_tools_linux linux_stop_keeps_applications_open_and_limits_the_running_command \
+            -- --ignored --exact --nocapture
 
   windows-v5-host:
     needs: [sdk]
@@ -164,3 +171,4 @@ jobs:
       - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_v7_runtime_tool_paths_are_mount_and_dependency_scoped -- --exact
       - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_v8_runtime_tool_receives_only_declared_system_config -- --exact
       - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_v8_runtime_tool_sessions_are_provider_scoped_and_reaped -- --exact
+      - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_stop_keeps_applications_open_and_limits_the_running_command -- --exact

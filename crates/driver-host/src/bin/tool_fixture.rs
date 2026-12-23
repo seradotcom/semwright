@@ -38,6 +38,8 @@ fn session_loop(prefix: Option<String>) -> std::io::Result<()> {
     let stdout = std::io::stdout();
     let mut input = stdin.lock();
     let mut output = stdout.lock();
+    // Stands in for an open document with a change that was never saved.
+    let mut unsaved = Vec::new();
     loop {
         let mut header = [0u8; 4];
         match input.read_exact(&mut header) {
@@ -61,6 +63,23 @@ fn session_loop(prefix: Option<String>) -> std::io::Result<()> {
             vec![b'x'; MAX_FRAME + 1]
         } else if payload == b"crash" {
             std::process::exit(18);
+        } else if let Some(change) = payload.strip_prefix(b"change:") {
+            unsaved = change.to_vec();
+            unsaved.clone()
+        } else if payload == b"unsaved" {
+            unsaved.clone()
+        } else if let Some(steps) = payload.strip_prefix(b"work:") {
+            // Writes to the workspace every 100 ms, as a long render would.
+            let steps = String::from_utf8_lossy(steps).parse::<u32>().unwrap_or(0);
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("work.log")?;
+            for _ in 0..steps {
+                file.write_all(b".")?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            b"worked".to_vec()
         } else if let Some(prefix) = &prefix {
             let mut response = prefix.as_bytes().to_vec();
             response.push(b'|');

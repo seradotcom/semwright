@@ -924,16 +924,34 @@ impl Broker {
             .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?
             .suspend_rule(project, rule, reason)
     }
+    /// The session is over: undo everything it holds and close the applications only it used.
     pub fn revoke_session(&self, session: &str) {
-        let pending = {
-            let mut active = self
-                .active_calls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A revoked session cannot submit again, so its request IDs need no fence.
-            active.request_ids.remove(session);
-            active.calls.remove(session).unwrap_or_default()
-        };
+        self.stop_session(session);
+        // A session that is over cannot submit again, so its request IDs need no fence.
+        self.active_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .request_ids
+            .remove(session);
+        if let Ok(catalog) = self.registry.read() {
+            for lease in catalog.providers.values() {
+                if let Some(driver) = &lease.host_driver {
+                    driver.end_user_session(session);
+                }
+            }
+        }
+    }
+    /// The person stopped the work: cancel what the session runs and take back everything it was
+    /// allowed. Its client is still there, so its applications stay open with what is not saved
+    /// in them. One that is still running a command gets a few seconds to finish, then it closes.
+    pub fn stop_session(&self, session: &str) {
+        let pending = self
+            .active_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .calls
+            .remove(session)
+            .unwrap_or_default();
         self.first_run_questions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -949,7 +967,7 @@ impl Broker {
             for lease in catalog.providers.values() {
                 lease.operation_gate.revoke_session(session);
                 if let Some(driver) = &lease.host_driver {
-                    driver.end_user_session(session);
+                    driver.stop_user_session(session);
                 }
             }
         }
