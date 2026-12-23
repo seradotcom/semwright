@@ -55,7 +55,10 @@ properties, text datablocks, read-only relations, rejected values), and digests 
 and target states. A snapshot that could not read everything (a failed read, a value it cannot
 represent, a traversal budget, a data root it does not read) is incomplete, and the plan then
 carries a `coverage` entry whose sections name each gap and where it is, up to 16. Text
-datablocks are compared by content only and never become typed changes. It
+datablocks are compared by content only and never become typed changes. Every plan also lists
+in `not_observed` the data no snapshot reads by design (image pixels, runtime-only images, linked
+data, derived values, unsaved runtime flags, user interface layout), so a fully typed plan is not
+proof that nothing else changed. It
 replaces the session's open document and never writes a file (`mutating`).
 
 `apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the
