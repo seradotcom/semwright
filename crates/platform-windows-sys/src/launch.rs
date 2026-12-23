@@ -43,17 +43,17 @@ use windows::Win32::{
         TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, WAIT_OBJECT_0,
     },
     Security::{
-        ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-        AclSizeInformation,
+        ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACE_REVISION, ACL, ACL_SIZE_INFORMATION,
+        AclSizeInformation, AddAccessAllowedAceEx, AddAce,
         Authorization::{
             ConvertSidToStringSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
             GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
             SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
             TRUSTEE_IS_USER, TRUSTEE_W,
         },
-        CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName,
-        EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-        INHERIT_ONLY_ACE,
+        CONTAINER_INHERIT_ACE, CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+        DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
+        GetSecurityDescriptorControl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
         Isolation::{
             CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
         },
@@ -74,12 +74,13 @@ use windows::Win32::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
         FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle,
         OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         Com::CoTaskMemFree,
+        Memory::{LPTR, LocalAlloc},
         Pipes::CreatePipe,
         SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
@@ -1074,7 +1075,7 @@ struct LocalAcl(*mut ACL);
 impl Drop for LocalAcl {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: SetEntriesInAclW allocates this ACL with LocalAlloc.
+            // SAFETY: this ACL comes from LocalAlloc, directly or through SetEntriesInAclW.
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(self.0.cast())));
             }
@@ -1546,8 +1547,106 @@ fn mount_acl_with_ace(
     Ok(LocalAcl(updated))
 }
 
+/// Whether a grant also lets its folders be entered. Windows needs the traverse right to make a
+/// folder the current directory, and that bit means execute on a file, so it cannot be part of the
+/// entry that files inherit.
+fn grants_folder_traverse(
+    permissions: u32,
+    inheritance: windows::Win32::Security::ACE_FLAGS,
+) -> bool {
+    inheritance == SUB_CONTAINERS_AND_OBJECTS_INHERIT && permissions & FILE_TRAVERSE.0 == 0
+}
+
+/// Allow the requested rights and, for a folder mount without execute, add a second entry that only
+/// folders inherit and that holds only the traverse right.
+fn set_mount_allow(
+    path: &[u16],
+    sid: PSID,
+    permissions: u32,
+    inheritance: windows::Win32::Security::ACE_FLAGS,
+) -> Result<()> {
+    let (dacl, _descriptor) = named_dacl(path)?;
+    let mut updated = mount_acl_with_ace(dacl, sid, GRANT_ACCESS, permissions, inheritance)?;
+    if grants_folder_traverse(permissions, inheritance) {
+        updated = acl_with_folder_traverse(&updated, sid)?;
+    }
+    apply_mount_acl(path, &updated)
+}
+
+/// Copy `source` and add the traverse entry directly after the explicit allow entry of `sid`.
+/// `SetEntriesInAclW` could fold both entries of one trustee into a single wider one.
+fn acl_with_folder_traverse(source: &LocalAcl, sid: PSID) -> Result<LocalAcl> {
+    let failed = || {
+        Error::new(
+            ErrorCode::SandboxDenied,
+            "Windows sandbox folder traverse ACE could not be constructed",
+        )
+    };
+    // SAFETY: source owns a valid ACL, sid is live, and every copied entry comes from GetAce on
+    // that ACL. The new allocation is sized for all of them plus one simple allow entry, and
+    // LocalAcl releases it on every path.
+    unsafe {
+        let mut info = ACL_SIZE_INFORMATION::default();
+        GetAclInformation(
+            source.0,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+        .map_err(|_| failed())?;
+        let entry_bytes =
+            std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) as u32 + GetLengthSid(sid);
+        let bytes = info
+            .AclBytesInUse
+            .checked_add(entry_bytes)
+            .ok_or_else(failed)?;
+        let revision = ACE_REVISION(u32::from((*source.0).AclRevision));
+        let updated = LocalAcl(
+            LocalAlloc(LPTR, bytes as usize)
+                .map_err(|_| failed())?
+                .0
+                .cast::<ACL>(),
+        );
+        InitializeAcl(updated.0, bytes, revision).map_err(|_| failed())?;
+        let mut added = false;
+        for index in 0..info.AceCount {
+            let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+            GetAce(source.0, index, &mut raw).map_err(|_| failed())?;
+            let header = &*raw.cast::<ACE_HEADER>();
+            AddAce(
+                updated.0,
+                revision,
+                u32::MAX,
+                raw,
+                u32::from(header.AceSize),
+            )
+            .map_err(|_| failed())?;
+            if added
+                || u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                || u32::from(header.AceFlags) & INHERITED_ACE.0 != 0
+            {
+                continue;
+            }
+            let entry = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+            let entry_sid = PSID((&entry.SidStart as *const u32).cast_mut().cast());
+            if EqualSid(entry_sid, sid).is_ok() {
+                AddAccessAllowedAceEx(
+                    updated.0,
+                    revision,
+                    CONTAINER_INHERIT_ACE,
+                    FILE_TRAVERSE.0,
+                    sid,
+                )
+                .map_err(|_| failed())?;
+                added = true;
+            }
+        }
+        if added { Ok(updated) } else { Err(failed()) }
+    }
+}
+
 fn apply_mount_acl(path: &[u16], updated: &LocalAcl) -> Result<()> {
-    // SAFETY: path is NUL-terminated and updated owns a valid SetEntriesInAclW ACL.
+    // SAFETY: path is NUL-terminated and updated owns a valid ACL.
     let status = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path.as_ptr()),
@@ -1817,10 +1916,9 @@ impl WindowsMountGrant {
                 "Windows sandbox mount deny ACE verification failed",
             ));
         }
-        if let Err(error) = set_mount_ace(
+        if let Err(error) = set_mount_allow(
             &prepared.path,
             owned_sid,
-            GRANT_ACCESS,
             prepared.permissions,
             prepared.inheritance,
         ) {
@@ -1832,12 +1930,20 @@ impl WindowsMountGrant {
             owned_sid,
             prepared.permissions,
             prepared.inheritance,
-        )? || !dacl_has_deny(
-            &prepared.path,
-            owned_sid,
-            prepared.denied_permissions,
-            prepared.inheritance,
-        )? {
+        )? || (grants_folder_traverse(prepared.permissions, prepared.inheritance)
+            && !dacl_has_grant(
+                &prepared.path,
+                owned_sid,
+                FILE_TRAVERSE.0,
+                CONTAINER_INHERIT_ACE,
+            )?)
+            || !dacl_has_deny(
+                &prepared.path,
+                owned_sid,
+                prepared.denied_permissions,
+                prepared.inheritance,
+            )?
+        {
             revoke_mount_sid(&prepared.path, owned_sid)?;
             return Err(Error::new(
                 ErrorCode::SandboxDenied,
@@ -2736,6 +2842,7 @@ impl SandboxLauncher for WindowsSandbox {
             "network": "internetClient_capability_only_when_requested",
             "registry_read": "lpac_registryRead_for_network_or_declaring_host_tools",
             "com_activation": "lpac_lpacCom_for_declaring_host_tools",
+            "window_creation": "lpac_lpacAppExperience_for_declaring_host_tools",
             "sealed_tools": "host_mediated_driver_protocol_v4_plus",
             "driver_child_process_creation": "denied",
             "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
@@ -2818,6 +2925,18 @@ impl WindowsSandbox {
             .then(|| named_capability_sid("lpacCom"))
             .transpose()?;
         if let Some(sid) = com_activation_sid.as_ref() {
+            capability_entries.push(SID_AND_ATTRIBUTES {
+                Sid: PSID(sid.as_ptr().cast_mut().cast()),
+                Attributes: SE_GROUP_ENABLED as u32,
+            });
+        }
+        // Windows ends an LPAC process that creates its first window without this capability
+        // (exit code 0xc0000602). Only a tool that declares it opens a window, such as a game
+        // engine recording a movie.
+        let window_creation_sid = declared(WindowsLpacCapability::WindowCreation)
+            .then(|| named_capability_sid("lpacAppExperience"))
+            .transpose()?;
+        if let Some(sid) = window_creation_sid.as_ref() {
             capability_entries.push(SID_AND_ATTRIBUTES {
                 Sid: PSID(sid.as_ptr().cast_mut().cast()),
                 Attributes: SE_GROUP_ENABLED as u32,
@@ -3225,6 +3344,29 @@ mod verifier_tests {
             .expect("verify workspace grant"),
             "workspace grant must carry the requested rights and inheritance"
         );
+        assert!(
+            dacl_has_grant(
+                &prepared.path,
+                profile.sid,
+                FILE_TRAVERSE.0,
+                CONTAINER_INHERIT_ACE,
+            )
+            .expect("verify folder traverse grant"),
+            "folders in the workspace grant must allow entering them"
+        );
+        let inherited_folder = directory.path().join("inherited");
+        std::fs::create_dir(&inherited_folder).expect("create inherited folder");
+        let inherited_folder = wide_null(inherited_folder.as_os_str()).expect("wide folder path");
+        assert!(
+            dacl_has_grant(
+                &inherited_folder,
+                profile.sid,
+                FILE_TRAVERSE.0,
+                CONTAINER_INHERIT_ACE,
+            )
+            .expect("verify inherited folder traverse"),
+            "folders created under the workspace grant must allow entering them"
+        );
 
         let inherited_file = directory.path().join("inherited.txt");
         std::fs::write(&inherited_file, b"inheritance").expect("create inherited fixture");
@@ -3233,6 +3375,17 @@ mod verifier_tests {
             dacl_has_sid(&inherited_path, profile.sid).expect("verify inherited workspace ACE"),
             "files created under the active workspace grant must inherit the AppContainer SID"
         );
+        for inheritance in [
+            NO_INHERITANCE,
+            CONTAINER_INHERIT_ACE,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        ] {
+            assert!(
+                !dacl_has_grant(&inherited_path, profile.sid, FILE_TRAVERSE.0, inheritance)
+                    .expect("verify inherited file rights"),
+                "the folder traverse right must never reach a file, where it means execute"
+            );
+        }
 
         grant.revoke().expect("revoke workspace authority");
         assert!(

@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'crates/driver-motion-canvas/**'
+      - 'crates/motion-authoring/**'
+      - 'integrations/composition/motion/**'
       - 'crates/driver-host/**'
       - 'crates/platform-windows-sys/**'
       - 'crates/platform-host/**'

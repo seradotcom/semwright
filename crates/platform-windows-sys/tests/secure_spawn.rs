@@ -198,7 +198,7 @@ async fn fixture_output(candidate: &SandboxSpec) -> Vec<u8> {
 
 #[tokio::test]
 async fn host_tool_receives_only_the_lpac_capabilities_it_declares() {
-    // An undeclared Host tool, such as a media tool parsing untrusted files, gets neither.
+    // An undeclared Host tool, such as a media tool parsing untrusted files, gets none.
     assert_eq!(
         fixture_output(&host_tool_child(vec![])).await,
         b"|path=false|network=false|capabilities=0|"
@@ -211,6 +211,14 @@ async fn host_tool_receives_only_the_lpac_capabilities_it_declares() {
         fixture_output(&host_tool_child(vec![
             WindowsLpacCapability::RegistryRead,
             WindowsLpacCapability::ComActivation,
+        ]))
+        .await,
+        b"|path=false|network=false|capabilities=2|"
+    );
+    assert_eq!(
+        fixture_output(&host_tool_child(vec![
+            WindowsLpacCapability::RegistryRead,
+            WindowsLpacCapability::WindowCreation,
         ]))
         .await,
         b"|path=false|network=false|capabilities=2|"

@@ -190,6 +190,31 @@ opened the dialog is the one to look at: if it was risky, it was asked about.
 
 On macOS and Linux these commands keep one prompt per operation.
 
+#### One answer for an application
+
+Where the approval window supports it, the question is about the application instead of the
+step: *Let the agent work in Notepad?*
+
+- **For this task** covers looking at that application (`ui.snapshot` and `ui.find` limited to it,
+  `ui.inspect`, `ui.get_value`, `ui.read_text`, `screen.read_elements`, and
+  `screen.capture_window` with `include_image: false`), the five commands above and typing with
+  `ui.set_text`.
+- **Only look** covers the first group. The change that raised the question is refused, and so are
+  later changes in that application, without another question.
+
+The answer lasts until the application closes or the session ends, and never more than eight
+hours. It is pinned to one run of the program, like the permission above. Changes stay within
+`max_operations_per_minute`, and repeated failures or an uncertain result end it.
+
+These still ask every time: controls without a name or with a risky one, typing or
+pressing a control in a program that runs what is typed or opened there (terminals, File Explorer,
+the Registry Editor, management consoles), handing the image of a window to the client, and keyboard or pointer input. Browsers,
+applications that are built on a web engine or embed a web view, and system processes that host windows of other programs
+never get this offer. A project that denies the application, or an effect the project asks about,
+is not affected by the answer. A terminal inside another program, such as a code editor's, is not
+recognized, and neither is a web view that draws without a window of its own (WebView2 visual
+hosting, off-screen CEF); controls inside such a view still ask when an action names them.
+
 The broker returns to the operator, with a fresh prompt, when any of these happens:
 
 - the command is `destructive`, `secret_access`, `code_execution` or `privilege_sensitive`.
@@ -246,7 +271,7 @@ client in `execution.policy_decision`.
 An operation that put a question to someone also carries `approval`: `shown` lists where the
 question actually went (`client` when it was delivered to the requesting client, `window` for the
 broker's approval window, `console` for the terminal), and `answer` is one of `approved_once`,
-`approved_for_session`, `approved_for_task`, `approved_and_remembered`, `declined`, `expired`,
+`approved_for_session`, `approved_for_task`, `approved_and_remembered`, `approved_for_application`, `approved_look_only`, `declined`, `expired`,
 `cancelled`, `failed` or `not_shown` (no surface could show it). Counting records with a
 non-empty `shown` gives the number of prompts a person saw, rather than the number of decisions.
 
@@ -389,6 +414,9 @@ working file and the copy the owner last confirmed. Only the confirmed copy has 
 edit that removes authority applies at once; an edit that adds any waits until the owner
 confirms the listed changes in Semwright. If the project folder is moved, the whole policy is
 put on hold and every operation asks until the owner confirms it again.
+
+The rules in force when an operation is about to run decide. If the owner changes a rule to Deny
+while an approval question is open, the answer to that question does not let the operation run.
 
 The audit log records, for each operation of a session that works in a project, the project,
 the digest of the policy in force, its verdict and the rule that applied. Decisions read

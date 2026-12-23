@@ -76,3 +76,7 @@ windows = { version = "0.62.2", features = [
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+
+# Tests register window classes.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Gdi"] }

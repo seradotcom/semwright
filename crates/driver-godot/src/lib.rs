@@ -4,9 +4,10 @@ pub mod authoring;
 pub mod bridge;
 pub mod catalog;
 pub mod config;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod host_export_runtime;
 pub mod model;
+mod paths;
 pub mod runner;
 
 use async_trait::async_trait;
@@ -749,15 +750,16 @@ impl GodotDriver {
                     .ok_or_else(|| {
                         Error::new(ErrorCode::NotFound, "No paired Godot project has that name")
                     })?;
-                let max_entries = args
-                    .get("max_entries")
-                    .and_then(Value::as_u64)
-                    .map(|value| value as usize)
-                    .unwrap_or(adoption::DEFAULT_MAX_ENTRIES);
+                let count = |name: &str| args.get(name).and_then(Value::as_u64);
+                let offset = count("offset").unwrap_or(0) as usize;
+                let max_entries = count("max_entries")
+                    .map_or(adoption::DEFAULT_MAX_ENTRIES, |value| value as usize);
                 let project = project.to_owned();
-                tokio::task::spawn_blocking(move || adoption::scan(&project, &root, max_entries))
-                    .await
-                    .map_err(|_| Error::new(ErrorCode::Internal, "Adoption scan task failed"))?
+                tokio::task::spawn_blocking(move || {
+                    adoption::scan(&project, &root, offset, max_entries)
+                })
+                .await
+                .map_err(|_| Error::new(ErrorCode::Internal, "Adoption scan task failed"))?
             }
             "driver.godot.snapshot.diff" => {
                 Ok(model::semantic_diff(&args["before"], &args["after"]))
