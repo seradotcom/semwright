@@ -8,7 +8,8 @@
   that runs out and data root the snapshot does not read makes the snapshot incomplete, and the
   plan's `coverage` entry names each gap and where it is, up to 16. Before, these were skipped
   silently and a plan could report `fully_typed` with nothing opaque. `effect.apply` names the
-  first gap when it refuses a file it cannot read completely. The snapshot schema is now
+  first gap when it refuses a file it cannot read completely. Every plan also lists in
+  `not_observed` the data no snapshot reads by design. The snapshot schema is now
   `blender-semantic-state/v2`.
 - Blender: mesh attributes are looked up by name right before they are read, and a name that
   cannot be read is reported as a gap instead of failing the whole snapshot.

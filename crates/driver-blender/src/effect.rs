@@ -706,7 +706,21 @@ pub struct EffectPlanReport {
     pub target_state: String,
     /// True only when the replay converged on the target with complete snapshots.
     pub fully_typed: bool,
+    /// Data no snapshot reads, by design: a change there is invisible to every plan, complete or
+    /// not, so a fully typed plan is never proof that nothing else changed.
+    pub not_observed: Vec<String>,
 }
+
+/// Kept in step with what `semantic.py` leaves out on purpose: skipped properties and structs,
+/// derived values, runtime-only flags and images, linked data and the unread roots.
+pub const NOT_OBSERVED: &[&str] = &[
+    "image pixel buffers (Image.pixels)",
+    "runtime-only images (render results, compositor viewers)",
+    "data linked from other files",
+    "values derived from other state (object and pose bone matrices, object dimensions)",
+    "runtime flags that are not saved (tag, is_runtime_data)",
+    "user interface layout (screens, workspaces, windows)",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EffectApplyReport {
@@ -897,6 +911,7 @@ pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result
         fully_typed: opaque.is_empty(),
         typed,
         opaque,
+        not_observed: NOT_OBSERVED.iter().map(|item| (*item).to_owned()).collect(),
     })
 }
 
@@ -1648,6 +1663,8 @@ mod replay_tests {
             .await
             .unwrap();
         assert!(report.fully_typed, "{:?}", report.opaque);
+        // Even a fully typed plan says what no snapshot looks at.
+        assert_eq!(report.not_observed.len(), NOT_OBSERVED.len());
         assert_eq!(report.replay_state, report.target_state);
         assert!(report.rounds >= 2, "new datablocks need a second round");
         assert!(report.typed.contains(&TypedChange::RemoveDatablock {
