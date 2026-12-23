@@ -324,8 +324,10 @@
   other risk.
 - Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
   reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
-  startup than the default limit, so they could not run before. Writable memory, network and
-  file access keep the driver's own bounds.
+  startup than the default limit, so they could not run before. Network and file access do not
+  change, and memory keeps the driver's own bound: private writable memory of each process on
+  Linux, where shared memory and temporary files are not covered, and committed memory of the
+  whole process tree on Windows.
 
 ## 1.1.0
 

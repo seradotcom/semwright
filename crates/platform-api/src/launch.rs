@@ -433,9 +433,11 @@ pub struct ResourceLimits {
     pub cpu_seconds: u64,
     pub address_space_bytes: u64,
     pub file_size_bytes: u64,
-    /// Private memory each process may make writable. When set,
-    /// `address_space_bytes` bounds only what a process may reserve, which lets
-    /// a renderer reserve far more addresses than it is ever allowed to use.
+    /// Memory bound apart from the reservation. When set, `address_space_bytes`
+    /// bounds only what a process may reserve, which lets a renderer reserve far
+    /// more addresses than it uses. Linux applies it to the private writable
+    /// memory of each process, so shared memory and temporary files are not
+    /// counted. Windows applies it to the committed memory of the process tree.
     pub writable_memory_bytes: Option<u64>,
 }
 /// Address space a Host tool may reserve while its writable memory is bounded.

@@ -500,8 +500,10 @@ pub struct DriverToolMount {
     /// Override for this tool only; the driver keeps its own limits.
     /// The NVIDIA session runner may change nothing but its address space.
     /// Any other Host-mediated tool declares a workload: how much address space
-    /// it may reserve, its CPU seconds and its largest file. The memory it can
-    /// write stays within the driver's own `address_space_bytes`.
+    /// it may reserve, its CPU seconds and its largest file. The driver's own
+    /// `address_space_bytes` still bounds its memory: on Linux only the private
+    /// writable memory of each process, not shared memory or temporary files;
+    /// on Windows the committed memory of its whole process tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<DriverResources>,
     /// Windows LPAC capabilities this tool needs. Each is granted only to this tool's child,
