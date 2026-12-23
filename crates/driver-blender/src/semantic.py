@@ -4012,20 +4012,6 @@ class _StateReader:
 RUNTIME_IMAGE_TYPES = {"RENDER_RESULT", "COMPOSITING"}
 
 
-def _unsaved(root, item):
-    """A datablock nothing uses and no fake user keeps: Blender does not write it when it saves.
-
-    Reading it would make a file differ from its own save. Scenes are written regardless, and a
-    scene has no user in a background session with no window.
-    """
-    if root == "scenes":
-        return False
-    try:
-        return int(item.users) == 0
-    except Exception:
-        return False
-
-
 def _runtime_only(root, item):
     return root == "images" and str(getattr(item, "type", "")) in RUNTIME_IMAGE_TYPES
 
@@ -4086,8 +4072,6 @@ def _state(store, detail_requests):
                 # Linked library data is owned by another file and is never an effect target.
                 continue
             if _runtime_only(root, item):
-                continue
-            if _unsaved(root, item):
                 continue
             if len(ids) >= STATE_MAX_IDS:
                 complete = False

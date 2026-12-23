@@ -16,8 +16,7 @@
   Blender 4.5 had saved again could fail with a UTF-8 decode error on an attribute name; it no
   longer does. Custom normals are now read.
 - Blender: when `effect.apply` saves a file and it reads differently after reopening,
-  `changed_on_save` names the datablocks that changed. Datablocks nothing uses are no longer part
-  of a snapshot, since Blender does not save them.
+  `changed_on_save` names the datablocks that changed.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.

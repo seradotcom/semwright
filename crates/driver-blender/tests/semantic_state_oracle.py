@@ -128,31 +128,12 @@ assert changed(base, step) == {("materials", "Paint"): {"content"}}, changed(bas
 
 # 6. Additions and removals are identities, not digests.
 base = step
-bpy.data.materials.new("Extra").use_fake_user = True
+bpy.data.materials.new("Extra")
 step = snapshot()
 assert changed(base, step) == {("materials", "Extra"): {"added"}}, changed(base, step)
 bpy.data.materials.remove(bpy.data.materials["Extra"])
 assert changed(base, snapshot()) == {}
-# A datablock nothing uses is not written when the file is saved, so it is not part of the state.
-bpy.data.materials.new("Orphan")
-assert changed(base, snapshot()) == {}, "an unused datablock would vanish on save"
-bpy.data.materials.remove(bpy.data.materials["Orphan"])
 
-# Taking away a datablock's last user shows that it will be lost on save; a fake user keeps it.
-base = snapshot()
-mesh.materials[0] = None
-step = snapshot()
-assert changed(base, step).get(("materials", "Paint")) == {"removed"}, changed(base, step)
-mesh.materials[0] = material
-assert changed(base, snapshot()) == {}, "restoring the last user restores the datablock"
-material.use_fake_user = True
-mesh.materials[0] = None
-step = snapshot()
-assert ("materials", "Paint") in index(step), "a fake user keeps an unused datablock in the state"
-assert changed(base, step).get(("materials", "Paint")) != {"removed"}, changed(base, step)
-mesh.materials[0] = material
-material.use_fake_user = False
-assert changed(base, snapshot()) == {}
 
 # 6b. Custom (ID) properties are not RNA properties, but a change to one is a content change.
 base = snapshot()
@@ -194,7 +175,6 @@ assert ("objects", "Body") in changed(base, step), "matrix_parent_inverse change
 
 # 6e. A budget that runs out makes the snapshot incomplete and names the limit and the place.
 long_curve = bpy.data.curves.new("LongPath", "CURVE")
-long_curve.use_fake_user = True  # an unused datablock is not part of the state
 long_curve.splines.new("POLY").points.add(semantic.STATE_MAX_COLLECTION_ITEMS)
 over = snapshot()
 assert not over["complete"], "an oversized collection cannot be fully read"
