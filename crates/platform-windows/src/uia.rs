@@ -322,7 +322,7 @@ const PROTECTED_PROCESS_GENERATION: u64 = 0;
 
 /// One run of a process: its id and creation time, so a new process that reuses the id is
 /// told apart.
-fn process_run(pid: u32, start: u64) -> String {
+pub(crate) fn process_run(pid: u32, start: u64) -> String {
     format!("pid:{pid}@{start}")
 }
 

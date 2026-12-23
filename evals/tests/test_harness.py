@@ -1,5 +1,6 @@
 """Unit tests for the eval harness that need neither Blender nor a model API."""
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -49,6 +50,16 @@ class ToolsetTests(unittest.TestCase):
         self.assertIn("driver.blender.semantic.datablock.copy", tools)
         self.assertIn("allow_shared", tools["driver.blender.semantic.property.set"].input_schema["properties"])
 
+    def test_every_tool_a_refusal_names_is_offered(self):
+        commands = {tool.command for tool in toolsets.semwright_tools()}
+        for hint in toolsets.SHARED_HINTS.values():
+            named = set(re.findall(r"driver\.blender\.[a-z_]+(?:\.[a-z_]+)*", hint))
+            self.assertTrue(named, hint)
+            self.assertLessEqual(named, commands)
+        # The harness saves the result, so the model cannot get a file refusal unless it can save.
+        if "driver.blender.file.save" in commands:
+            self.assertIn("driver.blender.file.save_new", commands)
+
     def test_shared_hints_match_the_driver(self):
         source = SHARED_DATA_RS.read_text(encoding="utf-8")
         for hint in toolsets.SHARED_HINTS.values():
@@ -59,9 +70,14 @@ class ToolsetTests(unittest.TestCase):
         for text in (toolsets.REJECTED_MESSAGE, toolsets.STALE_MESSAGE):
             self.assertIn(json.dumps(text), source)
 
+    def test_file_refusals_match_the_product_wording(self):
+        source = (Path(__file__).resolve().parents[2] / "crates/types/src/file_refusal.rs").read_text(encoding="utf-8")
+        for message in toolsets.FILE_REFUSALS.values():
+            self.assertIn(f'"{message}"', source)
+
     def test_shared_message_format(self):
         detail = {"rna_type": "Material", "name": "Wood", "objects": ["A", "B"], "count": 3, "complete": True, "hint": "copy"}
-        self.assertTrue(toolsets.shared_message(detail).startswith("Material 'Wood' is shared by 3 objects (A, B, ...). Copy it"))
+        self.assertTrue(toolsets.shared_message(detail).startswith("Material 'Wood' is shared by 3 objects (A, B, ...). To change only one user"))
 
 
 class FakeProcess:
