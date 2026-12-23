@@ -60,6 +60,30 @@ jobs:
           git diff --name-only "$BASE_SHA" "$HEAD_SHA" |
             python3 scripts/dev/ci-affected-areas.py >> "$GITHUB_OUTPUT"
 
+  # A failed scheduled run notifies the owner. The age comes from our copy of the
+  # image, because KDE's registry refuses hosted runners at times.
+  kde-image-age:
+    if: ${{ github.event_name == 'schedule' && vars.SEMWRIGHT_PAUSE_MAIN_CI != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MAX_AGE_DAYS: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check the age of the pinned KDE neon test image
+        run: |
+          set -euo pipefail
+          image="$(sed -n 's/^  KDE_NEON_IMAGE: //p' .github/workflows/live-plasma.yml)"
+          [[ "$image" == *@sha256:* ]]
+          created="$(skopeo inspect --config "docker://$image" | jq -er .created)"
+          created_seconds="$(date -d "$created" +%s)"
+          age=$(( ($(date +%s) - created_seconds) / 86400 ))
+          echo "The pinned KDE neon image is $age days old ($created)." | tee -a "$GITHUB_STEP_SUMMARY"
+          if (( age > MAX_AGE_DAYS )); then
+            echo "::error file=.github/workflows/live-plasma.yml::The KDE neon test image is $age days old. mirror-kde-neon-image.yml says how to move to a newer one."
+            exit 1
+          fi
+
   dependencies:
     needs: scope
     if: ${{ (inputs.full_cert == true || github.event_name == 'schedule' || needs.scope.outputs.security_dependencies == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
