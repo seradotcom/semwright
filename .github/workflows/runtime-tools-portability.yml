@@ -134,6 +134,13 @@ jobs:
           cargo test --locked -p semwright-driver-host --features test-tools \
             --test runtime_tools_linux linux_v7_runtime_tool_paths_are_mount_and_dependency_scoped \
             -- --ignored --exact --nocapture
+      - name: Linux v7 runtime-tool workload
+        env:
+          SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
+        run: |
+          cargo test --locked -p semwright-driver-host --features test-tools \
+            --test runtime_tools_linux linux_v7_runtime_tool_workload_reserves_without_writing_more \
+            -- --ignored --exact --nocapture
       - name: Linux v8 per-tool system config
         env:
           SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
