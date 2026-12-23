@@ -3433,6 +3433,8 @@ STATE_CONTENT_ROOTS = {"texts": "Text"}
 # data comes from (linked data is never an effect target). Any other non-empty root of
 # `bpy.data` that the snapshot does not read is a gap.
 STATE_UNREAD_ROOTS = {"libraries", "screens", "window_managers", "workspaces"}
+# Views over the roots above, not data of their own (Blender 5 lists every ID in `all_ids`).
+STATE_UNREAD_ROOTS |= {"all_ids"}
 # Editor cursor and per-line structs of a text; its body is hashed as one string instead.
 TEXT_EDITOR_PROPERTIES = {
     "lines", "current_line", "select_end_line", "current_character", "select_end_character",
@@ -3590,6 +3592,10 @@ class _Walk:
 
     def struct(self, hasher, value, path, depth):
         if not self.spend():
+            return
+        if value is None:
+            # An empty slot (such as an unused texture slot) is a value that was read.
+            hasher.add(["null", path])
             return
         key = None
         pointer = getattr(value, "as_pointer", None)
