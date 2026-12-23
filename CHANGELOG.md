@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Any app that ships an MCP server reached by URL can sit behind Semwright in one step:
+  `semwright mcp connect <url>` adds it, shows its tools with a suggested risk for each, and with
+  your consent grants Semwright permission to use it. `semwright mcp import` finds such servers in
+  the settings of Claude Desktop, Claude Code, Cursor, VS Code, Windsurf and Gemini CLI.
+- Remote MCP servers over Streamable HTTP: `https` anywhere, plain `http` only on this computer.
+  Bearer tokens live in their own owner-only file, are sent only to the configured origin (no
+  redirects are followed) and never appear in output. The broker connects in the background and
+  reconnects when the app restarts, so a closed app never blocks it. Semwright checks a remote
+  server's tool list right before each call, and sends nothing when the tool has changed.
+- Imported MCP tools can be reviewed per tool (`semwright mcp upstream review`). A tool reviewed as
+  `read_only` runs without an approval prompt; ordinary changes follow `confirm_mutations` like
+  driver operations; destructive and code-running tools still ask every time. A review is pinned to
+  the tool's name, title, description, schemas and annotations, so a tool whose definition changes
+  asks every time again. Server annotations only produce suggestions and never lower risk on their
+  own.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
@@ -82,6 +97,9 @@
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
   also ended the session permission just given. All other driver error text is still redacted.
+- When a driver refuses a call because a reference is out of date, the error now says to look the
+  item up again and use the new reference. Before, it only said that the operation was rejected or
+  that the driver reported an error. The driver's own text is still redacted.
 - An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
   while a question is open, a late approval is refused with that rule's reason. An operation that
   waited behind the question also follows the rules in force when it runs.

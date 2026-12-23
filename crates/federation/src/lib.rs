@@ -1,8 +1,12 @@
 //! MCP federation as a Semwright Provider. Upstream metadata is untrusted data.
+pub mod remote;
+pub mod review;
 pub mod upstreams;
 use async_trait::async_trait;
+pub use remote::{RemoteAuth, RemoteUpstreamConfig, validate_remote_url};
+pub use review::{ReviewStatus, ReviewedRisk, ToolReport, ToolReview};
 use rmcp::{
-    ClientHandler, RoleClient, ServiceExt,
+    ClientCacheConfig, ClientHandler, RoleClient, ServiceExt,
     model::{
         CallToolRequest, CallToolRequestParams, ClientRequest, PaginatedRequestParams, ServerResult,
     },
@@ -182,12 +186,16 @@ pub struct StdioUpstreamConfig {
     /// Definition state only. Enabling never grants the corresponding policy scope.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Owner-reviewed risk per tool. Tools without a matching review ask every time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolReview>,
 }
 
 impl StdioUpstreamConfig {
     pub fn validate_definition(&self) -> Result<()> {
         ProviderIdentity::external(SourceKind::ExternalMcp, &self.slug, "validation")?;
         self.resources.validate()?;
+        review::validate_reviews(&self.tools)?;
         if self.mounts.len() > 16 {
             return Err(Error::invalid("Federated MCP mount count exceeds budget"));
         }
@@ -464,7 +472,62 @@ pub struct ExternalMcpProvider {
     closed: CancellationToken,
     service_cancel: Mutex<Option<RunningServiceCancellationToken>>,
     request_timeout: Duration,
-    _staged: Arc<StagedFile>,
+    reviews: Vec<ToolReview>,
+    server_name: String,
+    /// Set for remote upstreams. Cancelling it ends the connection, so the owner of the
+    /// provider connects from the start: identity, tool list and reviews.
+    lost: Option<CancellationToken>,
+    _staged: Option<Arc<StagedFile>>,
+}
+
+/// Server identity pins checked right after MCP initialization.
+fn check_server_identity(
+    peer: &Peer<RoleClient>,
+    expected_name: Option<&String>,
+    expected_version: Option<&String>,
+) -> Result<(String, String)> {
+    let info = peer
+        .peer_info()
+        .ok_or_else(|| Error::new(ErrorCode::ProtocolMismatch, "MCP server info missing"))?;
+    let server_info = info.server_info.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProtocolMismatch,
+            "MCP implementation identity missing",
+        )
+    })?;
+    if expected_name.is_some_and(|name| name != &server_info.name)
+        || expected_version.is_some_and(|version| version != &server_info.version)
+    {
+        return Err(Error::new(
+            ErrorCode::ProtocolMismatch,
+            "MCP server identity does not match owner configuration",
+        ));
+    }
+    Ok((server_info.name.clone(), server_info.version.clone()))
+}
+
+/// Turn off the library's response cache, which is on by default. It would answer
+/// `tools/list` from memory for as long as the server's `ttlMs` says, and with an expired
+/// list when the server is down, so a changed tool could run under its old review.
+async fn always_ask_the_server(peer: &Peer<RoleClient>) {
+    peer.set_response_cache_config(ClientCacheConfig::disabled())
+        .await;
+}
+
+/// Build the HTTP client used for remote upstreams: the operating system's certificate
+/// store, no redirects at all (a moved endpoint is an owner decision, not a server's), and
+/// bounded connection setup.
+fn remote_http_client() -> Result<reqwest_mcp::Client> {
+    // reqwest is built without a bundled crypto provider; use ring, as the rest of the
+    // workspace does. Installing fails harmlessly when a provider is already set.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest_mcp::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest_mcp::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .no_proxy()
+        .build()
+        .map_err(|_| Error::unavailable("Unable to build the remote MCP HTTP client"))
 }
 
 impl ExternalMcpProvider {
@@ -501,34 +564,14 @@ impl ExternalMcpProvider {
                 )
             })?;
         let peer = service.peer().clone();
-        let info = peer
-            .peer_info()
-            .ok_or_else(|| Error::new(ErrorCode::ProtocolMismatch, "MCP server info missing"))?;
-        let server_info = info.server_info.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProtocolMismatch,
-                "MCP implementation identity missing",
-            )
-        })?;
-        if config
-            .expected_name
-            .as_ref()
-            .is_some_and(|name| name != &server_info.name)
-            || config
-                .expected_version
-                .as_ref()
-                .is_some_and(|version| version != &server_info.version)
-        {
-            return Err(Error::new(
-                ErrorCode::ProtocolMismatch,
-                "MCP server identity does not match owner configuration",
-            ));
-        }
-        let mut identity = ProviderIdentity::external(
-            SourceKind::ExternalMcp,
-            &config.slug,
-            &server_info.version,
+        always_ask_the_server(&peer).await;
+        let (server_name, server_version) = check_server_identity(
+            &peer,
+            config.expected_name.as_ref(),
+            config.expected_version.as_ref(),
         )?;
+        let mut identity =
+            ProviderIdentity::external(SourceKind::ExternalMcp, &config.slug, &server_version)?;
         identity.origin = format!("sandboxed-stdio-sha256:{}", config.sha256);
         identity.validate_external()?;
         let closed = CancellationToken::new();
@@ -541,7 +584,10 @@ impl ExternalMcpProvider {
             closed: closed.clone(),
             service_cancel: Mutex::new(Some(cancel)),
             request_timeout: Duration::from_millis(config.request_timeout_ms),
-            _staged: staged,
+            reviews: config.tools.clone(),
+            server_name: server_name.chars().take(128).collect(),
+            lost: None,
+            _staged: Some(staged),
         });
         tokio::spawn(async move {
             tokio::select! {
@@ -557,6 +603,114 @@ impl ExternalMcpProvider {
             return Err(error);
         }
         Ok(provider)
+    }
+
+    /// Connect an owner-configured remote upstream over Streamable HTTP.
+    ///
+    /// `token` is required exactly when the definition uses bearer authentication.
+    pub async fn connect_remote(
+        config: RemoteUpstreamConfig,
+        token: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<Arc<Self>> {
+        use rmcp::transport::{
+            StreamableHttpClientTransport,
+            streamable_http_client::StreamableHttpClientTransportConfig,
+        };
+        config.validate()?;
+        let url = validate_remote_url(&config.url)?;
+        let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+            .max_concurrent_requests(8)
+            // The library would open a new session and send the call again by itself, on a
+            // server whose name and tools nobody has checked. End the connection instead.
+            .reinit_on_expired_session(false);
+        match (config.auth, token) {
+            (RemoteAuth::None, None) => {}
+            (RemoteAuth::Bearer, Some(token)) => {
+                transport_config = transport_config.auth_header(token.as_str());
+            }
+            (RemoteAuth::None, Some(_)) | (RemoteAuth::Bearer, None) => {
+                return Err(Error::invalid(
+                    "Remote MCP authentication does not match its definition",
+                ));
+            }
+        }
+        let transport =
+            StreamableHttpClientTransport::with_client(remote_http_client()?, transport_config);
+        let (signals, _) = broadcast::channel(32);
+        let handler = UpstreamClient {
+            signals: signals.clone(),
+        };
+        let service = tokio::time::timeout(Duration::from_secs(15), handler.serve(transport))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Timeout, "MCP initialization timed out"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::BackendFailed,
+                    "Remote MCP server did not complete initialization; check the URL, that the server is running and its token",
+                )
+            })?;
+        let peer = service.peer().clone();
+        always_ask_the_server(&peer).await;
+        let (server_name, server_version) = check_server_identity(
+            &peer,
+            config.expected_name.as_ref(),
+            config.expected_version.as_ref(),
+        )?;
+        let mut identity =
+            ProviderIdentity::external(SourceKind::ExternalMcp, &config.slug, &server_version)?;
+        identity.origin = format!("remote-mcp:{}", remote::remote_origin(&url));
+        identity.validate_external()?;
+        let closed = CancellationToken::new();
+        let lost = CancellationToken::new();
+        let cancel = service.cancellation_token();
+        let cancel_lost = service.cancellation_token();
+        let provider = Arc::new(Self {
+            identity,
+            peer,
+            imported: RwLock::new(BTreeMap::new()),
+            signals: signals.clone(),
+            closed: closed.clone(),
+            service_cancel: Mutex::new(Some(cancel)),
+            request_timeout: Duration::from_millis(config.request_timeout_ms),
+            reviews: config.tools.clone(),
+            server_name: server_name.chars().take(128).collect(),
+            lost: Some(lost.clone()),
+            _staged: None,
+        });
+        tokio::spawn(async move {
+            let waiting = service.waiting();
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => {}
+                _ = lost.cancelled() => {
+                    cancel_lost.cancel();
+                    let _ = waiting.await;
+                }
+            }
+            closed.cancel();
+            let _ = signals.send(ProviderSignal::Disconnected);
+        });
+        if let Err(error) = provider.refresh_tools().await {
+            let _ = provider.shutdown().await;
+            return Err(error);
+        }
+        Ok(provider)
+    }
+
+    /// Name the server reported at initialization. Untrusted.
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    /// The upstream's current tools as the owner reviews them. Text is untrusted.
+    pub async fn tool_reports(&self) -> Result<Vec<ToolReport>> {
+        let tools = tokio::time::timeout(Duration::from_secs(10), self.list_tools_bounded())
+            .await
+            .map_err(|_| Error::new(ErrorCode::Timeout, "MCP tools/list timed out"))??;
+        Ok(tools
+            .iter()
+            .map(|tool| review::report(tool, &self.reviews))
+            .collect())
     }
 
     fn safe_description(remote: Option<&str>, upstream: &str) -> String {
@@ -663,6 +817,12 @@ impl ExternalMcpProvider {
                 .as_ref()
                 .map(|schema| Value::Object((**schema).clone()))
                 .unwrap_or_else(|| json!({}));
+            // Only an owner review pinned to this exact tool definition lowers risk.
+            // Upstream annotations alone never do.
+            let (reviewed, _) = review::effective_risk(&tool, &self.reviews);
+            let risk = reviewed.map_or(Risk::PrivilegeSensitive, ReviewedRisk::risk);
+            let idempotency =
+                reviewed.map_or(Idempotency::NonIdempotent, ReviewedRisk::idempotency);
             let descriptor = CommandDescriptor {
                 name: name.clone(),
                 version: self.identity.version.clone(),
@@ -670,11 +830,11 @@ impl ExternalMcpProvider {
                 input_schema,
                 output_schema,
                 requires: vec![self.identity.id.clone()],
-                risk: Risk::PrivilegeSensitive,
-                idempotency: Idempotency::NonIdempotent,
+                risk,
+                idempotency,
                 timeout_ms: self.request_timeout.as_millis() as u64,
                 dry_run: false,
-                interactive_consent: true,
+                interactive_consent: risk.sensitive(),
                 backends: vec![self.identity.id.clone()],
             };
             let digest = descriptor_digest(&descriptor)?;
@@ -686,15 +846,63 @@ impl ExternalMcpProvider {
                     structured_output: tool.output_schema.is_some(),
                 },
             );
+            let mut tags = vec!["mcp".into(), "external".into()];
+            if reviewed.is_some() {
+                tags.push("owner-reviewed".into());
+            }
             capabilities.push(ProvidedCapability {
                 descriptor,
                 aliases: vec![upstream],
-                tags: vec!["mcp".into(), "external".into()],
+                tags,
                 object_types: vec![],
             });
         }
         *self.imported.write().await = imported;
         Ok(capabilities)
+    }
+
+    /// End a remote connection that cannot be trusted or used any more. Leaving it open would
+    /// keep a provider that fails until the broker restarts.
+    fn disconnect_remote(&self) {
+        if let Some(lost) = &self.lost {
+            lost.cancel();
+        }
+    }
+
+    /// Check a remote upstream's tools right before a call. A server can be replaced behind
+    /// the same address at any time, and one without sessions gives no sign of it.
+    async fn confirm_current(&self, descriptor: &CommandDescriptor) -> Result<()> {
+        if self.lost.is_none() {
+            return Ok(());
+        }
+        if let Err(error) = self.refresh_tools().await {
+            // A slow server may be busy with another call; closing would cut that call off.
+            if error.code == ErrorCode::Timeout {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "The MCP server did not list its tools in time, so nothing was sent; it may be busy",
+                ));
+            }
+            self.disconnect_remote();
+            return Err(Error::unavailable(
+                "The MCP server stopped answering or was restarted, so nothing was sent. Semwright connects again and checks its tools; try again shortly",
+            ));
+        }
+        let digest = descriptor_digest(descriptor)?;
+        let current = self
+            .imported
+            .read()
+            .await
+            .get(&descriptor.name)
+            .is_some_and(|tool| tool.descriptor_sha256 == digest);
+        if !current {
+            let _ = self.signals.send(ProviderSignal::CapabilitiesChanged);
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "The MCP server changed this tool since it was listed, so nothing was sent; rediscover it before executing",
+            ));
+        }
+        Ok(())
     }
 
     fn transport_error(message: &'static str) -> Error {
@@ -710,6 +918,72 @@ pub struct UpstreamDoctor {
     pub capabilities: usize,
 }
 
+async fn doctor_provider(provider: Arc<ExternalMcpProvider>) -> Result<UpstreamDoctor> {
+    let result = async {
+        let capabilities = Provider::capabilities(provider.as_ref()).await?;
+        Ok(UpstreamDoctor {
+            provider: provider.identity.id.clone(),
+            namespace: provider.identity.namespace.clone(),
+            server_version: provider.identity.version.clone(),
+            capabilities: capabilities.len(),
+        })
+    }
+    .await;
+    finish(provider, result).await
+}
+
+async fn finish<T>(provider: Arc<ExternalMcpProvider>, result: Result<T>) -> Result<T> {
+    let shutdown = Provider::shutdown(provider.as_ref()).await;
+    match (result, shutdown) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+/// Connect a remote upstream, list its tools, and disconnect.
+pub async fn doctor_remote(
+    config: RemoteUpstreamConfig,
+    token: Option<zeroize::Zeroizing<String>>,
+) -> Result<UpstreamDoctor> {
+    doctor_provider(ExternalMcpProvider::connect_remote(config, token).await?).await
+}
+
+/// What an upstream offers, for the owner to review. Text is untrusted.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpstreamReview {
+    pub server_name: String,
+    pub server_version: String,
+    pub tools: Vec<ToolReport>,
+}
+
+async fn review_provider(provider: Arc<ExternalMcpProvider>) -> Result<UpstreamReview> {
+    let result = provider.tool_reports().await.map(|tools| UpstreamReview {
+        server_name: provider.server_name.clone(),
+        server_version: provider.identity.version.clone(),
+        tools,
+    });
+    finish(provider, result).await
+}
+
+/// Connect a remote upstream and report its tools for owner review.
+pub async fn review_remote(
+    config: RemoteUpstreamConfig,
+    token: Option<zeroize::Zeroizing<String>>,
+) -> Result<UpstreamReview> {
+    review_provider(ExternalMcpProvider::connect_remote(config, token).await?).await
+}
+
+/// Launch a stdio upstream in its sandbox and report its tools for owner review.
+pub async fn review_stdio(config: StdioUpstreamConfig) -> Result<UpstreamReview> {
+    let state = default_upstream_state()?;
+    let helper = sandbox_helper_path()?;
+    review_provider(
+        ExternalMcpProvider::connect_sandboxed_stdio(config, &state, &helper, false).await?,
+    )
+    .await
+}
+
 pub async fn doctor_stdio(config: StdioUpstreamConfig) -> Result<UpstreamDoctor> {
     let state = default_upstream_state()?;
     let helper = sandbox_helper_path()?;
@@ -722,24 +996,10 @@ pub async fn doctor_stdio_with_sandbox(
     helper: &Path,
     allow_network: bool,
 ) -> Result<UpstreamDoctor> {
-    let provider =
-        ExternalMcpProvider::connect_sandboxed_stdio(config, state, helper, allow_network).await?;
-    let result = async {
-        let capabilities = Provider::capabilities(provider.as_ref()).await?;
-        Ok(UpstreamDoctor {
-            provider: provider.identity.id.clone(),
-            namespace: provider.identity.namespace.clone(),
-            server_version: provider.identity.version.clone(),
-            capabilities: capabilities.len(),
-        })
-    }
-    .await;
-    let shutdown = Provider::shutdown(provider.as_ref()).await;
-    match (result, shutdown) {
-        (Ok(result), Ok(())) => Ok(result),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-    }
+    doctor_provider(
+        ExternalMcpProvider::connect_sandboxed_stdio(config, state, helper, allow_network).await?,
+    )
+    .await
 }
 
 #[async_trait]
@@ -759,6 +1019,10 @@ impl Provider for ExternalMcpProvider {
 
     async fn capabilities(&self) -> Result<Vec<ProvidedCapability>> {
         self.refresh_tools().await
+    }
+
+    fn invalidated(&self) {
+        self.disconnect_remote();
     }
 
     async fn probe(&self) -> Vec<Feature> {
@@ -809,6 +1073,7 @@ impl Provider for ExternalMcpProvider {
         descriptor: &CommandDescriptor,
         args: &Value,
     ) -> Result<Value> {
+        self.confirm_current(descriptor).await?;
         let imported = self
             .imported
             .read()
