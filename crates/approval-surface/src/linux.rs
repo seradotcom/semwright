@@ -1,7 +1,11 @@
 //! The card's thread on Linux, over Wayland's layer shell where the desktop has it and X11
 //! otherwise. GNOME has no layer shell, so its Wayland session is reached through XWayland.
 use crate::{
-    Appearance, CardContent, ClickProof, DesktopEvent, IconImage, model::Model, text::Fonts,
+    Appearance, CardContent, ClickProof, DesktopEvent, IconImage, Indicator, STOP_SHORTCUT,
+    model::Model,
+    services::{Services, Shortcut},
+    text::Fonts,
+    tray::Status,
     wayland, x11,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -10,7 +14,8 @@ use std::{
     io::{Read, Write},
     os::{fd::BorrowedFd, unix::net::UnixStream},
     sync::{
-        Mutex,
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::JoinHandle,
@@ -36,6 +41,33 @@ pub(crate) enum Command {
     },
     Appearance(Appearance),
     OwnInput,
+    /// The desktop says that someone, or Semwright itself, just used the keyboard or mouse.
+    Activity,
+    /// The desktop's stop shortcut was pressed, or the status icon's stop item.
+    Stop,
+    /// The status icon's pause or resume item was chosen.
+    TogglePause,
+    /// The surface ends.
+    End,
+}
+
+/// The way to the UI thread, from any other one.
+#[derive(Clone)]
+pub(crate) struct Line {
+    commands: mpsc::Sender<Command>,
+    wake: Arc<Mutex<UnixStream>>,
+}
+
+impl Line {
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+        // A full pipe already wakes the thread.
+        let _ = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(&[1]);
+    }
 }
 
 pub(crate) type Events = Box<dyn Fn(DesktopEvent) + Send>;
@@ -70,10 +102,14 @@ pub(crate) struct Started {
 
 /// A running surface. Dropping it removes the card and the shortcut.
 pub struct Desktop {
-    commands: Option<mpsc::Sender<Command>>,
-    wake: Mutex<UnixStream>,
+    line: Line,
     thread: Option<JoinHandle<()>>,
     started: Started,
+    /// Whether a person's use of the computer is being noticed.
+    activity: Arc<AtomicBool>,
+    shortcut: Shortcut,
+    /// What the session's desktop offers besides its display.
+    services: Option<Services>,
 }
 
 /// The commands sent to the UI thread, with something to wait on.
@@ -86,6 +122,7 @@ impl Inbox {
     /// The next command, `Ok(None)` when there is none now, or `Err` when the surface ends.
     pub fn next(&self) -> std::result::Result<Option<Command>, ()> {
         match self.commands.try_recv() {
+            Ok(Command::End) => Err(()),
             Ok(command) => Ok(Some(command)),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(()),
@@ -192,6 +229,9 @@ impl Desktop {
             commands: received,
             woken,
         };
+        let mut services = matches!(display, Display::Session)
+            .then(Services::connect)
+            .flatten();
         let thread = std::thread::Builder::new()
             .name("semwright-desktop".into())
             .spawn(move || match Layer::connect(&display, Box::new(events)) {
@@ -209,12 +249,32 @@ impl Desktop {
             .recv()
             .unwrap_or_else(|_| Err(Error::unavailable("The desktop approval thread stopped")));
         match started {
-            Ok(started) => Ok(Self {
-                commands: Some(commands),
-                wake: Mutex::new(wake),
-                thread: Some(thread),
-                started,
-            }),
+            Ok(started) => {
+                let line = Line {
+                    commands,
+                    wake: Arc::new(Mutex::new(wake)),
+                };
+                let activity = Arc::new(AtomicBool::new(started.activity));
+                if let Some(services) = &mut services {
+                    services.follow_appearance(line.clone());
+                    if !started.activity {
+                        services.watch_activity(line.clone(), activity.clone());
+                    }
+                }
+                let shortcut = started.shortcut.then(|| STOP_SHORTCUT.to_owned());
+                let shortcut = Arc::new(Mutex::new(shortcut));
+                if let Some(services) = &mut services {
+                    services.place_tray(line.clone(), shortcut.clone());
+                }
+                Ok(Self {
+                    line,
+                    thread: Some(thread),
+                    started,
+                    activity,
+                    shortcut,
+                    services,
+                })
+            }
             Err(error) => {
                 let _ = thread.join();
                 Err(error)
@@ -222,10 +282,48 @@ impl Desktop {
         }
     }
 
-    /// Whether this surface registered the global stop shortcut. Another program may own it,
-    /// and Wayland leaves shortcuts to the desktop.
+    /// How the person presses the stop shortcut, or `None` while there is none. Another program
+    /// may own it. On Wayland the desktop decides; see [`Self::request_shortcut`].
+    pub fn shortcut(&self) -> Option<String> {
+        self.shortcut
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the person can use a stop shortcut now.
     pub fn shortcut_registered(&self) -> bool {
-        self.started.shortcut
+        self.shortcut().is_some()
+    }
+
+    /// Ask a Wayland desktop for the stop shortcut. It may show the person a window about it,
+    /// so call this at a moment when that is expected. [`Self::shortcut`] has the result when they
+    /// answer, and loses it if the desktop ends the shortcut; then this can be called again. Does
+    /// nothing where the shortcut is registered or an earlier request still stands.
+    pub fn request_shortcut(&self) {
+        if let Some(services) = &self.services
+            && !self.shortcut_registered()
+        {
+            services.ask_for_shortcut(self.line.clone(), self.shortcut.clone());
+        }
+    }
+
+    /// What the status icon says and shows.
+    pub fn set_status(&self, summary: &str, indicator: Indicator, paused: bool) {
+        if let Some(tray) = self.services.as_ref().and_then(Services::tray) {
+            tray.set(Status {
+                summary: summary.to_owned(),
+                indicator,
+                paused,
+            });
+        }
+    }
+
+    /// Whether the desktop has a place for the status icon, and with it the menu to pause and
+    /// stop. This can change when a panel starts or ends.
+    pub fn status_icon_placed(&self) -> bool {
+        let tray = self.services.as_ref().and_then(Services::tray);
+        tray.is_some_and(|tray| tray.placed())
     }
 
     /// What this display lets the card prove about a click.
@@ -233,9 +331,10 @@ impl Desktop {
         self.started.proof
     }
 
-    /// Whether this display reports that a person is using the computer.
+    /// Whether a person's use of the computer is being noticed now. On GNOME this can change:
+    /// while its service does not answer, nobody is noticed.
     pub fn reports_person_input(&self) -> bool {
-        self.started.activity
+        self.activity.load(Ordering::Relaxed)
     }
 
     /// Whether the surface still works. Once false, no card can be shown or answered.
@@ -245,18 +344,8 @@ impl Desktop {
             .is_some_and(|thread| !thread.is_finished())
     }
 
-    fn wake(&self) {
-        // A full pipe already wakes the thread.
-        if let Ok(mut wake) = self.wake.lock() {
-            let _ = wake.write(&[1]);
-        }
-    }
-
     fn send(&self, command: Command) {
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(command);
-        }
-        self.wake();
+        self.line.send(command);
     }
 
     /// Show a card in the center of the screen, or where the person last dragged one,
@@ -296,9 +385,8 @@ impl Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        // The closed channel ends the thread.
-        self.commands = None;
-        self.wake();
+        self.services = None;
+        self.send(Command::End);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

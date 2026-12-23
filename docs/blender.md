@@ -125,6 +125,13 @@ Setup does three things, and each is idempotent:
    with the same workspace changes nothing; a new workspace replaces only the
    `blender-workspace` grant.
 
+Saving also checks the file itself. If somebody else, or another program, saved it after this
+session opened it, `blender.file.save` refuses, writes nothing and says so: save under a new name,
+open the file again and repeat the change, or pass `replace: true` to lose what is on disk. Files
+opened or saved from Blender's own menus count as seen. The same goes for a file that is not the one
+open now: a scene never replaces a file it did not come from. The check compares the file's size and
+write time.
+
 The preset does not relax confirmations. Opening a `.blend` over the current scene, saving over an
 existing file, deleting objects and rendering stay destructive, and the broker asks you to approve
 them **on the broker's own terminal**. The first task needs none of them: it only adds to the scene,

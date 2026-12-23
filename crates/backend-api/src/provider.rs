@@ -141,6 +141,10 @@ pub trait Provider: Send + Sync {
     async fn app_named(&self, _app: &str) -> Result<Option<semwright_types::AppIdentity>> {
         Ok(None)
     }
+    /// See [`Backend::app_run`].
+    async fn app_run(&self, _app: &str) -> Result<Option<crate::AppRun>> {
+        Ok(None)
+    }
     /// See [`Backend::ui_action_target`].
     async fn ui_action_target(
         &self,
@@ -250,6 +254,9 @@ impl Provider for NativeProvider {
     }
     async fn app_named(&self, app: &str) -> Result<Option<semwright_types::AppIdentity>> {
         self.backend.app_named(app).await
+    }
+    async fn app_run(&self, app: &str) -> Result<Option<crate::AppRun>> {
+        self.backend.app_run(app).await
     }
     async fn ui_action_target(
         &self,

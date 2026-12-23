@@ -166,9 +166,10 @@ impl Approver for Console {
         write(
             &fd,
             match answer {
-                ApprovalAnswer::Once | ApprovalAnswer::Task | ApprovalAnswer::Remember => {
-                    b"Approved once.\n".as_slice()
-                }
+                ApprovalAnswer::Once
+                | ApprovalAnswer::Task
+                | ApprovalAnswer::Remember
+                | ApprovalAnswer::Application(_) => b"Approved once.\n".as_slice(),
                 ApprovalAnswer::Session(_) => b"Approved; session permission recorded.\n",
                 ApprovalAnswer::Declined => b"Declined.\n",
             },
