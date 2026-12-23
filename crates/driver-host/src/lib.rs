@@ -4187,11 +4187,24 @@ impl DriverProvider {
             let process_id = child
                 .id()
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "Driver child has no PID"))?;
-            if let Some(proxy) = &loopback
-                && let Err(error) = proxy.activate(process_id).await
-            {
-                let _ = child.kill().await;
-                return Err(error);
+            if let Some(proxy) = &loopback {
+                // A driver that cannot read its configuration stops without connecting. Its exit
+                // code says more than a timeout.
+                let connected = tokio::select! {
+                    biased;
+                    connected = proxy.activate(process_id) => connected,
+                    exited = child.wait_exit_code() => Err(match exited {
+                        Ok(Some(code)) => Error::unavailable(format!(
+                            "Driver exited before it connected to the Host (exit={:#010x})",
+                            code as u32
+                        )),
+                        _ => Error::unavailable("Driver exited before it connected to the Host"),
+                    }),
+                };
+                if let Err(error) = connected {
+                    let _ = child.kill().await;
+                    return Err(error);
+                }
             }
             let cpu_accounting = child.cpu_accounting();
             #[cfg(target_os = "windows")]
@@ -5540,6 +5553,56 @@ pub struct ConformanceReport {
     pub shutdown: bool,
 }
 
+/// Connect, and when the driver does not start, add the last thing it wrote to standard error.
+/// Only the owner runs this check, so the reason never reaches an agent.
+async fn connect_with_reason(
+    manifest: Manifest,
+    state: &Path,
+    helper: &Path,
+    roots: &[FilesystemGrant],
+    allow_network: bool,
+) -> Result<Arc<DriverProvider>> {
+    let original: Arc<[u8]> = serde_json::to_vec(&manifest)?.into();
+    let output = DriverStartupStderrCustody::for_manifest(&manifest)?;
+    let connected = DriverProvider::connect_with_gpu_and_retained_manifest_observed(
+        (manifest, original),
+        state,
+        helper,
+        roots,
+        allow_network,
+        false,
+        (None, output.clone()),
+    )
+    .await;
+    let mut error = match connected {
+        Ok(provider) => return Ok(provider),
+        Err(error) => error,
+    };
+    for _ in 0..20 {
+        if output.drain_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if let Some(reason) = last_line(output.snapshot().prefix()) {
+        error.message = format!("{}: {reason}", error.message);
+    }
+    Err(error)
+}
+
+/// The last line of a program's output, short and without control characters.
+fn last_line(output: &[u8]) -> Option<String> {
+    let output = String::from_utf8_lossy(output);
+    let line = output.lines().rfind(|line| !line.trim().is_empty())?;
+    Some(
+        line.trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(300)
+            .collect(),
+    )
+}
+
 pub async fn conformance(
     manifest: Manifest,
     state: &Path,
@@ -5547,7 +5610,7 @@ pub async fn conformance(
     roots: &[FilesystemGrant],
     allow_network: bool,
 ) -> Result<ConformanceReport> {
-    let provider = DriverProvider::connect(manifest, state, helper, roots, allow_network).await?;
+    let provider = connect_with_reason(manifest, state, helper, roots, allow_network).await?;
     let capabilities = Provider::capabilities(provider.as_ref()).await?;
     let provider_id = provider.identity.id.clone();
     let namespace = provider.identity.namespace.clone();
@@ -5597,6 +5660,19 @@ pub async fn conformance(
         executed_read_only,
         shutdown: true,
     })
+}
+
+#[cfg(test)]
+mod last_line_tests {
+    use super::last_line;
+
+    #[test]
+    fn the_reason_is_the_last_line_without_control_characters() {
+        let output = b"starting\nstopped: \x1b[31mAccess denied\r\n \n";
+        assert_eq!(last_line(output).unwrap(), "stopped: [31mAccess denied");
+        assert_eq!(last_line(&[b'x'; 900]).unwrap().len(), 300);
+        assert_eq!(last_line(b"\n \n"), None);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
