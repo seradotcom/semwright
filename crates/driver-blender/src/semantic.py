@@ -3470,10 +3470,15 @@ DERIVED_VALUES = {
 
 # Runtime-only flags that are not saved and would differ between a file and its reload.
 VOLATILE_IDENTIFIERS = {"tag", "is_runtime_data"}
+# How an attribute's values are laid out in memory, not what they are: Blender 5 changes it from
+# SINGLE to ARRAY when the attribute is read. The values themselves are hashed.
+VOLATILE_IDENTIFIERS |= {"storage_type"}
 
 # Reading these loads external payloads or evaluated runtime state rather than authored data.
 SKIPPED_PROPERTIES = {("Image", "pixels")}
 SKIPPED_STRUCTS = {"Depsgraph", "DepsgraphObjectInstance", "DepsgraphUpdate", "WindowManager", "Window", "Screen", "Area", "Region", "Space", "WorkSpace"}
+# Preview thumbnails are rendered from the datablock, not authored, and Blender regenerates them.
+SKIPPED_STRUCTS |= {"ImagePreview"}
 
 # Mesh element collections are hashed through foreach_get instead of per-element RNA walks.
 MESH_GEOMETRY = {"vertices", "edges", "loops", "polygons", "loop_triangles", "loop_triangle_polygons", "attributes", "uv_layers", "color_attributes", "vertex_normals", "polygon_normals", "corner_normals", "normals_domain"}
