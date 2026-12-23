@@ -1662,6 +1662,70 @@ async fn oversized_approval_summary_is_refused_instead_of_truncated() {
     broker.shutdown().await;
 }
 
+#[tokio::test]
+async fn an_effect_apply_question_lists_the_changes_by_datablock() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+    let identity = ProviderIdentity::external(SourceKind::Driver, "blender", "1").unwrap();
+    let provider = FixtureProvider::with_identity(identity.clone());
+    let mut apply = command(&identity, "effect.apply");
+    apply.risk = Risk::Destructive;
+    apply.idempotency = Idempotency::NonIdempotent;
+    apply.dry_run = false;
+    apply.input_schema = json!({"type":"object"});
+    provider.commands.lock().unwrap().push(apply);
+    let approver = ScriptedApprover::new(ApprovalAnswer::Declined);
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [identity.id.clone()].into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![],
+        audit,
+        approver.clone(),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(provider.clone()).await.unwrap();
+    let declined = call(
+        broker.clone(),
+        "driver.blender.effect.apply".into(),
+        json!({
+            "path": "scene.blend",
+            "typed": [
+                {"op": "set_property", "id": {"root": "objects", "name": "Cube"}, "property": "location", "value": [1.0, 0.0, 0.0]},
+                {"op": "remove_datablock", "id": {"root": "meshes", "name": "Old"}}
+            ],
+            "expected_base": "a".repeat(64),
+            "expected_state": "b".repeat(64),
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!declined.ok);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    let asked = approver.summaries.lock().unwrap().last().cloned().unwrap();
+    let shown: Value = serde_json::from_str(
+        asked
+            .strip_prefix("\"driver.blender.effect.apply\" ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        shown,
+        json!({
+            "file": "scene.blend",
+            "changes": 2,
+            "objects/Cube": {"set": {"location": [1.0, 0.0, 0.0]}},
+            "meshes/Old": {"remove": true}
+        })
+    );
+    broker.shutdown().await;
+}
+
 struct ScriptedApprover {
     answer: semwright_core::ApprovalAnswer,
     prompts: AtomicUsize,
