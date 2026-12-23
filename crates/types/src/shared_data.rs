@@ -52,7 +52,7 @@ pub struct SharedDataRefusal {
     pub hint: SharedDataHint,
 }
 
-fn valid_name(value: &str) -> bool {
+pub(crate) fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= MAX_NAME_CHARS
 }
 
@@ -72,7 +72,7 @@ fn is_format_char(ch: char) -> bool {
     )
 }
 
-fn printable(value: &str) -> String {
+pub(crate) fn printable(value: &str) -> String {
     value
         .chars()
         .map(|ch| {

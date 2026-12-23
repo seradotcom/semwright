@@ -205,6 +205,7 @@ fn the_card_is_answered_and_dragged_without_taking_focus() {
         program: Some("Files".into()),
         buttons: vec!["Approve once".into(), "Decline".into()],
         primary: Some(0),
+        decline: Some(1),
         expires_in: Some(Duration::from_secs(300)),
         ..Default::default()
     };

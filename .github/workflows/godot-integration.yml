@@ -91,19 +91,24 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           key: godot-real
-      - name: Install pinned Godot 4.7.2
+      - name: Install pinned Godot 4.7.2 and 4.8
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/godot" verification/godot-real-ci
-          curl -fL --retry 4 --retry-delay 2 \
-            "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip" \
-            -o "$RUNNER_TEMP/godot.zip"
-          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
-          GODOT="$RUNNER_TEMP/godot/Godot_v4.7.2-stable_linux.x86_64"
-          echo "8d106cbe6144c2dc7e881d61d2429c1a8a76e6b22ef48bd5e48dcf934953f71e  $GODOT" | sha256sum -c -
-          "$GODOT" --version | tee verification/godot-real-ci/godot-version.log
-          echo "GODOT_BIN=$GODOT" >> "$GITHUB_ENV"
-      - name: Native readback and scene-only save contracts
+          install_godot() {
+            local version=$1 sha256=$2 name="Godot_v$1-stable_linux.x86_64"
+            curl -fL --retry 4 --retry-delay 2 \
+              "https://github.com/godotengine/godot-builds/releases/download/${version}-stable/${name}.zip" \
+              -o "$RUNNER_TEMP/godot.zip"
+            unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+            echo "$sha256  $RUNNER_TEMP/godot/$name" | sha256sum -c -
+            "$RUNNER_TEMP/godot/$name" --version | tee -a verification/godot-real-ci/godot-version.log
+          }
+          install_godot 4.7.2 8d106cbe6144c2dc7e881d61d2429c1a8a76e6b22ef48bd5e48dcf934953f71e
+          install_godot 4.8 282e94c68452b889e85f8ce42bc08ddc3bab8fce0633c567ddd4856c02e1942a
+          echo "GODOT_BIN=$RUNNER_TEMP/godot/Godot_v4.7.2-stable_linux.x86_64" >> "$GITHUB_ENV"
+          echo "GODOT_4_8_BIN=$RUNNER_TEMP/godot/Godot_v4.8-stable_linux.x86_64" >> "$GITHUB_ENV"
+      - name: Native readback, scene-only save and persistence contracts
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/godot-native-contracts"
@@ -111,14 +116,16 @@ jobs:
           cp -R integrations/godot/addons/semwright "$fixture/addons/"
           cp integrations/godot/tests/*_contract.gd "$fixture/tests/"
           printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Native Contracts"' > "$fixture/project.godot"
-          for contract in readback scene_save; do
-            log="verification/godot-real-ci/${contract}-contract.log"
-            timeout 90 "$GODOT_BIN" --headless --path "$fixture" \
-              --script "res://tests/${contract}_contract.gd" 2>&1 | tee "$log"
-            grep -q "^${contract^^}_FIXTURE_TESTS PASS:" "$log"
-            if grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" "$log"; then
-              exit 1
-            fi
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            for contract in readback scene_save persistence; do
+              log="verification/godot-real-ci/${contract}-contract-$(basename "$godot").log"
+              timeout 90 "$godot" --headless --path "$fixture" \
+                --script "res://tests/${contract}_contract.gd" 2>&1 | tee "$log"
+              grep -q "^${contract^^}_FIXTURE_TESTS PASS:" "$log"
+              if grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" "$log"; then
+                exit 1
+              fi
+            done
           done
       - name: Adoption protection contract with a real GDExtension
         run: |
@@ -148,13 +155,19 @@ jobs:
           python3 -m py_compile crates/driver-godot/tools/e2e_real.py
       - name: Real Godot semantic acceptance
         env:
-          SEMWRIGHT_TEST_GODOT_BIN: ${{ env.GODOT_BIN }}
-          SEMWRIGHT_GODOT_TRACE: ${{ github.workspace }}/verification/godot-real-ci/godot-real-trace.json
           BIN_DIR: ${{ github.workspace }}/target/debug
         run: |
           set -o pipefail
-          python3 -u crates/driver-godot/tools/e2e_real.py 2>&1 | tee verification/godot-real-ci/godot-real-e2e.log
-          ! grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" verification/godot-real-ci/godot-real-trace.json
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            name="$(basename "$godot")"
+            trace="$GITHUB_WORKSPACE/verification/godot-real-ci/godot-real-trace-$name.json"
+            SEMWRIGHT_TEST_GODOT_BIN="$godot" SEMWRIGHT_GODOT_TRACE="$trace" \
+              python3 -u crates/driver-godot/tools/e2e_real.py 2>&1 \
+              | tee "verification/godot-real-ci/godot-real-e2e-$name.log"
+            if grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" "$trace"; then
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
