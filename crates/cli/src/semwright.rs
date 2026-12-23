@@ -1081,10 +1081,14 @@ fn remote_view(upstream: &RemoteUpstreamConfig) -> serde_json::Value {
     })
 }
 
-/// Read one bearer token line from standard input. It is never echoed back.
+/// Read one bearer token line from standard input. A terminal shows what is typed or pasted,
+/// so the prompt recommends piping it in.
 fn read_token_stdin() -> Result<zeroize::Zeroizing<String>> {
     use std::io::{BufRead, IsTerminal, Read};
     if std::io::stdin().is_terminal() {
+        eprintln!(
+            "The token will be visible here. To keep it off the screen, press Ctrl+C and pipe it in, for example with `< token.txt`."
+        );
         eprint!("Paste the bearer token and press Enter: ");
     }
     let mut line = zeroize::Zeroizing::new(String::new());
@@ -1191,7 +1195,7 @@ fn print_review(slug: &str, review: &UpstreamReview) {
             changed
         );
         if !tool.description.is_empty() {
-            println!("      {}", escape_terminal_text(&tool.description));
+            println!("      {}", escape_terminal_text(&tool.shown_description()));
         }
     }
 }

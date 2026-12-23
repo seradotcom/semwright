@@ -3,12 +3,13 @@
 //! A remote upstream runs outside Semwright, so there is no executable to pin or sandbox.
 //! What the owner pins instead is the exact endpoint URL and, optionally, the server's
 //! reported name and version. The name guards against mistakes; it does not prove who
-//! answers, because any server can report any name. Plain `http` is accepted only for loopback addresses, where
-//! desktop applications usually expose their own MCP endpoint; everything else must use
-//! `https` with the operating system's certificate store. Redirects to another origin are
-//! never followed, so a bearer token is only ever sent to the configured origin.
+//! answers, because any server can report any name. Plain `http` is accepted only for
+//! loopback addresses, where desktop applications usually expose their own MCP endpoint;
+//! everything else must use `https` with the operating system's certificate store.
+//! Redirects to another origin are never followed, so a bearer token is only ever sent to
+//! the configured origin.
 use crate::review::{ToolReview, validate_reviews};
-use semwright_protocol::private_directory;
+use semwright_platform_services::private_data_directory;
 use semwright_types::{Error, ErrorCode, ProviderIdentity, Result, SourceKind};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -200,7 +201,7 @@ pub fn save_token(registry: &Path, slug: &str, token: &str) -> Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    private_directory(&directory)?;
+    private_data_directory(&directory)?;
     let temp = directory.join(format!(".{slug}.{}.tmp", semwright_types::unique_id()));
     let result = (|| -> Result<()> {
         let mut options = std::fs::OpenOptions::new();
@@ -208,6 +209,9 @@ pub fn save_token(registry: &Path, slug: &str, token: &str) -> Result<()> {
         #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&temp)?;
+        // Before the token is written: the folder's permissions alone are not relied on.
+        #[cfg(target_os = "windows")]
+        semwright_platform_services::protect_owner_only_file(&temp)?;
         file.write_all(token.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temp, &path)?;
@@ -234,8 +238,8 @@ pub fn load_token(registry: &Path, slug: &str) -> Result<Zeroizing<String>> {
     let path = token_path(registry, slug)?;
     let directory = secret_directory(registry)?;
     if directory.exists() {
-        // Checks the owner and access of the folder, on Windows as well.
-        private_directory(&directory)?;
+        // Unix refuses a folder others can use; Windows makes it owner-only again.
+        private_data_directory(&directory)?;
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -271,6 +275,8 @@ pub fn load_token(registry: &Path, slug: &str) -> Result<Zeroizing<String>> {
             "MCP upstream token must be a bounded regular file",
         ));
     }
+    #[cfg(target_os = "windows")]
+    semwright_platform_services::protect_owner_only_file(&path)?;
     let mut token = Zeroizing::new(String::new());
     file.take(MAX_TOKEN_BYTES + 1).read_to_string(&mut token)?;
     let trimmed = Zeroizing::new(token.trim().to_owned());
@@ -326,6 +332,81 @@ mod tests {
         assert_eq!(remote_origin(&url), "https://mcp.example.com");
         let url = validate_remote_url("http://127.0.0.1:3845/mcp").unwrap();
         assert_eq!(remote_origin(&url), "http://127.0.0.1:3845");
+    }
+
+    /// Entries of a protected access list as SDDL, which is the same in every language.
+    #[cfg(target_os = "windows")]
+    fn access(path: &Path, scratch: &Path) -> String {
+        let saved = scratch.join("acl.txt");
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/save")
+            .arg(&saved)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let units: Vec<u16> = std::fs::read(&saved)
+            .unwrap()
+            .chunks(2)
+            .map(|pair| u16::from_le_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        text.lines()
+            .find_map(|line| line.find("D:").map(|start| line[start..].trim().to_owned()))
+            .unwrap_or_else(|| panic!("no access list in {text:?}"))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn allow_everyone(path: &Path, rights: &str) {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/grant")
+            .arg(format!("*S-1-1-0:{rights}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Only this account and the system, with nothing inherited from the folder above.
+    #[cfg(target_os = "windows")]
+    fn assert_owner_only(path: &Path, scratch: &Path) {
+        let access = access(path, scratch);
+        assert!(access.starts_with("D:P"), "{access}");
+        let accounts: std::collections::BTreeSet<_> = access
+            .split('(')
+            .skip(1)
+            .map(|entry| entry.split(')').next().unwrap().rsplit(';').next().unwrap())
+            .collect();
+        assert_eq!(accounts.len(), 2, "{access}");
+        assert!(accounts.contains("SY"), "{access}");
+        assert!(!accounts.contains("WD"), "{access}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tokens_are_owner_only_in_a_folder_everyone_can_read() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        allow_everyone(root.path(), "(OI)(CI)R");
+        let probe = root.path().join("probe");
+        std::fs::write(&probe, b"x").unwrap();
+        assert!(access(&probe, scratch.path()).contains(";;;WD)"));
+
+        let registry = root.path().join("mcp-upstreams.toml");
+        save_token(&registry, "figma", "secret-token").unwrap();
+        let directory = secret_directory(&registry).unwrap();
+        let path = token_path(&registry, "figma").unwrap();
+        assert_owner_only(&directory, scratch.path());
+        assert_owner_only(&path, scratch.path());
+        assert_eq!(
+            load_token(&registry, "figma").unwrap().as_str(),
+            "secret-token"
+        );
+
+        // A token that was readable by others is closed again before it is used.
+        allow_everyone(&path, "R");
+        load_token(&registry, "figma").unwrap();
+        assert_owner_only(&path, scratch.path());
     }
 
     #[cfg(unix)]

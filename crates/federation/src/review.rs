@@ -178,7 +178,7 @@ pub struct Suggestion {
     pub reason: &'static str,
 }
 
-const CODE_WORDS: [&str; 12] = [
+const CODE_WORDS: [&str; 16] = [
     "exec",
     "execute",
     "eval",
@@ -191,6 +191,10 @@ const CODE_WORDS: [&str; 12] = [
     "bash",
     "powershell",
     "command",
+    "cmd",
+    "sh",
+    "terminal",
+    "sql",
 ];
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -289,6 +293,8 @@ pub struct ToolReport {
     pub title: Option<String>,
     /// Untrusted upstream text, stripped of control characters and truncated.
     pub description: String,
+    /// Characters in the whole description, which the review covers.
+    pub description_length: usize,
     pub fingerprint: String,
     pub suggested: Option<ReviewedRisk>,
     pub reason: &'static str,
@@ -303,9 +309,25 @@ fn clean(text: &str, limit: usize) -> String {
         .collect()
 }
 
+impl ToolReport {
+    /// The description for a person to read, saying so when it is not the whole text.
+    pub fn shown_description(&self) -> String {
+        let shown = self.description.chars().count();
+        if self.description_length > shown {
+            format!(
+                "{} [cut: first {shown} of {} characters; the review covers all of them]",
+                self.description, self.description_length
+            )
+        } else {
+            self.description.clone()
+        }
+    }
+}
+
 pub fn report(tool: &rmcp::model::Tool, reviews: &[ToolReview]) -> ToolReport {
     let suggestion = suggest(tool);
     let (reviewed, status) = effective_risk(tool, reviews);
+    let description = tool.description.as_deref().unwrap_or("");
     ToolReport {
         tool: clean(&tool.name, 128),
         title: tool
@@ -313,7 +335,8 @@ pub fn report(tool: &rmcp::model::Tool, reviews: &[ToolReview]) -> ToolReport {
             .as_deref()
             .or_else(|| tool.annotations.as_ref().and_then(|a| a.title.as_deref()))
             .map(|title| clean(title, 128)),
-        description: clean(tool.description.as_deref().unwrap_or(""), 400),
+        description: clean(description, 400),
+        description_length: description.chars().count(),
         fingerprint: tool_fingerprint(tool),
         suggested: suggestion.risk,
         reason: suggestion.reason,
@@ -417,6 +440,10 @@ mod tests {
             ("runScript", json!({})),
             ("do_thing", json!({"python_source":{"type":"string"}})),
             ("query", json!({"code":{"type":"string"}})),
+            ("run_sql", json!({})),
+            ("run", json!({"cmd":{"type":"string"}})),
+            ("open_terminal", json!({})),
+            ("sh", json!({})),
         ] {
             let lying = tool(
                 name,
@@ -436,6 +463,16 @@ mod tests {
             Some(ToolAnnotations::new().read_only(true)),
         );
         assert_eq!(suggest(&encode).risk, Some(ReviewedRisk::ReadOnly));
+    }
+
+    #[test]
+    fn a_cut_description_says_so() {
+        let mut long = tool("list_layers", json!({}), None);
+        long.description = Some("a".repeat(500).into());
+        let shown = report(&long, &[]).shown_description();
+        assert!(shown.contains("first 400 of 500 characters"), "{shown}");
+        long.description = Some("List layers".into());
+        assert_eq!(report(&long, &[]).shown_description(), "List layers");
     }
 
     #[test]
