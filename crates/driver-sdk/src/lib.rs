@@ -54,6 +54,9 @@ const MAX_TOOL_JOB_TIMEOUT_MS: u64 = 3_600_000;
 pub const MAX_TOOL_RESERVED_ADDRESS_SPACE_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 /// Largest file a Host-mediated tool may write under a declared workload.
 pub const MAX_TOOL_WORKLOAD_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Longest time a persistent runtime-tool session may stay without a request.
+pub const MAX_TOOL_SESSION_IDLE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 3_600);
 
 fn runtime_mount(class: MountClass, logical_name: &str) -> Result<PathBuf> {
     if logical_name.is_empty()
@@ -598,7 +601,8 @@ pub struct DriverResources {
     pub open_files: u64,
     #[serde(default = "default_processes")]
     pub processes: u64,
-    /// Hard cumulative CPU lifetime cap enforced by the sandbox.
+    /// Hard cumulative CPU lifetime cap enforced by the sandbox, for the driver and each one-shot
+    /// tool. A persistent runtime-tool session has its own, set by the Host.
     #[serde(default = "default_cpu_seconds")]
     pub cpu_seconds: u64,
     /// Optional per-operation CPU budget on hosts with bounded process-tree accounting.
@@ -2397,7 +2401,9 @@ impl DriverExecutionContext {
 
     /// Start a persistent protocol-v8 runtime-tool session.
     ///
-    /// The Host owns the process and resolves all path-bearing arguments before launch.
+    /// The Host owns the process and resolves all path-bearing arguments before launch. It ends the
+    /// session when the user sessions that used it are over (see [`Driver::tool_session_ended`]), or
+    /// after `lifetime` without a request.
     pub async fn start_runtime_tool_session_args(
         &self,
         name: &str,
@@ -2421,7 +2427,7 @@ impl DriverExecutionContext {
                 "Runtime-tool session lifetime exceeds protocol bounds",
             )
         })?;
-        if lifetime_ms == 0 || lifetime_ms > MAX_TOOL_JOB_TIMEOUT_MS {
+        if lifetime.is_zero() || lifetime > MAX_TOOL_SESSION_IDLE {
             return Err(Error::invalid(
                 "Runtime-tool session lifetime exceeds bounded contract",
             ));
@@ -2652,6 +2658,8 @@ pub trait Driver: Send + 'static {
     async fn health(&mut self) -> Result<Value> {
         Ok(serde_json::json!({"healthy":true}))
     }
+    /// The Host ended a persistent runtime-tool session because its user sessions are over.
+    async fn tool_session_ended(&mut self, _session: &RuntimeToolSession) {}
 }
 
 fn valid_hello_digest(value: &str) -> bool {
@@ -2959,11 +2967,20 @@ async fn serve_v2<D: Driver>(
                         tool_jobs: tool_jobs.clone(),
                         tool_sessions: tool_sessions.clone(),
                     };
-                    let result = {
-                        let mut driver = driver.lock().await;
-                        driver
-                            .execute_with_context(&command, &descriptor_sha256, args, context)
-                            .await
+                    let cancelled = context.cancellation.clone();
+                    let result = tokio::select! {
+                        biased;
+                        // Another request can hold the driver for minutes. One that is cancelled
+                        // while it waits ends now; otherwise the Host would stop the whole driver.
+                        _ = cancelled.cancelled() => Err(Error::new(
+                            ErrorCode::Cancelled,
+                            "Cancelled before the driver could start it",
+                        )),
+                        mut driver = driver.lock() => {
+                            driver
+                                .execute_with_context(&command, &descriptor_sha256, args, context)
+                                .await
+                        }
                     };
                     drop(permit_close);
                     active.lock().await.remove(&id);
@@ -3113,8 +3130,18 @@ async fn serve_v2<D: Driver>(
                     ));
                 }
                 session.validate()?;
-                if let Some(sender) = tool_sessions.lock().await.remove(&id) {
-                    let _ = sender.send(Ok(ToolSessionReply::Closed(session)));
+                let waiter = tool_sessions.lock().await.remove(&id);
+                match waiter {
+                    Some(sender) => {
+                        let _ = sender.send(Ok(ToolSessionReply::Closed(session)));
+                    }
+                    // Nobody asked: the Host ended it.
+                    None => {
+                        let driver = driver.clone();
+                        tasks.spawn(async move {
+                            driver.lock().await.tool_session_ended(&session).await;
+                        });
+                    }
                 }
             }
             Request::ToolSessionFailure { id, error } => {
