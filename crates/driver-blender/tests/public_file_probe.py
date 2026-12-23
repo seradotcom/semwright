@@ -72,6 +72,31 @@ for name in options.files:
         reopened = read()
         record["reopened"] = summary(reopened)
         record["reopened_equal"] = reopened["ids"] == readings[0]["ids"]
+        # Which datablocks and which digests a save and reopen changed, to tell them apart.
+        before = {(entry["root"], entry["name"]): entry for entry in readings[0]["ids"]}
+        after = {(entry["root"], entry["name"]): entry for entry in reopened["ids"]}
+        moved = []
+        for key in sorted(set(before) | set(after)):
+            old, new = before.get(key), after.get(key)
+            if old == new:
+                continue
+            if old is None or new is None:
+                moved.append(f"{key[0]}/{key[1]}: {'added' if old is None else 'removed'}")
+            else:
+                aspects = [aspect for aspect in ("values", "relations", "content", "complete") if old.get(aspect) != new.get(aspect)]
+                moved.append(f"{key[0]}/{key[1]}: {','.join(aspects)}")
+        record["reopened_changes"] = moved[:16]
+        changed = [{"root": key[0], "name": key[1]} for key in sorted(set(before) & set(after)) if before[key] != after[key]][:8]
+        if changed:
+            reopened_details = read(changed)["details"]
+            bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
+            original_details = read(changed)["details"]
+            fields = []
+            for old, new in zip(original_details, reopened_details):
+                for part in ("properties", "pointers", "collections", "content"):
+                    keys = sorted(key for key in set(old[part]) | set(new[part]) if old[part].get(key) != new[part].get(key))
+                    fields.extend(f"{old['root']}/{old['name']}.{part}.{key}" for key in keys)
+            record["reopened_fields"] = fields[:32]
     except Exception as error:
         record["errors"].append({"step": "read", "type": type(error).__name__, "message": str(error)[:512], "trace": traceback.format_exc()[-2048:]})
     print("PUBLIC_FILE_PROBE " + json.dumps(record, sort_keys=True), flush=True)
