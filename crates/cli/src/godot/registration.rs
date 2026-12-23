@@ -197,15 +197,27 @@ fn free_port() -> Result<u16> {
         .ok_or_else(|| Error::unavailable("No free local port for the Godot editor connection"))
 }
 
-/// Write a private file only when its content changes. Returns whether it did.
-fn write_private(path: &Path, content: &str) -> Result<bool> {
+/// Write a file in a private folder only when its content changes. Returns whether it did.
+///
+/// It keeps the access of its folder. That is how the driver may read its configuration on
+/// Windows: the sandbox gives it the folder, and a file with an access list of its own would not
+/// follow.
+fn write_in_folder(path: &Path, content: &str) -> Result<bool> {
     if read_small(path, MAX_RECORD)?.as_deref() == Some(content) {
         return Ok(false);
     }
     replace_private_file(path, content)?;
-    #[cfg(target_os = "windows")]
-    semwright_platform_services::protect_owner_only_file(path)?;
     Ok(true)
+}
+
+/// The same, for a file that must stay the owner's alone wherever it is.
+fn write_private(path: &Path, content: &str) -> Result<bool> {
+    let changed = write_in_folder(path, content)?;
+    #[cfg(target_os = "windows")]
+    if changed {
+        semwright_platform_services::protect_owner_only_file(path)?;
+    }
+    Ok(changed)
 }
 
 fn pretty(value: &impl Serialize) -> Result<String> {
@@ -505,7 +517,7 @@ impl Store {
             let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
                 .local_addr()?
                 .port();
-            write_private(
+            write_in_folder(
                 &config.join("config.json"),
                 &pretty(&self.driver_document(record, port))?,
             )?;
@@ -541,7 +553,7 @@ impl Store {
 
     /// Write the driver's configuration and manifest. Returns whether they changed.
     fn write_driver(&self, record: &Record) -> Result<bool> {
-        let config = write_private(
+        let config = write_in_folder(
             &self.driver_config().join("config.json"),
             &pretty(&self.driver_document(record, record.port))?,
         )?;
@@ -1212,6 +1224,24 @@ mod tests {
         assert!(has_room(&setup.record, "new").is_err());
         let known = setup.record.projects[0].id.clone();
         has_room(&setup.record, &known).unwrap();
+    }
+
+    /// The sandbox opens the folder to the driver, and only files that follow it are readable.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_driver_configuration_follows_the_access_of_its_folder() {
+        let setup = setup();
+        setup.store.write_driver(&setup.record).unwrap();
+        let inherited = |path: &Path| {
+            let output = std::process::Command::new("icacls")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).contains("(I)")
+        };
+        assert!(inherited(&setup.store.driver_config().join("config.json")));
+        assert!(!inherited(&setup.store.secret(&setup.record.projects[0])));
     }
 
     #[test]
