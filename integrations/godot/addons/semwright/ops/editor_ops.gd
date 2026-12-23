@@ -81,7 +81,7 @@ static func run_start(ctx, args: Dictionary) -> Dictionary:
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, affected, "dry-run")
     # Godot saves every scene with unsaved changes before it runs the project.
-    var refused := LostSettingsOps.guard(LostSettingsOps.unsaved_roots())
+    var refused := LostSettingsOps.guard_run()
     if not refused.is_empty(): return refused
     match mode:
         "main":
