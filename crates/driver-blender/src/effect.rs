@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const STATE_SCHEMA: &str = "blender-semantic-state/v1";
+pub const STATE_SCHEMA: &str = "blender-semantic-state/v2";
 /// Datablocks the driver can expand per `semantic.state` call.
 pub const DETAIL_BATCH: usize = 8;
 
@@ -140,7 +140,15 @@ pub struct StateSnapshot {
     pub complete: bool,
     pub ids: Vec<StateEntry>,
     pub details: Vec<StateDetail>,
+    /// What the reading could not see: a failed read, an unrepresentable value or the budget it
+    /// reached, with where. Empty on a complete snapshot.
+    #[serde(default)]
+    pub gaps: Vec<String>,
 }
+
+/// Gaps a snapshot may name; a reading with more is still incomplete, only less specific.
+pub const MAX_STATE_GAPS: usize = 16;
+const MAX_GAP_CHARS: usize = 256;
 
 impl StateSnapshot {
     pub fn parse(value: Value) -> Result<Self> {
@@ -154,6 +162,17 @@ impl StateSnapshot {
             return Err(Error::new(
                 ErrorCode::ProtocolMismatch,
                 "Blender state snapshot schema is not supported",
+            ));
+        }
+        if snapshot.gaps.len() > MAX_STATE_GAPS
+            || snapshot
+                .gaps
+                .iter()
+                .any(|gap| gap.is_empty() || gap.chars().count() > MAX_GAP_CHARS)
+        {
+            return Err(Error::new(
+                ErrorCode::PluginProtocolError,
+                "Blender state snapshot names its gaps outside their bounds",
             ));
         }
         let mut seen = BTreeSet::new();
@@ -197,6 +216,8 @@ pub struct StateDelta {
     pub changed: Vec<ChangedDatablock>,
     /// False when either snapshot hit a traversal budget: an empty delta then proves nothing.
     pub complete: bool,
+    /// What the two readings could not see, as the snapshots named it.
+    pub gaps: Vec<String>,
 }
 
 impl StateDelta {
@@ -235,6 +256,15 @@ pub fn compare(current: &StateSnapshot, target: &StateSnapshot) -> Result<StateD
             && target.complete
             && current.ids.iter().all(|entry| entry.complete)
             && target.ids.iter().all(|entry| entry.complete),
+        gaps: current
+            .gaps
+            .iter()
+            .chain(&target.gaps)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_STATE_GAPS)
+            .collect(),
         ..StateDelta::default()
     };
     for (id, entry) in &after {
@@ -591,10 +621,11 @@ pub fn residual(
     let target = details_by_id(target);
     let mut out = Vec::new();
     if !delta.complete {
+        // The sections name what was not read, so the owner sees why the plan is not complete.
         out.push(OpaqueChange {
             id: None,
             kind: OpaqueKind::Coverage,
-            sections: vec![],
+            sections: delta.gaps.clone(),
         });
     }
     for id in &delta.added {
@@ -884,9 +915,16 @@ pub async fn apply(
     open(bridge, path).await?;
     let base = read_state(bridge, &[]).await?;
     if !fully_read(&base) {
+        let gap = base
+            .gaps
+            .first()
+            .map(|gap| format!(" ({gap})"))
+            .unwrap_or_default();
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
-            "The file exceeds the snapshot budget, so the result could not be verified; nothing was changed or saved",
+            format!(
+                "The file could not be read completely{gap}, so the result could not be verified; nothing was changed or saved"
+            ),
         ));
     }
     if state_digest(&base)? != expected_base {
@@ -976,6 +1014,7 @@ mod tests {
             complete: true,
             ids,
             details: vec![],
+            gaps: vec![],
         }
     }
 
@@ -1247,9 +1286,13 @@ mod tests {
         let state = snapshot(vec![entry("objects", "Cube", 'a', 'b', 'c')]);
         let mut partial = state.clone();
         partial.complete = false;
+        partial.gaps = vec!["unread_root at cache_files (1)".into()];
         let delta = compare(&state, &partial).unwrap();
         assert!(delta.is_empty());
-        assert_eq!(residual(&delta, &[], &[])[0].kind, OpaqueKind::Coverage);
+        let coverage = &residual(&delta, &[], &[])[0];
+        assert_eq!(coverage.kind, OpaqueKind::Coverage);
+        // The owner is told what was not read, not only that something was not.
+        assert_eq!(coverage.sections, vec!["unread_root at cache_files (1)"]);
 
         let mut other = state.clone();
         other.blender_version = [5, 2, 1];
@@ -1264,7 +1307,13 @@ mod tests {
         let mut value =
             serde_json::to_value(snapshot(vec![entry("objects", "Cube", 'a', 'b', 'c')])).unwrap();
         assert!(StateSnapshot::parse(value.clone()).is_ok());
-        value["schema"] = json!("blender-semantic-state/v0");
+        let mut gaps = value.clone();
+        gaps["gaps"] = json!(vec!["depth at scenes/Scene.x (8)"; MAX_STATE_GAPS + 1]);
+        assert_eq!(
+            StateSnapshot::parse(gaps).unwrap_err().code,
+            ErrorCode::PluginProtocolError
+        );
+        value["schema"] = json!("blender-semantic-state/v1");
         assert_eq!(
             StateSnapshot::parse(value).unwrap_err().code,
             ErrorCode::ProtocolMismatch
@@ -1431,6 +1480,11 @@ mod replay_tests {
                 complete: !truncated,
                 ids,
                 details,
+                gaps: if truncated {
+                    vec!["collection_items at objects/Cube.modifiers (5000)".into()]
+                } else {
+                    vec![]
+                },
             })
             .unwrap()
         }

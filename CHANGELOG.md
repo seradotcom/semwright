@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Blender: an effect plan no longer looks complete when it could not see a change. Custom
+  properties, nested ones included, and text datablocks are now read (texts by content only, so a
+  change to one is never typed). Every read that fails, value that cannot be represented, budget
+  that runs out and data root the snapshot does not read makes the snapshot incomplete, and the
+  plan's `coverage` entry names each gap and where it is, up to 16. Before, these were skipped
+  silently and a plan could report `fully_typed` with nothing opaque. `effect.apply` names the
+  first gap when it refuses a file it cannot read completely. The snapshot schema is now
+  `blender-semantic-state/v2`.
+- Blender: mesh attributes are looked up by name right before they are read, and a name that
+  cannot be read is reported as a gap instead of failing the whole snapshot.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
