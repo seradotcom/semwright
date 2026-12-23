@@ -3476,12 +3476,18 @@ VOLATILE_IDENTIFIERS |= {"storage_type"}
 
 # Reading these loads external payloads or evaluated runtime state rather than authored data.
 SKIPPED_PROPERTIES = {("Image", "pixels")}
+# The inverse of each bone's parent pointer, which is read: following it walks the whole chain
+# again from every bone and runs out of depth on any real rig.
+SKIPPED_PROPERTIES |= {("Bone", "children")}
 SKIPPED_STRUCTS = {"Depsgraph", "DepsgraphObjectInstance", "DepsgraphUpdate", "WindowManager", "Window", "Screen", "Area", "Region", "Space", "WorkSpace"}
 # Preview thumbnails are rendered from the datablock, not authored, and Blender regenerates them.
 SKIPPED_STRUCTS |= {"ImagePreview"}
 
 # Mesh element collections are hashed through foreach_get instead of per-element RNA walks.
 MESH_GEOMETRY = {"vertices", "edges", "loops", "polygons", "loop_triangles", "loop_triangle_polygons", "attributes", "uv_layers", "color_attributes", "vertex_normals", "polygon_normals", "corner_normals", "normals_domain"}
+# Blender 4 points at two of the UV layers above for texture painting; their data is already
+# hashed with the layers, and the choice is kept in uv_layer_clone_index and uv_layer_stencil_index.
+MESH_GEOMETRY |= {"uv_layer_clone", "uv_layer_stencil"}
 
 
 def _is_id(value):
@@ -3847,6 +3853,7 @@ def _mesh_geometry(hasher, mesh, walk):
     widths = {"FLOAT": ("value", 1, "f"), "INT": ("value", 1, "i"), "BOOLEAN": ("value", 1, "b"),
               "FLOAT_VECTOR": ("vector", 3, "f"), "FLOAT2": ("vector", 2, "f"), "FLOAT_COLOR": ("color", 4, "f"),
               "BYTE_COLOR": ("color", 4, "f"), "INT8": ("value", 1, "i"), "INT32_2D": ("value", 2, "i"),
+              "INT16_2D": ("value", 2, "i"),
               "QUATERNION": ("value", 4, "f"), "FLOAT4X4": ("value", 16, "f")}
     for name, domain, data_type in descriptors:
         hasher.add(["attribute", name, domain, data_type])
