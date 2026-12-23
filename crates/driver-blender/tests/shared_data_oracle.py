@@ -462,7 +462,8 @@ def dump(struct, depth=3):
     """Every scalar that a struct and its own content hold, to notice any change."""
     values = {}
     for prop in struct.bl_rna.properties:
-        if prop.identifier in {"rna_type", "id_data", "users"}:
+        # Blender 5 picks how an attribute is stored, and reading it can already change that.
+        if prop.identifier in {"rna_type", "id_data", "users", "storage_type"}:
             continue
         value = getattr(struct, prop.identifier)
         if prop.type == "POINTER":
