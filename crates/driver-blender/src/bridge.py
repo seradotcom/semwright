@@ -481,9 +481,9 @@ def dispatch(command, args):
             raise CommandError("NotFound", "Datablock does not exist in the open document")
         return {"ref": semantic._ref(root, name)}
     if command == "driver.blender.adoption.scan":
-        if not set(args).issubset({"max_entries"}):
-            raise CommandError("InvalidArgument", "Adoption scan accepts only max_entries")
-        return semantic.adoption(args.get("max_entries", 512))
+        if not set(args).issubset({"max_entries", "offset"}):
+            raise CommandError("InvalidArgument", "Adoption scan accepts only max_entries and offset")
+        return semantic.adoption(**args)
     if command == "driver.blender.semantic.state":
         if not set(args).issubset({"detail"}):
             raise CommandError("InvalidArgument", "Semantic state accepts only detail")
@@ -518,9 +518,9 @@ def dispatch(command, args):
             raise CommandError("InvalidArgument", "RNA type description requires identifier")
         return semantic.rna_describe(args["identifier"])
     if command == "driver.blender.semantic.rename":
-        if set(args) != {"ref", "name"}:
+        if set(args) - {"allow_shared"} != {"ref", "name"}:
             raise CommandError("InvalidArgument", "Semantic rename requires ref and name")
-        return semantic.rename(args["ref"], args["name"])
+        return semantic.rename(args["ref"], args["name"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.semantic.custom.list":
         if not set(args).issubset({"ref", "limit", "offset"}) or "ref" not in args:
             raise CommandError("InvalidArgument", "Custom property listing requires ref")
@@ -533,13 +533,13 @@ def dispatch(command, args):
             raise CommandError("InvalidArgument", "Custom property read requires ref and key")
         return semantic.custom_get(args["ref"], args["key"])
     if command == "driver.blender.semantic.custom.set":
-        if set(args) != {"ref", "key", "value"}:
+        if set(args) - {"allow_shared"} != {"ref", "key", "value"}:
             raise CommandError("InvalidArgument", "Custom property write requires ref, key and value")
-        return semantic.custom_set(args["ref"], args["key"], args["value"])
+        return semantic.custom_set(args["ref"], args["key"], args["value"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.semantic.custom.remove":
-        if set(args) != {"ref", "key"}:
+        if set(args) - {"allow_shared"} != {"ref", "key"}:
             raise CommandError("InvalidArgument", "Custom property removal requires ref and key")
-        return semantic.custom_remove(args["ref"], args["key"])
+        return semantic.custom_remove(args["ref"], args["key"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.asset.load":
         if set(args) != {"root", "path", "name"}:
             raise CommandError("InvalidArgument", "Asset load requires root, path and name")
@@ -572,6 +572,10 @@ def dispatch(command, args):
         if set(args) - {"allow_shared"} != {"ref", "property", "target_ref"}:
             raise CommandError("InvalidArgument", "Semantic relation write requires ref, property and target_ref")
         return semantic.relation_set(args["ref"], args["property"], args["target_ref"], allow_shared=allow_shared_arg(args))
+    if command == "driver.blender.semantic.relation.single_user":
+        if set(args) - {"allow_shared"} != {"ref", "property", "name"}:
+            raise CommandError("InvalidArgument", "Single user requires ref, property and name")
+        return semantic.relation_single_user(args["ref"], args["property"], args["name"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.mesh.summary":
         if set(args) != {"mesh_ref"}:
             raise CommandError("InvalidArgument", "Mesh summary requires mesh_ref")
@@ -1098,8 +1102,13 @@ while True:
             if isinstance(shared, dict):
                 # Bounded structured detail; the driver validates it and writes the message.
                 failure["shared"] = shared
+            refusal = getattr(error, "file_refusal", None)
+            if refusal is not None:
+                failure["file"] = refusal
             write_frame(connection, {"ok": False, "error": failure})
-        except (ValueError, TypeError, EOFError, OSError):
+        except Exception:
+            # Blender raises RuntimeError when it cannot read or write a file, and the open scene is
+            # still there. Whatever went wrong, ending this loop would close Blender and lose it.
             try:
                 write_frame(connection, {"ok": False, "error": {"code": "BackendFailed"}})
             except Exception:

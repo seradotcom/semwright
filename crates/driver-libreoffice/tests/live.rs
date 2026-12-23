@@ -294,6 +294,45 @@ async fn real_libreoffice_driver_runs_inside_sandbox() {
     assert_eq!(updated["kind"], "text");
     assert_eq!(updated["value"], "updated");
 
+    // Another LibreOffice that has the document open leaves this file next to it.
+    let sheet = workspace_path.join("sheet.ods");
+    let lock = workspace_path.join(".~lock.sheet.ods#");
+    std::fs::write(
+        &lock,
+        ",person,desk,01.01.2026 10:00,file:///home/user/.config;",
+    )
+    .unwrap();
+    let mode = |mode| std::fs::set_permissions(&sheet, std::fs::Permissions::from_mode(mode));
+    for reason in [
+        semwright_types::FileRefusal::InUse,
+        semwright_types::FileRefusal::ReadOnly,
+    ] {
+        if reason == semwright_types::FileRefusal::ReadOnly {
+            std::fs::remove_file(&lock).unwrap();
+            mode(0o400).unwrap();
+        }
+        let refused = call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.libreoffice.calc.set",
+            json!({"path":"sheet.ods","cell":"A2","value":"too late"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.message, reason.into_error().message);
+        assert!(refused.outcome_known);
+        let kept = call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.libreoffice.calc.get",
+            json!({"path":"sheet.ods","cell":"A2"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept["value"], "updated");
+    }
+    mode(0o600).unwrap();
+
     call(
         provider.as_ref(),
         &capabilities,

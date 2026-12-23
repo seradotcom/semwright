@@ -122,9 +122,10 @@ impl Approver for Console {
         }
         let answer = parse_approval_answer(&answer, &challenge, approval.grant_offer.is_some());
         terminal.0.write(match answer {
-            ApprovalAnswer::Once | ApprovalAnswer::Task | ApprovalAnswer::Remember => {
-                "Approved once.\r\n"
-            }
+            ApprovalAnswer::Once
+            | ApprovalAnswer::Task
+            | ApprovalAnswer::Remember
+            | ApprovalAnswer::Application(_) => "Approved once.\r\n",
             ApprovalAnswer::Session(_) => "Approved; session permission recorded.\r\n",
             ApprovalAnswer::Declined => "Declined.\r\n",
         })?;

@@ -376,6 +376,8 @@ mod tests {
             escalation: None,
             pairing: None,
             remember: None,
+            application: None,
+            subject: None,
             shown: Default::default(),
         }
     }

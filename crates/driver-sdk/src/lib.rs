@@ -43,9 +43,16 @@ const MAX_TOOL_ARG_BYTES: usize = 4 * 1024;
 const MAX_TOOL_STDIN_BYTES: usize = 64 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_TOOL_SESSION_FRAME_BYTES: usize = 256 * 1024;
+/// How long the Host may take to start a session. Before the program runs, Windows gives the
+/// sandbox access to every file of its folders, thousands for one application, and a slow disk
+/// needs many seconds for that. The request that needs the session still ends at its own limit.
+const TOOL_SESSION_START: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_TOOL_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_TOOL_SESSION_REQUEST_TIMEOUT_MS: u64 = 300_000;
 const MAX_TOOL_JOB_TIMEOUT_MS: u64 = 3_600_000;
+/// Longest time a persistent runtime-tool session may stay without a request.
+pub const MAX_TOOL_SESSION_IDLE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 3_600);
 
 fn runtime_mount(class: MountClass, logical_name: &str) -> Result<PathBuf> {
     if logical_name.is_empty()
@@ -581,7 +588,8 @@ pub struct DriverResources {
     pub open_files: u64,
     #[serde(default = "default_processes")]
     pub processes: u64,
-    /// Hard cumulative CPU lifetime cap enforced by the sandbox.
+    /// Hard cumulative CPU lifetime cap enforced by the sandbox, for the driver and each one-shot
+    /// tool. A persistent runtime-tool session has its own, set by the Host.
     #[serde(default = "default_cpu_seconds")]
     pub cpu_seconds: u64,
     /// Optional per-operation CPU budget on hosts with bounded process-tree accounting.
@@ -2342,7 +2350,9 @@ impl DriverExecutionContext {
 
     /// Start a persistent protocol-v8 runtime-tool session.
     ///
-    /// The Host owns the process and resolves all path-bearing arguments before launch.
+    /// The Host owns the process and resolves all path-bearing arguments before launch. It ends the
+    /// session when the user sessions that used it are over (see [`Driver::tool_session_ended`]), or
+    /// after `lifetime` without a request.
     pub async fn start_runtime_tool_session_args(
         &self,
         name: &str,
@@ -2366,7 +2376,7 @@ impl DriverExecutionContext {
                 "Runtime-tool session lifetime exceeds protocol bounds",
             )
         })?;
-        if lifetime_ms == 0 || lifetime_ms > MAX_TOOL_JOB_TIMEOUT_MS {
+        if lifetime.is_zero() || lifetime > MAX_TOOL_SESSION_IDLE {
             return Err(Error::invalid(
                 "Runtime-tool session lifetime exceeds bounded contract",
             ));
@@ -2384,7 +2394,7 @@ impl DriverExecutionContext {
                     cwd,
                 },
                 false,
-                std::time::Duration::from_secs(5),
+                TOOL_SESSION_START,
             )
             .await?;
         match reply {
@@ -2597,6 +2607,8 @@ pub trait Driver: Send + 'static {
     async fn health(&mut self) -> Result<Value> {
         Ok(serde_json::json!({"healthy":true}))
     }
+    /// The Host ended a persistent runtime-tool session because its user sessions are over.
+    async fn tool_session_ended(&mut self, _session: &RuntimeToolSession) {}
 }
 
 fn valid_hello_digest(value: &str) -> bool {
@@ -2904,11 +2916,20 @@ async fn serve_v2<D: Driver>(
                         tool_jobs: tool_jobs.clone(),
                         tool_sessions: tool_sessions.clone(),
                     };
-                    let result = {
-                        let mut driver = driver.lock().await;
-                        driver
-                            .execute_with_context(&command, &descriptor_sha256, args, context)
-                            .await
+                    let cancelled = context.cancellation.clone();
+                    let result = tokio::select! {
+                        biased;
+                        // Another request can hold the driver for minutes. One that is cancelled
+                        // while it waits ends now; otherwise the Host would stop the whole driver.
+                        _ = cancelled.cancelled() => Err(Error::new(
+                            ErrorCode::Cancelled,
+                            "Cancelled before the driver could start it",
+                        )),
+                        mut driver = driver.lock() => {
+                            driver
+                                .execute_with_context(&command, &descriptor_sha256, args, context)
+                                .await
+                        }
                     };
                     drop(permit_close);
                     active.lock().await.remove(&id);
@@ -3058,8 +3079,18 @@ async fn serve_v2<D: Driver>(
                     ));
                 }
                 session.validate()?;
-                if let Some(sender) = tool_sessions.lock().await.remove(&id) {
-                    let _ = sender.send(Ok(ToolSessionReply::Closed(session)));
+                let waiter = tool_sessions.lock().await.remove(&id);
+                match waiter {
+                    Some(sender) => {
+                        let _ = sender.send(Ok(ToolSessionReply::Closed(session)));
+                    }
+                    // Nobody asked: the Host ended it.
+                    None => {
+                        let driver = driver.clone();
+                        tasks.spawn(async move {
+                            driver.lock().await.tool_session_ended(&session).await;
+                        });
+                    }
                 }
             }
             Request::ToolSessionFailure { id, error } => {
@@ -4112,10 +4143,14 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn runtime_tool_session_roundtrip_is_bounded_and_cleanup_survives_cancel() {
-        let cancellation = CancellationToken::new();
-        let (output, mut receiver) = mpsc::unbounded_channel();
+    fn session_context(
+        cancellation: &CancellationToken,
+    ) -> (
+        DriverExecutionContext,
+        mpsc::UnboundedReceiver<Response>,
+        ToolSessionWaiters,
+    ) {
+        let (output, receiver) = mpsc::unbounded_channel();
         let tool_sessions = Arc::new(Mutex::new(BTreeMap::new()));
         let context = DriverExecutionContext {
             request_id: "runtime-session-test".into(),
@@ -4133,10 +4168,57 @@ mod tests {
             tool_sessions: tool_sessions.clone(),
             operation_permit: PermitInvocation::new(
                 "runtime-session-test",
-                &cancellation,
+                cancellation,
                 Arc::new(PermitChannel::default()),
             ),
         };
+        (context, receiver, tool_sessions)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_session_start_is_waited_for_and_can_be_cancelled() {
+        let cancellation = CancellationToken::new();
+        let (context, mut receiver, tool_sessions) = session_context(&cancellation);
+        let start = |context: DriverExecutionContext| {
+            tokio::spawn(async move {
+                context
+                    .start_runtime_tool_session_args(
+                        "probe",
+                        Vec::new(),
+                        std::time::Duration::from_secs(60),
+                        None,
+                    )
+                    .await
+            })
+        };
+
+        let slow = start(context.clone());
+        let Some(Response::ToolSessionStartV8 { id, .. }) = receiver.recv().await else {
+            panic!("the session was not asked for");
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+        let session = RuntimeToolSession {
+            id: "tool-session-1".into(),
+        };
+        let waiter = tool_sessions.lock().await.remove(&id);
+        waiter
+            .expect("still waiting for the Host")
+            .send(Ok(ToolSessionReply::Started(session.clone())))
+            .expect("deliver session start");
+        assert_eq!(slow.await.unwrap().unwrap(), session);
+
+        let abandoned = start(context);
+        receiver.recv().await.expect("a second session start");
+        cancellation.cancel();
+        let error = abandoned.await.unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(tool_sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_tool_session_roundtrip_is_bounded_and_cleanup_survives_cancel() {
+        let cancellation = CancellationToken::new();
+        let (context, mut receiver, tool_sessions) = session_context(&cancellation);
 
         let start_context = context.clone();
         let start = tokio::spawn(async move {
