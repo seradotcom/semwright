@@ -26,6 +26,12 @@ pub enum SceneRefusalReason {
     StoredElsewhere,
     /// `names` lists what would stop finding the node.
     BrokenReferences,
+    /// Saving the scene would erase its settings for the nodes in `names`, which the scenes or
+    /// models it uses, or `file` when it is only one, no longer have.
+    LostSettings,
+    /// Saving the scene would also write the scripts or shaders in `names`, which have unsaved
+    /// changes in Godot's own editors.
+    UnsavedCode,
     /// The scene did not open; `names` lists the missing files.
     MissingFiles,
     /// The scene needs the .NET edition of Godot.
@@ -62,7 +68,7 @@ impl SceneRefusal {
             && match self.reason {
                 InstancedScene => self.file.is_some() && self.count == 1,
                 InstancedStructure | InheritedNode | StoredElsewhere => self.file.is_some(),
-                BrokenReferences | MissingFiles => self.count > 0,
+                BrokenReferences | LostSettings | UnsavedCode | MissingFiles => self.count > 0,
                 GeneratedNode | NeedsDotnet | NeedsConversion => true,
             }
     }
@@ -119,6 +125,24 @@ impl SceneRefusal {
                 ErrorCode::Conflict,
                 format!(
                     "The change would leave references to '{subject}' that no longer lead to it: {names}. Update them first."
+                ),
+            ),
+            LostSettings => (
+                ErrorCode::Conflict,
+                format!(
+                    "'{subject}' was not saved. It has settings for nodes that {} no longer has, and saving would erase them: {names}. Bring those nodes back. If the person agrees to lose the settings, use driver.godot.scene.save.drop_lost with count {}. That number counts nodes and properties that are gone; a node can have several settings.",
+                    if self.file.is_some() {
+                        format!("'{file}'")
+                    } else {
+                        "a scene or model it uses".into()
+                    },
+                    self.count,
+                ),
+            ),
+            UnsavedCode => (
+                ErrorCode::Conflict,
+                format!(
+                    "'{subject}' was not saved. Godot would also write code that has unsaved changes in its own editor: {names}. Have a person save or discard them first, or save the scene with save_external_resources true, which writes them too."
                 ),
             ),
             MissingFiles => (
@@ -188,6 +212,58 @@ mod tests {
         .unwrap();
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(error.message.contains("track 7 and 3 more."));
+    }
+
+    #[test]
+    fn lost_settings_name_the_file_that_changed_when_it_is_one() {
+        let mut lost = SceneRefusal {
+            reason: SceneRefusalReason::LostSettings,
+            subject: "res://lights.tscn".into(),
+            file: Some("res://lights.glb".into()),
+            names: vec!["Spot/Spot_Orientation".into()],
+            count: 1,
+        };
+        let error = lost.clone().into_error().unwrap();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.outcome_known);
+        assert!(
+            error
+                .message
+                .starts_with("'res://lights.tscn' was not saved.")
+        );
+        assert!(error.message.contains("'res://lights.glb' no longer has"));
+        assert_eq!(error.candidates, ["Spot/Spot_Orientation"]);
+        lost.file = None;
+        let error = lost.clone().into_error().unwrap();
+        assert!(
+            error
+                .message
+                .contains("a scene or model it uses no longer has")
+        );
+        lost.names.clear();
+        lost.count = 0;
+        assert!(lost.into_error().is_none());
+    }
+
+    #[test]
+    fn unsaved_code_names_the_files() {
+        let error = SceneRefusal {
+            reason: SceneRefusalReason::UnsavedCode,
+            subject: "res://room.tscn".into(),
+            file: None,
+            names: vec!["res://door.gd".into()],
+            count: 1,
+        }
+        .into_error()
+        .unwrap();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.outcome_known);
+        assert!(
+            error
+                .message
+                .starts_with("'res://room.tscn' was not saved.")
+        );
+        assert!(error.message.contains("its own editor: res://door.gd."));
     }
 
     #[test]

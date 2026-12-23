@@ -1,6 +1,6 @@
 # Godot capability surface
 
-The Godot driver exposes **189 curated `driver.godot.*` capabilities**. Every advertised
+The Godot driver exposes **190 curated `driver.godot.*` capabilities**. Every advertised
 capability has an operation-specific input and output schema, descriptor digest, route and
 risk/idempotency classification. The catalog is checked against the production EditorPlugin
 dispatch and runner routes. The goal is semantic domain coverage, not a one-tool-per-method
@@ -11,7 +11,7 @@ mirror of Godot's raw object API.
 - `doctor`, `session.list`
 - `adoption.scan` (read-only coverage map of an existing project; see `docs/adoption.md`)
 - `project.inspect`, `project.files`, `project.main_scene`
-- `scene.inspect`, `scene.create`, `scene.open`, `scene.save`, `scene.reload`
+- `scene.inspect`, `scene.create`, `scene.open`, `scene.save`, `scene.save.drop_lost`, `scene.reload`
 - `scene.instantiate`, `snapshot.diff`
 
 ## Nodes, groups and project input
