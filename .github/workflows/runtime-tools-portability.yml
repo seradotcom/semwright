@@ -155,6 +155,10 @@ jobs:
           cargo test --locked -p semwright-driver-host --features test-tools \
             --test runtime_tools_linux linux_stop_keeps_applications_open_and_limits_the_running_command \
             -- --ignored --exact --nocapture
+      - name: Install PipeWire headers for the core test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev
       - name: Linux session end leaves a shared application alone
         env:
           SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
