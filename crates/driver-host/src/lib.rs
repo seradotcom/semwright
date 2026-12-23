@@ -2048,6 +2048,8 @@ struct PendingResponse {
     allows_host_tools: bool,
     owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     session: Option<String>,
+    /// Cancelled when the caller stops the command, before the driver knows.
+    caller: CancellationToken,
     cancellation: CancellationToken,
     charged_tool_cpu_seconds: Arc<Mutex<u64>>,
     native_mux: Option<Arc<native_mux::Observation>>,
@@ -2088,7 +2090,8 @@ impl V2Io {
         id: &str,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     ) -> Result<oneshot::Receiver<Response>> {
-        self.begin_observed(request, id, owner_scope, None, None)
+        let caller = CancellationToken::new();
+        self.begin_observed(request, id, caller, owner_scope, None, None)
             .await
     }
 
@@ -2096,6 +2099,7 @@ impl V2Io {
         &self,
         request: &Request,
         id: &str,
+        caller: CancellationToken,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
         native_mux: Option<Arc<native_mux::Observation>>,
         voice_alignment: Option<Arc<voice_alignment::Observation>>,
@@ -2139,6 +2143,7 @@ impl V2Io {
                     allows_host_tools,
                     owner_scope,
                     session,
+                    caller,
                     cancellation,
                     charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
                     native_mux,
@@ -3462,6 +3467,7 @@ fn spawn_v2_reader(
                     let parent_state = {
                         let pending = pending.lock().await;
                         ordinary_host_tool_parent(&pending, &id, &parent)
+                            .zip(pending.get(&parent).map(|entry| entry.caller.clone()))
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3482,7 +3488,7 @@ fn spawn_v2_reader(
                         break;
                     }
 
-                    let (parent_cancellation, _, user) =
+                    let ((parent_cancellation, _, user), caller) =
                         parent_state.expect("validated runtime-tool session parent");
                     let input = input.clone();
                     let tool_calls = tool_calls.clone();
@@ -3514,7 +3520,11 @@ fn spawn_v2_reader(
                         host_tool_sessions
                             .exchange(
                                 &session.id,
-                                (&parent, user.as_deref()),
+                                tool_sessions::Parent {
+                                    request: &parent,
+                                    user: user.as_deref(),
+                                    caller: &caller,
+                                },
                                 payload,
                                 Duration::from_millis(timeout_ms),
                                 &parent_cancellation,
@@ -4776,7 +4786,8 @@ impl DriverProvider {
     }
 
     /// The person stopped all work, but this user session goes on: its application processes stay
-    /// open, except one that is still working when its time to finish is over.
+    /// open, except one that is still working when its time to finish is over. Cancel its commands
+    /// first.
     pub fn stop_user_session(&self, session: &str) {
         if let ProtocolIo::V2(io) = &self.io {
             io.tool_sessions.stop_user(session);
@@ -5078,6 +5089,7 @@ impl DriverProvider {
                         .begin_observed(
                             &execute,
                             &id,
+                            context.cancellation.clone(),
                             owner_scope,
                             native_mux,
                             voice_alignment.clone(),
@@ -5764,6 +5776,7 @@ mod host_tool_protocol_tests {
             allows_host_tools,
             owner_scope: None,
             session: allows_host_tools.then(|| "session-a".into()),
+            caller: CancellationToken::new(),
             cancellation: CancellationToken::new(),
             charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
             native_mux: None,

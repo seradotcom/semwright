@@ -926,25 +926,32 @@ impl Broker {
     }
     /// The session is over: undo everything it holds and close the applications only it used.
     pub fn revoke_session(&self, session: &str) {
-        self.stop_session(session);
+        self.release_session(session);
         // A session that is over cannot submit again, so its request IDs need no fence.
         self.active_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .request_ids
             .remove(session);
-        if let Ok(catalog) = self.registry.read() {
-            for lease in catalog.providers.values() {
-                if let Some(driver) = &lease.host_driver {
-                    driver.end_user_session(session);
-                }
-            }
-        }
+        self.for_each_driver(|driver| driver.end_user_session(session));
     }
     /// The person stopped the work: cancel what the session runs and take back everything it was
     /// allowed. Its client is still there, so its applications stay open with what is not saved
     /// in them. One that is still running a command gets a few seconds to finish, then it closes.
     pub fn stop_session(&self, session: &str) {
+        self.release_session(session);
+        self.for_each_driver(|driver| driver.stop_user_session(session));
+    }
+    fn for_each_driver(&self, act: impl Fn(&semwright_driver_host::DriverProvider)) {
+        if let Ok(catalog) = self.registry.read() {
+            for lease in catalog.providers.values() {
+                lease.host_driver.iter().for_each(|driver| act(driver));
+            }
+        }
+    }
+    /// Cancel what the session runs and take back what it holds. This leaves its applications to
+    /// the caller, who tells the drivers after this, when all its commands are cancelled.
+    fn release_session(&self, session: &str) {
         let pending = self
             .active_calls
             .lock()
@@ -966,9 +973,6 @@ impl Broker {
         if let Ok(catalog) = self.registry.read() {
             for lease in catalog.providers.values() {
                 lease.operation_gate.revoke_session(session);
-                if let Some(driver) = &lease.host_driver {
-                    driver.stop_user_session(session);
-                }
             }
         }
         if let Ok(mut jobs) = self.jobs.lock() {

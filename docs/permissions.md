@@ -92,13 +92,13 @@ app is never interrupted and a keystroke can never answer it.
   approval or paused, and its menu offers **Pause agent** / **Resume agent** and
   **Stop all agent work**.
 - **Stop shortcut: Ctrl+Alt+Shift+S.** Stop, from the shortcut or the menu, declines every shown
-  and queued card, cancels every running request and revokes every session's references, jobs
-  and session permissions. It also ends an active [unattended run](unattended.md): changes stay
+  and queued card, cancels every running request and revokes every session's references, jobs and
+  session permissions. It also ends an active [unattended run](unattended.md): changes stay
   refused until the owner closes it. Open applications stay open, such as the agent's Blender,
   until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
-  its unsaved changes are lost; its next command says so. A stop does not undo what was already written. The chat can go on,
-  but it has to ask for every permission again. A pause set from the menu
-  stays set after a stop. If another program owns the shortcut, the broker logs a warning,
+  its unsaved changes are lost; its next command says so. A stop does not undo what was already
+  written. The chat can go on, but it has to ask for every permission again. A pause set from the
+  menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,
   the menu does not show it, and the menu item still works.
 - **Pause while you use the computer.** While you press keys or mouse buttons outside Semwright's
   own windows, and for three seconds after, requests that control the desktop (`input.*`,
