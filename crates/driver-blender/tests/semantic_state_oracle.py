@@ -258,7 +258,8 @@ for end in (20, 5):
 assert "SpanBad20" not in strips and "SpanBad5" not in strips
 
 # What a save keeps, through the save path effect.apply uses: a copy written next to the file,
-# then reopened. Recorded for both cases, so a datablock a save drops is known by name.
+# then reopened. Blender drops a datablock with no users, whether it was created that way or lost
+# its last user; apply then names it in changed_on_save.
 created_unused = bpy.data.materials.new("CreatedUnused")
 last_user_taken = bpy.data.materials.new("LastUserTaken")
 holder = bpy.data.meshes.new("Holder")
@@ -274,5 +275,6 @@ bpy.ops.wm.save_as_mainfile(filepath=str(kept_path), check_existing=False, copy=
 bpy.ops.wm.open_mainfile(filepath=str(kept_path), load_ui=False, use_scripts=False)
 for name, (users, fake) in before_save.items():
     print(f"SAVE_KEEPS {name}: users={users} use_fake_user={fake} kept={name in bpy.data.materials}")
+    assert (users, fake) == (0, False) and name not in bpy.data.materials, name
 
 print("semantic state oracle passed")
