@@ -7,6 +7,11 @@
   every unsaved change in it was lost.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
+- Godot 4.8 is certified on Linux next to 4.7.2.
+- `driver.godot.adoption.scan` and `driver.blender.adoption.scan` return large projects in pages
+  with `offset` and `next_offset`. A Blender file with thousands of datablocks failed when many
+  entries were requested, and entries past the limit could not be read. The default page is now
+  128 entries instead of 512.
 - Godot: edits to existing projects no longer get lost or land in the wrong place.
   - `scene.open` fails when Godot could not open the scene. Before, it reported success and the
     next edit went to the scene that was open before.
@@ -19,6 +24,11 @@
   - `scene.save` lists every file Godot wrote.
   - These refusals reach the client through the broker with their message, the affected names as
     `candidates` and a known outcome, like the shared-data refusal in Blender.
+  - Scenes with more than about 200 nodes are read whole. `scene.inspect` returned the first nodes
+    without saying that there were more, and a change a person made past them did not stop an edit
+    planned earlier. It now has `offset`, `limit` and `properties`, and returns `total` and
+    `next_offset`. A node with more values than a page comes alone, marked `truncated`.
+  - A scene made with Godot 3 is refused with that reason.
   See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.

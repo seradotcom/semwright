@@ -1548,6 +1548,7 @@ fn adoption_capability() -> Capability {
         "driver.blender.adoption.scan",
         "Map the open .blend file for adoption without changing it: typed datablocks, datablocks that also hold add-on data, drivers or script nodes, Python texts, and protected linked data",
         json!({"type":"object","properties":{
+            "offset":{"type":"integer","minimum":0,"maximum":1000000},
             "max_entries":{"type":"integer","minimum":1,"maximum":4096}
         },"additionalProperties":false}),
         json!({"type":"object","properties":{
@@ -1562,6 +1563,7 @@ fn adoption_capability() -> Capability {
                 "code":count.clone(),"opaque":count.clone(),"protected":count.clone()
             },"required":["entries","semantic","partial","code","opaque","protected"],"additionalProperties":false},
             "omitted":count,
+            "next_offset":{"type":["integer","null"],"minimum":1},
             "entries":{"type":"array","maxItems":4096,"items":{"type":"object","properties":{
                 "path":{"type":"string","maxLength":600},
                 "kind":{"type":"string","maxLength":64},
@@ -1573,7 +1575,7 @@ fn adoption_capability() -> Capability {
                 "details":{"type":"object"}
             },"required":["path","kind","coverage","protected","reason","ops","controls","details"],"additionalProperties":false}},
             "rules":{"type":"array","maxItems":16,"items":text}
-        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","entries","rules"],"additionalProperties":false}),
+        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","next_offset","entries","rules"],"additionalProperties":false}),
         Risk::ReadOnly,
         Idempotency::ReadOnly,
     );

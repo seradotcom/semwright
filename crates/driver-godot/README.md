@@ -16,7 +16,7 @@ The driver does not expose arbitrary GDScript evaluation, OS.execute, shell exec
 
 ## Status
 
-The current catalog exposes **189 typed `driver.godot.*` capabilities** with operation-specific strict input/output schemas. Driver Protocol v3 negotiates cooperative cancellation, child events, progress, artifacts, health and broker-native reference validation. The production Rust driver has been exercised end-to-end against both an independent fake editor and Godot 4.7.2-stable.
+The current catalog exposes **189 typed `driver.godot.*` capabilities** with operation-specific strict input/output schemas. Driver Protocol v3 negotiates cooperative cancellation, child events, progress, artifacts, health and broker-native reference validation. The production Rust driver has been exercised end-to-end against both an independent fake editor and Godot 4.7.2-stable and 4.8-stable.
 The real acceptance harness creates a disposable Lab Room through the production driver with both 3D and 2D authoring subtrees. It writes resources and managed scripts, persists keyboard/mouse/gamepad InputMap actions, exercises typed 2D/3D navigation and physics, creates signals and animation keyframes, saves/reloads the scene, validates and runs it headlessly, exports a PCK artifact and verifies cancellation. It also verifies real Godot editor events crossing the child-event interface.
 
 ## Surface
@@ -34,7 +34,7 @@ cargo clippy -p semwright-driver-godot --all-targets --all-features -- -D warnin
 cargo build -p semwright-driver-godot --bin semwright-godot-driver
 ```
 
-Hosted native integration additionally downloads the pinned official Godot 4.7.2 Linux build, checks its SHA-256, runs authenticated real-editor acceptance and runs the driver through the real Linux Driver Host sandbox.
+Hosted native integration additionally downloads the pinned official Godot 4.7.2 and 4.8 Linux builds, checks their SHA-256, runs authenticated real-editor acceptance and runs the driver through the real Linux Driver Host sandbox.
 ## Pairing and project safety
 
 Owner configuration assigns each project a 256-bit project identifier and a secret-file reference. In production the pairing material is delivered read-only under `/run/secrets`; inline secrets are accepted only in explicit development mode. The plugin sends a random nonce, the bridge returns a server challenge, and both sides authenticate the same bounded transcript with HMAC-SHA256 before a session is usable. Under Driver Host the driver listens on a private Unix socket and the Host exposes only the configured 127.0.0.1 port; direct acceptance mode retains a loopback TCP listener.

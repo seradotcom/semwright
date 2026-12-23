@@ -5,6 +5,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 BIN_DIR = pathlib.Path(os.environ.get("BIN_DIR", ROOT / "target" / "debug"))
 DRIVER = BIN_DIR / "semwright-godot-driver"
 GODOT = pathlib.Path(os.environ["SEMWRIGHT_TEST_GODOT_BIN"]).resolve()
+# Certified engine versions; the workflow runs this file once with each.
+CERTIFIED = ("4.7.2", "4.8")
+ENGINE = next((
+    version for version in CERTIFIED
+    if subprocess.run(
+        [str(GODOT), "--version"], capture_output=True, text=True, check=True,
+    ).stdout.startswith(f"{version}.stable")
+), None)
 FIXTURE = ROOT / "integrations/godot/fixtures/basic"
 PLUGIN = ROOT / "integrations/godot/addons/semwright"
 CHILD_EVENTS = []
@@ -18,6 +26,9 @@ if not DRIVER.is_file():
     raise SystemExit(f"missing Godot driver binary: {DRIVER}")
 if not GODOT.is_file():
     raise SystemExit(f"missing pinned Godot binary: {GODOT}")
+
+if ENGINE is None:
+    raise SystemExit(f"{GODOT} is not a certified Godot version: {', '.join(CERTIFIED)}")
 
 def file_sha(path):
     h = hashlib.sha256()
@@ -143,6 +154,29 @@ ADOPTED_LOST = """[gd_scene format=3]
 texture = ExtResource("1_gone")
 """
 
+# A scene larger than one page. Its script stands in for a person working in the editor: it moves
+# the last node when the file appears.
+ADOPTED_CROWD_NODES = 700
+ADOPTED_CROWD_SCRIPT = """@tool
+extends Node2D
+func _process(_delta):
+    if Engine.is_editor_hint() and FileAccess.file_exists("res://.move"):
+        DirAccess.remove_absolute(ProjectSettings.globalize_path("res://.move"))
+        get_child(get_child_count() - 1).position.x += 100
+"""
+ADOPTED_CROWD = (
+    '[gd_scene format=3]\n\n[ext_resource type="Script" path="res://adopted/crowd.gd" id="1"]\n\n'
+    '[node name="Crowd" type="Node2D"]\nscript = ExtResource("1")\n'
+) + "".join(
+    f'\n[node name="Walker{index:03d}" type="Sprite2D" parent="."]\n' for index in range(ADOPTED_CROWD_NODES - 1)
+)
+# Its first node alone holds more values than a page.
+ADOPTED_TABLE = (
+    '[gd_scene format=3]\n\n[node name="Table" type="Node2D"]\nmetadata/rows = '
+    + str([list(range(256)) for _ in range(40)])
+    + '\n\n[node name="Leg" type="Node2D" parent="."]\nposition = Vector2(3, 4)\n'
+)
+
 def V2(x, y):
     return {"$type": "Vector2", "value": [x, y]}
 
@@ -194,8 +228,9 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
     )
     # A third-party add-on scene: Semwright may open it but never changes it.
     (project / "adopted").mkdir()
-    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST)):
+    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("crowd", ADOPTED_CROWD), ("table", ADOPTED_TABLE)):
         (project / "adopted" / f"{name}.tscn").write_text(text)
+    (project / "adopted" / "crowd.gd").write_text(ADOPTED_CROWD_SCRIPT)
     (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
     (project / "addons" / "vendor" / "panel.tscn").write_text(
         '[gd_scene format=3]\n\n[node name="Panel" type="Control"]\n\n'
@@ -472,6 +507,39 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             st = stamp(value)
             return value
 
+        # A large scene is read whole, in pages, and a change a person makes anywhere in it ends the
+        # stamp an edit was planned with.
+        mutate("driver.godot.scene.open", {"path": "res://adopted/crowd.tscn"})
+        paths, offset = [], 0
+        while offset is not None:
+            page = call("driver.godot.scene.inspect", {"session": sid, "offset": offset})["data"]
+            assert page["total"] == ADOPTED_CROWD_NODES and page["nodes"], page["total"]
+            assert page["nodes"][-1]["stored"]["position"], page["nodes"][-1]
+            paths += [row["path"] for row in page["nodes"]]
+            assert page["next_offset"] in (None, len(paths)), page["next_offset"]
+            offset = page["next_offset"]
+        assert paths == ["."] + [f"Walker{index:03d}" for index in range(ADOPTED_CROWD_NODES - 1)]
+        outline = call("driver.godot.scene.inspect", {"session": sid, "properties": False})["data"]
+        assert [row["path"] for row in outline["nodes"]] == paths and outline["next_offset"] is None
+        assert all("stored" not in row for row in outline["nodes"])
+        (project / ".move").write_text("")
+        for _ in range(100):
+            if not (project / ".move").exists():
+                break
+            time.sleep(0.05)
+        last = {"target": paths[-1], "properties": [{"name": "position", "value": V2(5, 5)}], "session": sid}
+        refused, _ = execute_failure(driver, caps, "driver.godot.node.patch", dict(
+            last, expect=st, dry_run=False,
+        ), "adopted-crowd-changed")
+        assert refused["code"] == "Conflict", refused
+        st = stamp(call("driver.godot.scene.inspect", {"session": sid, "limit": 1}))
+        mutate("driver.godot.scene.open", {"path": "res://adopted/table.tscn"})
+        table = call("driver.godot.scene.inspect", {"session": sid})["data"]
+        assert [row["path"] for row in table["nodes"]] == ["."] and table["nodes"][0]["truncated"], table["nodes"][0]["path"]
+        leg = call("driver.godot.scene.inspect", {"session": sid, "offset": table["next_offset"]})["data"]
+        assert [row["path"] for row in leg["nodes"]] == ["Leg"] and leg["next_offset"] is None
+        assert leg["nodes"][0]["stored"]["position"] == V2(3, 4) and "truncated" not in leg["nodes"][0], leg
+
         # Versioned introspection is descriptive only. It can search and describe
         # metadata but cannot invoke discovered methods.
         api_matches = call("driver.godot.api.search", {
@@ -482,7 +550,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             "session": sid, "class": "Node3D", "include_inherited": True,
             "properties": True, "methods": True, "signals": True, "enums": True,
         })
-        assert api_node3d["data"]["engine_version"].startswith("4.7.2")
+        assert api_node3d["data"]["engine_version"].startswith(ENGINE)
         assert any(row["name"] == "transform" for row in api_node3d["data"]["properties"])
         assert any(row["name"] == "translate" for row in api_node3d["data"]["methods"])
 

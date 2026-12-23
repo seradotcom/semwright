@@ -30,6 +30,8 @@ pub enum SceneRefusalReason {
     MissingFiles,
     /// The scene needs the .NET edition of Godot.
     NeedsDotnet,
+    /// The scene was saved by Godot 3 and was not converted.
+    NeedsConversion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -61,7 +63,7 @@ impl SceneRefusal {
                 InstancedScene => self.file.is_some() && self.count == 1,
                 InstancedStructure | InheritedNode | StoredElsewhere => self.file.is_some(),
                 BrokenReferences | MissingFiles => self.count > 0,
-                GeneratedNode | NeedsDotnet => true,
+                GeneratedNode | NeedsDotnet | NeedsConversion => true,
             }
     }
 
@@ -127,6 +129,12 @@ impl SceneRefusal {
                 ErrorCode::Unsupported,
                 format!(
                     "Godot did not open '{subject}'. It uses C# scripts, so it needs the .NET edition of Godot."
+                ),
+            ),
+            NeedsConversion => (
+                ErrorCode::Unsupported,
+                format!(
+                    "Godot did not open '{subject}'. It was made with Godot 3, so convert the project to Godot 4 first."
                 ),
             ),
         };
