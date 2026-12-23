@@ -636,6 +636,20 @@ impl Store {
     }
 }
 
+/// The real path of a folder, also of one that does not exist yet.
+fn real_path(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|known| {
+            let real = plain_path(&std::fs::canonicalize(known).ok()?);
+            Some(match path.strip_prefix(known) {
+                Ok(rest) if rest.as_os_str().is_empty() => real,
+                Ok(rest) => real.join(rest),
+                Err(_) => return None,
+            })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 pub fn has_room(record: &Record, id: &str) -> Result<()> {
     if record.find(id).is_none() && record.projects.len() >= MAX_PROJECTS {
         return Err(Error::new(
@@ -751,10 +765,87 @@ impl BrokerConfig {
         }))
     }
 
+    /// Refuse to connect `connection` while another grant would let generic file commands into a
+    /// folder reserved for the driver. The broker does not start with that configuration.
+    /// `connecting` is the project of `record` that is being connected, if any.
+    pub fn refuse_opened_folders(
+        &self,
+        store: &Store,
+        record: &Record,
+        connecting: Option<&str>,
+    ) -> Result<()> {
+        let policy: semwright_policy::PolicyConfig = self
+            .with_entries(store, record)?
+            .remove("policy")
+            .map(toml::Value::try_into)
+            .transpose()
+            .map_err(|_| {
+                Error::invalid(format!(
+                    "`policy` in {} is not valid; fix it before connecting a project",
+                    self.path.display()
+                ))
+            })?
+            .unwrap_or_default();
+        let Some((open, reserved)) = policy.opened_driver_grant(|path| Ok(real_path(path)))? else {
+            return Ok(());
+        };
+        let project = |grant: &FilesystemGrant| {
+            record
+                .projects
+                .iter()
+                .find(|project| project.mount() == grant.name)
+        };
+        let message = match (project(open), project(reserved)) {
+            (Some(open), _) => format!(
+                "{} and {} overlap, and only the first has --allow-file-access, so generic file commands would reach both. Connect both with --allow-file-access, or both without it",
+                open.path.display(),
+                reserved.path.display()
+            ),
+            (None, kept) => {
+                let accept = match kept {
+                    Some(kept) if connecting == Some(kept.id.as_str()) => {
+                        ", or run again with --allow-file-access to accept that".to_owned()
+                    }
+                    Some(kept) => format!(
+                        ", or run `semwright godot connect \"{}\" --allow-file-access` to accept that",
+                        kept.path.display()
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "The grant \"{}\" ({}) in {} lets generic file commands reach {}, which is reserved for the Godot driver. Narrow or remove that grant{accept}",
+                    open.name,
+                    open.path.display(),
+                    self.path.display(),
+                    reserved.path.display()
+                )
+            }
+        };
+        Err(Error::new(ErrorCode::PolicyDenied, message))
+    }
+
     /// The configuration with exactly the entries `record` needs, or `None` when it has them.
     pub fn merged(&self, store: &Store, record: &Record) -> Result<Option<String>> {
+        let table = self.with_entries(store, record)?;
+        if table == self.table()? {
+            return Ok(None);
+        }
+        let body = toml::to_string(&table).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Could not serialize the broker configuration",
+            )
+        })?;
+        let mut text = config_header(self.text.as_deref(), CONFIG_MARKER) + "\n" + &body;
+        if record.active().next().is_none() {
+            text = text.replace(&format!("{CONFIG_MARKER}\n"), "");
+        }
+        validate_policy(&text)?;
+        Ok(Some(text))
+    }
+
+    fn with_entries(&self, store: &Store, record: &Record) -> Result<toml::Table> {
         let mut table = self.table()?;
-        let before = table.clone();
         let ours = store.manifest();
         let ours = ours
             .to_str()
@@ -821,24 +912,9 @@ impl BrokerConfig {
                 policy.remove(key);
             }
         }
-        if table == before {
-            return Ok(None);
-        }
-        let body = toml::to_string(&table).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Could not serialize the broker configuration",
-            )
-        })?;
-        let mut text = config_header(self.text.as_deref(), CONFIG_MARKER) + "\n" + &body;
-        if !wanted {
-            text = text.replace(&format!("{CONFIG_MARKER}\n"), "");
-        }
-        validate_policy(&text)?;
-        Ok(Some(text))
+        Ok(table)
     }
 
-    /// Replace the file, keeping a backup of the previous one beside it.
     /// Make sure the folder of the configuration exists and only the owner can use it.
     pub fn prepare(&self) -> Result<()> {
         let folder = self
@@ -854,6 +930,7 @@ impl BrokerConfig {
         })
     }
 
+    /// Replace the file, keeping a backup of the previous one beside it.
     pub fn write(&mut self, text: String) -> Result<Option<PathBuf>> {
         self.prepare()?;
         let backup = connect::write(&self.path, &text, self.text.as_deref())?;
@@ -1056,6 +1133,109 @@ mod tests {
         setup.record.projects.clear();
         let config = config(&setup, Some("[policy]\nallow = [\"driver:godot\"]\n"));
         assert_eq!(config.merged(&setup.store, &setup.record).unwrap(), None);
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_given_back_still_loses_its_access() {
+        use super::super::{Plan, give_back, project::*};
+        let mut setup = setup();
+        let mut config = config(&setup, None);
+        let project = Project::open(&setup.record.projects[1].path).unwrap();
+        let settings = project.root.join("project.godot");
+        let before = std::fs::read(&settings).unwrap();
+        let backups = setup.store.backups();
+        let change = plan(&project, None, &backups, false).unwrap();
+        back_up(&project, &change).unwrap();
+        apply(&project, &change, &backups).unwrap();
+        setup.record.projects[1].undo = change.undo.clone();
+        let connection = setup.record.projects[1].clone();
+        let plan = Plan {
+            editor: None,
+            project,
+            connection: connection.clone(),
+            change,
+        };
+        setup.store.publish(&mut setup.record, &mut config).unwrap();
+        assert!(config.text().unwrap().contains(&connection.mount()));
+
+        let changed = std::fs::read(&settings).unwrap();
+        std::fs::write(&settings, "not a project\n").unwrap();
+        give_back(&setup.store, &mut setup.record, &mut config, &plan).unwrap_err();
+        let text = config.text().unwrap().to_owned();
+        assert!(!text.contains(connection.slug()), "{text}");
+        assert!(text.contains(&setup.record.projects[0].mount()));
+        // `disconnect` finds what it needs to finish.
+        assert_eq!(setup.store.load().unwrap(), setup.record);
+        assert_eq!(setup.record.projects[1], connection);
+
+        std::fs::write(&settings, changed).unwrap();
+        give_back(&setup.store, &mut setup.record, &mut config, &plan).unwrap();
+        assert_eq!(std::fs::read(&settings).unwrap(), before);
+        assert_eq!(setup.store.load().unwrap().projects.len(), 1);
+    }
+
+    #[test]
+    fn a_grant_that_opens_a_project_is_named_before_connecting() {
+        let mut setup = setup();
+        let games = setup.base.join("games");
+        std::fs::create_dir(&games).unwrap();
+        let game = project(&games, "game", "4.7");
+        std::fs::create_dir(game.path.join("levels")).unwrap();
+        setup.record.projects.push(game.clone());
+        let check = |setup: &Setup, granted: Option<&Path>, connecting: Option<&Connection>| {
+            let text = granted.map(|path| {
+                let grant = FilesystemGrant {
+                    name: "work".into(),
+                    path: path.to_path_buf(),
+                    read: true,
+                    write: true,
+                };
+                let policy = semwright_policy::PolicyConfig {
+                    filesystem: vec![grant],
+                    ..Default::default()
+                };
+                let mut table = toml::Table::new();
+                table.insert("policy".into(), toml::Value::try_from(policy).unwrap());
+                table.to_string()
+            });
+            config(setup, text.as_deref())
+                .refuse_opened_folders(
+                    &setup.store,
+                    &setup.record,
+                    connecting.map(|connection| connection.id.as_str()),
+                )
+                .err()
+                .map(|error| error.message)
+        };
+        assert_eq!(check(&setup, None, Some(&game)), None);
+        assert_eq!(
+            check(&setup, Some(&setup.base.join("other")), Some(&game)),
+            None
+        );
+        for granted in [&games, &game.path, &game.path.join("levels")] {
+            let message = check(&setup, Some(granted), Some(&game)).unwrap();
+            assert!(message.contains("\"work\""), "{message}");
+            assert!(message.contains("run again with --allow-file-access"));
+            // The same with a project that was connected before.
+            for connecting in [None, Some(&setup.record.projects[0])] {
+                let message = check(&setup, Some(granted), connecting).unwrap();
+                assert!(message.contains("game\" --allow-file-access"), "{message}");
+            }
+        }
+        // Nothing accepts a grant on the folder with the secrets.
+        let private = setup.store.root.clone();
+        let message = check(&setup, Some(&private), Some(&game)).unwrap();
+        assert!(!message.contains("--allow-file-access"), "{message}");
+
+        setup.record.projects[2].file_access = true;
+        assert_eq!(check(&setup, Some(&games), Some(&game)), None);
+        // A project inside another one, and only the outer one has file access.
+        let inner = project(&game.path, "inner", "4.7");
+        setup.record.projects.push(inner.clone());
+        let message = check(&setup, None, Some(&inner)).unwrap();
+        assert!(message.contains("or both without it"), "{message}");
+        setup.record.projects[3].file_access = true;
+        assert_eq!(check(&setup, None, Some(&inner)), None);
     }
 
     #[test]

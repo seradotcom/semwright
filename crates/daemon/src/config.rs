@@ -315,6 +315,21 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
             }
         }
     }
+    // Names alone do not reserve a folder: generic commands could reach it through another grant.
+    // Leaving out only the driver would not do, because those commands would still reach it.
+    if let Some((open, reserved)) = config.policy.opened_driver_grant(canonical_root)? {
+        let folder = reserved.path.file_name().unwrap_or_default();
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "Filesystem grant {:?} reaches {:?}, which `driver_only` reserves for application drivers as {:?}. To start again, narrow or remove {:?} in the broker configuration",
+                open.name,
+                folder.to_string_lossy(),
+                reserved.name,
+                open.name
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -375,12 +390,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         for name in ["game", "notes"] {
+            let path = temp.path().join(name);
+            std::fs::create_dir(&path).unwrap();
             config
                 .policy
                 .filesystem
                 .push(semwright_policy::FilesystemGrant {
                     name: name.into(),
-                    path: temp.path().to_path_buf(),
+                    path,
                     read: true,
                     write: true,
                 });
@@ -389,6 +406,54 @@ mod tests {
         let generic = directory_filesystem_grants(&config).unwrap();
         assert_eq!(generic.len(), 1);
         assert_eq!(generic[0].name, "notes");
+    }
+
+    #[test]
+    fn no_other_grant_may_open_a_driver_only_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = canonical_root(temp.path()).unwrap();
+        let (private, game) = (base.join("private"), base.join("games").join("game"));
+        std::fs::create_dir(&private).unwrap();
+        std::fs::create_dir_all(game.join("levels")).unwrap();
+        std::fs::create_dir(base.join("games").join("game-notes")).unwrap();
+        let refused = |other: &str, reserved: &[&str]| {
+            let mut config = Config::default();
+            for (name, path) in [
+                ("game", game.clone()),
+                (
+                    "other",
+                    other
+                        .split('/')
+                        .fold(base.clone(), |path, name| path.join(name)),
+                ),
+            ] {
+                config
+                    .policy
+                    .filesystem
+                    .push(semwright_policy::FilesystemGrant {
+                        name: name.into(),
+                        path,
+                        read: true,
+                        write: false,
+                    });
+            }
+            config.policy.driver_only = reserved.iter().map(|name| (*name).into()).collect();
+            confine_grants(&config, std::slice::from_ref(&private))
+                .err()
+                .map(|error| {
+                    assert_eq!(error.code, ErrorCode::PolicyDenied);
+                    error.message
+                })
+        };
+        for overlapping in ["games", "games/game", "games/game/levels"] {
+            let message = refused(overlapping, &["game"]).expect(overlapping);
+            assert!(message.contains("remove \"other\"") && message.contains("as \"game\""));
+            // Both reserved, or neither.
+            assert_eq!(refused(overlapping, &["game", "other"]), None);
+            assert_eq!(refused(overlapping, &[]), None);
+        }
+        // A name that only starts the same is another folder.
+        assert_eq!(refused("games/game-notes", &["game"]), None);
     }
 
     #[cfg(unix)]

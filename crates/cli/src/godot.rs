@@ -625,6 +625,12 @@ async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
         checks: !options.no_checks && !version.dotnet && editor.source != Source::Flatpak,
         undo: change.undo.clone(),
     };
+    let mut planned = record.clone();
+    planned
+        .projects
+        .retain(|project| project.id != connection.id);
+    planned.projects.push(connection.clone());
+    config.refuse_opened_folders(&store, &planned, Some(&connection.id))?;
     let mut plan = Plan {
         editor: editor_open(&project.root),
         project,
@@ -679,47 +685,56 @@ async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
 
     let mut view = plan.view("connected");
     view["checks"] = json!(record.checks().is_some());
-    let ready = refresh_broker(context, &store, &config, &record, options.yes).await;
-    let mut client = match ready {
-        Ok(Some(client)) => client,
+    let ready = match refresh_broker(context, &store, &config, &record, options.yes).await {
+        Ok(Some(mut client)) => broker::ask(
+            &mut client,
+            "driver.godot.adoption.scan",
+            json!({"project": plan.connection.id}),
+        )
+        .await
+        .map(|scan| Some((client, scan)))
+        .map_err(|error| {
+            Error::new(
+                error.code,
+                format!("Semwright could not read the project: {}", error.message),
+            )
+        }),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let (mut client, scan) = match ready {
+        Ok(Some(ready)) => ready,
         Ok(None) => {
             view["status"] = json!("restart-needed");
             return finish(context, &plan, &view, None);
         }
         Err(error) => {
-            // Other applications depend on the broker, so it gets its working configuration back.
-            if earlier.is_none() {
-                project::undo(&plan.project.root, &plan.change.undo, &store.backups())?;
-                forget(&store, &mut record, &mut config, &plan.connection)?;
-            }
-            if let broker::Found::Ours(failed) = broker::find(&config.path).await? {
-                broker::stop(&failed).await?;
-            }
-            config.restore(previous)?;
-            if running != broker::Found::Stopped {
-                let _ = broker::start(&broker::sibling("semwrightd")?, &config.path).await;
-            }
+            let undone = step_back(
+                &store,
+                &mut record,
+                &mut config,
+                &plan,
+                previous,
+                running != broker::Found::Stopped,
+                earlier.is_none(),
+            )
+            .await;
+            let outcome = match undone {
+                Ok(()) if earlier.is_none() => "The connection was undone".to_owned(),
+                Ok(()) => "The broker has its earlier configuration again".to_owned(),
+                Err(problem) => format!(
+                    "Not everything could be undone: {}. Close the project in Godot and run `semwright godot disconnect \"{}\"`",
+                    problem.message.trim_end_matches('.'),
+                    plan.connection.path.display()
+                ),
+            };
             return Err(Error::new(
                 error.code,
-                format!(
-                    "{}. {}",
-                    error.message.trim_end_matches('.'),
-                    if earlier.is_none() {
-                        "The connection was undone"
-                    } else {
-                        "The broker has its earlier configuration again"
-                    }
-                ),
+                format!("{}. {outcome}", error.message.trim_end_matches('.')),
             ));
         }
     };
     context.say("  ✓ Semwright is running with the project");
-    let scan = broker::ask(
-        &mut client,
-        "driver.godot.adoption.scan",
-        json!({"project": plan.connection.id}),
-    )
-    .await?;
     view["scan"] = scan["summary"].clone();
 
     if plan.editor != Some(true) && !options.no_launch {
@@ -795,16 +810,78 @@ async fn register(
             ),
         ));
     }
+    let previous = config.text().map(str::to_owned);
     project::back_up(&plan.project, &plan.change)?;
     store.save(record)?;
     if let Err(error) = project::apply(&plan.project, &plan.change, &store.backups())
         .and_then(|()| store.publish(record, config))
     {
+        let restored = if config.text() == previous.as_deref() {
+            Ok(())
+        } else {
+            config.restore(previous)
+        };
+        // The record keeps what a project that cannot be given back now still needs.
         project::undo(&plan.project.root, &plan.change.undo, &store.backups())?;
         store.save(before)?;
+        restored?;
         return Err(error);
     }
     store.tidy(record)
+}
+
+/// Take back a connection that does not work. Other applications depend on the broker, so its
+/// working configuration comes first, and a later step that fails does not stop the others.
+async fn step_back(
+    store: &Store,
+    record: &mut Record,
+    config: &mut BrokerConfig,
+    plan: &Plan,
+    previous: Option<String>,
+    was_running: bool,
+    is_new: bool,
+) -> Result<()> {
+    let stopped = match broker::find(&config.path).await {
+        Ok(broker::Found::Ours(failed)) => broker::stop(&failed).await,
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    };
+    let restored = config.restore(previous);
+    let undone = if is_new {
+        give_back(store, record, config, plan)
+    } else {
+        Ok(())
+    };
+    let started = if was_running {
+        match broker::sibling("semwrightd") {
+            Ok(daemon) => broker::start(&daemon, &config.path).await.map(|_| ()),
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(())
+    };
+    restored.and(undone).and(stopped).and(started)
+}
+
+/// Give the project back and drop its connection. When the project cannot be given back now, only
+/// its access goes; the record stays, so that `disconnect` can finish.
+fn give_back(
+    store: &Store,
+    record: &mut Record,
+    config: &mut BrokerConfig,
+    plan: &Plan,
+) -> Result<()> {
+    let undone = project::undo(&plan.project.root, &plan.change.undo, &store.backups());
+    if undone.is_ok() {
+        return forget(store, record, config, &plan.connection);
+    }
+    let mut without = record.clone();
+    without
+        .projects
+        .retain(|project| project.id != plan.connection.id);
+    store.publish(&mut without, config)?;
+    store.save(record)?;
+    undone.map(|_| ())
 }
 
 /// Drop a connection and everything it was given.
@@ -1003,6 +1080,7 @@ async fn open(context: &Context<'_>, path: &Path, headless: bool, yes: bool) -> 
         return print_result(&view, context.machine);
     }
     let mut config = BrokerConfig::read(context.config_dir)?;
+    config.refuse_opened_folders(&store, &record, None)?;
     let lock = store.lock(&record)?;
     // Leaves out a project that was moved or deleted since, which would keep the driver off.
     store.publish(&mut record, &mut config)?;
@@ -1089,9 +1167,15 @@ async fn status(context: &Context<'_>) -> Result<()> {
             "editor_connected": session.is_some(),
         }));
     }
+    // A grant the owner added later can keep the broker from starting.
+    let refused = config
+        .refuse_opened_folders(&store, &record, None)
+        .err()
+        .map(|error| error.message);
     let view = json!({
         "schema_version": 1,
         "broker_running": running,
+        "configuration_problem": refused,
         "restart_needed": stale,
         "driver_problem": problem,
         "checks": record.checks().is_some(),
@@ -1112,6 +1196,12 @@ async fn status(context: &Context<'_>) -> Result<()> {
             (false, _) => "not running",
         }
     );
+    if let Some(problem) = view["configuration_problem"].as_str() {
+        println!(
+            "Semwright cannot start with this configuration: {}",
+            escape_terminal_text(problem)
+        );
+    }
     if let Some(problem) = view["driver_problem"].as_str() {
         println!("The Godot driver is off: {}", escape_terminal_text(problem));
     }

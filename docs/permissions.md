@@ -42,7 +42,10 @@ See [security](security.md) for trusted-root and application-path limitations.
 `driver_only`, a list of grant names under `[policy]`, reserves those folders for application
 drivers. Generic file commands such as `filesystem.write` and `artifact.handoff`, browser uploads
 and plugins cannot use them, so an agent works on a project only through the commands that know its
-protection rules. `semwright godot connect` reserves each project it connects. If a reserved folder
+protection rules. `semwright godot connect` reserves each project it connects. The broker refuses to
+start when another grant is a reserved folder, or lies above or inside one, because generic commands
+would reach it through that grant. The message names both grants, and narrowing or removing the other
+one solves it. Two reserved grants may overlap. If a reserved folder
 no longer exists, the broker starts without the drivers that need it; any other missing grant still
 stops it.
 

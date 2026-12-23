@@ -60,6 +60,12 @@ Agents work through the Godot commands, which know what is protected. The projec
 for the Godot driver: generic file commands cannot read or write it. `--allow-file-access` lifts that
 for one project.
 
+If the broker configuration already grants the project folder, a folder above it or one inside it,
+those commands could reach the project through that grant. The command then stops before it changes
+anything and names the grant. Narrow or remove it, or use `--allow-file-access`. If you add such a
+grant later, Semwright does not start until you do one of these; `semwright godot status` says which
+grant it is.
+
 The driver also checks, tests and exports the project with a private copy of Godot, so that an update
 of Godot never runs without your knowledge. Those commands run the project's code and ask for
 approval. The copy uses about 150 MB of disk and of the broker's memory; `--no-checks` leaves it out.

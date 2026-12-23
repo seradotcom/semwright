@@ -16,7 +16,8 @@
   gives the project back as it was. `detect`, `open` and `status` complete it. The add-on now loads
   in Godot 4.4, 4.5 and 4.6 too. See [Godot](docs/godot.md).
 - `policy.driver_only` names filesystem grants that only application drivers may use. Generic file
-  commands cannot read or write them, so they cannot go around a driver's protection rules.
+  commands cannot read or write them, so they cannot go around a driver's protection rules. The
+  broker refuses a configuration in which another grant overlaps one of them.
 - An application driver that cannot start no longer stops the broker. The broker runs without it and
   says why. A `driver_only` folder that was moved or deleted only turns off the drivers that need it.
 - Godot 4.8 is certified on Linux next to 4.7.2.
