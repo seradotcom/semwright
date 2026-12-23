@@ -535,7 +535,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.rename",
             "Rename one named RNA object while rotating revision-bound references safely",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","minLength":1,"maxLength":128}},"required":["ref","name"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","minLength":1,"maxLength":128},"allow_shared":allow_shared.clone()},"required":["ref","name"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","maxLength":128},"changed":{"type":"boolean"},"generation":{"type":"integer","minimum":1}},"required":["ref","name","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -559,7 +559,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.custom.set",
             "Set one bounded JSON-compatible Blender custom property",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"},"value":semantic_value_schema()},"required":["ref","key","value"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"},"value":semantic_value_schema(),"allow_shared":allow_shared.clone()},"required":["ref","key","value"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","maxLength":128},"value":semantic_value_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","key","value","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -567,7 +567,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.custom.remove",
             "Remove one bounded Blender custom property",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"}},"required":["ref","key"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"},"allow_shared":allow_shared.clone()},"required":["ref","key"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","maxLength":128},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","key","changed","generation"],"additionalProperties":false}),
             Risk::Destructive,
             Idempotency::Destructive,
@@ -1985,6 +1985,20 @@ fn shared_data_conflict(value: &Value) -> Result<Error> {
         })
 }
 
+/// Fixed text for a refused call. The bridge sends only a code, so nothing from the file is quoted.
+const REJECTED_MESSAGE: &str = "Blender rejected the typed operation";
+const STALE_REFERENCE_MESSAGE: &str = "A reference or plan in this call is out of date because the Blender file changed after it was read. Look it up again and use the new one";
+
+fn bridge_error(code: &str) -> Error {
+    let code = bridge_error_code(code);
+    let message = if code == ErrorCode::StaleReference {
+        STALE_REFERENCE_MESSAGE
+    } else {
+        REJECTED_MESSAGE
+    };
+    Error::new(code, message)
+}
+
 /// A save refused because the file on disk is not the one this session last read.
 fn file_refusal(value: &Value) -> Result<Error> {
     serde_json::from_value::<semwright_types::FileRefusal>(value.clone())
@@ -2160,10 +2174,7 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
                     "Blender error response exceeds its fixed schema",
                 ));
             }
-            Err(Error::new(
-                bridge_error_code(code),
-                "Blender rejected the typed operation",
-            ))
+            Err(bridge_error(code))
         }
         _ => Err(Error::new(
             ErrorCode::ProtocolMismatch,
@@ -3479,6 +3490,18 @@ mod tests {
     }
 
     #[test]
+    fn an_out_of_date_reference_says_to_look_it_up_again() {
+        let failure = |code: &str| {
+            let reply = json!({"ok": false, "error": {"code": code}});
+            decode_bridge_response(&serde_json::to_vec(&reply).unwrap()).unwrap_err()
+        };
+        let stale = failure("StaleReference");
+        assert_eq!(stale.code, ErrorCode::StaleReference);
+        assert_eq!(stale.message, STALE_REFERENCE_MESSAGE);
+        assert_eq!(failure("NotFound").message, REJECTED_MESSAGE);
+    }
+
+    #[test]
     fn shared_data_refusal_names_the_affected_objects() {
         let error = decode_bridge_response(
             br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["Chair.001","Chair.002","Chair.003"],"count":3,"complete":true,"hint":"copy"}}}"#,
@@ -3544,6 +3567,9 @@ mod tests {
     #[test]
     fn content_writes_accept_allow_shared() {
         for command in [
+            "driver.blender.semantic.rename",
+            "driver.blender.semantic.custom.set",
+            "driver.blender.semantic.custom.remove",
             "driver.blender.semantic.property.set",
             "driver.blender.semantic.property.reset",
             "driver.blender.semantic.relation.set",

@@ -1,9 +1,11 @@
 name: Blender semantic driver
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 
 on:
   workflow_call:
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/driver-blender/**"
       - "adapters/blender/**"
@@ -22,8 +24,13 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: blender-semantic-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   blender-semantic:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Blender ${{ matrix.blender }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35

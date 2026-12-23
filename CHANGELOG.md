@@ -2,24 +2,32 @@
 
 ## Unreleased
 
-- Blender: an effect plan no longer looks complete when it could not see a change. Custom
-  properties, nested ones included, and text datablocks are now read (texts by content only, so a
-  change to one is never typed). Every read that fails, value that cannot be represented, budget
-  that runs out and data root the snapshot does not read makes the snapshot incomplete, and the
-  plan's `coverage` entry names each gap and where it is, up to 16. Before, these were skipped
-  silently and a plan could report `fully_typed` with nothing opaque. `effect.apply` names the
-  first gap when it refuses a file it cannot read completely. Every plan also lists in
-  `not_observed` the data no snapshot reads by design. The snapshot schema is now
-  `blender-semantic-state/v2`.
-- Blender: mesh attributes are looked up by name right before they are read, and a name that
-  cannot be read is reported as a gap instead of failing the whole snapshot. Reading a file that
-  Blender 4.5 had saved again could fail with a UTF-8 decode error on an attribute name; it no
-  longer does. Custom normals are now read.
-- Blender: when `effect.apply` saves a file and it reads differently after reopening,
-  `changed_on_save` names the datablocks that changed.
+- Any app that ships an MCP server reached by URL can sit behind Semwright in one step:
+  `semwright mcp connect <url>` adds it, shows its tools with a suggested risk for each, and with
+  your consent grants Semwright permission to use it. `semwright mcp import` finds such servers in
+  the settings of Claude Desktop, Claude Code, Cursor, VS Code, Windsurf and Gemini CLI.
+- Remote MCP servers over Streamable HTTP: `https` anywhere, plain `http` only on this computer.
+  Bearer tokens live in their own owner-only file, are sent only to the configured origin (no
+  redirects are followed) and never appear in output. The broker connects in the background and
+  reconnects when the app restarts, so a closed app never blocks it. Semwright checks a remote
+  server's tool list right before each call, and sends nothing when the tool has changed.
+- Imported MCP tools can be reviewed per tool (`semwright mcp upstream review`). A tool reviewed as
+  `read_only` runs without an approval prompt; ordinary changes follow `confirm_mutations` like
+  driver operations; destructive and code-running tools still ask every time. A review is pinned to
+  the tool's name, title, description, schemas and annotations, so a tool whose definition changes
+  asks every time again. Server annotations only produce suggestions and never lower risk on their
+  own.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
+- Blender: the shared data guard now covers every property, name and custom property that Blender
+  keeps in shared data, also when an Object shows it as its own. Before, some of those changes reached
+  the other objects without the refusal. `semantic.rename`, `semantic.custom.set` and
+  `semantic.custom.remove` accept `allow_shared` like the other guarded commands. Data linked from
+  another .blend file is protected in the same cases.
+- Blender: generic property writes refuse the values that hold a mesh or curves together and the flags
+  that Blender only uses while it runs, and numbers of hair curves that Blender cannot use. A wrong
+  one could close Blender or leave a file that it cannot open.
 - Blender: a render no longer replaces a picture that this session did not render itself. It is
   refused with a known outcome, like a save, an export or a new LibreOffice document whose name is
   taken, and all of them now say so instead of a redacted `Conflict`.
@@ -87,6 +95,9 @@
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
   also ended the session permission just given. All other driver error text is still redacted.
+- When a driver refuses a call because a reference is out of date, the error now says to look the
+  item up again and use the new reference. Before, it only said that the operation was rejected or
+  that the driver reported an error. The driver's own text is still redacted.
 - An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
   while a question is open, a late approval is refused with that rule's reason. An operation that
   waited behind the question also follows the rules in force when it runs.
@@ -354,6 +365,12 @@
   A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
   operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
   other risk.
+- Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
+  reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
+  startup than the default limit, so they could not run before. Network and file access do not
+  change, and memory keeps the driver's own bound: private writable memory of each process on
+  Linux, where shared memory and temporary files are not covered, and committed memory of the
+  whole process tree on Windows.
 
 ## 1.1.0
 

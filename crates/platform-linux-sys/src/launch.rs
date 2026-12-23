@@ -997,6 +997,9 @@ impl SandboxLauncher for LinuxSandbox {
             ] {
                 p.arg(flag).arg(n.to_string());
             }
+            if let Some(bytes) = l.writable_memory_bytes {
+                p.arg("--limit-data").arg(bytes.to_string());
+            }
         }
         for m in &s.mounts {
             let destination = materialized_destination(m)?;

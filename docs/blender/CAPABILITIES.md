@@ -31,10 +31,14 @@ editing a Mesh shared by three Objects changes all three. `semantic.property.set
 the write changes and refuse with `Conflict` when two or more Objects use it, directly or through
 other datablocks:
 
-- The owning datablock is the nearest persistent ID on the ref path. Embedded data such as a
-  Material's node tree belongs to the Material; a path through an Object's `data` writes into the
-  Mesh, not the Object. Setting `material` on a material slot whose `link` is `DATA` writes into
-  the Object data.
+- The owning datablock is the one that Blender stores the written value in, whatever the ref path
+  looks like. Embedded data such as a Material's node tree belongs to the Material; a path through
+  an Object's `data` writes into the Mesh, not the Object. The bones shown by an Object's pose belong
+  to its Armature, and an Object's vertex groups, mesh symmetry options and materials (while the
+  slot's `link` is `DATA`) belong to the Object data.
+- `semantic.rename`, `semantic.custom.set` and `semantic.custom.remove` are guarded in the same way
+  when the ref reaches the shared datablock through another one, such as an Object. Naming or
+  labelling the shared datablock by its own ref stays allowed.
 - Affected Objects are found through `bpy.data.user_map`, following users until Objects are reached
   (at most 8 levels and 4,096 datablocks; past those bounds the write is refused). Fake users do
   not count.
@@ -46,6 +50,20 @@ other datablocks:
 - The refusal crosses the driver boundary as typed, bounded data and the host words the message, so
   it reaches the client while other driver error text stays redacted. Nothing was changed, so the
   outcome is known and a session permission stays active.
+
+The guard covers these generic writes. Some commands with one purpose, such as `vertex_group.add`,
+`shape_key.add` and `mesh.geometry.replace`, still change shared data without a refusal.
+
+The numbers that hold a mesh or a set of curves together (which corners a face has, which vertices
+an edge joins, where each curve starts and of which type it is) are refused by
+`semantic.property.set/reset`: Blender does not check them, and a file saved with a wrong one may not
+open again. Change geometry with the mesh and curve commands. The attributes `resolution`,
+`nurbs_order` and `knots_mode` of hair curves only take numbers that Blender can use, and no other
+attribute can be renamed to one of these names. Flags that Blender only uses while it runs are
+refused too.
+
+Data linked from another .blend file is never changed, also when the ref starts at a local Object
+that uses it.
 
 `driver.blender.semantic.datablock.copy` takes a root datablock ref and a new exact name (existing
 names are refused, nothing is suffixed) and returns the copy's ref. The copy starts with no users.
