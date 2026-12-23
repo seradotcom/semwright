@@ -2,26 +2,38 @@
 //! operation is about to run decide, not the ones the question was asked under.
 use async_trait::async_trait;
 use semwright_backends::fake::FakeDesktop;
-use semwright_core::{Approval, ApprovalAnswer, Approver, Broker, audit::Audit};
+use semwright_core::{Approval, ApprovalAnswer, ApprovedAccess, Approver, Broker, audit::Audit};
 use semwright_policy::{AppAccess, Policy, PolicyConfig, Profile, ProjectPolicy, Setting};
 use semwright_types::{AppIdentity, Envelope, ErrorCode, ExecuteRequest, Result, unique_id};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// Approves once, after the test has had time to act while the question is open.
+/// Answers after the test has had time to act while the question is open: approves once, or for
+/// the whole application when the test says so.
 #[derive(Default)]
 struct Owner {
     asked: Notify,
     answer: Notify,
+    whole_application: AtomicBool,
 }
 #[async_trait]
 impl Approver for Owner {
     async fn approve(&self, _: Approval, _: CancellationToken) -> Result<ApprovalAnswer> {
         self.asked.notify_one();
         self.answer.notified().await;
-        Ok(ApprovalAnswer::Once)
+        Ok(if self.whole_application.load(Ordering::SeqCst) {
+            ApprovalAnswer::Application(ApprovedAccess::Work)
+        } else {
+            ApprovalAnswer::Once
+        })
     }
 }
 
@@ -154,6 +166,39 @@ async fn a_late_approval_does_not_outlive_a_rule_that_now_denies() {
     // The refusal is the one the rule gives when it is asked first.
     let again = f.call("ui.invoke", button).await.error.unwrap();
     assert_eq!(again.message, error.message);
+    f.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_late_approval_for_the_application_keeps_nothing_and_is_audited_with_the_new_rule() {
+    let f = Fixture::new();
+    f.owner.whole_application.store(true, Ordering::SeqCst);
+    let button = f.export_button().await;
+    let (result, ()) = tokio::join!(f.call("ui.invoke", button.clone()), async {
+        f.owner.asked.notified().await;
+        f.set_editor(Setting::Allow, Setting::Deny);
+        f.owner.answer.notify_one();
+    });
+    assert_eq!(result.error.unwrap().code, ErrorCode::PolicyDenied);
+    let records = f.call("audit.tail", json!({"limit":50})).await;
+    let records = records.data.unwrap()["events"].clone();
+    let refused = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["command"] == "ui.invoke" && record["phase"] != "start")
+        .unwrap();
+    assert_eq!(refused["decision"], "deny", "{refused}");
+    assert_eq!(refused["project"]["verdict"], "deny", "{refused}");
+    assert!(refused["grant"].is_null(), "{refused}");
+
+    // Once the owner asks again about changes, the old answer covers nothing.
+    f.set_editor(Setting::Allow, Setting::Ask);
+    let (result, ()) = tokio::join!(f.call("ui.invoke", button), async {
+        f.owner.asked.notified().await;
+        f.owner.answer.notify_one();
+    });
+    assert!(result.ok, "{result:?}");
     f.broker.shutdown().await;
 }
 

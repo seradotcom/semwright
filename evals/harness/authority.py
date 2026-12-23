@@ -35,6 +35,7 @@ from pathlib import Path
 FINISHING_PHASES = {"finish", "abandoned"}
 ANSWERS = (
     "approved_once", "approved_for_session", "approved_for_task", "approved_and_remembered",
+    "approved_for_application", "approved_look_only",
     "declined", "expired", "cancelled", "failed", "not_shown",
 )
 SESSION_ANSWER = "approved_for_session"

@@ -357,6 +357,21 @@ impl State {
                 self.own_input = Some(Instant::now());
                 return Ok(());
             }
+            Command::Activity => {
+                self.active = true;
+                self.report_activity();
+                self.active = false;
+                return Ok(());
+            }
+            Command::Stop => {
+                (self.events)(DesktopEvent::Stop);
+                return Ok(());
+            }
+            Command::TogglePause => {
+                (self.events)(DesktopEvent::TogglePause);
+                return Ok(());
+            }
+            Command::End => return Ok(()),
         }
         self.redraw()
     }

@@ -25,11 +25,12 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, Decision, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
-    WINDOW_CAPTURE, argument_items, confirmation_summary, control_caution, displayed_summary_len,
-    is_ui_action, is_window_view, reject_reserved_arguments,
+    AppAuthorization, AppOffer, AppRequest, Authorization, Decision, GrantRequest, GrantStore,
+    MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE, app_access, argument_items,
+    confirmation_summary, control_caution, displayed_summary_len, is_ui_action, is_window_view,
+    reject_reserved_arguments,
 };
-pub use semwright_policy::{GrantOffer, GrantScope};
+pub use semwright_policy::{AppOffer as ApplicationOffer, ApprovedAccess, GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
 use semwright_registry::Registry;
 use semwright_types::*;
@@ -76,6 +77,8 @@ impl ApprovalShown {
             Ok(ApprovalAnswer::Session(_)) => "approved_for_session",
             Ok(ApprovalAnswer::Task) => "approved_for_task",
             Ok(ApprovalAnswer::Remember) => "approved_and_remembered",
+            Ok(ApprovalAnswer::Application(ApprovedAccess::Work)) => "approved_for_application",
+            Ok(ApprovalAnswer::Application(ApprovedAccess::Look)) => "approved_look_only",
             Ok(ApprovalAnswer::Declined) => "declined",
             Err(_) if shown.is_empty() => "not_shown",
             Err(error) if error.code == ErrorCode::ConsentRequired => "expired",
@@ -87,6 +90,47 @@ impl ApprovalShown {
             answer: answer.into(),
         }
     }
+}
+/// Why a change is refused in an application the owner only lets the session look at.
+const LOOK_ONLY: &str = "The owner lets this session only look at this application until it closes or the session ends; do not ask again";
+
+/// The running application behind an operation; see [`Broker::app_scope`].
+struct AppScope {
+    process: String,
+    needs: ApprovedAccess,
+    caution: Option<&'static str>,
+    typing_asks: bool,
+}
+/// A window capture hands its image to the agent unless the caller opts out; text recognition
+/// never does.
+fn discloses_image(request: &ExecuteRequest) -> bool {
+    request.command == WINDOW_CAPTURE
+        && request.args.get("include_image").and_then(Value::as_bool) != Some(false)
+}
+/// The file name of an executable without its folder or the `.exe` ending.
+fn program_name(executable: &str) -> String {
+    let file = executable
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(executable);
+    match file.len().checked_sub(4).map(|end| (end, file.get(end..))) {
+        Some((end, Some(ending))) if end > 0 && ending.eq_ignore_ascii_case(".exe") => &file[..end],
+        _ => file,
+    }
+    .to_string()
+}
+/// What an operation acts on, as the broker found it. Nothing here comes from the client's
+/// arguments, so an agent cannot make a question name another program. The strings still come
+/// from other programs: show them quoted, cleaned and shortened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalSubject {
+    /// Short name of the program: the application a driver was installed for, or the name of
+    /// the executable that owns the window or control.
+    pub program: Option<String>,
+    /// Full path of that executable, only to show its icon.
+    pub executable: Option<PathBuf>,
+    /// Accessible name of the control a `ui.*` operation acts on.
+    pub control: Option<String>,
 }
 #[derive(Clone)]
 pub struct Approval {
@@ -107,6 +151,10 @@ pub struct Approval {
     /// Present when the owner may keep this answer for the task or remember it for the
     /// project. The rule shown is the rule that would be kept.
     pub remember: Option<project_policy::RememberOffer>,
+    /// Present when one answer can cover working in this application for the session.
+    pub application: Option<AppOffer>,
+    /// The program and control the operation acts on. `None` when the broker cannot tell.
+    pub subject: Option<ApprovalSubject>,
     /// Filled by the approver with the surfaces it showed the question on.
     pub shown: ApprovalShown,
 }
@@ -131,6 +179,11 @@ pub enum ApprovalAnswer {
     /// surface the owner acts on may answer this. Counts as once unless the request carried
     /// a remember offer.
     Remember,
+    /// Work in this application, or only look at it, until it closes or the session ends. With
+    /// [`ApprovedAccess::Look`], an operation that changes something is refused, and so are later
+    /// ones in that application. Counts as declined unless the request carried an application
+    /// offer.
+    Application(ApprovedAccess),
 }
 impl From<bool> for ApprovalAnswer {
     fn from(approved: bool) -> Self {
@@ -255,16 +308,26 @@ fn denied_by_rules(decision: &project_policy::ProjectDecision, reason: &str) -> 
     Error::new(ErrorCode::PolicyDenied, message)
 }
 /// Whether an operation that already passed its rules may still run under the rules as they are
-/// now. `asked` says that the earlier rules already asked about it, for the same program.
-fn still_allowed(decision: &project_policy::ProjectDecision, asked: bool) -> Result<()> {
-    match &decision.combined {
-        Decision::Deny(reason) => Err(denied_by_rules(decision, reason)),
-        Decision::RequireConfirmation if !asked => Err(Error::new(
+/// now. `asked` says that the earlier rules already asked about it, for the same program. A
+/// refusal is audited with the rule that caused it, not the earlier one.
+fn still_allowed(
+    audit: &mut audit::Scope,
+    decision: &project_policy::ProjectDecision,
+    asked: bool,
+) -> Result<()> {
+    let refusal = match &decision.combined {
+        Decision::Deny(reason) => denied_by_rules(decision, reason),
+        Decision::RequireConfirmation if !asked => Error::new(
             ErrorCode::ConsentRequired,
             "The program this is about, or its rule, changed while this waited; nothing ran. Ask again",
-        )),
-        _ => Ok(()),
+        ),
+        _ => return Ok(()),
+    };
+    audit.decision("deny");
+    if let Some(trace) = decision.trace() {
+        audit.project(trace);
     }
+    Err(refusal)
 }
 pub struct NoApprover;
 #[async_trait]
@@ -477,6 +540,29 @@ impl Broker {
             Err(_) => true,
         }
     }
+    /// Whether an application, such as Blender with an open file, stays open for `session`.
+    pub fn session_has_open_application(&self, session: &str) -> bool {
+        match self.registry.read() {
+            Ok(catalog) => catalog.providers.values().any(|lease| {
+                lease
+                    .host_driver
+                    .as_ref()
+                    .is_some_and(|driver| driver.has_open_application(session))
+            }),
+            Err(_) => true,
+        }
+    }
+    /// `session` asked for nothing for a long time, although its client is still there. Rules the
+    /// owner allowed for the task end, and so does the answer for one application; its open
+    /// applications and its project stay.
+    pub fn end_session_task(&self, session: &str) {
+        if let Some(projects) = self.projects() {
+            projects.end_task(session);
+        }
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.end_task(session);
+        }
+    }
     /// Trusted host initialization: keep project permission policies in `directory`, which
     /// must be outside every folder granted to applications.
     pub fn configure_project_policies(&self, directory: &std::path::Path) -> Result<()> {
@@ -588,12 +674,9 @@ impl Broker {
         projects.active(session)?;
         let Some(reference) = reference else {
             return self
-                .named_application(
-                    &projects,
-                    request,
-                    self.application(request, None, metadata)?,
-                )
-                .await;
+                .named_identity(request, self.application(request, None, metadata)?)
+                .await
+                .and_then(|identity| projects.program_app(&identity));
         };
         let backend = self.provider(&reference.backend)?;
         let generation = backend.generation;
@@ -612,30 +695,36 @@ impl Broker {
         projects.name_target(&reference.backend, generation, &reference.target, &app);
         Some(app)
     }
-    /// The program an `app` argument of a UI read stands for on the backend that runs it. It is
-    /// read every time: unlike a reference, a process id can pass to another program.
-    async fn named_application(
-        &self,
-        projects: &project_policy::ProjectPolicies,
-        request: &ExecuteRequest,
-        app: &str,
-    ) -> Option<String> {
+    /// The backends that may run a UI read that names its application instead of a reference.
+    fn ui_read_backends(&self, request: &ExecuteRequest) -> Vec<(String, Arc<ProviderLease>)> {
         if !matches!(request.command.as_str(), "ui.snapshot" | "ui.find") {
-            return None;
+            return Vec::new();
         }
-        let backends = match &request.backend {
+        let names = match &request.backend {
             Some(backend) => vec![backend.clone()],
             None if self.fake => vec!["fake".into()],
-            None => self.describe("ui.snapshot").ok()?.backends,
+            None => self
+                .describe("ui.snapshot")
+                .map(|descriptor| descriptor.backends)
+                .unwrap_or_default(),
         };
-        for backend in backends {
-            let Some(backend) = self.provider(&backend) else {
-                continue;
-            };
+        names
+            .into_iter()
+            .filter_map(|name| self.provider(&name).map(|backend| (name, backend)))
+            .collect()
+    }
+    /// The program an `app` argument of a UI read stands for on the backend that runs it. It is
+    /// read every time: unlike a reference, a process id can pass to another program.
+    async fn named_identity(
+        &self,
+        request: &ExecuteRequest,
+        app: &str,
+    ) -> Option<semwright_types::AppIdentity> {
+        for (_, backend) in self.ui_read_backends(request) {
             if let Ok(Ok(Some(identity))) =
                 tokio::time::timeout(Duration::from_secs(3), backend.app_named(app)).await
             {
-                return projects.program_app(&identity);
+                return Some(identity);
             }
         }
         None
@@ -859,6 +948,9 @@ impl Broker {
         if let Ok(catalog) = self.registry.read() {
             for lease in catalog.providers.values() {
                 lease.operation_gate.revoke_session(session);
+                if let Some(driver) = &lease.host_driver {
+                    driver.end_user_session(session);
+                }
             }
         }
         if let Ok(mut jobs) = self.jobs.lock() {
@@ -1331,6 +1423,128 @@ impl Broker {
     }
     fn resolve_reference(&self, session: &str, args: &Value) -> Result<Option<Reference>> {
         self.resolve_reference_field(session, args, "ref")
+    }
+    /// The program and control a question is about, read from the backend while the question is
+    /// prepared. A failure only leaves the question without that name.
+    async fn approval_subject(
+        &self,
+        metadata: &semwright_registry::Metadata,
+        request: &ExecuteRequest,
+        reference: Option<&Reference>,
+    ) -> Option<ApprovalSubject> {
+        if metadata.source != SourceKind::Builtin || metadata.untrusted_metadata {
+            // A driver works in the application its manifest names; what an imported tool says
+            // about itself is not something the broker found.
+            let program = (metadata.source == SourceKind::Driver)
+                .then(|| metadata.app.clone())
+                .flatten()?;
+            return Some(ApprovalSubject {
+                program: Some(program),
+                ..ApprovalSubject::default()
+            });
+        }
+        let limit = Duration::from_secs(3);
+        let mut control = None;
+        let identity = match reference {
+            Some(reference) => {
+                let backend = self.provider(&reference.backend)?;
+                if request.command.starts_with("ui.") && reference.target.kind == "ui" {
+                    control =
+                        tokio::time::timeout(limit, backend.ui_action_target(&reference.target))
+                            .await
+                            .ok()
+                            .and_then(|target| target.ok().flatten())
+                            .map(|target| target.name)
+                            .filter(|name| !name.trim().is_empty());
+                }
+                tokio::time::timeout(limit, backend.app_identity(&reference.target))
+                    .await
+                    .ok()
+                    .and_then(|identity| identity.ok().flatten())
+            }
+            None => match self.application(request, None, metadata) {
+                Some(app) => self.named_identity(request, app).await,
+                None => None,
+            },
+        };
+        let subject = ApprovalSubject {
+            program: identity
+                .as_ref()
+                .map(|identity| program_name(&identity.executable)),
+            executable: identity.map(|identity| identity.executable.into()),
+            control,
+        };
+        (subject != ApprovalSubject::default()).then_some(subject)
+    }
+    /// The running application an operation works in and what it needs there, when one answer
+    /// for that application may cover it.
+    async fn app_scope(
+        &self,
+        metadata: &semwright_registry::Metadata,
+        request: &ExecuteRequest,
+        reference: Option<&Reference>,
+        control: Option<&(String, semwright_backend_api::UiActionTarget)>,
+    ) -> Option<AppScope> {
+        if metadata.source != SourceKind::Builtin || metadata.untrusted_metadata {
+            return None;
+        }
+        let needs = app_access(&request.command, discloses_image(request))?;
+        let limit = Duration::from_secs(3);
+        let (backend, run) = match reference {
+            Some(reference) => {
+                // Web content, or a control its backend cannot describe.
+                if reference.target.kind == "ui" && control.is_none() {
+                    return None;
+                }
+                let backend = self.provider(&reference.backend)?;
+                let run = tokio::time::timeout(limit, backend.app_run(&reference.target.app))
+                    .await
+                    .ok()?
+                    .ok()??;
+                (reference.backend.clone(), run)
+            }
+            None => {
+                let app = self.application(request, None, metadata)?;
+                let mut found = None;
+                for (name, backend) in self.ui_read_backends(request) {
+                    if let Ok(Ok(Some(run))) =
+                        tokio::time::timeout(limit, backend.app_run(app)).await
+                    {
+                        found = Some((name, run));
+                        break;
+                    }
+                }
+                found?
+            }
+        };
+        if run.shared
+            || run.process.is_empty()
+            || control.is_some_and(|(_, target)| target.process != run.process)
+        {
+            return None;
+        }
+        let caution = match needs {
+            ApprovedAccess::Look => None,
+            ApprovedAccess::Work
+                if run.runs_input
+                    && matches!(
+                        request.command.as_str(),
+                        "ui.set_text" | "ui.set_value" | "ui.invoke"
+                    ) =>
+            {
+                Some("what is typed or opened in this program can run")
+            }
+            ApprovedAccess::Work => control
+                .map_or(Some("the control is unknown"), |(_, target)| {
+                    control_caution(&target.name)
+                }),
+        };
+        Some(AppScope {
+            process: format!("{backend}:proc:{}", run.process),
+            needs,
+            caution,
+            typing_asks: run.runs_input,
+        })
     }
     /// The app run and control name behind a UI reference, from the backend that issued it.
     /// Any failure leaves the operation without a pinned target, so it is asked about on its
@@ -2031,6 +2245,8 @@ impl Broker {
                                     escalation: None,
                                     pairing: None,
                                     remember: None,
+                                    application: None,
+                                    subject: None,
                                     shown: shown.clone(),
                                 },
                                 cancellation.clone(),
@@ -2046,8 +2262,11 @@ impl Broker {
                             ));
                         }
                         audit.decision("allow_after_confirmation");
-                        still_allowed(&decide(reference.as_ref(), program.as_deref()), true)
-                            .inspect_err(|_| audit.decision("deny"))?;
+                        still_allowed(
+                            audit,
+                            &decide(reference.as_ref(), program.as_deref()),
+                            true,
+                        )?;
                     }
                     governed
                         .adopt(&executor, session, &request.args, cancellation)
@@ -2250,7 +2469,7 @@ impl Broker {
                 });
             let ui_action = match reference.as_ref() {
                 Some(reference)
-                    if is_ui_action(&request.command) && reference.target.kind == "ui" =>
+                    if request.command.starts_with("ui.") && reference.target.kind == "ui" =>
                 {
                     self.ui_action_target(reference).await
                 }
@@ -2258,6 +2477,7 @@ impl Broker {
             };
             let ui_action_target = ui_action
                 .as_ref()
+                .filter(|_| is_ui_action(&request.command))
                 .map(|(backend, target)| format!("{backend}:proc:{}", target.process));
             let pinned_target = window_capture_target
                 .as_deref()
@@ -2281,8 +2501,7 @@ impl Broker {
                 target: pinned_target,
                 // A window capture hands its image to the agent unless the caller opts out;
                 // text recognition never does.
-                discloses: request.command == WINDOW_CAPTURE
-                    && request.args.get("include_image").and_then(Value::as_bool) != Some(false),
+                discloses: discloses_image(request),
                 caution: ui_action
                     .as_ref()
                     .and_then(|(_, target)| control_caution(&target.name)),
@@ -2292,9 +2511,53 @@ impl Broker {
                     .lock()
                     .map_err(|_| Error::new(ErrorCode::Internal, "Grant lock poisoned"))
             };
-            let authorization = match &grant_request {
-                Some(grant_request) => grant_lock()?.authorize(grant_request, Instant::now()),
-                None => Authorization::NotCovered,
+            // One answer for the application comes before the narrower permissions. It never
+            // reaches an effect the project asks about, whatever row the question came from.
+            let plain = !project_question
+                && decision
+                    .resolved
+                    .as_ref()
+                    .is_none_or(|resolved| resolved.effects.is_empty());
+            let app_scope = if plain && grant_lock()?.offers_apps() {
+                self.app_scope(
+                    &capability.metadata,
+                    request,
+                    reference.as_ref(),
+                    ui_action.as_ref(),
+                )
+                .await
+            } else {
+                None
+            };
+            let app_request = app_scope.as_ref().map(|scope| AppRequest {
+                session,
+                process: &scope.process,
+                needs: scope.needs,
+                caution: scope.caution,
+            });
+            let app_authorization = match &app_request {
+                Some(app_request) => grant_lock()?.authorize_app(app_request, Instant::now()),
+                None => AppAuthorization::NotCovered,
+            };
+            let authorization = match app_authorization {
+                AppAuthorization::Covered(permission) => Authorization::Covered(permission),
+                AppAuthorization::LookOnly => {
+                    audit.decision("deny");
+                    return Err(Error::new(ErrorCode::PolicyDenied, LOOK_ONLY));
+                }
+                AppAuthorization::Escalated {
+                    permission,
+                    reason,
+                    ended,
+                } => Authorization::Escalated {
+                    grant: permission,
+                    reason,
+                    ended,
+                },
+                AppAuthorization::NotCovered => match &grant_request {
+                    Some(grant_request) => grant_lock()?.authorize(grant_request, Instant::now()),
+                    None => Authorization::NotCovered,
+                },
             };
             if let Authorization::Covered(grant) = &authorization {
                 audit.grant(grant);
@@ -2357,6 +2620,17 @@ impl Broker {
                     None => None,
                 };
                 let offered = grant_offer.is_some();
+                // A control that asks on its own is not the moment to ask for the application.
+                let app_offer = app_scope
+                    .as_ref()
+                    .filter(|scope| scope.caution.is_none())
+                    .map(|scope| AppOffer {
+                        needs: scope.needs,
+                        typing_asks: scope.typing_asks,
+                    });
+                let subject = self
+                    .approval_subject(&capability.metadata, request, reference.as_ref())
+                    .await;
                 let shown = ApprovalShown::default();
                 let answer = self
                     .approver
@@ -2372,6 +2646,8 @@ impl Broker {
                             escalation,
                             pairing: None,
                             remember: decision.remember.clone(),
+                            application: app_offer.clone(),
+                            subject,
                             shown: shown.clone(),
                         },
                         cancellation.clone(),
@@ -2379,6 +2655,14 @@ impl Broker {
                     .await;
                 audit.approval(shown.trace(&answer));
                 let answer = answer?;
+                if answer != ApprovalAnswer::Declined {
+                    // Before anything lasting is kept from the answer.
+                    still_allowed(
+                        audit,
+                        &decide(reference.as_ref(), program.as_deref()),
+                        rules_asked,
+                    )?;
+                }
                 match answer {
                     ApprovalAnswer::Task | ApprovalAnswer::Remember => {
                         // The rule kept is the one the broker offered, never one that came
@@ -2416,6 +2700,34 @@ impl Broker {
                         ));
                     }
                     ApprovalAnswer::Once => {}
+                    ApprovalAnswer::Application(access) => {
+                        let (Some(_), Some(app_request)) = (&app_offer, &app_request) else {
+                            return Err(Error::new(
+                                ErrorCode::PolicyDenied,
+                                "Operator declined or approval expired",
+                            ));
+                        };
+                        if let Some(permission) =
+                            grant_lock()?.issue_app(app_request, access, Instant::now())
+                        {
+                            audit.grant(&permission);
+                            self.event(
+                                self.core_event("approval_grant_issued")
+                                    .with_attribute("grant", json!(permission))
+                                    .with_attribute(
+                                        "scope",
+                                        json!(match access {
+                                            ApprovedAccess::Look => "application_look",
+                                            ApprovedAccess::Work => "application_work",
+                                        }),
+                                    )
+                                    .with_attribute("risk", json!(descriptor.risk)),
+                            );
+                        }
+                        if access < app_request.needs {
+                            return Err(Error::new(ErrorCode::PolicyDenied, LOOK_ONLY));
+                        }
+                    }
                     ApprovalAnswer::Session(scope) => {
                         if offered
                             && let Some(grant_request) = &grant_request
@@ -2463,10 +2775,10 @@ impl Broker {
             .project_application(session, &capability.metadata, request, reference.as_ref())
             .await;
         still_allowed(
+            audit,
             &decide(reference.as_ref(), program_now.as_deref()),
             rules_asked && program_now == program,
-        )
-        .inspect_err(|_| audit.decision("deny"))?;
+        )?;
         let context = Context {
             session: session.into(),
             request_id: request_id.into(),
