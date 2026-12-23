@@ -3,7 +3,8 @@
 //!
 //! Ending one loses the work that was never saved in it, so it ends only when the user sessions that
 //! used it are over, when the driver closes it, when its process breaks, or when it no longer
-//! answers. A command that is cancelled or takes too long does not end it.
+//! answers. A command that is cancelled or takes too long does not end it, except after the person
+//! stopped all work: then it has [`STOP_FINISH`] left.
 
 use super::{
     Error, ErrorCode, Request, Result, RuntimeToolSession, SandboxProcess, SandboxStdin,
@@ -12,7 +13,10 @@ use super::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{sync::Mutex, time::Instant};
@@ -30,6 +34,8 @@ pub(super) const CPU_SECONDS: u64 = 86_400;
 /// How long the application may still take to finish a request nobody waits for any more. After
 /// that it counts as hung.
 const FINISH: Duration = Duration::from_secs(300);
+/// How long a request may still run after the person stopped all work.
+const STOP_FINISH: Duration = Duration::from_secs(10);
 
 /// The process and its two ends. A request holds this until the application has answered it, also
 /// when the caller has left, so answers never reach the wrong request.
@@ -45,6 +51,8 @@ struct Session {
     ends: StdMutex<Instant>,
     users: StdMutex<BTreeSet<String>>,
     over: CancellationToken,
+    /// Counts up when a request starts and when it has finished, so it is odd in between.
+    work: AtomicU64,
 }
 
 impl Session {
@@ -183,6 +191,7 @@ impl Sessions {
             ends: StdMutex::new(Instant::now() + idle),
             users: StdMutex::new(user.iter().cloned().collect()),
             over: CancellationToken::new(),
+            work: AtomicU64::new(0),
         });
         let (inserted, ended) = {
             let mut entries = lock(&self.entries);
@@ -253,6 +262,7 @@ impl Sessions {
             }
         };
         session.touch(timeout + FINISH);
+        session.work.fetch_add(1, Ordering::SeqCst);
         let usable = {
             let Channel { stdin, stdout, .. } = &mut *channel;
             let mut answer = std::pin::pin!(async {
@@ -271,6 +281,7 @@ impl Sessions {
             };
             match stopped {
                 Ok(Ok(answer)) => {
+                    session.work.fetch_add(1, Ordering::SeqCst);
                     session.touch(Duration::ZERO);
                     return reply(Ok(answer)).await;
                 }
@@ -304,10 +315,11 @@ impl Sessions {
                 }
             }
         };
+        session.work.fetch_add(1, Ordering::SeqCst);
         drop(channel);
         if usable {
             session.touch(Duration::ZERO);
-        } else {
+        } else if !session.over.is_cancelled() {
             self.close(id).await;
         }
     }
@@ -333,7 +345,7 @@ impl Sessions {
     pub fn has_user(&self, user: &str) -> bool {
         lock(&self.entries)
             .values()
-            .any(|session| lock(&session.users).contains(user))
+            .any(|session| !session.over.is_cancelled() && lock(&session.users).contains(user))
     }
 
     fn has_ended(&self, user: Option<&str>) -> bool {
@@ -371,6 +383,26 @@ impl Sessions {
                     session: RuntimeToolSession { id },
                 };
                 let _ = write_frame(&mut *driver.lock().await, &notice).await;
+            });
+        }
+    }
+
+    /// The person stopped all work of a user session that goes on. Its applications stay open. One
+    /// that is still working on a request gets [`STOP_FINISH`] and is closed after that. The Host
+    /// counts the time, so nobody has to wait or stay connected for it.
+    pub fn stop_user(&self, user: &str) {
+        for session in lock(&self.entries).values() {
+            let work = session.work.load(Ordering::SeqCst);
+            if work.is_multiple_of(2) || !lock(&session.users).contains(user) {
+                continue;
+            }
+            let session = session.clone();
+            self.runtime.spawn(async move {
+                tokio::time::sleep(STOP_FINISH).await;
+                // Its entry stays, so the next request of the driver hears what was lost.
+                if session.work.load(Ordering::SeqCst) == work {
+                    session.reap().await;
+                }
             });
         }
     }

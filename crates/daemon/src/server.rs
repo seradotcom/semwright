@@ -83,6 +83,8 @@ trait SessionOwner {
     /// Whether ending the session closes an application, with whatever is not saved in it.
     fn has_open_application(&self, session: &str) -> bool;
     fn revoke(&self, session: &str);
+    /// The person stopped the work, but the client is still there: its applications stay open.
+    fn stop(&self, session: &str);
     /// End the unattended run, which belongs to no session.
     fn end_run(&self);
     /// The task is over, its client is not: what the owner allowed for the task ends.
@@ -97,6 +99,9 @@ impl SessionOwner for Broker {
     }
     fn revoke(&self, session: &str) {
         self.revoke_session(session);
+    }
+    fn stop(&self, session: &str) {
+        self.stop_session(session);
     }
     fn end_run(&self) {
         if let Err(error) = self.end_unattended_run() {
@@ -746,7 +751,7 @@ pub async fn serve_with_options(
 }
 
 /// Let the person's desktop stop end the unattended run, cancel every request and revoke every
-/// session's grants. The run ends first, so nothing starts under it while the rest is undone.
+/// session's grants. Applications stay open: their sessions go on. The run ends first, so nothing starts under it while the rest is undone.
 fn register_stop<O: SessionOwner + Send + Sync + 'static>(
     safety: &Safety,
     sessions: &Arc<Sessions>,
@@ -762,7 +767,7 @@ fn register_stop<O: SessionOwner + Send + Sync + 'static>(
         sessions.cancel_all();
         if let Some(owner) = owner {
             for session in sessions.ids() {
-                owner.revoke(&session);
+                owner.stop(&session);
             }
         }
     });
@@ -1033,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_stop_cancels_every_request_and_revokes_every_session() {
+    fn the_desktop_stop_cancels_every_request_and_ends_no_session() {
         let sessions = Arc::new(Sessions::default());
         let owner = Arc::new(FakeOwner::default());
         let safety = Safety::default();
@@ -1054,9 +1059,11 @@ mod tests {
         }
         safety.stop();
         assert!(tokens.iter().all(CancellationToken::is_cancelled));
-        let mut revoked = owner.revoked.lock().unwrap().clone();
-        revoked.sort();
-        assert_eq!(revoked, sessions.ids());
+        let mut stopped = owner.stopped.lock().unwrap().clone();
+        stopped.sort();
+        assert_eq!(stopped, sessions.ids());
+        // Ending a session would close its applications and lose what is not saved in them.
+        assert!(owner.revoked.lock().unwrap().is_empty());
         assert_eq!(*owner.runs_ended.lock().unwrap(), 1);
     }
 
@@ -1065,6 +1072,7 @@ mod tests {
         live_jobs: Mutex<BTreeSet<String>>,
         applications: Mutex<BTreeSet<String>>,
         revoked: Mutex<Vec<String>>,
+        stopped: Mutex<Vec<String>>,
         runs_ended: Mutex<usize>,
         ended_tasks: Mutex<Vec<String>>,
     }
@@ -1077,6 +1085,9 @@ mod tests {
         }
         fn revoke(&self, session: &str) {
             self.revoked.lock().unwrap().push(session.into());
+        }
+        fn stop(&self, session: &str) {
+            self.stopped.lock().unwrap().push(session.into());
         }
         fn end_run(&self) {
             *self.runs_ended.lock().unwrap() += 1;
