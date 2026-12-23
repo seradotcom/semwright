@@ -541,6 +541,28 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             ), f"adopted-desk-{name}")
             assert refused["code"] == "Conflict" and refused["scene_refusal"]["reason"] == "lost_settings", (name, refused)
             assert refused["candidates"] == ["Shade"] and desk.read_text() == desk_before, (name, refused)
+        # Godot answers OK to a save that could not put the scene in place. A link to another file
+        # system is such a scene on Linux, like a file that another program holds on Windows.
+        elsewhere = pathlib.Path("/dev/shm") / f"semwright-desk-{os.getpid()}.tscn"
+        if elsewhere.parent.is_dir():
+            shutil.copy2(desk, elsewhere)
+            desk.unlink()
+            desk.symlink_to(elsewhere)
+            refused, _ = execute_failure(driver, caps, "driver.godot.scene.save.drop_lost", {
+                "count": 1, "session": sid, "expect": st, "dry_run": False,
+            }, "adopted-desk-held-drop-lost")
+            assert refused["code"] == "BackendFailed" and desk.read_text() == desk_before, refused
+            # The same scene without the lost settings, for a plain save.
+            elsewhere.write_text(desk_before.split('[node name="Shade"')[0])
+            held = elsewhere.read_text()
+            for extra in ({}, {"save_external_resources": False}):
+                refused, _ = execute_failure(driver, caps, "driver.godot.scene.save", dict(
+                    extra, session=sid, expect=st, dry_run=False,
+                ), f"adopted-desk-held-{len(extra)}")
+                assert refused["code"] == "BackendFailed" and desk.read_text() == held, refused
+            desk.unlink()
+            elsewhere.unlink()
+            desk.write_text(desk_before)
         mutate("driver.godot.scene.save.drop_lost", {"count": 1})
         desk_after = desk.read_text()
         assert "Shade" not in desk_after and "Vector2(9, 9)" in desk_after, desk_after

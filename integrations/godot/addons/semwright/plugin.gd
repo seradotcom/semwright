@@ -761,9 +761,8 @@ func _save_edited_scene(root: Node, dry_run: bool) -> Dictionary:
         return _mutation_result(false, [str(root.scene_file_path)], "dry-run")
     # Godot also writes external resources it considers edited, including ones it upgraded on load.
     var before := PersistenceOps.file_times()
-    var err := EditorInterface.save_scene()
-    if err != OK:
-        return _error("backend_failed", "save_scene failed")
+    if not SceneSaveOps.write_open_scene(str(root.scene_file_path)):
+        return _error("backend_failed", SceneSaveOps.NOT_WRITTEN)
     _revision += 1
     var affected := [str(root.scene_file_path)]
     affected.append_array(PersistenceOps.rewritten_files(before, affected[0]))

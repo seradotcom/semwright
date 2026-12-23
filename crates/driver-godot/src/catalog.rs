@@ -3211,7 +3211,7 @@ fn scene_save_drop_lost_in() -> Value {
             dry_prop(),
             (
                 "count".into(),
-                json!({"type":"integer","minimum":1,"maximum":65536,"description":"How many settings scene.save reported. The save is refused when the scene would lose a different number."}),
+                json!({"type":"integer","minimum":1,"maximum":65536,"description":"How many entries scene.save reported as lost. A node that is gone is one entry, however many settings the scene has for it. A property that is gone from a node that is still there is one entry too. The save is refused when the number is different."}),
             ),
         ]),
         &["session", "expect", "dry_run", "count"],
