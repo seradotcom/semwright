@@ -258,6 +258,23 @@ jobs:
           set -o pipefail
           python -u crates/driver-godot/tools/connect_real.py 2>&1 \
             | tee verification/godot-windows-ci/godot-connect.log
+      - name: Scene-only save in the open editor
+        # Windows cannot replace a scene file that another program holds.
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          fixture="$(cygpath -m "$RUNNER_TEMP")/godot-scene-save-editor"
+          mkdir -p "$fixture/addons"
+          cp -R integrations/godot/addons/semwright integrations/godot/tests/scene_save_editor "$fixture/addons/"
+          printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Scene Save"' \
+            '[editor_plugins]' 'enabled=PackedStringArray("res://addons/scene_save_editor/plugin.cfg")' > "$fixture/project.godot"
+          log="$(cygpath -m "$PWD")/verification/godot-windows-ci/scene-save-editor.log"
+          # godot.exe is not a console program, so its output comes from its log file.
+          status=0
+          timeout 120 "$SEMWRIGHT_TEST_GODOT_BIN" --headless --editor --path "$fixture" --log-file "$log" || status=$?
+          cat "$log"
+          test "$status" -eq 0
+          grep -q "^SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS:" "$log"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
