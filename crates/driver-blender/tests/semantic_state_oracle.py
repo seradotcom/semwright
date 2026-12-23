@@ -138,6 +138,22 @@ bpy.data.materials.new("Orphan")
 assert changed(base, snapshot()) == {}, "an unused datablock would vanish on save"
 bpy.data.materials.remove(bpy.data.materials["Orphan"])
 
+# Taking away a datablock's last user shows that it will be lost on save; a fake user keeps it.
+base = snapshot()
+mesh.materials[0] = None
+step = snapshot()
+assert changed(base, step).get(("materials", "Paint")) == {"removed"}, changed(base, step)
+mesh.materials[0] = material
+assert changed(base, snapshot()) == {}, "restoring the last user restores the datablock"
+material.use_fake_user = True
+mesh.materials[0] = None
+step = snapshot()
+assert ("materials", "Paint") in index(step), "a fake user keeps an unused datablock in the state"
+assert changed(base, step).get(("materials", "Paint")) != {"removed"}, changed(base, step)
+mesh.materials[0] = material
+material.use_fake_user = False
+assert changed(base, snapshot()) == {}
+
 # 6b. Custom (ID) properties are not RNA properties, but a change to one is a content change.
 base = snapshot()
 body["delivery_status"] = "staging"
