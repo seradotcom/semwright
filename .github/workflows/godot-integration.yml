@@ -227,7 +227,8 @@ jobs:
       - name: Godot command tests
         run: cargo test --locked -p semwright-cli --lib godot
       - name: Build the installed programs
-        # One run tells about the tests and about the real connection.
+        # One run tells about the tests and about the real connection. The feature makes the
+        # Host log a driver's own error, which the installed programs keep to themselves.
         if: ${{ !cancelled() }}
         run: >-
           cargo build --locked
@@ -235,6 +236,7 @@ jobs:
           -p semwright-daemon --bin semwrightd
           -p semwright-driver-godot --bin semwright-godot-driver
           -p semwright-plugin-host --bin semwright-sandbox
+          --features semwright-driver-host/tool-failure-diagnostics
       - name: Connect and disconnect an existing project
         if: ${{ !cancelled() }}
         run: |
