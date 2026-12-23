@@ -33,7 +33,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.start_broker {
         handler = handler.with_autostart(semwright_mcp::autostart::Autostart::from_current_exe()?);
     }
+    let ending = handler.clone();
     let server = handler.serve(rmcp::transport::stdio()).await?;
-    server.waiting().await?;
-    Ok(())
+    let result = tokio::select! {
+        result = server.waiting() => Some(result),
+        () = asked_to_stop() => None,
+    };
+    ending.leave().await;
+    match result {
+        Some(result) => {
+            result?;
+            Ok(())
+        }
+        // The read of the open standard input would hold a normal return.
+        None => std::process::exit(0),
+    }
+}
+/// Some clients stop their servers with a signal instead of closing the standard input.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending().await
+    }
 }

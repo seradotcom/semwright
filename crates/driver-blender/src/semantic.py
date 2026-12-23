@@ -3924,8 +3924,9 @@ ADOPTION_ROOT_OPS = {
 ADOPTION_CODE_OPS = ("governed.blender.propose", "governed.blender.apply")
 # ADOPTION-OPS-END
 ADOPTION_SCHEMA = "semwright-adoption-map/v1"
-ADOPTION_DEFAULT_ENTRIES = 512
+ADOPTION_DEFAULT_ENTRIES = 128
 ADOPTION_MAX_ENTRIES = 4096
+ADOPTION_PAGE_BYTES = 900_000  # keeps a page of entries well inside one driver frame
 ADOPTION_MAX_CONTROLS = 128
 ADOPTION_MAX_LIST = 64
 ADOPTION_MAX_IDS = 50_000
@@ -4167,9 +4168,21 @@ def adoption_blocker(item):
     return None
 
 
-def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
+def _adoption_page(entries, offset, max_entries):
+    page, size = [], 0
+    for entry in entries[offset:offset + max_entries]:
+        size += len(json.dumps(entry, separators=(",", ":"), ensure_ascii=False).encode()) + 1
+        if page and size > ADOPTION_PAGE_BYTES:
+            break
+        page.append(entry)
+    return page
+
+
+def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES, offset=0):
     if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= ADOPTION_MAX_ENTRIES:
         raise SemanticError("InvalidArgument", "Adoption max_entries is invalid")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise SemanticError("InvalidArgument", "Adoption offset is invalid")
     data = self.bpy.data
     entries, complete, seen = [], True, 0
     for root in sorted(ROOTS):
@@ -4219,6 +4232,8 @@ def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
         summary[entry["coverage"]] += 1
         protected += int(entry["protected"])
     entries.sort(key=lambda entry: (ADOPTION_RANK[entry["coverage"]], entry["path"]))
+    page = _adoption_page(entries, offset, max_entries)
+    end = offset + len(page)
     addons = []
     try:
         import addon_utils  # noqa: PLC0415 - only available inside Blender
@@ -4233,8 +4248,9 @@ def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
         "complete": complete,
         "enabled_addons": [_adoption_text(name) for name in addons[:ADOPTION_MAX_LIST]],
         "summary": dict(summary, entries=len(entries), protected=protected),
-        "omitted": max(0, len(entries) - max_entries),
-        "entries": entries[:max_entries],
+        "omitted": max(0, len(entries) - end),
+        "next_offset": end if page and end < len(entries) else None,
+        "entries": page,
         "rules": [
             "The scan only reads the open file; it changed nothing.",
             "Protected datablocks are never deleted by Semwright, and linked data is never written.",

@@ -481,9 +481,9 @@ def dispatch(command, args):
             raise CommandError("NotFound", "Datablock does not exist in the open document")
         return {"ref": semantic._ref(root, name)}
     if command == "driver.blender.adoption.scan":
-        if not set(args).issubset({"max_entries"}):
-            raise CommandError("InvalidArgument", "Adoption scan accepts only max_entries")
-        return semantic.adoption(args.get("max_entries", 512))
+        if not set(args).issubset({"max_entries", "offset"}):
+            raise CommandError("InvalidArgument", "Adoption scan accepts only max_entries and offset")
+        return semantic.adoption(**args)
     if command == "driver.blender.semantic.state":
         if not set(args).issubset({"detail"}):
             raise CommandError("InvalidArgument", "Semantic state accepts only detail")
@@ -1106,7 +1106,9 @@ while True:
             if refusal is not None:
                 failure["file"] = refusal
             write_frame(connection, {"ok": False, "error": failure})
-        except (ValueError, TypeError, EOFError, OSError):
+        except Exception:
+            # Blender raises RuntimeError when it cannot read or write a file, and the open scene is
+            # still there. Whatever went wrong, ending this loop would close Blender and lose it.
             try:
                 write_frame(connection, {"ok": False, "error": {"code": "BackendFailed"}})
             except Exception:

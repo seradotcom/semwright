@@ -839,6 +839,28 @@ impl Backend for Windows {
             Err(error) => Err(error),
         }
     }
+    async fn app_run(&self, app: &str) -> Result<Option<semwright_backend_api::AppRun>> {
+        let Some(identity) = self.app_named(app).await? else {
+            return Ok(None);
+        };
+        let image = std::path::Path::new(&identity.executable);
+        // An application that is or embeds a web engine has any name, so its windows tell. A process
+        // without a window of its own cannot be judged and counts as shared.
+        let windows = window::enumerate()?;
+        let mut own = windows
+            .iter()
+            .filter(|window| window.pid == identity.pid)
+            .peekable();
+        let web = own.peek().is_none()
+            || own.any(|window| {
+                semwright_platform_windows_sys::chromium::shows_web_content(window.hwnd)
+            });
+        Ok(Some(semwright_backend_api::AppRun {
+            process: uia::process_run(identity.pid, identity.started),
+            shared: web || protection::shared_process(image),
+            runs_input: protection::runs_input(image),
+        }))
+    }
     async fn ui_action_target(&self, target: &NativeTarget) -> Result<Option<UiActionTarget>> {
         if target.kind == "ui" && target.identity.starts_with("uia:") {
             self.uia.action_target(target.clone())

@@ -5,8 +5,8 @@
 //! operator invocation.
 use async_trait::async_trait;
 use semwright_driver_sdk::{
-    Capability, Driver, DriverExecutionContext, DriverInterfaces, RuntimeToolArg, RuntimeToolCwd,
-    RuntimeToolSession, descriptor_digest, serve,
+    Capability, Driver, DriverExecutionContext, DriverInterfaces, MAX_TOOL_SESSION_IDLE,
+    RuntimeToolArg, RuntimeToolCwd, RuntimeToolSession, descriptor_digest, serve,
 };
 use semwright_types::{CommandDescriptor, Error, ErrorCode, Idempotency, Result, Risk};
 use serde_json::{Value, json};
@@ -28,7 +28,6 @@ const SCRATCH_MOUNT: &str = "scratch";
 const FONT_CONFIG_MOUNT: &str = "font-config";
 const BLENDER_TOOL: &str = "blender";
 const SESSION_RUNNER_TOOL: &str = "blender-session-runner";
-const MAX_DRIVER_SESSIONS: usize = 2;
 /// Blender release series this sandboxed driver verifies end to end in CI. The driver runs on Linux
 /// and Windows; `docs/blender/SEMANTIC_COMPLETENESS.md` says which evidence each system has.
 const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
@@ -1548,6 +1547,7 @@ fn adoption_capability() -> Capability {
         "driver.blender.adoption.scan",
         "Map the open .blend file for adoption without changing it: typed datablocks, datablocks that also hold add-on data, drivers or script nodes, Python texts, and protected linked data",
         json!({"type":"object","properties":{
+            "offset":{"type":"integer","minimum":0,"maximum":1000000},
             "max_entries":{"type":"integer","minimum":1,"maximum":4096}
         },"additionalProperties":false}),
         json!({"type":"object","properties":{
@@ -1562,6 +1562,7 @@ fn adoption_capability() -> Capability {
                 "code":count.clone(),"opaque":count.clone(),"protected":count.clone()
             },"required":["entries","semantic","partial","code","opaque","protected"],"additionalProperties":false},
             "omitted":count,
+            "next_offset":{"type":["integer","null"],"minimum":1},
             "entries":{"type":"array","maxItems":4096,"items":{"type":"object","properties":{
                 "path":{"type":"string","maxLength":600},
                 "kind":{"type":"string","maxLength":64},
@@ -1573,7 +1574,7 @@ fn adoption_capability() -> Capability {
                 "details":{"type":"object"}
             },"required":["path","kind","coverage","protected","reason","ops","controls","details"],"additionalProperties":false}},
             "rules":{"type":"array","maxItems":16,"items":text}
-        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","entries","rules"],"additionalProperties":false}),
+        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","next_offset","entries","rules"],"additionalProperties":false}),
         Risk::ReadOnly,
         Idempotency::ReadOnly,
     );
@@ -2010,15 +2011,10 @@ fn session_gone(mut error: Error) -> Error {
 }
 
 /// Whether this failure means the Blender process can no longer be used. Closing it discards every
-/// change the person or the agent has not saved, so an ordinary refusal never does.
+/// change the person or the agent has not saved, so an ordinary refusal never does, and neither does
+/// a command that was cancelled or took too long: the Host lets Blender finish it.
 fn ends_session(code: ErrorCode) -> bool {
-    matches!(
-        code,
-        ErrorCode::Unavailable
-            | ErrorCode::ProtocolMismatch
-            | ErrorCode::Timeout
-            | ErrorCode::Cancelled
-    )
+    matches!(code, ErrorCode::Unavailable | ErrorCode::ProtocolMismatch)
 }
 
 fn session_arguments() -> Vec<RuntimeToolArg> {
@@ -2523,17 +2519,11 @@ impl BlenderDriver {
         if let Some(session) = self.sessions.get(context.session()) {
             return Ok(session.clone());
         }
-        if self.sessions.len() >= MAX_DRIVER_SESSIONS {
-            return Err(Error::new(
-                ErrorCode::ResourceExhausted,
-                "Blender DriverProvider session capacity is exhausted",
-            ));
-        }
         let session = context
             .start_runtime_tool_session_args(
                 SESSION_RUNNER_TOOL,
                 session_arguments(),
-                Duration::from_secs(3_600),
+                MAX_TOOL_SESSION_IDLE,
                 Some(RuntimeToolCwd {
                     mount: SCRATCH_MOUNT.into(),
                     relative: String::new(),
@@ -2756,6 +2746,18 @@ impl Driver for BlenderDriver {
         Ok(value)
     }
 
+    /// The Host closed Blender because the user session that had it open is over.
+    async fn tool_session_ended(&mut self, session: &RuntimeToolSession) {
+        self.sessions.retain(|user, open| {
+            let over = open == session;
+            if over {
+                self.runtimes.remove(user);
+                self.authoring.remove(user);
+            }
+            !over
+        });
+    }
+
     async fn health(&mut self) -> Result<Value> {
         let host_tools = std::env::var_os("SEMWRIGHT_DRIVER_HOST_TOOLS").is_some();
         Ok(json!({
@@ -2805,12 +2807,9 @@ mod tests {
         let gone = session_gone(Error::new(ErrorCode::NotFound, "unknown session"));
         assert_eq!(gone.code, ErrorCode::Unavailable);
         assert!(ends_session(gone.code));
-        for code in [
-            ErrorCode::Timeout,
-            ErrorCode::Cancelled,
-            ErrorCode::ProtocolMismatch,
-        ] {
-            assert!(ends_session(
+        assert!(ends_session(ErrorCode::ProtocolMismatch));
+        for code in [ErrorCode::Timeout, ErrorCode::Cancelled] {
+            assert!(!ends_session(
                 session_gone(Error::new(code, "transport")).code
             ));
         }
