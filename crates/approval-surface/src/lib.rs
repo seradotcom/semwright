@@ -109,6 +109,9 @@ pub struct CardContent {
     pub buttons: Vec<String>,
     /// The button drawn as the usual answer, if any.
     pub primary: Option<usize>,
-    /// How long the question stays open, shown as a countdown. Only the caller ends it.
+    /// The button that says no. Running out of time counts as the same answer, so the time left
+    /// is shown on it.
+    pub decline: Option<usize>,
+    /// How long the question stays open. Only the caller ends it. Needs `decline`.
     pub expires_in: Option<Duration>,
 }

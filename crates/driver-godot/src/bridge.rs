@@ -5,7 +5,7 @@ use semwright_driver_sdk::{
     DriverChildEvent,
     continuity::{ConnectionState, ContinuityStamp},
 };
-use semwright_types::{Error, ErrorCode, Result, SceneRefusal};
+use semwright_types::{Error, ErrorCode, FileRefusal, Result, SceneRefusal};
 use serde_json::{Value, json};
 use sha2::Sha256;
 #[cfg(unix)]
@@ -814,6 +814,10 @@ fn forward_event(
         .map_err(|_| Error::unavailable("Godot driver event receiver is closed"))
 }
 
+/// The add-on compares the stamp of a request before it does anything else, so this answer means
+/// that nothing was changed.
+const STAMP_IS_OLD: &str = "Godot editor state changed";
+
 /// The error an editor response reports. A refusal that carries its typed detail is worded from it,
 /// so it stays readable past the driver host, which redacts free text.
 fn response_error(response: &Value) -> Error {
@@ -832,6 +836,9 @@ fn response_error(response: &Value) -> Error {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("Godot operation failed");
+    if code == "conflict" && message == STAMP_IS_OLD {
+        return FileRefusal::SceneChanged.into_error();
+    }
     Error::new(map_code(code), bounded_message(message))
 }
 
@@ -964,7 +971,7 @@ fn protocol<E: std::fmt::Display>(_: E) -> Error {
 }
 
 #[cfg(test)]
-mod response_error_tests {
+mod tests {
     use super::*;
     use serde_json::json;
 
@@ -987,5 +994,23 @@ mod response_error_tests {
         assert_eq!(error.code, ErrorCode::PermissionDenied);
         assert_eq!(error.message, "the change was refused");
         assert!(error.scene_refusal.is_none());
+    }
+
+    #[test]
+    fn an_old_stamp_says_that_nothing_was_changed() {
+        let conflict = |message: &str| {
+            response_error(&json!({"ok": false, "code": "conflict", "message": message}))
+        };
+        let error = conflict(STAMP_IS_OLD);
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.file_refusal, Some(FileRefusal::SceneChanged));
+        assert!(error.outcome_known);
+        // Other conflicts can come after something was done, so they stay as the add-on sent them.
+        let error = conflict("group is already set");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.file_refusal.is_none());
+        let addon = include_str!("../../../integrations/godot/addons/semwright/plugin.gd");
+        let answer = format!("_error(\"conflict\", \"{STAMP_IS_OLD}\")");
+        assert_eq!(addon.matches(&answer).count(), 1);
     }
 }

@@ -4,7 +4,7 @@ use crate::{
     card::{ARMING_DELAY, Card},
     draw::render,
     text::Fonts,
-    theme::Theme,
+    theme::{System, Theme},
 };
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
@@ -87,7 +87,7 @@ impl Model {
     }
 
     fn seconds_left(&self, now: Instant) -> Option<u128> {
-        let (left, _) = self.card.as_ref()?.time_left(now)?;
+        let left = self.card.as_ref()?.time_left(now)?;
         Some(left.as_millis().div_ceil(1000))
     }
 
@@ -95,7 +95,7 @@ impl Model {
         let now = Instant::now();
         self.drawn_armed = self.armed_look();
         self.drawn_seconds = self.seconds_left(now);
-        let theme = Theme::of(self.appearance);
+        let theme = Theme::of(System::HERE, self.appearance);
         self.frame = self.card.as_ref().and_then(|card| {
             render(
                 card,
@@ -120,7 +120,7 @@ impl Model {
         let card = self.card.as_ref()?;
         let painted = self.painted?;
         let arming = (!self.drawn_armed).then(|| ARMING_DELAY.saturating_sub(painted.elapsed()));
-        let second = card.time_left(Instant::now()).and_then(|(left, _)| {
+        let second = card.time_left(Instant::now()).and_then(|left| {
             (!left.is_zero()).then(|| Duration::from_nanos(left.subsec_nanos().into()))
         });
         // A little late rather than a little early, which would only wait again.

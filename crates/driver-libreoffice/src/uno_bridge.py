@@ -89,7 +89,7 @@ try:
     elif operation == "writer_create":
         path = args["path"]
         if os.path.exists(path):
-            fail("Conflict")
+            fail("Exists")
         else:
             doc = desktop.loadComponentFromURL(
                 "private:factory/swriter",
@@ -118,7 +118,7 @@ try:
     elif operation == "calc_create":
         path = args["path"]
         if os.path.exists(path):
-            fail("Conflict")
+            fail("Exists")
         else:
             doc = desktop.loadComponentFromURL(
                 "private:factory/scalc",
@@ -170,21 +170,32 @@ try:
         path = args["path"]
         if not os.path.isfile(path):
             fail("NotFound")
+        elif not os.access(path, os.W_OK):
+            fail("ReadOnly")
         else:
             doc = load(desktop, path, False)
+            # While somebody else has the document open, LibreOffice opens it for reading only, or not
+            # at all until it is asked for just that.
+            in_use = doc is None or doc.isReadonly()
+            if doc is None:
+                doc = load(desktop, path, True)
             try:
-                cell = doc.Sheets.getByIndex(0).getCellRangeByName(args["cell"])
-                value = args["value"]
-                if isinstance(value, (int, float)) and not isinstance(
-                    value, bool
-                ):
-                    cell.Value = float(value)
-                else:
-                    cell.String = str(value)
-                doc.store()
+                if not in_use:
+                    cell = doc.Sheets.getByIndex(0).getCellRangeByName(args["cell"])
+                    value = args["value"]
+                    if isinstance(value, (int, float)) and not isinstance(
+                        value, bool
+                    ):
+                        cell.Value = float(value)
+                    else:
+                        cell.String = str(value)
+                    doc.store()
             finally:
                 doc.close(True)
-            reply({"updated": True})
+            if in_use:
+                fail("InUse")
+            else:
+                reply({"updated": True})
 
     elif operation == "export_pdf":
         source = args["path"]
@@ -192,7 +203,7 @@ try:
         if not os.path.isfile(source):
             fail("NotFound")
         elif os.path.exists(output):
-            fail("Conflict")
+            fail("Exists")
         else:
             doc = load(desktop, source, True)
             try:
