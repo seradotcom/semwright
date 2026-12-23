@@ -130,7 +130,7 @@ impl SceneRefusal {
             LostSettings => (
                 ErrorCode::Conflict,
                 format!(
-                    "'{subject}' was not saved. It has settings for nodes that {} no longer has, and saving would erase them: {names}. Bring those nodes back. If the person agrees to lose the settings, use driver.godot.scene.save.drop_lost with count {}.",
+                    "'{subject}' was not saved. It has settings for nodes that {} no longer has, and saving would erase them: {names}. Bring those nodes back. If the person agrees to lose the settings, use driver.godot.scene.save.drop_lost with count {}. That number counts nodes and properties that are gone; a node can have several settings.",
                     if self.file.is_some() {
                         format!("'{file}'")
                     } else {
