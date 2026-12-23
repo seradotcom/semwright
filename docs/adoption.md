@@ -22,13 +22,16 @@ then code, then semantic. Each entry lists the typed operations that apply to it
 typed controls (`controls`). Controls are the parameters a professional already exposes on
 purpose, which makes them the natural handles for an agent.
 
+A large project comes in pages. `summary` always counts the whole project, `next_offset` says where
+the next page starts, and passing it back as `offset` continues the scan.
+
 ## Godot
 
 `driver.godot.adoption.scan` takes the paired project's logical name and reads the project
 folder directly. The editor does not need to be open.
 
 ```json
-{"project": "harbor", "max_entries": 512}
+{"project": "harbor", "offset": 0, "max_entries": 128}
 ```
 
 | What it finds | Coverage | Notes |
@@ -87,6 +90,13 @@ for them before the change, so an operation that reports success is one that sur
   that belong to an add-on or to an imported model are refused.
 - **`scene.save`** lists in `affected` every other file Godot wrote with the scene.
 
+Large scenes are read in pages too: `scene.inspect` reports `total` and `next_offset`, and
+`properties: false` lists only paths, classes and groups. A single node with more values than a page
+holds comes alone, with `truncated: true`. The stamp an edit carries covers the stored properties of
+every node, so an edit planned before a person changed one of them, or added, moved or removed a
+node, is refused. A resource counts by its class and path only: a change inside one, such as the
+colour of a material stored in the scene, does not end the stamp.
+
 `integrations/godot/tests/persistence_contract.gd` tests these rules in the real engine.
 
 ## Blender
@@ -116,8 +126,9 @@ project with `driver.blender.file.open` first.
 - C# and `@tool` GDScript edits are not verified, so those files are protected.
 - Godot node protection depends on the class registry of the running editor; the offline scan
   can only infer GDExtension classes by name.
-- Node paths that a script builds at run time, and paths that other scenes store to a node of the
-  open scene, are not found when that node is renamed, moved or removed.
+- Node paths that a script builds at run time, that are inside a dictionary or a nested resource, or
+  that other scenes store to a node of the open scene, are not found when that node is renamed,
+  moved or removed.
 - Protection covers the scene open in the editor and the files a command names. Changes that a
   scene's own scripts make at run time are outside Semwright's control.
 - Blender modifier inputs report the modifier's name as their group, not the node group's panel.

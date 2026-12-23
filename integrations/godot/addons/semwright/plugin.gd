@@ -2,7 +2,8 @@
 extends EditorPlugin
 
 const BRIDGE_VERSION := 1
-const MAX_NODES := 4000
+const PAGE_VALUES := 8192
+const PAGE_CHARS := 700000
 const MAX_FILES := 4096
 const MAX_EVENT_PAYLOAD_CHARS := 12000
 const RECONNECT_BASE_MS := 250
@@ -318,7 +319,7 @@ func _dispatch(op: String, args: Dictionary) -> Dictionary:
     match op:
         "project.inspect": return _project_inspect()
         "project.files": return _project_files()
-        "scene.inspect": return _scene_inspect()
+        "scene.inspect": return _scene_inspect(args)
         "scene.create": return _scene_create(args)
         "scene.open": return _scene_open(args)
         "scene.save": return _scene_save(args)
@@ -500,12 +501,18 @@ func _dispatch(op: String, args: Dictionary) -> Dictionary:
 func _stamp() -> Dictionary:
     return {"revision":_revision,"fingerprint":_fingerprint()}
 
+# Covers every node of the open scene, so a change a person makes anywhere in it is noticed.
 func _fingerprint() -> String:
     var root := EditorInterface.get_edited_scene_root()
-    var rows: Array = []
-    var fingerprint_budget := {"remaining": 8192}
-    if root != null:
-        _collect_nodes(root, root, rows, fingerprint_budget)
+    var ctx := HashingContext.new()
+    ctx.start(HashingContext.HASH_SHA256)
+    for node in _scene_nodes(root):
+        var row := [str(root.get_path_to(node)), node.get_class(), _sorted_groups(node)]
+        for property in node.get_property_list():
+            if int(property.usage) & PROPERTY_USAGE_STORAGE and property.name != "owner":
+                row.append(property.name)
+                row.append(_fingerprint_value(node.get(property.name)))
+        ctx.update(var_to_bytes(row))
     var input_rows: Array = []
     for action in _project_input_actions():
         var events: Array = []
@@ -527,50 +534,67 @@ func _fingerprint() -> String:
         input_rows.append([action["name"], action["deadzone"], events])
     var state := {
         "scene": "" if root == null else str(root.scene_file_path),
-        "nodes": rows,
         "input": input_rows,
         "main_scene": str(ProjectSettings.get_setting("application/run/main_scene", "")),
     }
-    var ctx := HashingContext.new()
-    ctx.start(HashingContext.HASH_SHA256)
     ctx.update(JSON.stringify(state).to_utf8_buffer())
     return ctx.finish().hex_encode()
 
-func _collect_nodes(root: Node, node: Node, rows: Array, budget: Dictionary = {}) -> void:
-    if budget.is_empty():
-        budget["remaining"] = 8192
-    if rows.size() >= MAX_NODES or int(budget.get("remaining", 0)) <= 0:
-        return
-    var stored := {}
-    for p in node.get_property_list():
-        if int(budget.get("remaining", 0)) <= 0:
-            break
-        if int(p.get("usage", 0)) & PROPERTY_USAGE_STORAGE == 0:
-            continue
-        var property_name := str(p.get("name", ""))
-        if property_name in ["owner"]:
-            continue
-        budget["remaining"] = int(budget["remaining"]) - 1
-        var value = node.get(property_name)
-        var normalized = _fingerprint_value(value, budget)
-        if normalized != null:
-            stored[property_name] = normalized
+# An object by what identifies it across reads; every other value as it is.
+func _fingerprint_value(value):
+    if value is Resource:
+        return [value.get_class(), value.resource_path]
+    if value is Object:
+        return [value.get_class(), str(value.get_path()) if value is Node and value.is_inside_tree() else ""]
+    return value
+
+# The root and everything below it, parents before their children, in scene order.
+func _scene_nodes(root: Node) -> Array[Node]:
+    var nodes: Array[Node] = []
+    var pending: Array[Node] = []
+    if root != null:
+        pending.append(root)
+    while not pending.is_empty():
+        var node: Node = pending.pop_back()
+        nodes.append(node)
+        var children := node.get_children()
+        children.reverse()
+        pending.append_array(children)
+    return nodes
+
+func _sorted_groups(node: Node) -> Array:
     var groups: Array = node.get_groups()
     groups.sort()
-    rows.append({
+    return groups
+
+func _node_row(root: Node, node: Node, budget: Dictionary) -> Dictionary:
+    var stored := {}
+    for property in node.get_property_list():
+        if int(budget["remaining"]) <= 0:
+            break
+        if int(property.usage) & PROPERTY_USAGE_STORAGE == 0 or property.name == "owner":
+            continue
+        budget["remaining"] = int(budget["remaining"]) - 1
+        var normalized = VariantCodec.encode(self, node.get(property.name), 0, budget)
+        if normalized != null:
+            stored[str(property.name)] = normalized
+    var row := _node_outline(root, node)
+    row["stored"] = stored
+    if _page_full(budget):
+        row["truncated"] = true
+    return row
+
+# The largest single step of the codec takes two values, a key and what it holds.
+func _page_full(budget: Dictionary) -> bool:
+    return int(budget["remaining"]) < 2
+
+func _node_outline(root: Node, node: Node) -> Dictionary:
+    return {
         "path": str(root.get_path_to(node)),
         "name": str(node.name),
         "class": node.get_class(),
-        "groups": groups,
-        "stored": stored,
-    })
-    for child in node.get_children():
-        _collect_nodes(root, child, rows, budget)
-
-func _fingerprint_value(value, budget: Dictionary = {}):
-    if budget.is_empty():
-        budget["remaining"] = 4096
-    return VariantCodec.encode(self, value, 0, budget)
+        "groups": _sorted_groups(node),
+    }
 
 func _check_expect(args: Dictionary) -> Dictionary:
     var expect = args.get("expect", {})
@@ -612,11 +636,24 @@ func _walk_files(path: String, files: Array[String]) -> void:
         if not directory.begins_with("."):
             _walk_files(path.path_join(directory), files)
 
-func _scene_inspect() -> Dictionary:
+# One page of the scene. A page ends early when it is full; next_offset says where to go on.
+func _scene_inspect(args: Dictionary) -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
+    var all := _scene_nodes(root)
+    var offset := int(args.get("offset", 0))
+    var end := mini(all.size(), offset + int(args.get("limit", 1000)))
+    var with_properties := bool(args.get("properties", true))
+    var budget := {"remaining": PAGE_VALUES}
+    var characters := 0
     var nodes: Array = []
-    if root != null:
-        _collect_nodes(root, root, nodes)
+    for index in range(offset, end):
+        var row := _node_row(root, all[index], budget) if with_properties else _node_outline(root, all[index])
+        characters += JSON.stringify(row).length()
+        # A row cut short by the budget belongs to the next page, unless it is alone in this one.
+        if not nodes.is_empty() and (_page_full(budget) or characters > PAGE_CHARS):
+            break
+        nodes.append(row)
+    var next := offset + nodes.size()
     var current_stamp := _stamp()
     var scene_ref = null
     if root != null:
@@ -624,6 +661,8 @@ func _scene_inspect() -> Dictionary:
     return {"stamp":current_stamp,"data":{
         "scene":"" if root == null else str(root.scene_file_path),
         "scene_ref":scene_ref,
+        "total":all.size(),
+        "next_offset":next if next < all.size() and not nodes.is_empty() else null,
         "nodes":nodes
     }}
 
