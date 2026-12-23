@@ -165,6 +165,85 @@ def test_copy_and_object_slot_changes_one_object():
     print("copy plus object slot changes one object: ok")
 
 
+def test_single_user_gives_one_user_its_own_copy():
+    # A material slot of a shared Mesh: the slot keeps the copy, the Mesh is untouched.
+    build()
+    before = entries()
+    slot = child(ref("objects", "Chair.002"), "material_slots")
+    made = store.relation_single_user(slot, "material", "Wood.Chair002")
+    assert (made["root"], made["name"], made["rna_type"], made["copied"]) == ("materials", "Wood.Chair002", "Material", True), made
+    assert store._resolve(made["ref"])[3] == bpy.data.objects["Chair.002"].material_slots[0].material
+    store.property_set(base_color_ref("Wood.Chair002"), "default_value", RED)
+    assert base_color("Chair.002") == RED
+    assert base_color("Chair.001") == base_color("Chair.003") == [0.8, 0.8, 0.8, 1.0]
+    after = entries()
+    changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    assert changed == {("materials", "Wood.Chair002"), ("objects", "Chair.002")}, sorted(changed)
+
+    # Object data, which relation.set cannot reassign.
+    build()
+    made = store.relation_single_user(ref("objects", "Chair.001"), "data", "ChairMesh.One")
+    assert made["root"] == "meshes" and bpy.data.objects["Chair.001"].data.name == "ChairMesh.One"
+    assert {bpy.data.objects[name].data.name for name in CHAIRS[1:]} == {"ChairMesh"}
+    store.property_set(ref("meshes", "ChairMesh.One"), "use_auto_texspace", False)
+    # Asking again changes nothing: it already has a single user.
+    again = store.relation_single_user(ref("objects", "Chair.001"), "data", "ChairMesh.Two")
+    assert again["copied"] is False and again["name"] == "ChairMesh.One", again
+    assert bpy.data.meshes.get("ChairMesh.Two") is None
+    expect_error("Conflict", store.relation_single_user, ref("objects", "Chair.002"), "data", "ChairMesh.One")
+    assert bpy.data.objects["Chair.002"].data.name == "ChairMesh"
+
+    # A node group inside each chair's own material, and an action shared by two Objects.
+    build(shared_mesh=False)
+    group = bpy.data.node_groups.new("Weathering", "ShaderNodeTree")
+    for name in CHAIRS[:2]:
+        own = bpy.data.materials["Wood"].copy()
+        own.name = "Wood." + name
+        node = own.node_tree.nodes.new("ShaderNodeGroup")
+        node.name, node.node_tree = "Dirt", group
+        bpy.data.objects[name].data.materials[0] = own
+    for name in CHAIRS[:2]:
+        obj = bpy.data.objects[name]
+        if name == CHAIRS[0]:
+            obj.keyframe_insert("location", frame=1)
+            obj.animation_data.action.name = "Slide"
+        else:
+            obj.animation_data_create().action = bpy.data.actions["Slide"]
+            if hasattr(obj.animation_data, "action_slot"):
+                obj.animation_data.action_slot = bpy.data.actions["Slide"].slots[0]
+    store.changed()
+    tree = child(ref("materials", "Wood.Chair.001"), "node_tree")
+    store.relation_single_user(child(tree, "nodes", "Dirt"), "node_tree", "Weathering.One")
+    assert bpy.data.materials["Wood.Chair.001"].node_tree.nodes["Dirt"].node_tree.name == "Weathering.One"
+    assert bpy.data.materials["Wood.Chair.002"].node_tree.nodes["Dirt"].node_tree.name == "Weathering"
+    store.relation_single_user(child(ref("objects", "Chair.002"), "animation_data"), "action", "Slide.Two")
+    first, second = (bpy.data.objects[name].animation_data for name in CHAIRS[:2])
+    assert (first.action.name, second.action.name) == ("Slide", "Slide.Two")
+    if hasattr(second, "action_slot"):
+        assert second.action_slot is not None and second.action_slot.identifier == first.action_slot.identifier
+
+    # A pointer inside data that several Objects share changes all of them, so it is refused.
+    build()
+    group = bpy.data.node_groups.new("Weathering", "ShaderNodeTree")
+    wood = bpy.data.materials["Wood"]
+    for owner in (wood, bpy.data.materials.new("Other")):
+        owner.use_nodes = True
+        node = owner.node_tree.nodes.new("ShaderNodeGroup")
+        node.name, node.node_tree = "Dirt", group
+    store.changed()
+    dirt = child(child(ref("materials", "Wood"), "node_tree"), "nodes", "Dirt")
+    error = expect_error("Conflict", store.relation_single_user, dirt, "node_tree", "Weathering.Wood")
+    assert error.shared["name"] == "Wood" and bpy.data.node_groups.get("Weathering.Wood") is None, error.shared
+    store.relation_single_user(dirt, "node_tree", "Weathering.Wood", allow_shared=True)
+    assert wood.node_tree.nodes["Dirt"].node_tree.name == "Weathering.Wood"
+    # Only pointers to datablocks that can be copied.
+    expect_error("Unsupported", store.relation_single_user, ref("objects", "Chair.001"), "animation_data", "X")
+    expect_error("NotFound", store.relation_single_user, ref("objects", "Chair.001"), "missing", "X")
+    for action in list(bpy.data.actions):
+        bpy.data.actions.remove(action)
+    print("single user copies: ok")
+
+
 def test_copy_validation():
     build()
     expect_error("Conflict", store.datablock_copy, ref("materials", "Wood"), "Wood")
@@ -251,12 +330,376 @@ def test_message_truncates_names():
     print("message names at most eight objects: ok")
 
 
+def test_failed_single_user_restores_everything():
+    def fail_with(wrong):
+        """Make the store hand `wrong` to the assignment instead of the copy it just made."""
+        copy, root = store.datablock_copy, store._root
+
+        def copy_then_break(reference, name):
+            made = copy(reference, name)
+            real = root(made["root"])
+            store._root = lambda _root: types.SimpleNamespace(
+                get=lambda _name: wrong, remove=lambda _item: real.remove(real[made["name"]]))
+            return made
+
+        store.datablock_copy = copy_then_break
+
+    def heal():
+        del store.datablock_copy, store._root
+
+    # The slot already held a material of its own, hidden while the slot is linked to the Mesh.
+    build()
+    kept = bpy.data.materials.new("Kept")
+    slot = bpy.data.objects["Chair.002"].material_slots[0]
+    slot.link = "OBJECT"
+    slot.material = kept
+    slot.link = "DATA"
+    store.changed()
+    slot_ref = child(ref("objects", "Chair.002"), "material_slots")
+    fail_with(bpy.data.meshes["ChairMesh"])
+    expect_error("InvalidArgument", store.relation_single_user, slot_ref, "material", "Wood.Chair002")
+    heal()
+    slot = bpy.data.objects["Chair.002"].material_slots[0]
+    assert slot.link == "DATA" and slot.material.name == "Wood", (slot.link, slot.material)
+    slot.link = "OBJECT"
+    assert slot.material == kept, slot.material
+    assert bpy.data.materials.get("Wood.Chair002") is None
+
+    # The action goes back together with the slot this Object was using.
+    build()
+    first, second = (bpy.data.objects[name] for name in CHAIRS[:2])
+    first.keyframe_insert("location", frame=1)
+    action = first.animation_data.action
+    second.animation_data_create().action = action
+    if hasattr(second.animation_data, "action_slot"):
+        other = action.slots.new("OBJECT", "Other")
+        second.animation_data.action_slot = other
+        store.changed()
+        empty = bpy.data.actions.new("Empty")
+        fail_with(empty)
+        expect_error("InvalidArgument", store.relation_single_user, child(ref("objects", "Chair.002"), "animation_data"), "action", "Slide.Two")
+        heal()
+        assert second.animation_data.action == action
+        assert second.animation_data.action_slot == other, second.animation_data.action_slot
+    for item in list(bpy.data.actions):
+        bpy.data.actions.remove(item)
+    print("failed single user restores everything: ok")
+
+
+def test_linked_mesh_is_never_written():
+    """A slot of a Mesh linked from another file: the Object keeps the copy, and it survives a save."""
+    build(shared_mesh=False)
+    library = workspace / "library.blend"
+    bpy.data.libraries.write(str(library), {bpy.data.meshes["Chair.001Mesh"]})
+    reset()
+    with bpy.data.libraries.load(str(library), link=True) as (available, loaded):
+        loaded.meshes = list(available.meshes)
+    mesh = loaded.meshes[0]
+    chair = bpy.data.objects.new("Chair.001", mesh)
+    bpy.context.scene.collection.objects.link(chair)
+    # The slot's material is local to this file here, so only the linked Mesh is in question.
+    wood = bpy.data.materials.new("Oak")
+    wood.use_nodes = True
+    mesh.materials[0] = wood
+    wood.use_fake_user = True
+    bpy.data.objects.new("Table", bpy.data.meshes.new("TableMesh")).data.materials.append(wood)
+    store.changed()
+    assert mesh.library is not None and mesh.users == 1 and chair.material_slots[0].link == "DATA"
+
+    # Blender refuses an ordinary assignment through this slot.
+    bpy.data.materials.new("Pine")
+    store.changed()
+    slot = child(ref("objects", "Chair.001"), "material_slots")
+    for options in ({}, {"allow_shared": True}):
+        expect_error("InvalidArgument", store.relation_set, slot, "material", ref("materials", "Pine"), **options)
+    assert mesh.materials[0] == wood
+
+    made = store.relation_single_user(slot, "material", "Oak.Chair001")
+    assert made["copied"] is True, made
+    assert mesh.materials[0] == wood, "the linked Mesh was changed"
+    assert chair.material_slots[0].link == "OBJECT" and chair.material_slots[0].material.name == "Oak.Chair001"
+
+    saved = workspace / "saved.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(saved), copy=True)
+    bpy.ops.wm.open_mainfile(filepath=str(saved), load_ui=False)
+    store.changed()
+    reopened = bpy.data.objects["Chair.001"]
+    assert reopened.data.library is not None
+    assert reopened.material_slots[0].material.name == "Oak.Chair001", reopened.material_slots[0].material
+    print("linked mesh is never written: ok")
+
+
+def build_rigs():
+    """Two rigs that share one Armature, and two crates that share one Mesh with a vertex group."""
+    build()
+    for armature in list(bpy.data.armatures):
+        bpy.data.armatures.remove(armature)
+    armature = bpy.data.armatures.new("RigData")
+    for name in ("Rig.001", "Rig.002"):
+        bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, armature))
+    bpy.context.view_layer.objects.active = bpy.data.objects["Rig.001"]
+    bpy.ops.object.mode_set(mode="EDIT")
+    for name, z in (("Root", 0.0), ("Head", 1.0)):
+        bone = armature.edit_bones.new(name)
+        bone.head, bone.tail = (0.0, 0.0, z), (0.0, 0.0, z + 1.0)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    armature.collections.new("Deform").assign(armature.bones["Root"])
+    crate = bpy.data.meshes.new("CrateMesh")
+    crate.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+    crate.materials.append(bpy.data.materials["Wood"])
+    for name in ("Crate.001", "Crate.002"):
+        bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, crate))
+    bpy.data.objects["Crate.001"].vertex_groups.new(name="Lid")
+    bpy.context.view_layer.update()
+    store.changed()
+
+
+def pose_bone(name="Head"):
+    return child(child(ref("objects", "Rig.001"), "pose"), "bones", name)
+
+
+def dump(struct, depth=3):
+    """Every scalar that a struct and its own content hold, to notice any change."""
+    values = {}
+    for prop in struct.bl_rna.properties:
+        # Blender 5 picks how an attribute is stored, and reading it can already change that.
+        if prop.identifier in {"rna_type", "id_data", "users", "storage_type"}:
+            continue
+        value = getattr(struct, prop.identifier)
+        if prop.type == "POINTER":
+            if value is not None and depth and not isinstance(value, bpy.types.ID):
+                values[prop.identifier] = dump(value, depth - 1)
+            else:
+                values[prop.identifier] = getattr(value, "name", None)
+        elif prop.type == "COLLECTION":
+            values[prop.identifier] = [
+                item.name if isinstance(item, bpy.types.ID) or not depth else dump(item, depth - 1) for item in value
+            ] if len(value) < 64 else len(value)
+        elif getattr(prop, "is_array", False):
+            values[prop.identifier] = repr([list(row) if hasattr(row, "__len__") else row for row in value])
+        else:
+            values[prop.identifier] = repr(value)
+    if hasattr(struct, "keys"):
+        try:
+            values["custom"] = {key: repr(struct[key]) for key in struct.keys()}
+        except TypeError:
+            pass
+    return values
+
+
+def another(prop, value):
+    if prop.type == "BOOLEAN":
+        return [not entry for entry in value] if prop.is_array else not value
+    if prop.type in {"INT", "FLOAT"} and not (prop.is_array and prop.array_dimensions[1]):
+        change = lambda entry: entry + 1 if entry + 1 <= prop.hard_max else entry - 1
+        return [change(entry) for entry in value] if prop.is_array else change(value)
+    if prop.type == "ENUM" and not prop.is_enum_flag:
+        return next((item.identifier for item in prop.enum_items if item.identifier != value), value)
+    return "Other" if prop.type == "STRING" else None
+
+
+def test_writes_through_an_object_stay_guarded():
+    """An Object also shows content of the data it uses; changing it there changes every user."""
+    build_rigs()
+    armature, crate = bpy.data.armatures["RigData"], bpy.data.meshes["CrateMesh"]
+    before = dump(armature), dump(crate)
+    bone = lambda: child(pose_bone(), "bone")
+    lid = lambda: child(ref("objects", "Crate.001"), "vertex_groups", "Lid")
+    error = expect_error("Conflict", store.property_set, bone(), "use_relative_parent", True)
+    assert error.shared == {
+        "rna_type": "Armature", "name": "RigData", "objects": ["Rig.001", "Rig.002"], "count": 2,
+        "complete": True, "hint": "object_data",
+    }, error.shared
+    expect_error("Conflict", store.property_reset, bone(), "use_relative_parent")
+    expect_error("Conflict", store.custom_set, bone(), "note", "x")
+    expect_error("Conflict", store.custom_remove, bone(), "note")
+    expect_error("Conflict", store.rename, bone(), "Skull")
+    expect_error("Conflict", store.rename, pose_bone(), "Skull")
+    expect_error("Conflict", store.rename, child(child(pose_bone("Root"), "bone"), "collections", "Deform"), "Control")
+    expect_error("Conflict", store.rename, lid(), "Top")
+    expect_error("Conflict", store.property_set, lid(), "lock_weight", True)
+    for name in ("use_mesh_mirror_x", "use_mesh_mirror_y", "use_mesh_mirror_z", "use_mesh_mirror_vertex_groups"):
+        error = expect_error("Conflict", store.property_set, ref("objects", "Crate.001"), name, not getattr(crate, name.replace("mesh_", "")))
+        assert error.shared["name"] == "CrateMesh" and error.shared["hint"] == "object_data", error.shared
+    bpy.data.materials.new("Paint")
+    store.changed()
+    error = expect_error("Conflict", store.relation_set, ref("objects", "Crate.001"), "active_material", ref("materials", "Paint"))
+    assert error.shared["name"] == "CrateMesh" and error.shared["hint"] == "slot_link", error.shared
+    assert (dump(armature), dump(crate)) == before
+    expect_error("InvalidArgument", store.rename, lid(), "Top", allow_shared="yes")
+
+    # What belongs to the Object itself is written without a refusal.
+    store.property_set(pose_bone(), "location", [0.0, 0.5, 0.0])
+    store.custom_set(pose_bone(), "note", "mine")
+    store.custom_remove(pose_bone(), "note")
+    store.custom_set(ref("objects", "Crate.001"), "note", "mine")
+    store.rename(ref("objects", "Crate.001"), "Crate.One")
+    store.rename(ref("objects", "Crate.One"), "Crate.001")
+    store.property_set(child(ref("objects", "Crate.001"), "material_slots"), "link", "OBJECT")
+    store.relation_set(ref("objects", "Crate.001"), "active_material", ref("materials", "Paint"))
+    assert [slot.name for slot in bpy.data.objects["Crate.002"].material_slots] == ["Wood"]
+    assert (dump(armature), dump(crate)) == before
+
+    # Naming the shared datablock itself is a clear choice, as is allow_shared.
+    store.rename(ref("materials", "Wood"), "Oak")
+    store.custom_set(ref("materials", "Oak"), "supplier", "Mill")
+    store.rename(child(child(ref("materials", "Oak"), "node_tree"), "nodes", "Principled BSDF"), "Surface")
+    store.rename(lid(), "Top", allow_shared=True)
+    assert bpy.data.objects["Crate.002"].vertex_groups[0].name == "Top"
+
+    # With data of its own, the same Object needs no flag.
+    store.relation_single_user(ref("objects", "Rig.001"), "data", "RigData.One")
+    store.relation_single_user(ref("objects", "Crate.001"), "data", "CrateMesh.One")
+    store.rename(pose_bone(), "Skull")
+    store.property_set(child(pose_bone("Skull"), "bone"), "use_relative_parent", True)
+    store.rename(child(ref("objects", "Crate.001"), "vertex_groups", "Top"), "Mine")
+    assert [bone.name for bone in armature.bones] == ["Root", "Head"], [bone.name for bone in armature.bones]
+    assert bpy.data.objects["Crate.002"].vertex_groups[0].name == "Top"
+    print("writes through an object: ok")
+
+
+def test_every_property_of_an_object_spares_shared_data():
+    """Try each property an Object and its parts offer; the data that others use must not change."""
+    build_rigs()
+    armature, crate = bpy.data.armatures["RigData"], bpy.data.meshes["CrateMesh"]
+    before = dump(armature), dump(crate)
+    places = {
+        "crate": lambda: ref("objects", "Crate.001"),
+        "vertex group": lambda: child(ref("objects", "Crate.001"), "vertex_groups"),
+        "material slot": lambda: child(ref("objects", "Crate.001"), "material_slots"),
+        "rig": lambda: ref("objects", "Rig.001"),
+        "pose": lambda: child(ref("objects", "Rig.001"), "pose"),
+        "pose bone": lambda: pose_bone(),
+        "bone": lambda: child(pose_bone(), "bone"),
+        "bone color": lambda: child(child(pose_bone(), "bone"), "color"),
+    }
+    done = refused = 0
+    for label, place in places.items():
+        struct = store._resolve(place())[3]
+        for prop in list(struct.bl_rna.properties):
+            if prop.type in {"POINTER", "COLLECTION"} or prop.identifier in {"rna_type", "name"}:
+                continue
+            struct = store._resolve(place())[3]
+            try:
+                store.property_set(place(), prop.identifier, another(prop, getattr(struct, prop.identifier)))
+                done += 1
+            except semantic.SemanticError:
+                refused += 1
+            assert (dump(armature), dump(crate)) == before, f"{label}: {prop.identifier} changed data that others use"
+    assert done > 60 and refused > 60, (done, refused)
+    print(f"every property of an object ({done} written, {refused} refused): ok")
+
+
+def test_geometry_structure_is_not_written_number_by_number():
+    build_rigs()
+    crate = bpy.data.meshes["CrateMesh"]
+    mesh = lambda: ref("meshes", "CrateMesh")
+    before = dump(crate)
+    for relation, name, value in (
+        ("polygons", "loop_start", 1), ("polygons", "loop_total", 3), ("polygons", "vertices", [0, 1, 2, 2]),
+        ("loops", "vertex_index", 9), ("loops", "edge_index", 9), ("edges", "vertices", [0, 9]),
+    ):
+        expect_error("Unsupported", store.property_set, child(mesh(), relation), name, value, allow_shared=True)
+        expect_error("Unsupported", store.property_reset, child(mesh(), relation), name, allow_shared=True)
+    for attribute in (".edge_verts", ".corner_vert", ".corner_edge"):
+        value = child(child(mesh(), "attributes", attribute), "data")
+        wrong = [0, 9] if attribute == ".edge_verts" else 9
+        expect_error("Unsupported", store.property_set, value, "value", wrong, allow_shared=True)
+    assert dump(crate) == before and not crate.validate()
+
+    curves = bpy.data.hair_curves.new("Fur")
+    curves.add_curves([4, 4])
+    store.changed()
+    offsets = child(ref("hair_curves", "Fur"), "curve_offset_data")
+    expect_error("Unsupported", store.property_set, offsets, "value", 9)
+    assert [offset.value for offset in curves.curve_offset_data] == [0, 4, 8]
+    # The type of each curve also decides which numbers Blender keeps for it. The others have a range.
+    store.hair_curves_set_types(ref("hair_curves", "Fur"), "NURBS", [0, 1])
+    value = lambda name: child(child(ref("hair_curves", "Fur"), "attributes", name), "data")
+    before = [item.value for item in curves.attributes["curve_type"].data]
+    for number in (0, 9, -1):
+        expect_error("Unsupported", store.property_set, value("curve_type"), "value", number)
+    expect_error("Unsupported", store.property_reset, value("curve_type"), "value")
+    assert [item.value for item in curves.attributes["curve_type"].data] == before
+    for name, kind, good, wrong in (
+        ("nurbs_order", "INT8", 4, (-1, 0, 100)), ("knots_mode", "INT8", 2, (-1, 4)), ("resolution", "INT", 24, (-1, 0, 2**31 - 1)),
+    ):
+        if curves.attributes.get(name) is None:
+            curves.attributes.new(name, kind, "CURVE")
+        store.changed()
+        store.property_set(value(name), "value", good)
+        for number in wrong:
+            expect_error("InvalidArgument", store.property_set, value(name), "value", number)
+        assert curves.attributes[name].data[0].value == good
+    curves.attributes.remove(curves.attributes["knots_mode"])
+    curves.attributes.new("mine", "INT8", "CURVE")
+    store.changed()
+    mine = child(ref("hair_curves", "Fur"), "attributes", "mine")
+    for name in ("curve_type", "knots_mode"):
+        expect_error("Unsupported", store.rename, mine, name)
+        expect_error("Unsupported", store.property_set, mine, "name", name)
+    store.rename(mine, "yours")
+    assert curves.attributes.get("yours") is not None and curves.attributes.get("knots_mode") is None
+
+    # Ordinary content of the same parts is still written.
+    store.property_set(child(mesh(), "polygons"), "use_smooth", True, allow_shared=True)
+    store.property_set(child(mesh(), "vertices"), "co", [0.0, 0.0, 0.5], allow_shared=True)
+    crate.attributes.new("wear", "INT", "POINT")
+    store.changed()
+    store.property_set(child(child(mesh(), "attributes", "wear"), "data"), "value", 7, allow_shared=True)
+    assert crate.attributes["wear"].data[0].value == 7
+    bpy.data.hair_curves.remove(curves)
+    store.changed()
+    print("geometry structure: ok")
+
+
+def test_linked_data_is_not_changed_through_an_object():
+    build_rigs()
+    library = workspace / "rigs.blend"
+    bpy.data.libraries.write(str(library), {bpy.data.armatures["RigData"], bpy.data.objects["Crate.001"]})
+    reset()
+    bpy.data.armatures.remove(bpy.data.armatures["RigData"])
+    with bpy.data.libraries.load(str(library), link=True) as (available, loaded):
+        loaded.armatures, loaded.meshes = ["RigData"], ["CrateMesh"]
+    armature, crate = loaded.armatures[0], loaded.meshes[0]
+    for name, data in (("Rig.001", armature), ("Crate.001", crate)):
+        bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, data))
+    bpy.data.materials.new("Paint")
+    bpy.context.view_layer.update()
+    store.changed()
+    assert armature.library is not None and crate.library is not None
+    before = dump(armature), dump(crate)
+    box = lambda: ref("objects", "Crate.001")
+    lid = lambda: child(box(), "vertex_groups", "Lid")
+    denied = lambda *call: expect_error("PolicyDenied", *call)
+    denied(store.rename, pose_bone(), "Skull")
+    denied(store.property_set, box(), "use_mesh_mirror_x", True)
+    denied(store.rename, lid(), "Top")
+    denied(store.property_set, lid(), "lock_weight", True)
+    denied(store.vertex_group_add, box(), "New")
+    denied(store.vertex_group_remove, lid())
+    denied(store.shape_key_add, box(), "Open")
+    assert (dump(armature), dump(crate)) == before
+    store.property_set(pose_bone(), "location", [0.0, 0.5, 0.0])
+    store.property_set(box(), "location", [1.0, 0.0, 0.0])
+    store.modifier_add(box(), "Bevel", "BEVEL")
+    assert (dump(armature), dump(crate)) == before
+    print("linked data through an object: ok")
+
+
 test_shared_material_refused_with_names()
 test_allow_shared_changes_all()
 test_copy_and_object_slot_changes_one_object()
+test_single_user_gives_one_user_its_own_copy()
 test_copy_validation()
 test_shared_mesh_refused()
 test_single_user_material_allowed()
 test_shared_node_group_counts_objects()
 test_message_truncates_names()
+test_failed_single_user_restores_everything()
+test_linked_mesh_is_never_written()
+test_writes_through_an_object_stay_guarded()
+test_every_property_of_an_object_spares_shared_data()
+test_geometry_structure_is_not_written_number_by_number()
+test_linked_data_is_not_changed_through_an_object()
 print("blender shared data oracle: ok")

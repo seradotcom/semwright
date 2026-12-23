@@ -8,6 +8,7 @@
 //! Acting on the controls of one running app through its accessibility tree (see
 //! [`UI_ACTION_COMMANDS`]) is grantable only when pinned to that app's process.
 //! Nothing in the wire protocol can create, extend or inspect a grant.
+use crate::app_permission::{AppAuthorization, AppPermissions, AppRequest, ApprovedAccess};
 use semwright_types::{Error, Result, Risk, unique_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -458,6 +459,7 @@ fn rank(risk: Risk) -> Option<u8> {
 pub struct GrantStore {
     config: SessionGrantConfig,
     grants: Vec<Grant>,
+    apps: AppPermissions,
     idle_held: bool,
 }
 impl GrantStore {
@@ -465,6 +467,7 @@ impl GrantStore {
         Self {
             config,
             grants: Vec::new(),
+            apps: AppPermissions::default(),
             idle_held: false,
         }
     }
@@ -514,6 +517,29 @@ impl GrantStore {
             idle_seconds,
             app_actions: request.target.is_some() && is_ui_action(request.command),
         })
+    }
+    /// Whether the owner's limits let a question offer an application permission.
+    pub fn offers_apps(&self) -> bool {
+        self.config.enabled
+    }
+    /// Decide whether the owner's answer for this application covers the operation.
+    pub fn authorize_app(&mut self, request: &AppRequest<'_>, now: Instant) -> AppAuthorization {
+        if !self.config.enabled {
+            return AppAuthorization::NotCovered;
+        }
+        self.apps
+            .authorize(request, self.config.max_operations_per_minute, now)
+    }
+    /// Keep the owner's answer for this application.
+    pub fn issue_app(
+        &mut self,
+        request: &AppRequest<'_>,
+        access: ApprovedAccess,
+        now: Instant,
+    ) -> Option<String> {
+        self.config
+            .enabled
+            .then(|| self.apps.issue(request, access, now))
     }
     /// Decide whether an existing grant covers `request`, consuming budget when it does.
     pub fn authorize(&mut self, request: &GrantRequest<'_>, now: Instant) -> Authorization {
@@ -621,7 +647,14 @@ impl GrantStore {
         ok: bool,
         outcome_known: bool,
     ) -> Option<&'static str> {
-        let index = self.grants.iter().position(|entry| entry.id == grant)?;
+        let Some(index) = self.grants.iter().position(|entry| entry.id == grant) else {
+            return self.apps.record_outcome(
+                grant,
+                ok,
+                outcome_known,
+                self.config.max_consecutive_failures,
+            );
+        };
         let entry = &mut self.grants[index];
         let reason = if !outcome_known {
             Some("operation outcome is uncertain")
@@ -646,10 +679,15 @@ impl GrantStore {
         self.grants = kept;
         ended.into_iter().map(|grant| grant.id).collect()
     }
+    /// The task is over and its client is still there. Grants have an idle limit of their own; what
+    /// the owner allowed in an application has none.
+    pub fn end_task(&mut self, session: &str) -> usize {
+        self.apps.revoke_session(session)
+    }
     pub fn revoke_session(&mut self, session: &str) -> usize {
         let before = self.grants.len();
         self.grants.retain(|grant| grant.session != session);
-        before - self.grants.len()
+        before - self.grants.len() + self.apps.revoke_session(session)
     }
 }
 
