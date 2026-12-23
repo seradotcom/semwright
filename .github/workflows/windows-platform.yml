@@ -14,6 +14,7 @@ on:
       - 'crates/mcp/**'
       - 'crates/tui/**'
       - 'crates/driver-host/**'
+      - 'crates/federation/**'
       - 'crates/plugin-host/**'
       - 'fixtures/windows-uia/**'
       - 'docs/windows/**'
@@ -598,6 +599,8 @@ jobs:
         run: cargo test --locked -p semwright-plugin-host --features test-tools --test windows_secure_host -- --nocapture
       - name: Secure Windows external MCP authority
         run: cargo test --locked -p semwright-federation --test windows_secure_stdio -- --nocapture
+      - name: Remote MCP upstreams, tool reviews and owner-only tokens
+        run: cargo test --locked -p semwright-federation --lib --test remote -- --nocapture
       - name: Native Windows docs
         run: |
           set -euo pipefail
