@@ -439,6 +439,20 @@ fn write_settings(root: &Path, expected: &str, content: &str) -> Result<()> {
 /// writes beside scripts are not part of an add-on.
 type Tree = BTreeMap<String, String>;
 
+/// SHA-256 of a file of the add-on. Git may turn its line endings into those of the platform when
+/// a project that contains the add-on is shared, and that is not an edit.
+fn text_digest(content: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    let mut rest = content;
+    while let Some(at) = rest.windows(2).position(|pair| pair == b"\r\n") {
+        digest.update(&rest[..at]);
+        digest.update(b"\n");
+        rest = &rest[at + 2..];
+    }
+    digest.update(rest);
+    hex::encode(digest.finalize())
+}
+
 fn read_tree(folder: &Path) -> Result<Tree> {
     let mut tree = Tree::new();
     let mut pending = vec![(folder.to_path_buf(), String::new())];
@@ -461,7 +475,7 @@ fn read_tree(folder: &Path) -> Result<Tree> {
                         format!("{} is not the Semwright add-on", folder.display()),
                     ));
                 }
-                tree.insert(name, sha256(&std::fs::read(entry.path())?));
+                tree.insert(name, text_digest(&std::fs::read(entry.path())?));
             }
         }
     }
@@ -479,7 +493,7 @@ fn tree_digest(tree: &Tree) -> String {
 fn embedded_tree() -> Tree {
     ADDON_FILES
         .iter()
-        .map(|(name, content)| ((*name).to_owned(), sha256(content.as_bytes())))
+        .map(|(name, content)| ((*name).to_owned(), text_digest(content.as_bytes())))
         .collect()
 }
 
@@ -961,6 +975,27 @@ mod tests {
         let done = undo(&root, &record, &backups).unwrap();
         assert!(done.settings_exact && !done.addon_removed);
         assert_eq!(snapshot(&root), shared);
+    }
+
+    #[test]
+    fn line_endings_are_not_an_edit() {
+        // Every build carries the same bytes; see .gitattributes.
+        for (name, content) in ADDON_FILES {
+            assert!(!content.contains('\r'), "{name}");
+        }
+        let (_temp, root, backups) = scratch(HEADER);
+        connect(&root, None, &backups, false);
+        for (name, content) in ADDON_FILES {
+            let path = addon_folder(&root).join(name);
+            std::fs::write(path, content.replace('\n', "\r\n")).unwrap();
+        }
+        assert_eq!(addon_state(&root, None).unwrap(), Addon::Current);
+        let shared = snapshot(&root);
+        connect(&root, None, &backups, false);
+        assert_eq!(snapshot(&root), shared);
+        let plugin = addon_folder(&root).join("plugin.gd");
+        std::fs::write(plugin, "# edited\r\n").unwrap();
+        assert_eq!(addon_state(&root, None).unwrap(), Addon::Different);
     }
 
     #[test]

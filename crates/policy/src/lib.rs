@@ -139,6 +139,37 @@ pub struct PolicyConfig {
     #[serde(default)]
     pub session_grants: SessionGrantConfig,
 }
+impl PolicyConfig {
+    /// The first grant that opens a `driver_only` folder to generic commands, because it is that
+    /// folder or lies above or inside it, and the reserved grant it opens. `resolve` gives the
+    /// real path of a grant. Reserved grants may overlap each other.
+    pub fn opened_driver_grant(
+        &self,
+        resolve: impl Fn(&std::path::Path) -> Result<PathBuf>,
+    ) -> Result<Option<(&FilesystemGrant, &FilesystemGrant)>> {
+        if self.driver_only.is_empty() {
+            return Ok(None);
+        }
+        let mut reserved = Vec::new();
+        let mut open = Vec::new();
+        for grant in &self.filesystem {
+            let root = resolve(&grant.path)?;
+            if self.driver_only.contains(&grant.name) {
+                reserved.push((grant, root));
+            } else {
+                open.push((grant, root));
+            }
+        }
+        for (grant, root) in &open {
+            for (kept, folder) in &reserved {
+                if root.starts_with(folder) || folder.starts_with(root) {
+                    return Ok(Some((grant, kept)));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,

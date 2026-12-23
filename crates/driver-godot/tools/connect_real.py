@@ -208,6 +208,20 @@ def main():
             assert snapshot(project) == before, "disconnecting left a change behind"
             assert semwright("godot", "status")["projects"] == []
             assert not private.exists()
+
+            # A connection whose project cannot be read is taken back as a whole.
+            if not WINDOWS:
+                locked = project / "locked"
+                locked.mkdir()
+                locked.chmod(0)
+                try:
+                    semwright(*connect, "--yes", fails="The connection was undone")
+                finally:
+                    locked.chmod(0o700)
+                    locked.rmdir()
+                assert snapshot(project) == before, "a failed connection left a change behind"
+                assert semwright("godot", "status")["projects"] == []
+                assert not private.exists()
             print("connect_real=PASS")
         except BaseException:
             explain(runtime, private, project)
