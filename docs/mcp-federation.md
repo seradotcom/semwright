@@ -60,17 +60,22 @@ semwright mcp upstream doctor linear
   desktop applications usually serve plain `http`. URLs with credentials or fragments are refused.
 - Certificates are checked against the operating system's store.
 - No redirect is followed, so requests and the token only ever go to the configured origin.
-- A bearer token is stored in `mcp-upstream-secrets/<name>.token` next to the registry, an
-  owner-only file. It is never written to the registry, shown in output or recorded in audit.
+- A bearer token is stored in `mcp-upstream-secrets/<name>.token` next to the registry. The
+  file and its folder are owner-only; on Windows the system account also has access. It is never
+  written to the registry, shown in output or recorded in audit. Pipe the token in: a terminal
+  shows what you paste.
 - The broker connects each enabled remote server in the background. When the server is not
   running, the broker starts anyway and retries with backoff up to once a minute; after a
-  disconnect it removes the stale provider and reconnects. Each reconnection is a new MCP session
+  disconnect, or after it refuses a tool list the server sent, it removes the stale provider and
+  reconnects. Each reconnection is a new MCP session
   and its tools are checked against the reviews again. Calls are never replayed.
-- Right before each call, Semwright lists the server's tools again. If the server ended the session,
+- Right before each call, Semwright asks the server for its tools again, even when the server says
+  the previous list may be reused. If the server ended the session,
   as after a restart, nothing is sent and Semwright connects from the start. If the tool's
   definition changed, nothing is sent and the tool asks every time until you review it again. This
   also covers servers that do not use sessions, except that their reported name is checked only when
-  Semwright connects.
+  Semwright connects. Such a server could still be replaced in the short moment between the check
+  and the call.
 - Commands show URLs with their query values hidden, because some services put a key there. The
   registry file keeps the full URL.
 - Provenance reports the origin as `remote-mcp:<scheme>://<host>:<port>`.
@@ -108,13 +113,15 @@ semwright mcp upstream review figma --set get_screenshot=read_only --forget run_
 Suggestions come from the annotations and the tool's shape: `readOnlyHint` suggests `read_only`;
 `destructiveHint: false` suggests `mutating`; a change without that hint suggests `destructive`
 (the MCP default); no annotations means no suggestion. A tool whose name or argument names mention
-code, scripts, commands or evaluation is suggested as `code_execution` whatever its annotations
+code, scripts, commands, terminals, SQL or evaluation is suggested as `code_execution` whatever its annotations
 say. Review such tools as `code_execution`, never lower: approving a code tool approves code, not
 effects (see the governed Blender tools below).
 
 A review is stored in the owner registry with a SHA-256 fingerprint of the tool's name, title,
 description, input and output schemas and annotations (not its icons or `_meta`). When any of it
-changes, the review stops applying and the tool asks every time until it is reviewed again.
+changes, the review stops applying and the tool asks every time until it is reviewed again. The
+review covers the whole description; the commands show its first 400 characters and say when it is
+longer.
 
 A review covers what the server says about a tool, not what the tool does: a server can keep the
 same definition and behave differently. A `read_only` tool also sends its arguments to the server

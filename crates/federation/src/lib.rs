@@ -6,7 +6,7 @@ use async_trait::async_trait;
 pub use remote::{RemoteAuth, RemoteUpstreamConfig, validate_remote_url};
 pub use review::{ReviewStatus, ReviewedRisk, ToolReport, ToolReview};
 use rmcp::{
-    ClientHandler, RoleClient, ServiceExt,
+    ClientCacheConfig, ClientHandler, RoleClient, ServiceExt,
     model::{
         CallToolRequest, CallToolRequestParams, ClientRequest, PaginatedRequestParams, ServerResult,
     },
@@ -506,6 +506,14 @@ fn check_server_identity(
     Ok((server_info.name.clone(), server_info.version.clone()))
 }
 
+/// Turn off the library's response cache, which is on by default. It would answer
+/// `tools/list` from memory for as long as the server's `ttlMs` says, and with an expired
+/// list when the server is down, so a changed tool could run under its old review.
+async fn always_ask_the_server(peer: &Peer<RoleClient>) {
+    peer.set_response_cache_config(ClientCacheConfig::disabled())
+        .await;
+}
+
 /// Build the HTTP client used for remote upstreams: the operating system's certificate
 /// store, no redirects at all (a moved endpoint is an owner decision, not a server's), and
 /// bounded connection setup.
@@ -556,6 +564,7 @@ impl ExternalMcpProvider {
                 )
             })?;
         let peer = service.peer().clone();
+        always_ask_the_server(&peer).await;
         let (server_name, server_version) = check_server_identity(
             &peer,
             config.expected_name.as_ref(),
@@ -641,6 +650,7 @@ impl ExternalMcpProvider {
                 )
             })?;
         let peer = service.peer().clone();
+        always_ask_the_server(&peer).await;
         let (server_name, server_version) = check_server_identity(
             &peer,
             config.expected_name.as_ref(),
@@ -1008,11 +1018,11 @@ impl Provider for ExternalMcpProvider {
     }
 
     async fn capabilities(&self) -> Result<Vec<ProvidedCapability>> {
-        let refreshed = self.refresh_tools().await;
-        if refreshed.is_err() {
-            self.disconnect_remote();
-        }
-        refreshed
+        self.refresh_tools().await
+    }
+
+    fn invalidated(&self) {
+        self.disconnect_remote();
     }
 
     async fn probe(&self) -> Vec<Feature> {

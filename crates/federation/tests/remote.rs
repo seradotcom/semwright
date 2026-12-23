@@ -35,6 +35,8 @@ struct Upstream {
     calls: Arc<AtomicUsize>,
     /// Serve a `list_layers` whose definition differs from the one the owner reviewed.
     changed: bool,
+    /// How long the server says its tool list may be reused, in milliseconds.
+    ttl_ms: Option<u64>,
 }
 
 fn object(value: Value) -> Arc<serde_json::Map<String, Value>> {
@@ -109,6 +111,21 @@ async fn serve(upstream: Upstream, token: Option<&'static str>) -> String {
     format!("http://{address}/mcp")
 }
 
+type HttpResponse =
+    hyper::Response<http_body_util::combinators::BoxBody<hyper::body::Bytes, Infallible>>;
+
+/// Add `ttlMs` to a tool list. The library's own server leaves it out for clients that
+/// negotiate an older protocol version, but its client honours it from any server.
+async fn with_ttl(response: HttpResponse, ttl_ms: u64) -> HttpResponse {
+    use http_body_util::BodyExt;
+    let (mut head, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let body = body.replace("\"tools\":[", &format!("\"ttlMs\":{ttl_ms},\"tools\":["));
+    head.headers.remove(hyper::header::CONTENT_LENGTH);
+    hyper::Response::from_parts(head, http_body_util::Full::new(body.into()).boxed())
+}
+
 /// Accept connections until dropped, which also closes them, like a server that stops.
 async fn serve_on(
     listener: tokio::net::TcpListener,
@@ -116,6 +133,7 @@ async fn serve_on(
     token: Option<&'static str>,
     sessions: bool,
 ) {
+    let ttl_ms = upstream.ttl_ms;
     let service = StreamableHttpService::new(
         move || Ok(upstream.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -147,7 +165,12 @@ async fn serve_on(
                                 .unwrap();
                             return Ok::<_, Infallible>(response);
                         }
-                        tower_service::Service::call(&mut service, request).await
+                        let posted = request.method() == hyper::Method::POST;
+                        let response = tower_service::Service::call(&mut service, request).await?;
+                        Ok(match ttl_ms {
+                            Some(ttl_ms) if posted => with_ttl(response, ttl_ms).await,
+                            _ => response,
+                        })
                     }
                 },
             );
@@ -361,11 +384,14 @@ async fn server_identity_pins_and_url_rules_are_enforced() {
 
 /// A tool the owner reviewed as read-only, on a server that is replaced on the same port by
 /// one that describes that tool differently. The changed tool must never run unasked.
-async fn changed_tool_asks_after_a_restart(sessions: bool) {
+async fn changed_tool_asks_after_a_restart(sessions: bool, ttl_ms: Option<u64>) {
     let listener = listen("127.0.0.1:0").await;
     let address = listener.local_addr().unwrap().to_string();
     let url = format!("http://{address}/mcp");
-    let before = Upstream::default();
+    let before = Upstream {
+        ttl_ms,
+        ..Upstream::default()
+    };
     let server = tokio::spawn(serve_on(listener, before.clone(), None, sessions));
 
     let mut reviewed = config(url, RemoteAuth::None);
@@ -392,6 +418,7 @@ async fn changed_tool_asks_after_a_restart(sessions: bool) {
     let _ = server.await;
     let after = Upstream {
         changed: true,
+        ttl_ms,
         ..Upstream::default()
     };
     let listener = listen(&address).await;
@@ -438,10 +465,53 @@ async fn changed_tool_asks_after_a_restart(sessions: bool) {
 
 #[tokio::test]
 async fn a_restarted_server_is_reviewed_again_before_any_call() {
-    changed_tool_asks_after_a_restart(true).await;
+    changed_tool_asks_after_a_restart(true, None).await;
 }
 
 #[tokio::test]
 async fn a_restarted_server_without_sessions_is_reviewed_again_before_any_call() {
-    changed_tool_asks_after_a_restart(false).await;
+    changed_tool_asks_after_a_restart(false, None).await;
+}
+
+const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[tokio::test]
+async fn a_tool_list_the_server_calls_reusable_is_still_checked_before_any_call() {
+    changed_tool_asks_after_a_restart(true, Some(ONE_DAY_MS)).await;
+}
+
+#[tokio::test]
+async fn a_reusable_list_without_sessions_is_still_checked_before_any_call() {
+    changed_tool_asks_after_a_restart(false, Some(ONE_DAY_MS)).await;
+}
+
+#[tokio::test]
+async fn an_expired_list_is_not_used_when_the_server_is_down() {
+    let listener = listen("127.0.0.1:0").await;
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let upstream = Upstream {
+        ttl_ms: Some(1),
+        ..Upstream::default()
+    };
+    let server = tokio::spawn(serve_on(listener, upstream, None, false));
+    let provider = ExternalMcpProvider::connect_remote(config(url, RemoteAuth::None), None)
+        .await
+        .unwrap();
+    let command = names(&provider).await[0].1.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let broker = broker(&dir, Arc::new(Recorder::default()));
+    broker.mount_provider(provider.clone()).await.unwrap();
+
+    server.abort();
+    let _ = server.await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = run(&broker, &command).await.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.closed().unwrap().cancelled(),
+    )
+    .await
+    .expect("a server that is down closes the provider");
+    broker.shutdown().await;
 }
