@@ -92,6 +92,9 @@ impl ServerClock {
     }
 }
 
+/// Activity this soon after Semwright's own input is not taken for a person's.
+const OWN_INPUT_WINDOW: Duration = Duration::from_millis(600);
+
 /// How the server wants pixels: 32 bits each, with these channel positions.
 #[derive(Clone, Copy)]
 struct PixelFormat {
@@ -123,6 +126,8 @@ pub(crate) struct Ui {
     unconfirmed: usize,
     pointer_on_card: bool,
     last_report: Option<Instant>,
+    /// When Semwright last sent input of its own, for desktops that do not say whose it was.
+    own_input: Option<Instant>,
 }
 
 /// Whether the X server runs inside a Wayland desktop. It says so with an extension since
@@ -277,6 +282,7 @@ impl Ui {
             unconfirmed: 0,
             pointer_on_card: false,
             last_report: None,
+            own_input: None,
         })
     }
 
@@ -330,8 +336,27 @@ impl Ui {
                 return Ok(());
             }
             Command::Appearance(appearance) => self.model.set_appearance(appearance),
-            // The server says which device made each event, so own input is already told apart.
-            Command::OwnInput => return Ok(()),
+            Command::OwnInput => {
+                self.own_input = Some(Instant::now());
+                return Ok(());
+            }
+            // Only from desktops where this server does not see all input, nor who made it.
+            Command::Activity => {
+                let own = self.own_input;
+                if !self.pointer_on_card && own.is_none_or(|at| at.elapsed() >= OWN_INPUT_WINDOW) {
+                    (self.events)(DesktopEvent::PersonInput);
+                }
+                return Ok(());
+            }
+            Command::Stop => {
+                (self.events)(DesktopEvent::Stop);
+                return Ok(());
+            }
+            Command::TogglePause => {
+                (self.events)(DesktopEvent::TogglePause);
+                return Ok(());
+            }
+            Command::End => return Ok(()),
         }
         self.draw()
     }

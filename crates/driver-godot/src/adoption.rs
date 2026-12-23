@@ -25,8 +25,10 @@ use std::{
 };
 
 pub const SCHEMA: &str = "semwright-adoption-map/v1";
-pub const DEFAULT_MAX_ENTRIES: usize = 512;
+pub const DEFAULT_MAX_ENTRIES: usize = 128;
 pub const MAX_ENTRIES: usize = 4096;
+/// Keeps a page of entries well inside one driver frame.
+const MAX_PAGE_BYTES: usize = 900_000;
 const MAX_FILES: usize = 20_000;
 const MAX_DEPTH: usize = 32;
 const MAX_PARSE_BYTES: u64 = 2 * 1024 * 1024;
@@ -1398,7 +1400,7 @@ struct AddonSummary {
 
 /// Scan a project root. Never writes; reads at most `MAX_FILES` files and parses text files up
 /// to 2 MiB each.
-pub fn scan(project: &str, root: &Path, max_entries: usize) -> Result<Value> {
+pub fn scan(project: &str, root: &Path, offset: usize, max_entries: usize) -> Result<Value> {
     let root = root.canonicalize()?;
     let project_file = root.join("project.godot");
     if !fs::symlink_metadata(&project_file)
@@ -1630,12 +1632,19 @@ pub fn scan(project: &str, root: &Path, max_entries: usize) -> Result<Value> {
             .then_with(|| a.path.cmp(&b.path))
     });
     let total = entries.len();
-    let omitted = total.saturating_sub(max_entries);
-    let listed = entries
-        .into_iter()
-        .take(max_entries)
-        .map(Entry::into_value)
-        .collect::<Vec<_>>();
+    let mut listed = Vec::new();
+    let mut bytes = 0;
+    for entry in entries.into_iter().skip(offset).take(max_entries) {
+        let value = entry.into_value();
+        bytes += value.to_string().len() + 1;
+        if !listed.is_empty() && bytes > MAX_PAGE_BYTES {
+            break;
+        }
+        listed.push(value);
+    }
+    let end = offset + listed.len();
+    let omitted = total.saturating_sub(end);
+    let next_offset = (omitted > 0 && !listed.is_empty()).then_some(end);
 
     Ok(json!({
         "schema": SCHEMA,
@@ -1659,6 +1668,7 @@ pub fn scan(project: &str, root: &Path, max_entries: usize) -> Result<Value> {
             "protected": protected,
         },
         "omitted": omitted,
+        "next_offset": next_offset,
         "entries": listed,
         "rules": [
             "The scan only reads files; it changed nothing.",
@@ -1980,6 +1990,7 @@ pub fn input_schema() -> Value {
         "additionalProperties": false,
         "properties": {
             "project": {"type": "string", "minLength": 1, "maxLength": 64},
+            "offset": {"type": "integer", "minimum": 0, "maximum": 1_000_000},
             "max_entries": {"type": "integer", "minimum": 1, "maximum": MAX_ENTRIES}
         },
         "required": ["project"]
@@ -2006,7 +2017,7 @@ pub fn output_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["schema", "app", "project", "complete", "engine", "summary", "omitted", "entries", "rules"],
+        "required": ["schema", "app", "project", "complete", "engine", "summary", "omitted", "next_offset", "entries", "rules"],
         "properties": {
             "schema": {"const": SCHEMA},
             "app": {"const": "godot"},
@@ -2028,6 +2039,7 @@ pub fn output_schema() -> Value {
                 }
             },
             "omitted": {"type": "integer", "minimum": 0},
+            "next_offset": {"type": ["integer", "null"], "minimum": 1},
             "entries": {
                 "type": "array",
                 "maxItems": MAX_ENTRIES,

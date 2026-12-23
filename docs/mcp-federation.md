@@ -239,6 +239,10 @@ So a malicious or compromised upstream cannot read the user's files outside its 
 Digest pinning and the per-tool policy are a second layer: they decide which imported tools the
 agent may call, on top of the sandbox that confines the process itself.
 
+**The digest covers one file: the approved program.** When that program is an interpreter, such as
+`node` or `python`, the script it runs and the packages it loads are not checked, so they can change
+after the owner approved the upstream. The sandbox confines the changed script in the same way.
+
 **Residual risk.** If the owner grants an upstream network access, it can still send out whatever
 data the agent hands it or that lives in its declared mounts. Semwright limits what else it can
 reach; it does not make a network-enabled upstream safe. Trust the executables you configure.

@@ -14,7 +14,7 @@ mod mac {
         CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, CGPreflightPostEventAccess,
     };
     use semwright_approval_surface::{
-        CardContent, ClickProof, Desktop, DesktopEvent, with_desktop,
+        CardContent, ClickProof, Desktop, DesktopEvent, Indicator, with_desktop,
     };
     use std::{
         sync::mpsc::{Receiver, channel},
@@ -40,6 +40,8 @@ mod mac {
                 .iter()
                 .filter(|window| window.isVisible())
                 .map(|window| window.frame())
+                // The status icon is in a window too.
+                .filter(|frame| frame.size.width > 200.0)
                 .collect();
             let _ = sender.send(Seen {
                 cards,
@@ -79,7 +81,16 @@ mod mac {
 
     fn check(desktop: &Desktop, events: &Receiver<DesktopEvent>) {
         assert_eq!(desktop.click_proof(), ClickProof::Reported);
-        println!("stop shortcut ready: {}", desktop.shortcut_registered());
+        println!("stop shortcut: {:?}", desktop.shortcut());
+        assert!(desktop.status_icon_placed());
+        for (indicator, paused) in [
+            (Indicator::Idle, false),
+            (Indicator::Working, false),
+            (Indicator::Paused, true),
+            (Indicator::Waiting, false),
+        ] {
+            desktop.set_status("Semwright: checking", indicator, paused);
+        }
         desktop.show_card(
             1,
             CardContent {
@@ -88,6 +99,7 @@ mod mac {
                 program: Some("Notes".into()),
                 buttons: vec!["Approve once".into(), "Decline".into()],
                 primary: Some(0),
+                decline: Some(1),
                 expires_in: Some(Duration::from_secs(300)),
                 ..Default::default()
             },
