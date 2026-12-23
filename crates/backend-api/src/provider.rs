@@ -91,6 +91,10 @@ pub trait Provider: Send + Sync {
     fn closed(&self) -> Option<CancellationToken> {
         None
     }
+    /// The broker ended this connection's use, for example because it refused a new
+    /// capability list. A provider whose owner can connect again closes itself here;
+    /// otherwise it would stay mounted but unusable. Must not block.
+    fn invalidated(&self) {}
     /// Optional backend-owned reduction for `ui.find`. The broker remains authoritative:
     /// it materializes references and reapplies the portable selector to every candidate.
     async fn find_ui_candidates(
