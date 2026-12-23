@@ -996,8 +996,10 @@ impl HostToolExecutor for HostToolBroker {
     }
 }
 
-/// Apply a tool's declared workload. The memory it can write stays at the
-/// driver's own bound, and only the reservation around it grows.
+/// Apply a tool's declared workload. The reservation grows, and the driver's own
+/// bound still applies to memory: private writable memory of each process on
+/// Linux, where shared memory and temporary files are not covered, and committed
+/// memory of the whole process tree on Windows.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn apply_tool_workload(
     limits: Option<&mut ResourceLimits>,

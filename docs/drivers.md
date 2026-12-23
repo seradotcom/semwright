@@ -119,9 +119,16 @@ A Host-mediated tool can declare its own `resources` when it does heavier work t
 as a browser renderer or a video encoder. This workload may widen three limits only: the address
 space it reserves (up to 256 GiB), its CPU seconds and its largest file (up to 64 GiB). Browser
 engines reserve tens of gigabytes of addresses at startup without using them, so the reservation is
-bounded apart from memory: each process can still make writable only the driver's own
-`address_space_bytes`, through `RLIMIT_DATA` on Linux and the Job memory limit on Windows. Open
-files, processes, mounts, network isolation and the wall-clock deadline do not change.
+bounded apart from memory. The memory bound is still the driver's own `address_space_bytes`, but it
+does not cover the same on each system:
+
+- **Linux:** `RLIMIT_DATA` bounds the private writable memory of each process. It does not count
+  shared mappings, which can reach the reserved address space, nor memfd files and files in the
+  sandbox's `/dev/shm` and `/tmp`, which only have the limit of one file's size. All these limits
+  are per process or per file, so none of them caps the total memory of the tool.
+- **Windows:** the Job memory limit bounds the committed memory of the whole process tree.
+
+Open files, processes, mounts, network isolation and the wall-clock deadline do not change.
 
 The manifest defines what the driver needs; it never creates a policy grant. Capability calls
 still pass through the broker's normal risk, confirmation, cancellation and audit path.
