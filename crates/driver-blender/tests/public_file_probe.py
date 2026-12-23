@@ -5,9 +5,11 @@ Run with: blender --background --factory-startup --disable-autoexec --python-exi
     --semantic <semantic.py> --label <name> [--record-only] <file.blend>...
 
 Each file is opened, read three times, read again with the details of every mesh (eight at a
-time, as a plan asks for them), saved to a copy and read once more after reopening the copy. One
-`PUBLIC_FILE_PROBE` JSON line per file records completeness, the gaps the snapshot named, whether
-repeated readings agree, and any exception. With `--record-only` the probe never fails, so it can
+time, as a plan asks for them), saved to a copy next to it and read once more after reopening the
+copy. A second pass reads every file again from a copy this Blender saved, one after another in
+the same session, the way a series of plans does. One `PUBLIC_FILE_PROBE` JSON line per file and
+pass records completeness, the gaps the snapshot named, whether repeated readings agree, what a
+save and reopen changed, and any exception. With `--record-only` the probe never fails, so it can
 describe a driver revision that predates the gap report; otherwise an exception or two readings of
 one unchanged file that disagree fail the run.
 
@@ -50,10 +52,63 @@ def summary(state):
     }
 
 
-failed = False
-for name in options.files:
-    path = Path(name).resolve(strict=True)
-    record = {"label": options.label, "file": path.name, "readings": [], "errors": []}
+def dump(value, path, depth, out):
+    """Plain RNA values under `value`, by path, to name what a digest difference is made of."""
+    rna = getattr(value, "bl_rna", None)
+    if rna is None or depth > 3 or len(out) > 4096:
+        return
+    for prop in rna.properties:
+        identifier = prop.identifier
+        if identifier == "rna_type":
+            continue
+        try:
+            item = getattr(value, identifier)
+        except Exception as error:
+            out[f"{path}.{identifier}"] = f"<{type(error).__name__}>"
+            continue
+        if prop.type == "POINTER":
+            if item is not None and not isinstance(item, bpy.types.ID):
+                dump(item, f"{path}.{identifier}", depth + 1, out)
+            else:
+                out[f"{path}.{identifier}"] = repr(getattr(item, "name", item))
+        elif prop.type == "COLLECTION":
+            out[f"{path}.{identifier}"] = f"<{len(item)} items>"
+        else:
+            out[f"{path}.{identifier}"] = repr(item[:] if hasattr(item, "__len__") and not isinstance(item, str) else item)
+
+
+def raw(entry):
+    """Values and custom properties of one datablock, read without the driver."""
+    item = getattr(bpy.data, entry["root"]).get(entry["name"])
+    out = {}
+    if item is None:
+        return out
+    dump(item, "", 0, out)
+    for key in item.keys():
+        value = item[key]
+        out[f"[{key}]"] = f"{type(value).__name__} {value.to_dict() if hasattr(value, 'to_dict') else value.to_list() if hasattr(value, 'to_list') else value!r}"[:256]
+    return out
+
+
+def changed_ids(before, after):
+    before = {(entry["root"], entry["name"]): entry for entry in before["ids"]}
+    after = {(entry["root"], entry["name"]): entry for entry in after["ids"]}
+    moved = []
+    for key in sorted(set(before) | set(after)):
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        if old is None or new is None:
+            moved.append(f"{key[0]}/{key[1]}: {'added' if old is None else 'removed'}")
+        else:
+            aspects = [aspect for aspect in ("values", "relations", "content", "complete") if old.get(aspect) != new.get(aspect)]
+            moved.append(f"{key[0]}/{key[1]}: {','.join(aspects)}")
+    shared = [{"root": key[0], "name": key[1]} for key in sorted(set(before) & set(after)) if before[key] != after[key]]
+    return moved, shared[:8]
+
+
+def probe(path, label):
+    record = {"label": label, "file": path.name, "readings": [], "errors": []}
     try:
         bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
         readings = [read() for _ in range(3)]
@@ -66,42 +121,43 @@ for name in options.files:
                 record["stable"] = record["stable"] and detailed["ids"] == readings[0]["ids"]
             except Exception as error:
                 record["errors"].append({"step": f"mesh details {start}", "type": type(error).__name__, "message": str(error)[:512]})
-        copy = workspace / f"copy-{path.name}"
+        # Next to the original, so relative paths stay as they are, as when apply saves in place.
+        copy = path.with_name(f"reopened-{path.name}")
         bpy.ops.wm.save_as_mainfile(filepath=str(copy), check_existing=False, copy=True)
+        original_raw = {f"{entry['root']}/{entry['name']}": raw(entry) for entry in readings[0]["ids"]}
         bpy.ops.wm.open_mainfile(filepath=str(copy), load_ui=False)
         reopened = read()
         record["reopened"] = summary(reopened)
         record["reopened_equal"] = reopened["ids"] == readings[0]["ids"]
-        # Which datablocks and which digests a save and reopen changed, to tell them apart.
-        before = {(entry["root"], entry["name"]): entry for entry in readings[0]["ids"]}
-        after = {(entry["root"], entry["name"]): entry for entry in reopened["ids"]}
-        moved = []
-        for key in sorted(set(before) | set(after)):
-            old, new = before.get(key), after.get(key)
-            if old == new:
-                continue
-            if old is None or new is None:
-                moved.append(f"{key[0]}/{key[1]}: {'added' if old is None else 'removed'}")
-            else:
-                aspects = [aspect for aspect in ("values", "relations", "content", "complete") if old.get(aspect) != new.get(aspect)]
-                moved.append(f"{key[0]}/{key[1]}: {','.join(aspects)}")
+        moved, shared = changed_ids(readings[0], reopened)
         record["reopened_changes"] = moved[:16]
-        changed = [{"root": key[0], "name": key[1]} for key in sorted(set(before) & set(after)) if before[key] != after[key]][:8]
-        if changed:
-            reopened_details = read(changed)["details"]
-            bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
-            original_details = read(changed)["details"]
-            fields = []
-            for old, new in zip(original_details, reopened_details):
-                for part in ("properties", "pointers", "collections", "content"):
-                    keys = sorted(key for key in set(old[part]) | set(new[part]) if old[part].get(key) != new[part].get(key))
-                    fields.extend(f"{old['root']}/{old['name']}.{part}.{key}" for key in keys)
-            record["reopened_fields"] = fields[:32]
+        fields = []
+        for entry in shared:
+            key = f"{entry['root']}/{entry['name']}"
+            old, new = original_raw.get(key, {}), raw(entry)
+            fields.extend(f"{key}{name}: {old.get(name)} -> {new.get(name)}"[:300] for name in sorted(set(old) | set(new)) if old.get(name) != new.get(name))
+        record["reopened_fields"] = fields[:32]
     except Exception as error:
         record["errors"].append({"step": "read", "type": type(error).__name__, "message": str(error)[:512], "trace": traceback.format_exc()[-2048:]})
     print("PUBLIC_FILE_PROBE " + json.dumps(record, sort_keys=True), flush=True)
-    if record["errors"] or not record.get("stable", False):
+    return not record["errors"] and record.get("stable", False)
+
+
+failed = False
+paths = [Path(name).resolve(strict=True) for name in options.files]
+for path in paths:
+    failed = not probe(path, options.label) or failed
+# Field reports came from files saved again by the Blender that read them; read those too.
+for path in paths:
+    resaved = path.with_name(f"resaved-{path.name}")
+    try:
+        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
+        bpy.ops.wm.save_as_mainfile(filepath=str(resaved), check_existing=False)
+    except Exception as error:
+        print(f"could not save {path.name} again: {type(error).__name__}", flush=True)
         failed = True
+        continue
+    failed = not probe(resaved, f"{options.label}-resaved") or failed
 
 if failed and not options.record_only:
     raise AssertionError("public file probe found an error or an unstable reading")
