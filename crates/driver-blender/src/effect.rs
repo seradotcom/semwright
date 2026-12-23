@@ -714,11 +714,11 @@ pub struct EffectPlanReport {
 /// Kept in step with what `semantic.py` leaves out on purpose: skipped properties and structs,
 /// derived values, runtime-only flags and images, linked data and the unread roots.
 pub const NOT_OBSERVED: &[&str] = &[
-    "image pixel buffers (Image.pixels)",
+    "image pixel buffers (Image.pixels) and preview thumbnails",
     "runtime-only images (render results, compositor viewers)",
     "data linked from other files",
     "values derived from other state (object and pose bone matrices, object dimensions)",
-    "runtime flags that are not saved (tag, is_runtime_data)",
+    "runtime flags and storage layout that are not authored (tag, is_runtime_data, storage_type)",
     "user interface layout (screens, workspaces, windows)",
 ];
 

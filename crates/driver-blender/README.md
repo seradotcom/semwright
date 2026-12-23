@@ -56,8 +56,9 @@ and target states. A snapshot that could not read everything (a failed read, a v
 represent, a traversal budget, a data root it does not read) is incomplete, and the plan then
 carries a `coverage` entry whose sections name each gap and where it is, up to 16. Text
 datablocks are compared by content only and never become typed changes. Every plan also lists
-in `not_observed` the data no snapshot reads by design (image pixels, runtime-only images, linked
-data, derived values, unsaved runtime flags, user interface layout), so a fully typed plan is not
+in `not_observed` the data no snapshot reads by design (image pixels and previews, runtime-only
+images, linked data, derived values, unauthored runtime flags and storage layout, user interface
+layout), so a fully typed plan is not
 proof that nothing else changed. It
 replaces the session's open document and never writes a file (`mutating`).
 
