@@ -35,6 +35,23 @@
   See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
+- Blender stays open for as long as the client that uses it is connected, and closes when that client
+  ends. Before, Semwright closed it, and lost the changes that were not saved, after 30 quiet
+  minutes, after an hour, or after five minutes of processor time, which a few renders can take. Up
+  to 16 clients can have their own Blender at once, and the same number their own LibreOffice; the
+  limit was two.
+- Blender: when a command is cancelled or takes too long, Blender finishes it and stays open with its
+  document. Before, one Blender that did not answer closed the Blender of every client. An answer
+  over 256 KiB no longer closes it either, and when Blender did close, the next answer says so.
+- Blender stays open with its document when it cannot read or write a file, for example a damaged
+  .blend, a read-only folder or a full disk. Before, a save that failed closed Blender, and lost the
+  work it was meant to keep.
+- A client can send any number of requests. Before, every one after the first 4,096 was refused, the
+  one to save as well. When the broker has no place for another client, it no longer ends a quiet
+  one that has an application open.
+- A permission given for the task ends when its client asks for nothing for 30 minutes, also when the
+  client stays open.
+- LibreOffice: asking for a sheet or cell that does not exist no longer makes LibreOffice start again.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
