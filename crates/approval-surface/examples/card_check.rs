@@ -75,6 +75,7 @@ mod check {
         for (index, mut question) in questions.into_iter().enumerate() {
             let id = index as u64 + 1;
             let buttons = question.buttons.clone();
+            question.decline = Some(buttons.len() - 1);
             question.expires_in = Some(OPEN_FOR);
             println!("card {id}: shown");
             desktop.show_card(id, question, last - index);

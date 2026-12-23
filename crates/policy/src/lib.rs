@@ -1,11 +1,15 @@
 //! Pure authorization decisions plus Linux descriptor-relative filesystem confinement.
 //! Caller-provided backend preferences and confirmation flags never grant authority.
+mod app_permission;
 mod filesystem;
 mod grants;
 mod guarantee;
 pub mod permissions;
 mod project;
 mod project_store;
+pub use app_permission::{
+    APP_PERMISSION_SECONDS, AppAuthorization, AppOffer, AppRequest, ApprovedAccess, app_access,
+};
 pub use filesystem::{Root, validate_relative_path};
 pub use grants::{
     Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
