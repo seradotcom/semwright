@@ -624,6 +624,7 @@ impl HostToolExecutor for HostToolBroker {
         let mut spec = self.template.clone();
         spec.staged_executable = tool.staged.0.clone();
         spec.args = prepared_args;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -721,12 +722,11 @@ impl HostToolExecutor for HostToolBroker {
             Some(limit) => ResourceLimits {
                 open_files: limit.open_files,
                 processes: limit.processes,
-                cpu_seconds: limit
-                    .cpu_seconds
-                    .min(timeout_cpu_seconds)
+                cpu_seconds: tool_cpu_seconds(&limit, timeout_cpu_seconds)
                     .min(remaining_operation_cpu.unwrap_or(u64::MAX)),
                 address_space_bytes: limit.address_space_bytes,
                 file_size_bytes: limit.file_size_bytes,
+                writable_memory_bytes: limit.writable_memory_bytes,
             },
             None => ResourceLimits {
                 open_files: 64,
@@ -734,6 +734,7 @@ impl HostToolExecutor for HostToolBroker {
                 cpu_seconds: timeout_cpu_seconds.min(remaining_operation_cpu.unwrap_or(u64::MAX)),
                 address_space_bytes: 512 * 1024 * 1024,
                 file_size_bytes: 16 * 1024 * 1024,
+                writable_memory_bytes: None,
             },
         });
 
@@ -909,11 +910,9 @@ impl HostToolExecutor for HostToolBroker {
         }
 
         let mut spec = self.template.clone();
-        if let Some(limits) = &mut spec.limits {
-            limits.cpu_seconds = tool_sessions::CPU_SECONDS;
-        }
         spec.staged_executable = tool.staged.0.clone();
         spec.args = prepared_args;
+        apply_session_limits(spec.limits.as_mut(), contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -994,14 +993,72 @@ impl HostToolExecutor for HostToolBroker {
     }
 }
 
+/// Apply a tool's declared workload. The reservation grows, and the driver's own
+/// bound still applies to memory: private writable memory of each process on
+/// Linux, where shared memory and temporary files are not covered, and committed
+/// memory of the whole process tree on Windows.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn apply_tool_workload(
+    limits: Option<&mut ResourceLimits>,
+    contract: &DriverToolMount,
+) -> Result<()> {
+    let Some(resources) = contract.resources.as_ref().filter(|_| !contract.nvidia_gpu) else {
+        return Ok(());
+    };
+    let limits = limits.ok_or_else(|| {
+        Error::new(
+            ErrorCode::PolicyDenied,
+            "Tool workload requires an existing bounded resource template",
+        )
+    })?;
+    if resources.open_files != limits.open_files
+        || resources.processes != limits.processes
+        || resources.operation_cpu_seconds != 0
+        || resources.cpu_seconds < limits.cpu_seconds
+        || resources.address_space_bytes < limits.address_space_bytes
+        || resources.file_size_bytes < limits.file_size_bytes
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Tool workload may only widen address space, CPU seconds and file size",
+        ));
+    }
+    limits.writable_memory_bytes = Some(limits.address_space_bytes);
+    limits.address_space_bytes = resources.address_space_bytes;
+    limits.cpu_seconds = resources.cpu_seconds;
+    limits.file_size_bytes = resources.file_size_bytes;
+    Ok(())
+}
+
+/// CPU seconds for one tool process. A declared workload keeps its own bound,
+/// because parallel encoders spend more CPU than wall time and the deadline
+/// still ends the whole process tree.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn tool_cpu_seconds(limits: &ResourceLimits, deadline: u64) -> u64 {
+    if limits.writable_memory_bytes.is_some() {
+        limits.cpu_seconds
+    } else {
+        limits.cpu_seconds.min(deadline)
+    }
+}
+
 /// The manifest's limits, checked first, and then the processor time of a whole session.
-#[cfg(target_os = "linux")]
-fn apply_linux_session_limits(spec: &mut SandboxSpec, contract: &DriverToolMount) -> Result<()> {
-    apply_linux_gpu_tool_resources(spec, contract)?;
-    if let Some(limits) = &mut spec.limits {
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn apply_session_limits(
+    mut limits: Option<&mut ResourceLimits>,
+    contract: &DriverToolMount,
+) -> Result<()> {
+    apply_tool_workload(limits.as_deref_mut(), contract)?;
+    if let Some(limits) = limits {
         limits.cpu_seconds = tool_sessions::CPU_SECONDS;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_session_limits(spec: &mut SandboxSpec, contract: &DriverToolMount) -> Result<()> {
+    apply_linux_gpu_tool_resources(spec, contract)?;
+    apply_session_limits(spec.limits.as_mut(), contract)
 }
 
 #[cfg(target_os = "linux")]
@@ -1009,7 +1066,7 @@ fn apply_linux_gpu_tool_resources(
     spec: &mut SandboxSpec,
     contract: &DriverToolMount,
 ) -> Result<()> {
-    let Some(resources) = &contract.resources else {
+    let Some(resources) = contract.resources.as_ref().filter(|_| contract.nvidia_gpu) else {
         return Ok(());
     };
     if !spec.nvidia_gpu || !contract.nvidia_gpu || contract.name != "blender-session-runner" {
@@ -1218,6 +1275,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
         spec.args = prepared_args;
         spec.nvidia_gpu = self.nvidia_gpu && contract.nvidia_gpu;
         apply_linux_gpu_tool_resources(&mut spec, contract)?;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let voice_profile = self.voice_profile_scripts.for_tool(name)?;
         let mut selected_mounts = contract
             .mounts
@@ -1304,9 +1362,10 @@ impl HostToolExecutor for LinuxHostToolBroker {
             Some(limit) => ResourceLimits {
                 open_files: limit.open_files,
                 processes: limit.processes,
-                cpu_seconds: limit.cpu_seconds.min(timeout_cpu_seconds),
+                cpu_seconds: tool_cpu_seconds(&limit, timeout_cpu_seconds),
                 address_space_bytes: limit.address_space_bytes,
                 file_size_bytes: limit.file_size_bytes,
+                writable_memory_bytes: limit.writable_memory_bytes,
             },
             None => ResourceLimits {
                 open_files: 64,
@@ -1314,6 +1373,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
                 cpu_seconds: timeout_cpu_seconds,
                 address_space_bytes: 512 * 1024 * 1024,
                 file_size_bytes: 16 * 1024 * 1024,
+                writable_memory_bytes: None,
             },
         });
 
@@ -2048,6 +2108,8 @@ struct PendingResponse {
     allows_host_tools: bool,
     owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     session: Option<String>,
+    /// Cancelled when the caller stops the command, before the driver knows.
+    caller: CancellationToken,
     cancellation: CancellationToken,
     charged_tool_cpu_seconds: Arc<Mutex<u64>>,
     native_mux: Option<Arc<native_mux::Observation>>,
@@ -2088,7 +2150,8 @@ impl V2Io {
         id: &str,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     ) -> Result<oneshot::Receiver<Response>> {
-        self.begin_observed(request, id, owner_scope, None, None)
+        let caller = CancellationToken::new();
+        self.begin_observed(request, id, caller, owner_scope, None, None)
             .await
     }
 
@@ -2096,6 +2159,7 @@ impl V2Io {
         &self,
         request: &Request,
         id: &str,
+        caller: CancellationToken,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
         native_mux: Option<Arc<native_mux::Observation>>,
         voice_alignment: Option<Arc<voice_alignment::Observation>>,
@@ -2139,6 +2203,7 @@ impl V2Io {
                     allows_host_tools,
                     owner_scope,
                     session,
+                    caller,
                     cancellation,
                     charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
                     native_mux,
@@ -3462,6 +3527,7 @@ fn spawn_v2_reader(
                     let parent_state = {
                         let pending = pending.lock().await;
                         ordinary_host_tool_parent(&pending, &id, &parent)
+                            .zip(pending.get(&parent).map(|entry| entry.caller.clone()))
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3482,7 +3548,7 @@ fn spawn_v2_reader(
                         break;
                     }
 
-                    let (parent_cancellation, _, user) =
+                    let ((parent_cancellation, _, user), caller) =
                         parent_state.expect("validated runtime-tool session parent");
                     let input = input.clone();
                     let tool_calls = tool_calls.clone();
@@ -3514,7 +3580,11 @@ fn spawn_v2_reader(
                         host_tool_sessions
                             .exchange(
                                 &session.id,
-                                (&parent, user.as_deref()),
+                                tool_sessions::Parent {
+                                    request: &parent,
+                                    user: user.as_deref(),
+                                    caller: &caller,
+                                },
                                 payload,
                                 Duration::from_millis(timeout_ms),
                                 &parent_cancellation,
@@ -3739,6 +3809,7 @@ fn sandbox_spec(
             cpu_seconds: manifest.resources.cpu_seconds,
             address_space_bytes: manifest.resources.address_space_bytes,
             file_size_bytes: manifest.resources.file_size_bytes,
+            writable_memory_bytes: None,
         }),
     })
 }
@@ -3867,6 +3938,7 @@ fn sandbox_spec_windows(
             cpu_seconds: manifest.resources.cpu_seconds,
             address_space_bytes: manifest.resources.address_space_bytes,
             file_size_bytes: manifest.resources.file_size_bytes,
+            writable_memory_bytes: None,
         }),
     })
 }
@@ -4775,6 +4847,15 @@ impl DriverProvider {
         }
     }
 
+    /// The person stopped all work, but this user session goes on: its application processes stay
+    /// open, except one that is still working when its time to finish is over. Cancel its commands
+    /// first.
+    pub fn stop_user_session(&self, session: &str) {
+        if let ProtocolIo::V2(io) = &self.io {
+            io.tool_sessions.stop_user(session);
+        }
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -5070,6 +5151,7 @@ impl DriverProvider {
                         .begin_observed(
                             &execute,
                             &id,
+                            context.cancellation.clone(),
                             owner_scope,
                             native_mux,
                             voice_alignment.clone(),
@@ -5756,6 +5838,7 @@ mod host_tool_protocol_tests {
             allows_host_tools,
             owner_scope: None,
             session: allows_host_tools.then(|| "session-a".into()),
+            caller: CancellationToken::new(),
             cancellation: CancellationToken::new(),
             charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
             native_mux: None,
@@ -6065,7 +6148,7 @@ mod tests {
         for change in 0..4 {
             let mut denied = contract.clone();
             match change {
-                0 => denied.nvidia_gpu = false,
+                0 => denied.resources.as_mut().unwrap().cpu_seconds += 1,
                 1 => denied.name = "mlt-render".into(),
                 2 => denied.resources.as_mut().unwrap().address_space_bytes += 1,
                 _ => denied.resources.as_mut().unwrap().processes += 1,
@@ -6087,6 +6170,59 @@ mod tests {
             child.limits.as_ref().unwrap().address_space_bytes,
             4_294_967_296
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn tool_workload_reserves_more_without_writing_more() {
+        let driver = ResourceLimits {
+            open_files: 256,
+            processes: 128,
+            cpu_seconds: 300,
+            address_space_bytes: 4_294_967_296,
+            file_size_bytes: 1_073_741_824,
+            writable_memory_bytes: None,
+        };
+        let mut contract = DriverToolMount {
+            root: "browser-runner".into(),
+            name: "browser-runner".into(),
+            sha256: "a".repeat(64),
+            mounts: vec![],
+            system_config: vec![],
+            dependencies: vec![],
+            nvidia_gpu: false,
+            resources: Some(semwright_driver_sdk::DriverResources {
+                open_files: 256,
+                processes: 128,
+                cpu_seconds: 7_200,
+                operation_cpu_seconds: 0,
+                address_space_bytes: 274_877_906_944,
+                file_size_bytes: 8_589_934_592,
+            }),
+            windows_lpac: Vec::new(),
+        };
+        let mut limits = driver.clone();
+        apply_tool_workload(Some(&mut limits), &contract).unwrap();
+        assert_eq!(limits.writable_memory_bytes, Some(4_294_967_296));
+        assert_eq!(limits.address_space_bytes, 274_877_906_944);
+        assert_eq!(limits.file_size_bytes, 8_589_934_592);
+        assert_eq!(tool_cpu_seconds(&limits, 600), 7_200);
+        assert_eq!(tool_cpu_seconds(&driver, 60), 60);
+        // A session has more processor time than this workload asks for.
+        let mut session = driver.clone();
+        apply_session_limits(Some(&mut session), &contract).unwrap();
+        assert_eq!(session.cpu_seconds, tool_sessions::CPU_SECONDS);
+        assert_eq!(session.address_space_bytes, 274_877_906_944);
+        assert_eq!(session.writable_memory_bytes, Some(4_294_967_296));
+
+        contract.resources.as_mut().unwrap().processes += 1;
+        assert!(apply_tool_workload(Some(&mut driver.clone()), &contract).is_err());
+        assert!(apply_tool_workload(None, &contract).is_err());
+        contract.resources = None;
+        let mut limits = driver.clone();
+        apply_tool_workload(Some(&mut limits), &contract).unwrap();
+        assert_eq!(limits.writable_memory_bytes, None);
+        assert_eq!(limits.address_space_bytes, driver.address_space_bytes);
     }
 
     #[test]
