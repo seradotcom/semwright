@@ -8,7 +8,7 @@ use super::{
 use crate::{
     blender::{
         self, HostOs, UserEnv, config_header, create_config_parent, looks_absolute, plain_path,
-        read_small, reject_link, replace_private_file, validate_policy,
+        read_small, real_path, reject_link, replace_private_file, validate_policy,
     },
     connect,
 };
@@ -634,20 +634,6 @@ impl Store {
         let _ = std::fs::remove_dir(&self.root);
         Ok(())
     }
-}
-
-/// The real path of a folder, also of one that does not exist yet.
-fn real_path(path: &Path) -> PathBuf {
-    path.ancestors()
-        .find_map(|known| {
-            let real = plain_path(&std::fs::canonicalize(known).ok()?);
-            Some(match path.strip_prefix(known) {
-                Ok(rest) if rest.as_os_str().is_empty() => real,
-                Ok(rest) => real.join(rest),
-                Err(_) => return None,
-            })
-        })
-        .unwrap_or_else(|| path.to_path_buf())
 }
 
 pub fn has_room(record: &Record, id: &str) -> Result<()> {
