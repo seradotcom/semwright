@@ -1620,11 +1620,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 )
             };
             let report = with_ui(|ui| {
-                if over != Over::Elsewhere
-                    || on_card(ui, info.pt)
-                    || panel::on_panel(ui, info.pt)
-                    || own_window(ui, target)
-                {
+                // The card is topmost, so its rectangle is enough. The permissions panel can lie
+                // behind another program, whose clicks are the person's: only a click that lands
+                // on the panel's own window is left out.
+                if on_card(ui, info.pt) || own_window(ui, target) {
                     false
                 } else {
                     report_activity(ui)

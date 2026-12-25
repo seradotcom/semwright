@@ -917,6 +917,24 @@ impl Broker {
             FirstRun::Declined => Ok(Bound::NeedsSetup),
         }
     }
+    /// Save `policy` for the owner, who decided on a Semwright surface that showed `seen`, as
+    /// [`project_policy::ProjectPolicies::confirm_seen`], then check it against the folder and
+    /// the programs present now. What does not hold any more stops at once, so the surface can
+    /// say so instead of reporting a rule or a policy as working again.
+    pub fn confirm_project_policy(
+        &self,
+        seen: &semwright_policy::Loaded,
+        policy: &semwright_policy::ProjectPolicy,
+    ) -> Result<bool> {
+        let projects = self
+            .projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?;
+        let saved = projects.confirm_seen(seen, policy)?;
+        if saved {
+            self.revalidate_project(&projects, &policy.id);
+        }
+        Ok(saved)
+    }
     /// The owner answered a first-run question, but by then the project had a policy or a
     /// proposal, and that one was kept.
     fn first_run_kept(&self, project: &str) {
