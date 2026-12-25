@@ -7,6 +7,7 @@ pub mod job;
 pub mod native_diagnostic;
 pub mod pairing;
 pub mod provider;
+pub mod scene_refusal;
 pub mod shared_data;
 pub use app_identity::AppIdentity;
 pub use desktop::{DesktopEffects, FocusEffect, desktop_effects};
@@ -17,6 +18,7 @@ pub use native_diagnostic::{NativeDiagnostic, NativeFailurePhase, NativeFailureR
 pub use pairing::{DeviceToken, PairingAnswer, PairingPrompt};
 pub use provider::{InvocationProvenance, ProviderIdentity, SourceKind};
 use regex::RegexBuilder;
+pub use scene_refusal::{SceneRefusal, SceneRefusalReason};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,6 +29,10 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const PROTOCOL_VERSION: u32 = 1;
+/// How long an approval question stays open. Anything that waits for the person's answer on the
+/// other side of a connection has to wait longer than this, or it gives up on an answer that
+/// can still arrive.
+pub const APPROVAL_WAIT_SECONDS: u64 = 300;
 pub const MAX_FRAME: usize = 1_048_576;
 pub const MAX_NODES: usize = 2_000;
 
@@ -73,6 +79,10 @@ pub struct Error {
     /// Typed reason a driver sends with a refused save. Handled like `shared_data`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_refusal: Option<FileRefusal>,
+    /// Typed detail a driver sends when it refuses an edit the application would not keep. Handled
+    /// like `shared_data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_refusal: Option<Box<SceneRefusal>>,
     /// Present when an unattended run set this operation aside for the owner instead of
     /// asking anyone. The operation did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +122,7 @@ impl Error {
             native_diagnostic: None,
             shared_data: None,
             file_refusal: None,
+            scene_refusal: None,
             deferred: None,
         }
     }

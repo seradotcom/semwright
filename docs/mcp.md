@@ -21,7 +21,9 @@ Both processes must share a login UID and runtime. For a private fake session us
 socket explicitly; never mistake a fixture response for observation of your desktop.
 
 `--session-file` enables an explicitly shared private ticket; otherwise the server keeps
-its session in-process. Tickets do not grant more capabilities and cannot approve sensitive
+its session in-process. When the server ends, that session ends too, and the applications open in
+it close without saving. A session with a ticket file stays for 30 minutes, so that another server
+can return to it. Tickets do not grant more capabilities and cannot approve sensitive
 commands. Do not put tickets or browser debug endpoints in model prompts. Stdio stdout is
 reserved for MCP; human diagnostics go to stderr.
 

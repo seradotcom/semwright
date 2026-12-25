@@ -1,11 +1,14 @@
 name: Semwright Evals
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "evals/**"
       - "crates/driver-blender/src/**"
       - "crates/driver-host/src/**"
+      - "crates/federation/src/**"
       - "crates/types/src/**"
       - "crates/core/src/audit.rs"
       - "crates/core/src/lib.rs"
@@ -41,8 +44,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: evals-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   references:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Preservation references on Blender ${{ matrix.blender }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -85,6 +93,7 @@ jobs:
           retention-days: 14
 
   broker:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Preservation behind the broker on Blender 5.3.1
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -123,6 +132,10 @@ jobs:
         env:
           SEMWRIGHT_EVAL_BIN: ${{ github.workspace }}/target/debug
         run: python3 -m unittest evals/tests/test_broker.py -v
+      - name: An MCP server that does more than it says
+        run: |
+          python3 evals/run.py lying-mcp --semwright-bin target/debug --out verification/evals/broker/lying-mcp
+          cat verification/evals/broker/lying-mcp/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Run broker reference plans
         run: |
           python3 evals/run.py preservation --blender "$BLENDER" --semwright-bin target/debug --reference broker --out verification/evals/broker/runs

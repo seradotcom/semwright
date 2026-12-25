@@ -600,6 +600,27 @@ impl Backend for Windows {
                 let scoped = args
                     .get("_target")
                     .and_then(|v| serde_json::from_value::<NativeTarget>(v.clone()).ok());
+                // A snapshot scoped to one application walks only that application's windows.
+                let app = args.get("app").and_then(Value::as_str);
+                if let (None, Some(app)) = (&scoped, app) {
+                    if uia::app_pid(app).is_none() {
+                        return Err(Error::invalid(
+                            "Name the application as window.list reports it (pid:N)",
+                        ));
+                    }
+                    let selector = Selector {
+                        app: Some(app.to_string()),
+                        ..Selector::default()
+                    };
+                    let found = self.uia.find_candidates(selector, max_nodes, max_depth)?;
+                    // The search also reports how it was done, which the published snapshot
+                    // output does not have.
+                    return Ok(json!({
+                        "nodes": found["nodes"],
+                        "revision": found["revision"],
+                        "partial": found["partial"],
+                    }));
+                }
                 match scoped {
                     Some(reference) if reference.identity.starts_with("win:") => {
                         let hwnd = self.resolve_window(&reference)?;
@@ -804,11 +825,10 @@ impl Backend for Windows {
         // A reference that is still valid belongs to the process it was issued for: its
         // stamp holds that process's start time, so a reused process id fails here.
         self.validate_sync(target)?;
-        let Some(pid) = target
-            .app
-            .strip_prefix("pid:")
-            .and_then(|pid| pid.parse::<u32>().ok())
-        else {
+        self.app_named(&target.app).await
+    }
+    async fn app_named(&self, app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        let Some(pid) = uia::app_pid(app) else {
             return Ok(None);
         };
         match window::app_identity(pid) {
@@ -818,6 +838,28 @@ impl Backend for Windows {
             Err(error) if error.code == ErrorCode::PermissionDenied => Ok(None),
             Err(error) => Err(error),
         }
+    }
+    async fn app_run(&self, app: &str) -> Result<Option<semwright_backend_api::AppRun>> {
+        let Some(identity) = self.app_named(app).await? else {
+            return Ok(None);
+        };
+        let image = std::path::Path::new(&identity.executable);
+        // An application that is or embeds a web engine has any name, so its windows tell. A process
+        // without a window of its own cannot be judged and counts as shared.
+        let windows = window::enumerate()?;
+        let mut own = windows
+            .iter()
+            .filter(|window| window.pid == identity.pid)
+            .peekable();
+        let web = own.peek().is_none()
+            || own.any(|window| {
+                semwright_platform_windows_sys::chromium::shows_web_content(window.hwnd)
+            });
+        Ok(Some(semwright_backend_api::AppRun {
+            process: uia::process_run(identity.pid, identity.started),
+            shared: web || protection::shared_process(image),
+            runs_input: protection::runs_input(image),
+        }))
     }
     async fn ui_action_target(&self, target: &NativeTarget) -> Result<Option<UiActionTarget>> {
         if target.kind == "ui" && target.identity.starts_with("uia:") {

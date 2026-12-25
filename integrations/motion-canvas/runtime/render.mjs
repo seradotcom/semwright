@@ -66,48 +66,6 @@ async function installWindowsNullFreeSpawn() {
   spawn.semwrightNullFree = true;
   childProcess.spawn = spawn;
 }
-async function windowsSpawnProbe(browser, launchEnv) {
-  // Host-private stderr: Windows spawn probe codes only, never paths or third-party text.
-  const {spawnSync} = await import('node:child_process');
-  const result = {};
-  const record = (name, run) => {
-    try { const r = run(); result[name] = r.error ? String(r.error.code ?? 'error') : `status:${r.status}`; }
-    catch (error) { result[name] = String(error?.code ?? 'throw'); }
-  };
-  const access = async (name, target) => {
-    try { await fsPromises.access(target); result[name] = 'ok'; }
-    catch (error) { result[name] = String(error?.code ?? 'error'); }
-  };
-  try { const handle = await fsPromises.open(browser, 'r'); await handle.close(); result.open = 'ok'; }
-  catch (error) { result.open = String(error?.code ?? 'error'); }
-  try { const handle = await fsPromises.open('\\\\.\\NUL', 'r'); await handle.close(); result.nul_open = 'ok'; }
-  catch (error) { result.nul_open = String(error?.code ?? 'error'); }
-  await access('cwd_access', process.cwd());
-  await access('tmp_access', os.tmpdir());
-  const system32 = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
-  const cmd = path.join(system32, 'cmd.exe');
-  await access('cmd_access', cmd);
-  const quick = {stdio: 'ignore', timeout: 20000};
-  record('node_ignore', () => spawnSync(process.execPath, ['-e', '0'], quick));
-  record('node_hidden', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true}));
-  record('node_detached', () => spawnSync(process.execPath, ['-e', '0'], {...quick, detached: true}));
-  record('node_tmp_cwd', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true, cwd: os.tmpdir()}));
-  record('node_min_env', () => spawnSync(process.execPath, ['-e', '0'], {...quick, windowsHide: true, env: {SystemRoot: process.env.SystemRoot ?? ''}}));
-  record('cmd_hidden', () => spawnSync(cmd, ['/d', '/c', 'exit 3'], {...quick, windowsHide: true}));
-  record('cmd_system32_cwd', () => spawnSync(cmd, ['/d', '/c', 'exit 3'], {...quick, windowsHide: true, cwd: system32}));
-  record('browser_ignore', () => spawnSync(browser, ['--version'], quick));
-  record('browser_hidden', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv}));
-  record('browser_tmp_cwd', () => spawnSync(browser, ['--version'], {...quick, windowsHide: true, env: launchEnv, cwd: os.tmpdir()}));
-  // Exit status of a minimal single-process headless page load, to tell a browser crash
-  // (NTSTATUS exit code) from a launch-protocol failure.
-  record('browser_single_process_dump', () => spawnSync(browser, ['--headless', '--single-process', '--no-sandbox',
-    '--disable-gpu', '--in-process-gpu', `--user-data-dir=${path.join(os.tmpdir(), 'semwright-probe-profile')}`,
-    '--dump-dom', 'about:blank'], {...quick, windowsHide: true, env: launchEnv}));
-  record('browser_multi_process_dump', () => spawnSync(browser, ['--headless', '--no-sandbox', '--disable-gpu',
-    `--user-data-dir=${path.join(os.tmpdir(), 'semwright-probe-profile-2')}`, '--dump-dom', 'about:blank'],
-    {...quick, windowsHide: true, env: launchEnv}));
-  process.stderr.write(JSON.stringify({phase: 'windows_spawn_probe', ...result}) + '\n');
-}
 function notePhase() { process.stderr.write(JSON.stringify({phase:failurePhase})+'\n'); }
 function noteModule() { process.stderr.write(JSON.stringify({phase:failurePhase,module:failureModule})+'\n'); }
 function fail(message) { const error = new Error(message); error.semwrightOwned = true; throw error; }
@@ -681,7 +639,7 @@ async function main() {
   const lockBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'package-lock.json'),'dependency lock'));
   if(createHash('sha256').update(lockBytes).digest('hex')!==config.dependencyLockDigest)fail('dependency lock binding changed');
   const verifierBytes=await fs.readFile(await containedFile(runtimeRoot,path.join(runtimeRoot,'plugin-integrity.mjs'),'plugin verifier'));
-  if(verifierBytes.length>8192||createHash('sha256').update(verifierBytes).digest('hex')!=='2f77b6f4e3ed440f7792dd9b772aa00131ca64895e9f24c49c29ab2c3de32662')fail('motion plugin verifier binding changed');
+  if(verifierBytes.length>8192||createHash('sha256').update(verifierBytes).digest('hex')!=='2a7113d88066b25605dfd4638141c851a8c6b1634e7892c46a04e01a05b8a321')fail('motion plugin verifier binding changed');
   const {verifyMotionCanvasPlugin}=await import('data:text/javascript;base64,'+verifierBytes.toString('base64'));
   const motionPluginEntry=import.meta.resolve('@semwright/motion-canvas-vite-plugin');
   await verifyMotionCanvasPlugin(runtimeRoot,lockBytes,motionPluginEntry);
@@ -762,8 +720,7 @@ async function main() {
         MOZ_DISABLE_CONTENT_SANDBOX:'1',
     };
     if (process.platform === 'win32') await installWindowsNullFreeSpawn();
-    try {
-      context = engine === 'chromium'
+    context = engine === 'chromium'
         ? await chromium.launchPersistentContext(profile, {
           headless:true,
           executablePath:browser,
@@ -776,8 +733,7 @@ async function main() {
             // Crashpad creates a global named pipe, which the AppContainer denies and Chrome
             // treats as fatal; crash reporting has no use inside the render sandbox anyway.
             '--disable-breakpad','--disable-crash-reporter','--disable-crashpad-for-testing','--no-first-run',
-            '--disable-background-networking','--disable-component-update',
-            '--enable-logging=stderr','--log-level=0'],
+            '--disable-background-networking','--disable-component-update'],
           env:{...launchEnv,CHROME_HEADLESS:'1'},
         })
         : await firefox.launchPersistentContext(profile, {
@@ -788,10 +744,6 @@ async function main() {
           firefoxUserPrefs:{'dom.ipc.forkserver.enable':false},
           env:launchEnv,
         });
-    } catch (error) {
-      if (process.platform === 'win32') await windowsSpawnProbe(browser, launchEnv).catch(() => {});
-      throw error;
-    }
     page = context.pages()[0];
     if (!page) fail('browser persistent context exposed no startup page');
     page.on('pageerror', error => note('pageerror', error));

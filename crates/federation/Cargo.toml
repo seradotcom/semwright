@@ -25,7 +25,11 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-rmcp.workspace = true
+rmcp = { workspace = true, features = ["transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
+reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+url.workspace = true
+zeroize = "1"
 sha2.workspace = true
 libc.workspace = true
 
@@ -33,6 +37,11 @@ libc.workspace = true
 semwright-core.workspace = true
 semwright-policy.workspace = true
 tempfile.workspace = true
+rmcp = { workspace = true, features = ["transport-streamable-http-server"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "http1", "service", "tokio"] }
+http-body-util = "0.1"
+tower-service = "0.3"
 
 [[bin]]
 name = "semwright-mcp-fixture"

@@ -1,5 +1,7 @@
 #![cfg(target_os = "windows")]
 
+mod stop;
+
 use semwright_backend_api::{Context, Provider};
 use semwright_driver_host::DriverProvider;
 use semwright_driver_sdk::{
@@ -320,6 +322,7 @@ async fn secure_windows_driver_sealed_tool_is_staged_immutable_and_executable() 
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }];
     let roots = vec![FilesystemGrant {
         name: "fixture-tool-root".into(),
@@ -430,6 +433,7 @@ async fn secure_windows_runtime_tool_cwd_is_bound_to_declared_mounts() {
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }];
     let roots = vec![
         FilesystemGrant {
@@ -556,6 +560,7 @@ async fn secure_windows_v7_runtime_tool_paths_are_mount_and_dependency_scoped() 
             dependencies: vec!["helper".into()],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         },
         DriverToolMount {
             root: "helper-tool-root".into(),
@@ -566,6 +571,7 @@ async fn secure_windows_v7_runtime_tool_paths_are_mount_and_dependency_scoped() 
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         },
     ];
     let roots = vec![
@@ -709,6 +715,7 @@ async fn secure_windows_v8_runtime_tool_receives_only_declared_system_config() {
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }];
     let roots = vec![
         FilesystemGrant {
@@ -820,6 +827,7 @@ async fn secure_windows_runtime_tool_jobs_are_detached_session_bound_and_cancell
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }];
     let roots = vec![
         FilesystemGrant {
@@ -986,6 +994,64 @@ async fn secure_windows_runtime_tool_jobs_are_detached_session_bound_and_cancell
     );
 }
 
+/// What the person's stop does to applications that are open.
+#[tokio::test]
+async fn secure_windows_stop_keeps_applications_open_and_limits_the_running_command() {
+    let driver_source = PathBuf::from(env!("CARGO_BIN_EXE_semwright-driver-fixture"));
+    let tool_source = PathBuf::from(env!("CARGO_BIN_EXE_semwright-tool-fixture"));
+
+    let binary_dir = tempfile::tempdir().expect("fixture directory");
+    let executable = binary_dir.path().join("driver.exe");
+    let owner_tool = binary_dir.path().join("owner-tool.exe");
+    std::fs::copy(&driver_source, &executable).expect("copy driver fixture");
+    std::fs::copy(&tool_source, &owner_tool).expect("copy tool fixture");
+    harden_fixture(&executable);
+    harden_fixture(&owner_tool);
+
+    let workspace = tempfile::tempdir().expect("runtime-tool session workspace");
+    let mut candidate = manifest(executable);
+    candidate.protocol = 8;
+    candidate.interfaces.host_tools = true;
+    candidate.mounts = vec![DriverMount {
+        root: "tool-workspace".into(),
+        read_only: false,
+        execute: false,
+    }];
+    candidate.tools = vec![DriverToolMount {
+        root: "fixture-tool-root".into(),
+        name: "probe".into(),
+        sha256: digest(&owner_tool),
+        mounts: vec!["tool-workspace".into()],
+        system_config: vec![],
+        dependencies: vec![],
+        nvidia_gpu: false,
+        resources: None,
+        windows_lpac: Vec::new(),
+    }];
+    let roots = vec![
+        FilesystemGrant {
+            name: "fixture-tool-root".into(),
+            path: owner_tool,
+            read: true,
+            write: false,
+        },
+        FilesystemGrant {
+            name: "tool-workspace".into(),
+            path: workspace.path().to_path_buf(),
+            read: true,
+            write: true,
+        },
+    ];
+
+    let state = tempfile::tempdir().expect("driver state");
+    let helper = std::env::current_exe().expect("current test executable");
+    let provider = DriverProvider::connect(candidate, state.path(), &helper, &roots, false)
+        .await
+        .expect("Windows v8 runtime-tool Driver Host");
+
+    stop::keeps_applications_open(provider, workspace.path()).await;
+}
+
 #[tokio::test]
 async fn secure_windows_v8_runtime_tool_sessions_are_provider_scoped_and_reaped() {
     let driver_source = PathBuf::from(env!("CARGO_BIN_EXE_semwright-driver-fixture"));
@@ -1034,6 +1100,7 @@ async fn secure_windows_v8_runtime_tool_sessions_are_provider_scoped_and_reaped(
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }];
     let roots = vec![
         FilesystemGrant {
@@ -1249,6 +1316,7 @@ async fn secure_windows_driver_sealed_tool_rejects_digest_mismatch() {
         dependencies: vec![],
         nvidia_gpu: false,
         resources: None,
+        windows_lpac: Vec::new(),
     }];
     let roots = vec![FilesystemGrant {
         name: "fixture-tool-root".into(),
