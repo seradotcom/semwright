@@ -417,7 +417,7 @@ fn semantic_state_capability(value: &Value) -> Capability {
                 "properties":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":value.clone()},
                 "pointers":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"target":target,"writable":{"type":"boolean"}},"required":["target","writable"],"additionalProperties":false}},
                 "collections":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"members":{"type":"array","maxItems":4096,"items":{"anyOf":[{"const":"external"},identity]}},"linkable":{"type":"boolean"}},"required":["members","linkable"],"additionalProperties":false}},
-                "content":{"type":"object","maxProperties":1027,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
+                "content":{"type":"object","maxProperties":1028,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
             },"required":["root","name","properties","pointers","collections","content"],"additionalProperties":false}},
             "gaps":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":256}}
         },"required":["schema","blender_version","generation","complete","ids","details","gaps"],"additionalProperties":false}),
