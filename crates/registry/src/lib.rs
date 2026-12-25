@@ -18,6 +18,16 @@ pub struct Registry {
     revision: u64,
     descriptor_bytes: usize,
 }
+/// The longest a command may run. A broker command can wait for the owner's answer while it
+/// runs, and a question stays open for five minutes, so it gets a little more than that.
+fn max_timeout_ms(descriptor: &CommandDescriptor) -> u64 {
+    if descriptor.backends == ["core"] {
+        330_000
+    } else {
+        300_000
+    }
+}
+
 impl Registry {
     pub fn builtin() -> Result<Self> {
         let descriptors: Vec<CommandDescriptor> = serde_json::from_str(BUILTIN_COMMANDS)?;
@@ -183,7 +193,7 @@ impl Registry {
             || descriptor.version.is_empty()
             || descriptor.version.len() > 80
             || descriptor.timeout_ms == 0
-            || descriptor.timeout_ms > 300_000
+            || descriptor.timeout_ms > max_timeout_ms(&descriptor)
         {
             return Err(Error::invalid(
                 "Commands must declare capabilities and a bounded timeout",

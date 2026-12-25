@@ -26,7 +26,7 @@ async function windowsRealpath(value) {
 const fs = process.platform === 'win32' ? {...fsPromises, realpath: windowsRealpath} : fsPromises;
 
 // Pinned by the driver-embedded render helper; copied with exported projects.
-export const motionPluginProvenanceSha256 = '8bb73d51f2fab72a8bea5de0aae5e6ff4eba59406f733afaaf65b98b21bb1124';
+export const motionPluginProvenanceSha256 = '351f9f2dba8c0fa7841594e36a5b0d0b5d3e2e26e0d7baf10c55e516066eb3e0';
 const name = '@semwright/motion-canvas-vite-plugin';
 const version = '3.17.2-semwright.1';
 const archive = 'vendor/semwright-motion-canvas-vite-plugin-3.17.2-semwright.1.tgz';
