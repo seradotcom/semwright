@@ -631,6 +631,34 @@ impl ProjectPolicies {
         self.confirm_locked(policy)
     }
 
+    /// Record `policy` as confirmed by the owner, who decided while looking at `seen`. When the
+    /// project is no longer as shown, nothing is written and the answer is false: the working
+    /// file can be edited by any program of this user, and another surface or session can
+    /// change the policy, so what is saved must be what the owner saw.
+    pub fn confirm_seen(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<bool> {
+        let _writing = self.writing();
+        let current = self.store.load(&policy.id)?;
+        if !current.same_as(seen)? {
+            return Ok(false);
+        }
+        let mut policy = policy.clone();
+        // Uses counted since the owner looked are kept.
+        if let Some(active) = current.active() {
+            for rule in &mut policy.rules {
+                if let Some(known) = active
+                    .rules
+                    .iter()
+                    .find(|known| known.id == rule.id && known.uses > rule.uses)
+                {
+                    rule.uses = known.uses;
+                    rule.last_used = known.last_used;
+                }
+            }
+        }
+        self.confirm_locked(&policy)?;
+        Ok(true)
+    }
+
     fn confirm_locked(&self, policy: &ProjectPolicy) -> Result<()> {
         self.store.confirm(policy)?;
         self.reload(&policy.id).map(|_| ())
@@ -1356,6 +1384,30 @@ mod tests {
             Some("driver:blender"),
             &[],
         )
+    }
+
+    #[test]
+    fn only_what_the_owner_saw_is_confirmed() {
+        let fixture = fixture();
+        let policies = &fixture.policies;
+        let load = || policies.store().load("robotgame").unwrap();
+        let mut proposed = load().active().unwrap().clone();
+        proposed
+            .effects
+            .insert(Effect::ModifyFile, semwright_policy::Setting::Allow);
+        policies.store().propose(&proposed).unwrap();
+        let seen = load();
+        // Any program of this user can edit the working file while the owner reads.
+        let mut edited = proposed.clone();
+        edited
+            .effects
+            .insert(Effect::OverwriteFile, semwright_policy::Setting::Allow);
+        policies.store().propose(&edited).unwrap();
+        let waiting = load();
+        assert!(!policies.confirm_seen(&seen, &proposed).unwrap());
+        assert_eq!(load(), waiting);
+        assert!(policies.confirm_seen(&waiting, &edited).unwrap());
+        assert_eq!(load(), Loaded::Confirmed(Box::new(edited)));
     }
 
     #[test]

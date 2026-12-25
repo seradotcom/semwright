@@ -503,6 +503,8 @@ for 30 days is marked for review. Each rule can be suspended, resumed or revoked
 Edits to the policy rows apply only when you press **Save**. A change that adds authority, made
 by editing the working file or by choosing **Set up permissions** on the first-run card, is shown
 as a list of changes with **Confirm changes**; until then the project keeps its current policy.
+Only what the window shows is saved: if the project changed after you looked, nothing is saved and
+the window asks you to look again.
 Choosing **Set up permissions** opens this window on the new project without taking focus.
 
 Like the approval card, the window takes only real mouse clicks: a click another program sends or
