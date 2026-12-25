@@ -1,10 +1,12 @@
 """Application-native commands. No eval, exec, arbitrary operators, or script arguments."""
+import contextlib
 import json
 import hashlib
 import struct
 import tempfile
 import os
 import secrets
+import shutil
 import stat
 from pathlib import Path
 
@@ -12,6 +14,23 @@ from .validation import CommandError, ensure_nodes, validate
 from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
+
+
+def canonical_existing(path):
+    """Canonical form of an existing path.
+
+    Inside the Windows AppContainer sandbox the final-path query behind ``resolve`` needs the
+    mount manager, which is denied. The Host already hands over canonical grant paths, so there
+    the path itself is accepted when it exists and is not a reparse point.
+    """
+    try:
+        return path.resolve(strict=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+    if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError("path is a reparse point")
+    return path
 
 
 def require_named(items, name):
@@ -34,7 +53,7 @@ class Workspace:
         # The owner names the root once; keep its canonical form so later checks compare like
         # with like (macOS /var -> /private/var, Windows 8.3 short names).
         try:
-            self.root = root.resolve(strict=True)
+            self.root = canonical_existing(root)
         except OSError:
             raise ValueError("Blender workspace must exist") from None
         if self.root.parent == self.root:
@@ -54,7 +73,8 @@ class Workspace:
         for segment in Path(relative).parts[:-1]:
             current = current / segment
             meta = current.lstat()
-            if not stat.S_ISDIR(meta.st_mode):
+            if (not stat.S_ISDIR(meta.st_mode)
+                    or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 raise CommandError("PolicyDenied", "Directory links and missing parents are not allowed")
         try:
             meta = path.lstat()
@@ -63,7 +83,7 @@ class Workspace:
         except FileNotFoundError:
             if existing:
                 raise CommandError("NotFound", "Input file does not exist")
-        if current.resolve(strict=True) != current:
+        if canonical_existing(current) != current:
             raise CommandError("PolicyDenied", "Workspace path has changed")
         return str(path)
 
@@ -86,12 +106,142 @@ def file_digest(path):
     return digest.hexdigest(), size
 
 
+def file_state(path):
+    """Size and write time of a file, or None. Saving a file again changes at least one of them."""
+    try:
+        meta = os.stat(path)
+    except OSError:
+        return None
+    return meta.st_mtime_ns, meta.st_size
+
+
+class SeenFiles:
+    """The state each .blend had when the open scene was read from it or saved to it.
+
+    Another person or program can save the same file while a scene is open here. Comparing this
+    state before a save keeps their work from being replaced unnoticed. Opening a file starts over:
+    the new scene holds nothing of the files seen before it, so it must not replace them either.
+    """
+
+    def __init__(self, bpy):
+        self.bpy = bpy
+        self.states = {}
+        self.started = False
+        self.handlers = getattr(bpy.app, "handlers", None)
+        self.registered = []
+        self.start()
+        if self.handlers is None:
+            return
+        # A person can also open or save from Blender's own interface. The state is taken before
+        # the load, so a save that lands while Blender reads the file is noticed later.
+        pending = {}
+
+        def before_load(path, *_):
+            pending.clear()
+            if path:
+                pending[self.key(path)] = file_state(path)
+
+        def after_load(path, *_):
+            self.states = dict(pending)
+            pending.clear()
+
+        def after_save(path, *_):
+            if path:
+                self.note(path)
+
+        for name, handler in (("load_pre", before_load), ("load_post", after_load), ("save_post", after_save)):
+            handler = self.handlers.persistent(handler)
+            getattr(self.handlers, name).append(handler)
+            self.registered.append((name, handler))
+
+    def start(self):
+        """Note the file that is already open. Blender hides `bpy.data` while it enables an
+        add-on, so the first command tries again."""
+        if self.started:
+            return
+        path = getattr(self.bpy.data, "filepath", None)
+        if path is None:
+            return
+        self.started = True
+        if path and self.key(path) not in self.states:
+            self.note(path)
+
+    def forget(self, path):
+        self.states.pop(self.key(path), None)
+
+    @staticmethod
+    def key(path):
+        return os.path.normcase(os.path.realpath(path))
+
+    def note(self, path, state=None):
+        self.states[self.key(path)] = state or file_state(path)
+
+    def opened(self, path, state):
+        self.states = {self.key(path): state}
+
+    def refusal(self, path):
+        """Why saving over `path` would replace work this session has not read, or None."""
+        state = file_state(path)
+        if state is None:
+            return None
+        known = self.states.get(self.key(path))
+        if known is None:
+            return "not_opened"
+        return None if known == state else "changed_on_disk"
+
+    def close(self):
+        for name, handler in self.registered:
+            installed = getattr(self.handlers, name)
+            if handler in installed:
+                installed.remove(handler)
+        self.registered.clear()
+
+
+class FileRefusal(CommandError):
+    """A file left as it was; `reason` is one of three fixed words."""
+
+    def __init__(self, reason):
+        super().__init__("Conflict", {
+            "changed_on_disk": "The file changed on disk after this session read it",
+            "not_opened": "The file exists and is not the one open in this session",
+            "exists": "The file exists and this command does not replace files it did not make",
+        }[reason])
+        self.file_refusal = reason
+
+
+def replace_with_backup(temporary, target, backups):
+    """Put a finished save in place, keeping the replaced version the way Blender does (.blend1)."""
+    if backups > 0 and os.path.lexists(target):
+        for number in range(backups, 1, -1):
+            if os.path.lexists(f"{target}{number - 1}"):
+                os.replace(f"{target}{number - 1}", f"{target}{number}")
+        os.replace(target, f"{target}1")
+    try:
+        os.replace(temporary, target)
+    except OSError:
+        if backups > 0 and not os.path.lexists(target) and os.path.lexists(f"{target}1"):
+            os.replace(f"{target}1", target)
+        raise
+
+
 def publish_new(temporary, target):
     """Move a finished file into place without ever replacing an existing one."""
     if os.name == "nt":
         os.rename(temporary, target)  # Windows rename refuses an existing target.
         return
-    os.link(temporary, target)  # link() refuses an existing target atomically.
+    try:
+        os.link(temporary, target)  # link() refuses an existing target atomically.
+    except FileExistsError:
+        raise
+    except OSError:
+        # Some drives, such as exFAT ones, have no hard links. "x" refuses an existing target too.
+        with open(temporary, "rb") as source, open(target, "xb") as copy:
+            try:
+                shutil.copyfileobj(source, copy)
+            except BaseException:
+                os.unlink(target)
+                raise
+        shutil.copystat(temporary, target)
     os.unlink(temporary)
 
 
@@ -188,12 +338,15 @@ class Commands:
     def __init__(self, bpy, workspace):
         self.bpy = bpy
         self.workspace = Workspace(workspace)
+        self.seen = SeenFiles(bpy)
+        self.rendered = {}  # The state of each picture this session rendered.
 
     def __call__(self, command, args):
         schema = SCHEMAS.get(command)
         if schema is None:
             raise CommandError("Unsupported", "Command is not in the Blender allowlist")
         validate(args, schema)
+        self.seen.start()
         bpy = self.bpy
         data = bpy.data
         scene = bpy.context.scene
@@ -316,29 +469,11 @@ class Commands:
                 selection = configure_cycles(bpy, scene, args.get("device", "GPU"), args.get("backend", "AUTO"))
             return {"changed": True, "engine": scene.render.engine, **selection}
         if command == "blender.render":
-            target = self.workspace.path(args["path"], ".png")
-            previous_path = scene.render.filepath
-            previous_format = scene.render.image_settings.file_format
-            try:
-                scene.render.filepath = target
-                scene.render.image_settings.file_format = "PNG"
-                result = bpy.ops.render.render(write_still=True)
-                if "FINISHED" not in result:
-                    raise CommandError("BackendFailed", "Render did not finish")
-                os.chmod(target, 0o600)
-                return {"changed": True, "path": args["path"], "format": "png"}
-            finally:
-                scene.render.filepath = previous_path
-                scene.render.image_settings.file_format = previous_format
+            return self.render(args)
         if command == "blender.export.glb":
             return self.export_glb(args)
         if command == "blender.file.save":
-            target = self.workspace.path(args["path"], ".blend")
-            result = bpy.ops.wm.save_as_mainfile(filepath=target, check_existing=False, copy=True)
-            if "FINISHED" not in result:
-                raise CommandError("BackendFailed", "Save did not finish")
-            os.chmod(target, 0o600)
-            return {"changed": True, "path": args["path"], "copy": True}
+            return self.save(args)
         if command == "blender.file.save_new":
             return self.save_new(args)
         if command == "blender.file.inspect":
@@ -352,43 +487,113 @@ class Commands:
                     "objects": objects, "materials": materials}
         if command == "blender.file.open":
             target = self.workspace.path(args["path"], ".blend", existing=True)
+            state = file_state(target)
             # Opening user-provided .blend files must not authorize embedded Python/driver scripts.
             result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=False, use_scripts=False)
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Open did not finish")
+            self.seen.opened(target, state)
             return {"changed": True, "path": args["path"], "use_scripts": False}
         raise CommandError("Unsupported", "Unimplemented host command")
 
-    def save_new(self, args):
-        target = self.workspace.path(args["path"], ".blend")
-        if os.path.lexists(target):
-            raise CommandError("Conflict", "File exists; save_new never replaces a file")
-        directory = os.path.dirname(target)
-        temporary = os.path.join(directory, f".semwright-save-{secrets.token_hex(8)}.blend")
+    @contextlib.contextmanager
+    def written_copy(self, target):
+        """The scene saved under a temporary name next to `target`, removed if it is still there."""
+        temporary = os.path.join(os.path.dirname(target), f".semwright-save-{secrets.token_hex(8)}.blend")
         try:
             result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Save did not finish")
             os.chmod(temporary, 0o600)
-            try:
-                publish_new(temporary, target)
-            except FileExistsError as error:
-                raise CommandError("Conflict", "File exists; save_new never replaces a file") from error
+            yield temporary
         finally:
             for leftover in (temporary, temporary + "1"):
                 try:
                     os.unlink(leftover)
                 except FileNotFoundError:
                     pass
-        digest, size = file_digest(target)
+            self.seen.forget(temporary)
+
+    def save(self, args):
+        target = self.workspace.path(args["path"], ".blend")
+
+        def check():
+            reason = None if args.get("replace", False) else self.seen.refusal(target)
+            if reason:
+                raise FileRefusal(reason)
+
+        check()
+        filepaths = getattr(getattr(self.bpy.context, "preferences", None), "filepaths", None)
+        with self.written_copy(target) as temporary:
+            # Writing a large scene takes a while; look again right before replacing the file.
+            check()
+            # Moving the file keeps this state. Reading it again afterwards could take a save that
+            # someone else makes in that moment for ours.
+            state = file_state(temporary)
+            replace_with_backup(temporary, target, getattr(filepaths, "save_version", 0))
+        self.seen.note(target, state)
+        return {"changed": True, "path": args["path"], "copy": True}
+
+    def save_new(self, args):
+        target = self.workspace.path(args["path"], ".blend")
+        if os.path.lexists(target):
+            raise FileRefusal("exists")
+        with self.written_copy(target) as temporary:
+            state = file_state(temporary)
+            digest, size = file_digest(temporary)
+            try:
+                publish_new(temporary, target)
+            except FileExistsError as error:
+                raise FileRefusal("exists") from error
+        self.seen.note(target, state)
         return {"changed": True, "path": args["path"], "copy": True, "bytes": size, "sha256": digest}
+
+    def render(self, args):
+        """One PNG of the scene. A picture this session rendered can be rendered again; any other
+        file with that name stays as it is."""
+        scene = self.bpy.context.scene
+        target = self.workspace.path(args["path"], ".png")
+
+        def check():
+            state = file_state(target)
+            if state is not None and state != self.rendered.get(target):
+                raise FileRefusal("exists")
+            return state
+
+        check()
+        temporary = os.path.join(os.path.dirname(target), f".semwright-render-{secrets.token_hex(8)}.png")
+        previous_path = scene.render.filepath
+        previous_format = scene.render.image_settings.file_format
+        try:
+            scene.render.filepath = temporary
+            scene.render.image_settings.file_format = "PNG"
+            result = self.bpy.ops.render.render(write_still=True)
+            if "FINISHED" not in result:
+                raise CommandError("BackendFailed", "Render did not finish")
+            os.chmod(temporary, 0o600)
+            state = file_state(temporary)
+            # A render takes a while; look again right before the picture takes its place.
+            if check():
+                os.replace(temporary, target)
+            else:
+                try:
+                    publish_new(temporary, target)
+                except FileExistsError as error:
+                    raise FileRefusal("exists") from error
+            self.rendered[target] = state
+            return {"changed": True, "path": args["path"], "format": "png"}
+        finally:
+            scene.render.filepath = previous_path
+            scene.render.image_settings.file_format = previous_format
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
 
     def export_glb(self, args):
         """One fixed exporter, a closed collection and a new atomic artifact."""
         bpy = self.bpy
         target = self.workspace.path(args["path"], ".glb")
         if os.path.lexists(target):
-            raise CommandError("Conflict", "Export target already exists")
+            raise FileRefusal("exists")
         collection = require_named(bpy.data.collections, args["collection"])
         objects = list(collection.all_objects)
         if not 1 <= len(objects) <= 2048:
@@ -460,7 +665,7 @@ class Commands:
             try:
                 os.link(temporary, target)
             except FileExistsError as error:
-                raise CommandError("Conflict", "Export target appeared during export; preserved") from error
+                raise FileRefusal("exists") from error
             return {"changed": True, "path": args["path"], "format": "glb",
                     "sha256": digest.hexdigest(), "bytes": size, "objects": len(objects)}
         finally:

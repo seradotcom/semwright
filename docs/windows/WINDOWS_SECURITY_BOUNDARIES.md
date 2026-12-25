@@ -16,7 +16,7 @@ The optional source-tree supervisor owns only the broker it starts, refuses an a
 ## Filesystem and mounts
 The generic Windows scoped-filesystem primitive remains conservative and does not claim Linux `openat2` equivalence. Sandbox workspace grants use a separate bounded model: absolute DOS paths, volume-root/UNC/device rejection, reparse and hardlink defenses, stable object identity, per-child AppContainer SID ACLs, read-only/read-write masks, transactional rollback and revocation on exit/kill/drop.
 
-Driver workspace mounts and Plugin workspace mounts have native x64/ARM64 CI evidence. Plugin mounts are workspace-only and non-executable. Driver system-config and secret grants remain read-only/non-executable. External MCP filesystem mounts remain `BLOCKED_PORTABLE_PATH_VIRTUALIZATION`; secure MCP spawn does not imply filesystem parity.
+Driver workspace mounts and Plugin workspace mounts have native x64/ARM64 CI evidence. Plugin mounts are workspace-only and non-executable. Driver system-config and secret grants remain read-only/non-executable. Folders in a mount without execute can also be entered as the current directory: a separate allow entry gives folders the traverse right, and files never inherit it because the same bit means execute on a file. External MCP filesystem mounts remain `BLOCKED_PORTABLE_PATH_VIRTUALIZATION`; secure MCP spawn does not imply filesystem parity.
 
 ## Executables and sealed tools
 Executable verification pins SHA-256, rejects unstable/reparse/multi-link inputs, validates PE architecture and inspects owner/DACL through the verified object. Authenticode is cache-only additional evidence and never replaces digest/ACL policy. Driver sealed tools are Host-staged, re-attested, materialized inside the unique profile and executed only through the Host-mediated protocol; direct executable-path authority remains denied.
@@ -28,6 +28,8 @@ Job Objects enforce lifetime process/memory/CPU constraints and expose cumulativ
 
 ## Network
 Ambient network is default-deny. Owner-authorized `network=true` materializes only the `internetClient` network capability and LPAC `registryRead` required for Winsock initialization. Native x64/ARM64 tests prove outbound Internet reachability, offline denial, restart stability, no direct arbitrary host loopback and no filesystem-authority increase. Host-mediated loopback is a separate authority.
+
+A typed Host-tool child gets LPAC `registryRead`, `lpacCom` or `lpacAppExperience` only when its own tool entry in the owner-pinned manifest lists it in `windows_lpac` (`registry_read`, `com_activation`, `window_creation`). A driver process or any other child that carries a declaration is refused. Tools that declare none run without them. Processes a tool starts run under its token and hold the same capabilities. A declaration never grants network, mounts or child-process creation.
 
 ## Interactive evidence
 Hosted native CI does not prove physical pixels, foreground input, capture-picker consent, UIPI, UAC secure desktop, mixed DPI/multi-monitor or lock/wake behavior. Those rows require the interactive harness run by hand on an unlocked desktop and remain pending until evidence exists.

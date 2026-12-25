@@ -1,10 +1,10 @@
 {
   "archive": {
-    "bytes": 22847,
+    "bytes": 22858,
     "format": "sorted regular USTAR, mode 0644, uid/gid/mtime 0, gzip mtime 0",
-    "integrity": "sha512-iSc28A8aFyUEilSddGRkVLrmEqt/v7EiPZGbFU6C9b4EFlR6956yET0fSt1YZyaOXnGb87sKYeMNEhyywnULXw==",
+    "integrity": "sha512-zrh92hnpdfzpeeViLmm+XdzKalePWEPz1RairDGnQ5XvlX1D4HEfbjuMlpkDQ0GJPuPkXAuu0gKa277CozvU5A==",
     "path": "vendor/semwright-motion-canvas-vite-plugin-3.17.2-semwright.1.tgz",
-    "sha256": "59734278ae982d4dc9237ea8fd5edf0e87174ff897d406862f7633848c19831d"
+    "sha256": "d83f3c7fa32f13c45406b3b52be4fbae47d19d277c8ee55a93c23f391e5b82c3"
   },
   "fork": {
     "modified_upstream_members": [
@@ -27,9 +27,9 @@
   },
   "members": [
     {
-      "bytes": 1283,
+      "bytes": 1302,
       "path": "FORK_NOTICE.md",
-      "sha256": "0475603a06528a7ba6f06b89739e22016a429ea5f23ebbd8eb820127c99dc808",
+      "sha256": "e9575994711c849f2b230a6e3ba47d54da8886234c9ef9a7bc41aea9555af154",
       "upstream_sha256": null
     },
     {

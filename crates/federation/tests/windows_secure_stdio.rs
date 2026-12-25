@@ -44,6 +44,7 @@ fn config(program: std::path::PathBuf, network: bool, slug: &str) -> StdioUpstre
         expected_version: Some("1.0.0".into()),
         request_timeout_ms: 5_000,
         enabled: true,
+        tools: vec![],
     }
 }
 

@@ -106,7 +106,7 @@ func _read_request() -> bool:
         if tick <= previous or tick > _request.ticks: return _fail("checkpoint_order")
         previous = int(tick)
     var version: Dictionary = Engine.get_version_info()
-    if version.major != 4 or version.minor != 7 or version.patch != 2 or version.status != "stable":
+    if [version.major, version.minor, version.patch] not in [[4, 7, 2], [4, 8, 0]] or version.status != "stable":
         return _fail("pinned_engine_version_mismatch")
     return true
 

@@ -1,4 +1,5 @@
 name: Motion Canvas driver
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   workflow_dispatch:
     inputs:
@@ -36,6 +37,7 @@ on:
   push:
     branches: [feat/motion-canvas-driver]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-motion-canvas/**'
       - 'crates/semantic-composition/**'
@@ -64,8 +66,13 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
 
+concurrency:
+  group: motion-canvas-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   scope:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -123,7 +130,7 @@ jobs:
           python scripts/composition/ci-scope.py "${args[@]}"
   domain:
     needs: scope
-    if: ${{ needs.scope.outputs.motion == 'true' && needs.scope.outputs.native_only != 'true' }}
+    if: ${{ github.event.pull_request.draft != true && (needs.scope.outputs.motion == 'true' && needs.scope.outputs.native_only != 'true') }}
     concurrency:
       group: motion-domain-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -167,7 +174,7 @@ jobs:
 
   portable-compile:
     needs: scope
-    if: ${{ needs.scope.outputs.motion == 'true' && needs.scope.outputs.native_only != 'true' }}
+    if: ${{ github.event.pull_request.draft != true && (needs.scope.outputs.motion == 'true' && needs.scope.outputs.native_only != 'true') }}
     concurrency:
       group: motion-portable-${{ github.event_name }}-${{ matrix.os }}-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -193,7 +200,7 @@ jobs:
 
   real-render-and-host:
     needs: [scope, domain]
-    if: ${{ always() && !cancelled() && (needs.scope.outputs.motion == 'true') }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (needs.scope.outputs.motion == 'true')) }}
     concurrency:
       group: motion-native-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -373,7 +380,8 @@ jobs:
             cd integrations/motion-canvas/runtime
             test ! -e native-authoring-check.ts
             cp ../../composition/motion/native.ts native-authoring-check.ts
-            trap 'rm -f native-authoring-check.ts' EXIT
+            cp ../../composition/motion/semwright-motion-library.ts .
+            trap 'rm -f native-authoring-check.ts semwright-motion-library.ts' EXIT
             ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --strict --skipLibCheck --allowSyntheticDefaultImports native-authoring-check.ts
           ) 2>&1 | tee verification/motion-canvas-host/subject-blend-typecheck.log
           cargo build --locked -p semwright-plugin-host --bin semwright-sandbox -p semwright-driver-motion-canvas --bin semwright-motion-canvas-driver
@@ -430,7 +438,7 @@ jobs:
 
   fuzz:
     needs: [scope, domain, portable-compile, real-render-and-host]
-    if: ${{ always() && !cancelled() && (needs.scope.outputs.motion == 'true' && needs.scope.outputs.native_only != 'true') }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (needs.scope.outputs.motion == 'true' && needs.scope.outputs.native_only != 'true')) }}
     concurrency:
       group: motion-fuzz-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -467,7 +475,7 @@ jobs:
 
   layout-observation-focal:
     needs: scope
-    if: ${{ needs.scope.outputs.layout_observation_focal == 'true' }}
+    if: ${{ github.event.pull_request.draft != true && (needs.scope.outputs.layout_observation_focal == 'true') }}
     concurrency:
       group: motion-layout-focal-${{ github.ref }}
       cancel-in-progress: false

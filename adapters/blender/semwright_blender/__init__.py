@@ -53,11 +53,12 @@ def register():
         private_directory(runtime)
         socket_path = private_directory(Path(runtime) / "semwright-blender") / "bridge.sock"
     server = Server(socket_path, commands, directory / ENDPOINT_FILE_NAME)
-    server.start()
     try:
+        server.start()
         bpy.app.timers.register(server.drain, first_interval=0.02, persistent=True)
     except BaseException:
         server.stop()
+        commands.seen.close()
         raise
     _server = server
 
@@ -69,4 +70,5 @@ def unregister():
         if bpy.app.timers.is_registered(_server.drain):
             bpy.app.timers.unregister(_server.drain)
         _server.stop()
+        _server.dispatch.seen.close()
         _server = None
