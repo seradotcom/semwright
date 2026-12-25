@@ -14,7 +14,7 @@ static func scene_reload(ctx, args: Dictionary) -> Dictionary:
         return ctx._mutation_result(false, [path], "dry-run")
     EditorInterface.reload_scene_from_path(path)
     ctx._revision += 1
-    return ctx._mutation_result(true, [path], "Reload scene")
+    return ctx.with_lost_settings(ctx._mutation_result(true, [path], "Reload scene"))
 
 static func scene_instantiate(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)

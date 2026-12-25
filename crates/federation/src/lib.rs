@@ -405,6 +405,7 @@ fn sandbox_spec(
             cpu_seconds: config.resources.cpu_seconds,
             address_space_bytes: config.resources.address_space_bytes,
             file_size_bytes: config.resources.file_size_bytes,
+            writable_memory_bytes: None,
         }),
     })
 }
