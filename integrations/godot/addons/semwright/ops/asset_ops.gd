@@ -56,7 +56,7 @@ static func reimport(ctx, args: Dictionary) -> Dictionary:
         return ctx._mutation_result(false, [path], "dry-run")
     fs.reimport_files(PackedStringArray([path]))
     ctx._revision += 1
-    return ctx._mutation_result(true, [path], "Reimport asset")
+    return ctx.with_lost_settings(ctx._mutation_result(true, [path], "Reimport asset"))
 
 static func import_inspect(ctx, args: Dictionary) -> Dictionary:
     var path := str(args.get("path", ""))

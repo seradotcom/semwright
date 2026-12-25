@@ -36,6 +36,7 @@ pub const ADDON_FILES: &[(&str, &str)] = addon![
     "ops/export_preset_ops.gd",
     "ops/gridmap_ops.gd",
     "ops/localization_ops.gd",
+    "ops/lost_settings_ops.gd",
     "ops/multiplayer_ops.gd",
     "ops/navigation_ops.gd",
     "ops/pairing.gd",

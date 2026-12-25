@@ -154,6 +154,20 @@ ADOPTED_LOST = """[gd_scene format=3]
 texture = ExtResource("1_gone")
 """
 
+# Its settings for Shade were made before Shade was taken out of lamp.tscn.
+ADOPTED_DESK = """[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://adopted/lamp.tscn" id="1_lamp"]
+
+[node name="Lamp" instance=ExtResource("1_lamp")]
+
+[node name="Shade" parent="." index="0"]
+modulate = Color(1, 0, 0, 1)
+
+[node name="Bulb" parent="." index="1"]
+position = Vector2(8, 8)
+"""
+
 # A scene larger than one page. Its script stands in for a person working in the editor: it moves
 # the last node when the file appears.
 ADOPTED_CROWD_NODES = 700
@@ -228,7 +242,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
     )
     # A third-party add-on scene: Semwright may open it but never changes it.
     (project / "adopted").mkdir()
-    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("crowd", ADOPTED_CROWD), ("table", ADOPTED_TABLE)):
+    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("desk", ADOPTED_DESK), ("crowd", ADOPTED_CROWD), ("table", ADOPTED_TABLE)):
         (project / "adopted" / f"{name}.tscn").write_text(text)
     (project / "adopted" / "crowd.gd").write_text(ADOPTED_CROWD_SCRIPT)
     (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
@@ -283,7 +297,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         assert interfaces["interfaces"]["native_refs"] is True
         catalog, _ = request(driver, {"type": "capabilities", "id": "caps"}, "capabilities")
         caps = {x["descriptor"]["name"]: x for x in catalog["capabilities"]}
-        assert len(caps) == 189, len(caps)
+        assert len(caps) == 190, len(caps)
 
         env = os.environ.copy()
         env.update({
@@ -506,6 +520,57 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             value = call(name, payload)
             st = stamp(value)
             return value
+
+        # Godot would erase the settings of a node that the base scene lost, when it saves the scene
+        # and also when it runs the project. Both are refused until somebody accepts the loss.
+        desk = project / "adopted" / "desk.tscn"
+        desk_before = desk.read_text()
+        opened = mutate("driver.godot.scene.open", {"path": "res://adopted/desk.tscn"})
+        assert opened["lost_settings"] == {
+            "subject": "res://adopted/desk.tscn", "file": "res://adopted/lamp.tscn", "names": ["Shade"], "count": 1,
+        }, opened
+        mutate("driver.godot.node.patch", {"target": "Bulb", "properties": [{"name": "position", "value": V2(9, 9)}]})
+        for name, extra in (
+            ("driver.godot.scene.save", {}),
+            ("driver.godot.scene.save", {"save_external_resources": False}),
+            ("driver.godot.editor.run.start", {"mode": "current"}),
+            ("driver.godot.scene.save.drop_lost", {"count": 2}),
+        ):
+            refused, _ = execute_failure(driver, caps, name, dict(
+                extra, session=sid, expect=st, dry_run=False,
+            ), f"adopted-desk-{name}")
+            assert refused["code"] == "Conflict" and refused["scene_refusal"]["reason"] == "lost_settings", (name, refused)
+            assert refused["candidates"] == ["Shade"] and desk.read_text() == desk_before, (name, refused)
+        # Godot answers OK to a save that could not put the scene in place. A link to another file
+        # system is such a scene on Linux, like a file that another program holds on Windows.
+        elsewhere = pathlib.Path("/dev/shm") / f"semwright-desk-{os.getpid()}.tscn"
+        if elsewhere.parent.is_dir():
+            shutil.copy2(desk, elsewhere)
+            desk.unlink()
+            desk.symlink_to(elsewhere)
+            refused, _ = execute_failure(driver, caps, "driver.godot.scene.save.drop_lost", {
+                "count": 1, "session": sid, "expect": st, "dry_run": False,
+            }, "adopted-desk-held-drop-lost")
+            assert refused["code"] == "BackendFailed" and desk.read_text() == desk_before, refused
+            # The same scene without the lost settings, for a plain save.
+            elsewhere.write_text(desk_before.split('[node name="Shade"')[0])
+            held = elsewhere.read_text()
+            for extra in ({}, {"save_external_resources": False}):
+                refused, _ = execute_failure(driver, caps, "driver.godot.scene.save", dict(
+                    extra, session=sid, expect=st, dry_run=False,
+                ), f"adopted-desk-held-{len(extra)}")
+                assert refused["code"] == "BackendFailed" and desk.read_text() == held, refused
+            desk.unlink()
+            elsewhere.unlink()
+            desk.write_text(desk_before)
+        mutate("driver.godot.scene.save.drop_lost", {"count": 1})
+        desk_after = desk.read_text()
+        assert "Shade" not in desk_after and "Vector2(9, 9)" in desk_after, desk_after
+        # Saving only the scene works for one that inherits another, like this one.
+        mutate("driver.godot.node.patch", {"target": "Bulb", "properties": [{"name": "position", "value": V2(5, 6)}]})
+        saved = mutate("driver.godot.scene.save", {"save_external_resources": False})
+        assert saved["affected"] == ["res://adopted/desk.tscn"], saved
+        assert "Vector2(5, 6)" in desk.read_text(), desk.read_text()
 
         # A large scene is read whole, in pages, and a change a person makes anywhere in it ends the
         # stamp an edit was planned with.

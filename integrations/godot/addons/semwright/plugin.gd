@@ -41,6 +41,7 @@ const VariantCodec = preload("res://addons/semwright/ops/variant_codec.gd")
 const AdoptionOps = preload("res://addons/semwright/ops/adoption_ops.gd")
 const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
 const Pairing = preload("res://addons/semwright/ops/pairing.gd")
+const LostSettingsOps = preload("res://addons/semwright/ops/lost_settings_ops.gd")
 
 var _ws: WebSocketPeer
 var _phase := "disconnected"
@@ -343,6 +344,7 @@ func _dispatch(op: String, args: Dictionary) -> Dictionary:
         "scene.create": return _scene_create(args)
         "scene.open": return _scene_open(args)
         "scene.save": return _scene_save(args)
+        "scene.save.drop_lost": return _scene_save_drop_lost(args)
         "node.inspect": return _node_inspect(args)
         "node.create": return _node_create(args)
         "node.patch": return _node_patch(args)
@@ -628,6 +630,12 @@ func _check_expect(args: Dictionary) -> Dictionary:
 func _mutation_result(applied: bool, affected: Array, undo: String) -> Dictionary:
     return {"applied":applied,"stamp":_stamp(),"affected":affected,"undo":undo}
 
+# Says when the open scene has settings that the files it uses no longer have a place for.
+func with_lost_settings(result: Dictionary) -> Dictionary:
+    var lost := LostSettingsOps.report(EditorInterface.get_edited_scene_root())
+    if not lost.is_empty(): result["lost_settings"] = lost
+    return result
+
 func _project_inspect() -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
     return {
@@ -731,7 +739,7 @@ func _scene_open(args: Dictionary) -> Dictionary:
     if not _is_edited_scene(path):
         return PersistenceOps.open_failure(path)
     _revision += 1
-    return _mutation_result(true, [path], "Open scene")
+    return with_lost_settings(_mutation_result(true, [path], "Open scene"))
 
 func _is_edited_scene(path: String) -> bool:
     var root := EditorInterface.get_edited_scene_root()
@@ -750,13 +758,31 @@ func _scene_save(args: Dictionary) -> Dictionary:
         if result.has("_error"): return result
         if result.applied: _revision += 1
         return _mutation_result(result.applied, [str(root.scene_file_path)], "Save scene only; external resources not saved")
-    if bool(args.get("dry_run", false)):
+    var refused := LostSettingsOps.guard([root])
+    if not refused.is_empty(): return refused
+    return _save_edited_scene(root, bool(args.get("dry_run", false)))
+
+# Saves after a person accepted to lose exactly the settings that scene.save reported.
+func _scene_save_drop_lost(args: Dictionary) -> Dictionary:
+    var conflict := _check_expect(args)
+    if not conflict.is_empty(): return conflict
+    var root := EditorInterface.get_edited_scene_root()
+    if root == null:
+        return _error("not_found", "no edited scene")
+    var lost := LostSettingsOps.find(root)
+    if lost.is_empty():
+        return _error("conflict", "the scene has no lost settings; use scene.save")
+    if lost.names.size() != int(args.get("count", 0)):
+        return LostSettingsOps.as_error(lost)
+    return _save_edited_scene(root, bool(args.get("dry_run", false)))
+
+func _save_edited_scene(root: Node, dry_run: bool) -> Dictionary:
+    if dry_run:
         return _mutation_result(false, [str(root.scene_file_path)], "dry-run")
     # Godot also writes external resources it considers edited, including ones it upgraded on load.
     var before := PersistenceOps.file_times()
-    var err := EditorInterface.save_scene()
-    if err != OK:
-        return _error("backend_failed", "save_scene failed")
+    if not SceneSaveOps.write_open_scene(str(root.scene_file_path)):
+        return _error("backend_failed", SceneSaveOps.NOT_WRITTEN)
     _revision += 1
     var affected := [str(root.scene_file_path)]
     affected.append_array(PersistenceOps.rewritten_files(before, affected[0]))
