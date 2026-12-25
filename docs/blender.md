@@ -87,7 +87,9 @@ semwright blender setup --workspace ~/blender-projects/semwright
 
 Pick a dedicated project folder. Blender may read and write only inside it; paths outside it are
 refused by the add-on. Setup refuses a drive root, your home folder itself, or any folder that
-overlaps Semwright's own configuration or state.
+overlaps Semwright's own configuration or state. It also refuses a folder that is, contains or lies
+inside a project connected with `semwright godot connect`, because generic file commands could then
+reach that project; keep the workspace beside it.
 
 Setup does three things, and each is idempotent:
 
