@@ -179,6 +179,7 @@ static func references(root: Node, node: Node, op: String) -> Dictionary:
     var result := {"fixable": [], "blocking": PackedStringArray()}
     if node == root:
         return result
+    var read := {}
     var pending: Array[Node] = [root]
     while not pending.is_empty():
         var holder: Node = pending.pop_back()
@@ -194,7 +195,7 @@ static func references(root: Node, node: Node, op: String) -> Dictionary:
             for path in holder.replication_config.get_properties():
                 if _breaks(node, op, holder.get_node_or_null(holder.root_path), path):
                     result.blocking.append("%s replicated by %s" % [path, label])
-        _script_references(result, node, op, holder, label)
+        _script_references(result, node, op, holder, label, read)
     return result
 
 static func _property_references(result: Dictionary, node: Node, op: String, holder: Node, label: String) -> void:
@@ -228,28 +229,115 @@ static func _animation_references(result: Dictionary, root: Node, node: Node, op
                 elif _breaks(node, op, base, animation.track_get_path(track)):
                     result.blocking.append("%s in %s" % [where, home])
 
-static func _script_references(result: Dictionary, node: Node, op: String, holder: Node, label: String) -> void:
+static func _script_references(result: Dictionary, node: Node, op: String, holder: Node, label: String, read: Dictionary) -> void:
     var script = holder.get_script()
-    while script is Script:
+    if not script is Script:
+        return
+    if not read.has(script):
+        read[script] = _read_scripts(script)
+    for entry in read[script]:
         var found := {}
-        for path in script_node_paths(script.source_code):
-            if not found.has(path) and _breaks(node, op, holder, NodePath(path)):
-                found[path] = true
-                result.blocking.append("\"%s\" in the script %s of %s" % [path, script.resource_path, label])
+        for reference in entry.references:
+            var base := holder if reference.through.is_empty() else holder.get_node_or_null(NodePath(reference.through))
+            if not found.has(reference.path) and _breaks(node, op, base, NodePath(reference.path)):
+                found[reference.path] = true
+                result.blocking.append("\"%s\" in the script %s of %s" % [reference.path, entry.file, label])
+
+# The node paths in a script and in the ones it extends: [{file, references}].
+static func _read_scripts(script: Script) -> Array:
+    var chain := []
+    # A variable set in one script of the chain is used in the others too.
+    var variables := {}
+    while script != null:
+        chain.append({"file": script.resource_path, "source": script_source(script)})
+        _node_variables(chain[-1].source, variables)
         script = script.get_base_script()
+    for entry in chain:
+        entry["references"] = script_node_references(entry.source, variables)
+    return chain
+
+# The script as the game will run it. The editor keeps the text it loaded first, also after the file
+# changed.
+static func script_source(script: Script) -> String:
+    var path := script.resource_path
+    if path.is_empty() or path.contains("::") or not path.get_extension() in ["gd", "cs"] or not FileAccess.file_exists(path):
+        return script.source_code
+    return FileAccess.get_file_as_string(path)
+
+const _NAME := "[A-Za-z_\\x{80}-\\x{10FFFF}][A-Za-z0-9_\\x{80}-\\x{10FFFF}]*"
+const _CALL := "(?:get_node|get_node_or_null|GetNode|GetNodeOrNull)(?:<[^>\\n]*>)?\\(\\s*[\\^&]?\"[^\"\\n]+\"\\s*\\)|(?:get_parent|GetParent)(?:<[^>\\n]*>)?\\(\\s*\\)"
+
+static func _path_literal() -> String:
+    var step := "(?:%?" + _NAME + "|\\.\\.)"
+    return "(?:\\$|(?<=[=(,:\\[\\s])(?=%[A-Za-z_\"\\x{80}-\\x{10FFFF}]))(?:%?\"[^\"\\n]+\"|" + step + "(?:/" + step + ")*)"
+
+# Code that gives a node: a literal path, a call or a variable, and calls on it.
+static func _node_expression() -> String:
+    return "(?:" + _path_literal() + "|" + _CALL + "|(?:(?:self|this)\\.)?" + _NAME + ")(?:\\.(?:" + _CALL + "))*"
 
 # Literal node paths in GDScript ($A/B, %Name, get_node("A/B")) and C# (GetNode<T>("A/B")).
 static func script_node_paths(source: String) -> PackedStringArray:
     var paths := PackedStringArray()
-    var pattern := RegEx.create_from_string("(?:\\$|(?<=[=(,:\\[\\s])(?=%[A-Za-z_\"]))(?:\"([^\"\\n]+)\"|(%?[A-Za-z_][A-Za-z0-9_]*(?:/%?[A-Za-z0-9_.]+)*|\\.\\.(?:/[A-Za-z0-9_.]+)*))|(?:get_node|get_node_or_null|has_node|GetNode|GetNodeOrNull|HasNode)(?:<[^>\\n]*>)?\\(\\s*[\\^&]?\"([^\"\\n]+)\"")
-    for line in source.split("\n"):
-        var text := line.strip_edges()
-        if text.begins_with("#") or text.begins_with("//"):
-            continue
+    for reference in script_node_references(source, _node_variables(source, {})):
+        paths.append(reference.path)
+    return paths
+
+# The same paths with the one they start from: {through, path}. `through` is empty for the node that
+# holds the script, and leads to another one in box.get_node("A") when `box` is a node of the scene.
+static func script_node_references(source: String, variables: Dictionary) -> Array:
+    var references := []
+    var pattern := RegEx.create_from_string("(" + _path_literal() + ")|(?:get_node|get_node_or_null|has_node|GetNode|GetNodeOrNull|HasNode)(?:<[^>\\n]*>)?\\(\\s*[\\^&]?\"([^\"\\n]+)\"")
+    var receiver := RegEx.create_from_string("(?<![A-Za-z0-9_.$/%\")\\]\\x{80}-\\x{10FFFF}])(" + _node_expression() + ")\\.$")
+    for line in _code_lines(source):
         for found in pattern.search_all(line):
-            for group in [1, 2, 3]:
-                if not found.get_string(group).is_empty():
-                    paths.append(found.get_string(group))
+            if not found.get_string(1).is_empty():
+                references.append({"through": "", "path": _literal_path(found.get_string(1))})
+                continue
+            var starts := []
+            var before: String = line.left(found.get_start())
+            if before.ends_with("."):
+                var from := receiver.search(before)
+                if from != null:
+                    starts = _node_paths_of(from.get_string(1), variables, 0)
+            for start in starts if not starts.is_empty() else [""]:
+                references.append({"through": start, "path": found.get_string(2)})
+    return references
+
+static func _code_lines(source: String) -> Array:
+    return Array(source.split("\n")).filter(func(line): return not (line.strip_edges().begins_with("#") or line.strip_edges().begins_with("//")))
+
+# $A/B and $"A/B" to A/B, %Name and %"Name" to %Name.
+static func _literal_path(literal: String) -> String:
+    return literal.trim_prefix("$").replace("\"", "")
+
+# Every variable that the code sets to a node: {name: [expression]}.
+static func _node_variables(source: String, variables: Dictionary) -> Dictionary:
+    var pattern := RegEx.create_from_string("(?:^|[\\s.])(" + _NAME + ")\\s*(?::\\s*[A-Za-z0-9_.]*\\s*)?=\\s*(" + _node_expression() + ")\\s*(?:as\\s+[A-Za-z0-9_.]+\\s*)?(?:;.*|#.*|//.*)?$")
+    for line in _code_lines(source):
+        var found := pattern.search(line)
+        if found != null:
+            variables.get_or_add(found.get_string(1), []).append(found.get_string(2))
+    return variables
+
+# The paths, from the node that holds the script, that an expression can lead to.
+static func _node_paths_of(expression: String, variables: Dictionary, depth: int) -> Array:
+    var paths := [""]
+    for found in RegEx.create_from_string(_path_literal() + "|" + _CALL + "|" + _NAME).search_all(expression):
+        var step: String = found.get_string()
+        if step in ["self", "this"]:
+            continue
+        if step.contains("("):
+            var name := step.get_slice("\"", 1) if step.contains("\"") else ".."
+            paths = paths.map(func(path): return name if path.is_empty() else path + "/" + name)
+        elif step.begins_with("$") or step.begins_with("%"):
+            paths = [_literal_path(step)]
+        elif variables.has(step) and depth < 8:
+            paths = []
+            for value in variables[step]:
+                for path in _node_paths_of(value, variables, depth + 1):
+                    if not path in paths and paths.size() < 16: paths.append(path)
+        else:
+            return []
     return paths
 
 static func _add(result: Dictionary, op: String, node: Node, base: Node, path: NodePath, entry: Dictionary, label: String) -> void:

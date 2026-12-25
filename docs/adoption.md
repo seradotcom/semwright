@@ -87,6 +87,8 @@ for them before the change, so an operation that reports success is one that sur
 - **Paths to a node.** `node.rename` and `node.reparent` update the animation tracks and node paths
   stored in the scene, and list the nodes they updated in `affected`. Paths written in a script, or
   in an animation kept in another file, are not rewritten: the operation is refused and names them.
+  Once `script.write` has put the new path in the script, the same operation goes through. A node
+  named through another one is found too, as in `box.get_node("Title")` when `box` is set to a node.
   `node.remove` is refused while something in the scene still points at the node.
 - **Resources kept in their own file**, such as an animation library or a navigation mesh, are
   written to that file as part of the change, which affects every scene that uses it. Resources
