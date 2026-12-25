@@ -720,6 +720,7 @@ pub const NOT_OBSERVED: &[&str] = &[
     "values derived from other state (object and pose bone matrices, object dimensions)",
     "runtime flags and storage layout that are not authored (tag, is_runtime_data, storage_type)",
     "user interface layout (screens, workspaces, windows)",
+    "read-only values, which no operation can set (packed file bytes are the exception: they are read)",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

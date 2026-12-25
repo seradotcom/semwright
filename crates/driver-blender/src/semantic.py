@@ -3442,6 +3442,10 @@ STATE_MAX_DEPTH = 8
 STATE_MAX_NODES = 200_000
 STATE_MAX_COLLECTION_ITEMS = 4096
 STATE_MAX_GEOMETRY = 4_000_000
+# Bytes of one packed file hashed in a snapshot; a larger one is a gap.
+STATE_MAX_PACKED_BYTES = 64 * 1024 * 1024
+# Vertices whose group weights are read one by one through RNA, which has no bulk read for them.
+STATE_MAX_WEIGHTED_VERTICES = 1_000_000
 STATE_MAX_ARRAY = 4096
 STATE_MAX_PROPERTIES = 1024
 STATE_MAX_IDPROP_ITEMS = 65_536
@@ -3811,7 +3815,13 @@ def _custom_properties(hasher, owner, rna, path, walk):
         hasher.add(["unreadable", f"{path}[custom]"])
         walk.gap("unreadable_custom_properties", path)
         return
-    registered = {str(getattr(prop, "identifier", "")) for prop in getattr(rna, "properties", ())}
+    # Only a property registered from Python keeps its value under its own name. A key named like
+    # one of Blender's own properties (obj["location"]) is a separate value and is read.
+    registered = {
+        str(getattr(prop, "identifier", ""))
+        for prop in getattr(rna, "properties", ())
+        if getattr(prop, "is_runtime", False)
+    }
     names = [name for name in names if name not in registered]
     if not names:
         return
@@ -3892,6 +3902,56 @@ def _mesh_geometry(hasher, mesh, walk):
             continue
         field, width, typecode = shape
         bulk(data, field, len(data) * width, typecode, f"attribute.{name}")
+    _vertex_weights(hasher, mesh, vertices, walk)
+
+
+def _vertex_weights(hasher, mesh, vertices, walk):
+    """Hash each vertex's group indices and weights, which are neither attributes nor RNA values."""
+    import array
+
+    if vertices > STATE_MAX_WEIGHTED_VERTICES:
+        hasher.add(["truncated", "vertex_weights", vertices])
+        walk.gap("weighted_vertices", "vertex_weights", vertices)
+        return
+    indices, weights = array.array("i"), array.array("f")
+    try:
+        for vertex in mesh.vertices:
+            for element in vertex.groups:
+                indices.append(vertex.index)
+                indices.append(element.group)
+                weights.append(element.weight)
+            if len(weights) > STATE_MAX_GEOMETRY:
+                hasher.add(["truncated", "vertex_weights", len(weights)])
+                walk.gap("geometry_elements", "vertex_weights", len(weights))
+                return
+    except Exception:
+        hasher.add(["unreadable", "vertex_weights"])
+        walk.gap("unreadable", "vertex_weights")
+        return
+    hasher.add(["vertex_weights", len(weights)], indices.tobytes() + weights.tobytes())
+
+
+def _packed_files(hasher, item, walk):
+    """Hash the bytes of files packed into the .blend: RNA exposes them only as read-only data."""
+    packed = []
+    single = getattr(item, "packed_file", None)
+    if single is not None:
+        packed.append(("packed_file", single))
+    for position, entry in enumerate(getattr(item, "packed_files", None) or ()):
+        packed.append((f"packed_files[{position}]", getattr(entry, "packed_file", entry)))
+    for label, packed_file in packed:
+        try:
+            size = int(packed_file.size)
+            if size > STATE_MAX_PACKED_BYTES:
+                hasher.add(["truncated", label, size])
+                walk.gap("packed_bytes", label, size)
+                continue
+            data = bytes(packed_file.data)
+        except Exception:
+            hasher.add(["unreadable", label])
+            walk.gap("unreadable", label)
+            continue
+        hasher.add(["packed", label, size], data)
 
 
 class _StateReader:
@@ -3999,6 +4059,11 @@ class _StateReader:
             content.add(["body", body.hex()])
             if detail:
                 sections["body"] = body.hex()
+        packed = _Hasher()
+        _packed_files(packed, item, walk)
+        content.add(["packed_files", packed.hex()])
+        if detail:
+            sections["packed_files"] = packed.hex()
         if root == "meshes":
             geometry = _Hasher()
             _mesh_geometry(geometry, item, walk)

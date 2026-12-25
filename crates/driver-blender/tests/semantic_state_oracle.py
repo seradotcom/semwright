@@ -183,6 +183,57 @@ assert expected in over["gaps"], over["gaps"]
 bpy.data.curves.remove(long_curve)
 assert snapshot()["complete"]
 
+# 6f. A custom property named like one of Blender's own is a separate value, and is read.
+base = snapshot()
+body["location"] = "warehouse"
+step = snapshot()
+assert changed(base, step) == {("objects", "Body"): {"content"}}, changed(base, step)
+base = step
+body["location"] = "dock"
+assert changed(base, snapshot()) == {("objects", "Body"): {"content"}}, "obj['location'] is not obj.location"
+del body["location"]
+
+# 6g. Vertex group weights are neither attributes nor RNA values; repainting them is still seen.
+weighted = bpy.data.meshes.new("Weighted")
+weighted.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
+holder = bpy.data.objects.new("WeightHolder", weighted)
+scene.collection.objects.link(holder)
+spine = holder.vertex_groups.new(name="Spine")
+spine.add([0, 1, 2], 0.5, "REPLACE")
+base = snapshot()
+spine.add([1], 0.9, "REPLACE")
+step = snapshot()
+assert changed(base, step) == {("meshes", "Weighted"): {"content"}}, changed(base, step)
+base = step
+spine.remove([2])
+assert changed(base, snapshot()) == {("meshes", "Weighted"): {"content"}}, "removing a vertex from a group is seen"
+bpy.data.objects.remove(holder)
+bpy.data.meshes.remove(weighted)
+
+# 6h. The bytes of a file packed into the .blend are read: replacing them is a content change.
+def write_wav(path, sample):
+    import struct
+
+    frames = struct.pack("<8h", *([sample] * 8))
+    header = b"RIFF" + struct.pack("<I", 36 + len(frames)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
+    path.write_bytes(header + b"data" + struct.pack("<I", len(frames)) + frames)
+
+
+write_wav(workspace / "cue-a.wav", 100)
+write_wav(workspace / "cue-b.wav", -100)
+cue = bpy.data.sounds.load(str(workspace / "cue-a.wav"))
+cue.use_fake_user = True
+cue.pack()
+base = snapshot()
+cue.unpack(method="REMOVE")
+cue.filepath = str(workspace / "cue-b.wav")
+cue.pack()
+cue.filepath = str(workspace / "cue-a.wav")
+step = snapshot()
+assert changed(base, step) == {("sounds", cue.name): {"content"}}, changed(base, step)
+assert step["complete"], step["gaps"]
+bpy.data.sounds.remove(cue)
+
 # 7. A saved file reloads to the same snapshot: digests are portable across files and sessions.
 before_save = snapshot()
 every = [{"root": entry["root"], "name": entry["name"]} for entry in before_save["ids"]]

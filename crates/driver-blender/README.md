@@ -58,8 +58,9 @@ carries a `coverage` entry whose sections name each gap and where it is, up to 1
 datablocks are compared by content only and never become typed changes. Every plan also lists
 in `not_observed` the data no snapshot reads by design (image pixels and previews, runtime-only
 images, linked data, derived values, unauthored runtime flags and storage layout, user interface
-layout), so a fully typed plan is not
-proof that nothing else changed. It
+layout, and read-only values other than packed file bytes), so a fully typed plan is not proof
+that nothing else changed. Vertex group weights and the bytes of packed files are compared as
+content. It
 replaces the session's open document and never writes a file (`mutating`).
 
 `apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the

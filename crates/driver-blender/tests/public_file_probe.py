@@ -114,7 +114,7 @@ def changed_ids(before, after):
 def probe(path, label):
     record = {"label": label, "file": path.name, "readings": [], "errors": []}
     try:
-        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
+        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=True, use_scripts=False)
         readings = [read() for _ in range(3)]
         record["readings"] = [summary(state) for state in readings]
         record["stable"] = all(state["ids"] == readings[0]["ids"] for state in readings[1:])
@@ -129,7 +129,7 @@ def probe(path, label):
         copy = path.with_name(f"reopened-{path.name}")
         bpy.ops.wm.save_as_mainfile(filepath=str(copy), check_existing=False, copy=True)
         original_raw = {f"{entry['root']}/{entry['name']}": raw(entry) for entry in readings[0]["ids"]}
-        bpy.ops.wm.open_mainfile(filepath=str(copy), load_ui=False)
+        bpy.ops.wm.open_mainfile(filepath=str(copy), load_ui=True, use_scripts=False)
         reopened = read()
         record["reopened"] = summary(reopened)
         record["reopened_equal"] = reopened["ids"] == readings[0]["ids"]
@@ -161,7 +161,7 @@ for path in paths:
 for path in paths:
     resaved = path.with_name(f"resaved-{path.name}")
     try:
-        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
+        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=True, use_scripts=False)
         bpy.ops.wm.save_as_mainfile(filepath=str(resaved), check_existing=False)
     except Exception as error:
         print(f"could not save {path.name} again: {type(error).__name__}", flush=True)
