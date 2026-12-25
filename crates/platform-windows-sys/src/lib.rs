@@ -15,6 +15,8 @@ pub mod clipboard;
 #[cfg(target_os = "windows")]
 pub mod console;
 #[cfg(target_os = "windows")]
+pub mod desktop;
+#[cfg(target_os = "windows")]
 pub mod desktop_state;
 #[cfg(target_os = "windows")]
 pub mod dialog;
