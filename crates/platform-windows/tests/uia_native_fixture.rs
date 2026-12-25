@@ -481,6 +481,41 @@ fn find_node(snapshot: &Value, predicate: impl Fn(&Value) -> bool) -> &Value {
         .expect("semantic node")
 }
 
+/// Run `command` on the fixture's "Invoke me" button, and return the reference it accepted.
+///
+/// Windows may report a structure change in the fixture at any moment, and a later snapshot
+/// then replaces the references of an earlier one. A stale reference is refused before
+/// anything happens, so the button is observed again, as a client has to. Every other error
+/// fails the test, and so does a reference that is stale every time.
+async fn on_invoke_button(
+    backend: &Windows,
+    ctx: &Context,
+    window_target: &NativeTarget,
+    command: &str,
+    mut arguments: Value,
+) -> (NativeTarget, Value) {
+    const ATTEMPTS: usize = 5;
+    for attempt in 1..=ATTEMPTS {
+        let snapshot = backend
+            .execute(ctx, "ui.snapshot", &json!({"_target":window_target}))
+            .await
+            .expect("snapshot of the fixture window");
+        let target = native_ref(find_node(&snapshot, |node| {
+            node["role"] == "button" && node["name"] == "Invoke me"
+        }));
+        arguments["_target"] = json!(target);
+        match backend.execute(ctx, command, &arguments).await {
+            Ok(output) => return (target, output),
+            Err(error) if error.code == ErrorCode::StaleReference && attempt < ATTEMPTS => {
+                eprintln!("{command}: attempt {attempt} had a stale reference: {error:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("{command} on the fixture button: {error:?}"),
+        }
+    }
+    unreachable!("the last attempt returns or fails")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_win32_fixture_exercises_uia_without_pixel_fallback() {
     // Keep UIA bounding rectangles and Win32 point ownership in the same physical-pixel
@@ -536,12 +571,9 @@ async fn real_win32_fixture_exercises_uia_without_pixel_fallback() {
             .as_array()
             .is_some_and(|actions| actions.iter().any(|action| action == "click"))
     );
-    let button_target = native_ref(button);
 
-    let inspected = backend
-        .execute(&ctx, "ui.inspect", &json!({"_target":button_target}))
-        .await
-        .expect("exact UIA inspection");
+    let (_, inspected) =
+        on_invoke_button(&backend, &ctx, &window_target, "ui.inspect", json!({})).await;
     assert_eq!(inspected["node"]["name"], "Invoke me");
     assert_eq!(inspected["semantic_coverage"], "exact_ref");
 
@@ -563,14 +595,14 @@ async fn real_win32_fixture_exercises_uia_without_pixel_fallback() {
         );
     }
 
-    backend
-        .execute(
-            &ctx,
-            "ui.invoke",
-            &json!({"_target":button_target,"action":"click"}),
-        )
-        .await
-        .expect("InvokePattern");
+    let (button_target, _) = on_invoke_button(
+        &backend,
+        &ctx,
+        &window_target,
+        "ui.invoke",
+        json!({"action":"click"}),
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let refreshed = backend
