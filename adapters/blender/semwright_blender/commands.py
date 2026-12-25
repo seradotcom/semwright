@@ -532,9 +532,12 @@ class Commands:
 
         check()
         filepaths = getattr(getattr(self.bpy.context, "preferences", None), "filepaths", None)
-        # Without a question before each save, two in a row would push out the version from before
-        # the work began. What this session wrote itself is not worth a place among them.
-        backups = 0 if not own_versions and self.seen.wrote(target) else getattr(filepaths, "save_version", 0)
+        backups = getattr(filepaths, "save_version", 0)
+        if not own_versions:
+            # Without a question before each save, the version from before the work has to stay: also
+            # when Blender keeps none, and when two saves in a row would push it out. What this
+            # session wrote itself is not worth a place among them.
+            backups = 0 if self.seen.wrote(target) else max(1, backups)
         with self.written_copy(target) as temporary:
             # Writing a large scene takes a while; look again right before replacing the file.
             check()

@@ -9980,7 +9980,7 @@
   {
     "name": "blender.file.save",
     "version": "1.0",
-    "description": "Save the current scene under the owner-configured workspace. Refuses with Conflict, writing nothing, when the file on disk is not the one this session last opened or saved. To update the file the scene came from, use blender.file.save_current instead: it does not need its own approval.",
+    "description": "Save the current scene under the owner-configured workspace. Refuses with Conflict, writing nothing, when the file on disk is not the one this session last opened or saved. To update the file the scene came from, use file.save_current instead: it cannot replace anyone else's work, and in the driver's own Blender a permission for the task covers it.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -10151,7 +10151,7 @@
   {
     "name": "blender.file.save_current",
     "version": "1.0",
-    "description": "Save the scene to the file it was opened from or last saved to. Refused when somebody else changed that file since, or when the scene did not come from it; never replaces their work.",
+    "description": "Save the scene to the file it was opened from or last saved to. Refused when somebody else changed that file since, or when the scene did not come from it; never replaces their work. The version from before this session's saves stays in .blend1.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -10191,11 +10191,11 @@
     "requires": [
       "blender.modify"
     ],
-    "risk": "mutating",
-    "idempotency": "idempotent",
+    "risk": "destructive",
+    "idempotency": "destructive",
     "timeout_ms": 30000,
     "dry_run": true,
-    "interactive_consent": false,
+    "interactive_consent": true,
     "backends": [
       "blender"
     ]

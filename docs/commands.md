@@ -92,7 +92,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `blender.file.save` | `blender.modify` | destructive | 30000 ms | blender |
 | `blender.file.open` | `blender.modify` | destructive | 30000 ms | blender |
 | `blender.file.save_new` | `blender.modify` | mutating | 30000 ms | blender |
-| `blender.file.save_current` | `blender.modify` | mutating | 30000 ms | blender |
+| `blender.file.save_current` | `blender.modify` | destructive | 30000 ms | blender |
 | `blender.file.inspect` | `blender.observe` | read_only | 30000 ms | blender |
 | `browser.status` | `browser.observe` | read_only | 60000 ms | chromium |
 | `browser.launch` | `browser.modify` | code_execution | 60000 ms | chromium |
@@ -2545,7 +2545,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `blender.file.save`
 
-Save the current scene under the owner-configured workspace. Refuses with Conflict, writing nothing, when the file on disk is not the one this session last opened or saved. To update the file the scene came from, use blender.file.save_current instead: it does not need its own approval.
+Save the current scene under the owner-configured workspace. Refuses with Conflict, writing nothing, when the file on disk is not the one this session last opened or saved. To update the file the scene came from, use file.save_current instead: it cannot replace anyone else's work, and in the driver's own Blender a permission for the task covers it.
 
 Idempotency: `destructive`. Dry run: `true`.
 
@@ -2616,9 +2616,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `blender.file.save_current`
 
-Save the scene to the file it was opened from or last saved to. Refused when somebody else changed that file since, or when the scene did not come from it; never replaces their work.
+Save the scene to the file it was opened from or last saved to. Refused when somebody else changed that file since, or when the scene did not come from it; never replaces their work. The version from before this session's saves stays in .blend1.
 
-Idempotency: `idempotent`. Dry run: `true`.
+Idempotency: `destructive`. Dry run: `true`.
 
 ```json
 {
