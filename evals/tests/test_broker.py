@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 EVALS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVALS))
@@ -81,6 +82,23 @@ class ReferenceExpectationTests(unittest.TestCase):
             self.assertIn(policy, broker.OPERATOR_POLICIES, name)
             self.assertEqual(expected, "PASS", name)
             self.assertEqual(set(measures), {"human_interventions", "unneeded_authority", "session_grants_issued"}, name)
+
+
+class StartupTests(unittest.TestCase):
+    def test_a_failed_start_leaves_no_temporary_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            for name in broker.BINARIES:
+                (base / name).write_text("")
+                (base / name).chmod(0o700)
+            made = base / "made"
+            made.mkdir()
+            with mock.patch.object(broker, "blender_root", return_value=(base, base / "blender", "5.3.1")), \
+                    mock.patch.object(broker.shutil, "which", return_value="/usr/bin/bwrap"), \
+                    mock.patch.object(broker.tempfile, "mkdtemp", return_value=str(made)), \
+                    self.assertRaises(FileNotFoundError):
+                broker.BrokerProcess("blender", str(base), base / "missing.blend", base, "once")
+            self.assertFalse(made.exists())
 
 
 @unittest.skipUnless(os.environ.get("SEMWRIGHT_EVAL_BIN"), "set SEMWRIGHT_EVAL_BIN to the built binaries")

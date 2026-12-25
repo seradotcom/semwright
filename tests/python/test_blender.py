@@ -874,6 +874,7 @@ class DispatcherTests(unittest.TestCase):
         with self.assertRaises(CommandError) as caught:
             self.commands("blender.file.save_new", {"path": "task.blend"})
         self.assertEqual(caught.exception.code, "Conflict")
+        self.assertEqual(caught.exception.file_refusal, "exists")
         self.assertEqual(calls, [])
         self.assertEqual((self.root / "task.blend").read_bytes(), b"keep")
 
@@ -888,6 +889,69 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "Conflict")
         self.assertEqual((self.root / "task.blend").read_bytes(), b"other writer")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
+
+    def test_render_replaces_only_its_own_pictures(self):
+        render, during = self.bpy.context.scene.render, []
+
+        def write(write_still):
+            self.assertTrue(write_still)
+            Path(render.filepath).write_bytes(b"picture %d" % len(during))
+            for step in during:
+                step()
+            return {"FINISHED"}
+        self.bpy.ops.render = types.SimpleNamespace(render=write)
+
+        def refused(name):
+            with self.assertRaises(CommandError) as caught:
+                self.commands("blender.render", {"path": name})
+            self.assertEqual((caught.exception.code, caught.exception.file_refusal), ("Conflict", "exists"))
+
+        photo, ours = self.root / "photo.png", self.root / "ours.png"
+        photo.write_bytes(b"the client's photo")
+        refused("photo.png")
+        self.commands("blender.render", {"path": "ours.png"})
+        self.commands("blender.render", {"path": "ours.png"})
+        self.assertEqual(ours.read_bytes(), b"picture 0")
+        # Someone puts another picture there, before or while the next one is rendered.
+        ours.write_bytes(b"retouched by hand")
+        refused("ours.png")
+        during.append(lambda: (self.root / "late.png").write_bytes(b"arrived first"))
+        refused("late.png")
+        self.assertEqual(photo.read_bytes(), b"the client's photo")
+        self.assertEqual(ours.read_bytes(), b"retouched by hand")
+        self.assertEqual((self.root / "late.png").read_bytes(), b"arrived first")
+        self.assertEqual(render.filepath, "")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["late.png", "ours.png", "photo.png"])
+        # Our picture was deleted, and another one arrives right after the last look.
+        during.clear()
+        ours.unlink()
+        module = sys.modules[Commands.__module__]
+        real = module.publish_new
+        def after_another(temporary, target):
+            ours.write_bytes(b"arrived last")
+            real(temporary, target)
+        with mock.patch.object(module, "publish_new", after_another):
+            refused("ours.png")
+        self.assertEqual(ours.read_bytes(), b"arrived last")
+
+    @unittest.skipIf(os.name == "nt", "Windows renames the file instead")
+    def test_a_drive_without_hard_links_keeps_the_picture(self):
+        render = self.bpy.context.scene.render
+        def write(write_still):
+            Path(render.filepath).write_bytes(b"picture")
+            os.utime(render.filepath, (1, 1))
+            return {"FINISHED"}
+        self.bpy.ops.render = types.SimpleNamespace(render=write)
+        with mock.patch("os.link", side_effect=PermissionError("no hard links")):
+            for _ in range(2):  # The second one replaces our own picture.
+                self.commands("blender.render", {"path": "ours.png"})
+            module = sys.modules[Commands.__module__]
+            (self.root / "new.png").write_bytes(b"new")
+            (self.root / "taken.png").write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                module.publish_new(str(self.root / "new.png"), str(self.root / "taken.png"))
+        self.assertEqual((self.root / "taken.png").read_bytes(), b"keep")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["new.png", "ours.png", "taken.png"])
 
     def writer(self, before_finish=None):
         """A fake Blender whose saves write a new version; `before_finish` runs during the write."""
@@ -963,6 +1027,28 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual((self.root / "scene.blend").read_bytes(), b"keep")
         self.commands("blender.file.save_new", {"path": "mine.blend"})
         self.commands("blender.file.save", {"path": "mine.blend"})
+
+    def test_save_refuses_a_file_that_is_no_longer_the_open_one(self):
+        """Opening another file must not leave the way free to put it over the one open before."""
+        for name in ("scene.blend", "other.blend"):
+            (self.root / name).write_bytes(b"keep")
+        hooks = types.SimpleNamespace(load_pre=[], load_post=[], save_post=[], persistent=lambda function: function)
+        self.bpy.app.handlers = hooks
+        self.commands = Commands(self.bpy, self.temp.name)
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.open", {"path": "other.blend"})
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        for hook in (hooks.load_pre, hooks.load_post):  # the user starts an empty scene
+            hook[0]("", None)
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.assertEqual((self.root / "scene.blend").read_bytes(), b"keep")
+        # A scene that was saved under two names is still both of them.
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.save_new", {"path": "copy.blend"})
+        self.commands("blender.file.save", {"path": "copy.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
 
     def test_save_keeps_the_previous_versions_like_blender(self):
         self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(save_version=2))

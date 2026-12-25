@@ -39,6 +39,8 @@ class Step:
     input_tokens: int | None = None
     output_tokens: int | None = None
     stop: str = "end_turn"
+    cache_read_tokens: int | None = None  # both are part of input_tokens
+    cache_write_tokens: int | None = None
 
 
 @dataclass
@@ -49,6 +51,8 @@ class Transcript:
     stop: str = "unknown"
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
     events: list[dict] = field(default_factory=list)
     final_text: str = ""
 
@@ -157,16 +161,20 @@ class AnthropicProvider:
         return {"x-api-key": self.key} if self.key else {"authorization": f"Bearer {self.federated.get()}"}
 
     def step(self) -> Step:
-        body = {"model": self.model, "max_tokens": self.max_tokens, "system": self.system, "tools": self.tools, "messages": self.messages}
+        # Each turn resends the whole conversation; the cache makes the repeated part cheap.
+        body = {"model": self.model, "max_tokens": self.max_tokens, "cache_control": {"type": "ephemeral"},
+                "system": self.system, "tools": self.tools, "messages": self.messages}
         reply = _post("https://api.anthropic.com/v1/messages", lambda: {**self._auth(), "anthropic-version": "2023-06-01"}, body)
         self.messages.append({"role": "assistant", "content": reply["content"]})
         text = "".join(block.get("text", "") for block in reply["content"] if block["type"] == "text")
         calls = [ToolCall(block["id"], block["name"], block.get("input") or {}) for block in reply["content"] if block["type"] == "tool_use"]
         usage = reply.get("usage", {})
+        read, written = usage.get("cache_read_input_tokens") or 0, usage.get("cache_creation_input_tokens") or 0
+        # The API reports only the uncached part as input_tokens; records keep the full prompt size.
+        sent = None if usage.get("input_tokens") is None else usage["input_tokens"] + read + written
         stop = reply.get("stop_reason") or "end_turn"
         # A reply cut short (max_tokens, refusal) can hold incomplete calls, so none of them run.
-        return Step(text, calls if stop == "tool_use" else [], usage.get("input_tokens"), usage.get("output_tokens"),
-                    stop)
+        return Step(text, calls if stop == "tool_use" else [], sent, usage.get("output_tokens"), stop, read, written)
 
     def results(self, results: list[tuple[ToolCall, str, bool]]) -> None:
         self.messages.append({"role": "user", "content": [
@@ -261,7 +269,7 @@ def run_loop(provider, system: str, prompt: str, tools: list, execute: Callable,
     for _ in range(max_turns):
         step = provider.step()
         transcript.turns += 1
-        for attribute in ("input_tokens", "output_tokens"):
+        for attribute in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
             value = getattr(step, attribute)
             if value is not None:
                 setattr(transcript, attribute, (getattr(transcript, attribute) or 0) + value)

@@ -57,7 +57,7 @@ const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(35);
 const MAX_RESUME_CREDENTIALS: usize = 16;
 const RESUME_CREDENTIAL_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Slightly longer than the broker's own approval timeout, so the broker's answer arrives first.
-const PAIRING_TIMEOUT: Duration = Duration::from_secs(150);
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(semwright_types::APPROVAL_WAIT_SECONDS + 30);
 /// Plugins that may wait for the person's answer at once.
 const MAX_PENDING_PAIRINGS: usize = 4;
 /// Any local peer can ask to pair without a secret, so after a request that was put to the person

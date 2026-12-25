@@ -46,10 +46,11 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
 - `--approval-dialog`: a broker-owned desktop window with the buttons **Approve once**,
   **Approve for this session** (only when a session permission is offered) and **Decline**.
   Windows uses a task dialog, macOS `osascript`, and Linux `zenity` from `/usr/bin` in a
-  graphical session. Closing the window, Escape, or no answer within two minutes declines.
+  graphical session. Closing the window, Escape, or no answer within five minutes declines.
   **Approve for this session** issues the narrowest permission, `session-command`. A broker
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
   (no graphical session, no `zenity`), the broker still starts, and every approval is refused.
+  On Windows the question appears as a card instead; see [the approval card](#the-approval-card-windows).
 - `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
   its terminal. This mode also offers `session-provider`.
 
@@ -66,8 +67,58 @@ The approval itself stays inside the broker process. Other broker I/O,
 including Semwright's own desktop input, is blocked while the question is open, so an agent
 cannot use Semwright to answer it. No `confirmed:true`, `--yes` or recipe input substitutes for
 this decision, and an MCP elicitation response can only decline. A tool outside Semwright that controls the same
-desktop could still press the window's buttons; use the console mode when that matters. A
+desktop could still press the window's buttons on macOS and Linux; use the console mode when that matters. A
 systemd user service has no approval console and returns `ConsentRequired`.
+
+### The approval card (Windows)
+
+On Windows, `--approval-dialog` shows each question as a card in the center of the primary
+screen. Drag it by any part that is not a button to move it; the next cards appear where you
+left it, until the broker restarts. The card never takes keyboard focus, so typing in another
+app is never interrupted and a keystroke can never answer it.
+
+- **One card at a time.** Questions wait in arrival order; the card shows how many more are
+  waiting. A shown card waits five minutes for an answer, then declines. Time in the queue does
+  not count toward those five minutes, but the broker ends every request ten and a half minutes
+  after it starts. A queued question whose request is cancelled leaves the queue
+  without a card. Only a visible card is recorded in `approval.shown`.
+- **Only real clicks answer.** A button counts only when Windows reports a real mouse press and
+  release over it, with no other window covering it. The button is taken from where that click
+  happened, never from a window message. Synthetic input from any program (`SendInput`, Semwright's own included),
+  posted window messages and accessibility Invoke calls cannot press it: the card has no
+  invokable child controls. Buttons stay disabled for 0.7 seconds each time a card
+  appears, so a double-click never answers the next question. This closes the gap the task dialog has with other desktop tools.
+- **Notification area icon.** It shows whether Semwright is idle, working, waiting for an
+  approval or paused, and its menu offers **Pause agent** / **Resume agent** and
+  **Stop all agent work**.
+- **Stop shortcut: Ctrl+Alt+Shift+S.** Stop, from the shortcut or the menu, declines every shown
+  and queued card, cancels every running request and revokes every session's references, jobs and
+  session permissions. It also ends an active [unattended run](unattended.md): changes stay
+  refused until the owner closes it. Open applications stay open, such as the agent's Blender,
+  until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
+  its unsaved changes are lost; its next command says so. A stop does not undo what was already
+  written. The chat can go on, but it has to ask for every permission again. A pause set from the
+  menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,
+  the menu does not show it, and the menu item still works.
+- **Pause while you use the computer.** While you press keys or mouse buttons outside Semwright's
+  own windows, and for three seconds after, requests that control the desktop (`input.*`,
+  `pointer.*`, `window.*` and `ui.*` commands that change something) wait instead of running, so
+  the agent never types or clicks over you. Reads and driver operations (for example Blender or
+  Figma edits through their drivers) keep running. A desktop action approved on a card waits
+  again after the answer, so it does not run while you type or after you pause; until it runs
+  or ends, every other request waits behind it, reads and driver operations included. Only real input
+  counts; the broker records that input happened, never which key or where you typed.
+- **Recipes and workflows that are already running are not paused.** The pause is checked when a
+  request starts and after an approval on the card. The steps of `recipe.run`, `workflow.replay`
+  or a promoted recipe that a session permission or an allow rule already covers keep running
+  while you type or after **Pause agent**, including `input.*` and `ui.*` steps. Use
+  **Stop all agent work** to end them.
+
+The card cannot be answered from the keyboard or with assistive technology, because it accepts
+only real clicks. Use the console mode when that matters.
+
+If the card cannot start (for example Windows refuses the input hook), the broker falls back
+to the modal approval window.
 
 ## Last-resort pixel route (Windows)
 
@@ -190,6 +241,32 @@ opened the dialog is the one to look at: if it was risky, it was asked about.
 
 On macOS and Linux these commands keep one prompt per operation.
 
+#### One answer for an application
+
+Where the approval window supports it, the question is about the application instead of the
+step: *Let the agent work in Notepad?*
+
+- **For this task** covers looking at that application (`ui.snapshot` and `ui.find` limited to it,
+  `ui.inspect`, `ui.get_value`, `ui.read_text`, `screen.read_elements`, and
+  `screen.capture_window` with `include_image: false`), the five commands above and typing with
+  `ui.set_text`.
+- **Only look** covers the first group. The change that raised the question is refused, and so are
+  later changes in that application, without another question.
+
+The answer lasts until the application closes or the session ends, and never more than eight
+hours. It also ends when the client asks for nothing for 30 minutes, even if the client is still
+open. It is pinned to one run of the program, like the permission above. Changes stay within
+`max_operations_per_minute`, and repeated failures or an uncertain result end it.
+
+These still ask every time: controls without a name or with a risky one, typing or
+pressing a control in a program that runs what is typed or opened there (terminals, File Explorer,
+the Registry Editor, management consoles), handing the image of a window to the client, and keyboard or pointer input. Browsers,
+applications that are built on a web engine or embed a web view, and system processes that host windows of other programs
+never get this offer. A project that denies the application, or an effect the project asks about,
+is not affected by the answer. A terminal inside another program, such as a code editor's, is not
+recognized, and neither is a web view that draws without a window of its own (WebView2 visual
+hosting, off-screen CEF); controls inside such a view still ask when an action names them.
+
 The broker returns to the operator, with a fresh prompt, when any of these happens:
 
 - the command is `destructive`, `secret_access`, `code_execution` or `privilege_sensitive`.
@@ -246,7 +323,7 @@ client in `execution.policy_decision`.
 An operation that put a question to someone also carries `approval`: `shown` lists where the
 question actually went (`client` when it was delivered to the requesting client, `window` for the
 broker's approval window, `console` for the terminal), and `answer` is one of `approved_once`,
-`approved_for_session`, `approved_for_task`, `approved_and_remembered`, `declined`, `expired`,
+`approved_for_session`, `approved_for_task`, `approved_and_remembered`, `approved_for_application`, `approved_look_only`, `declined`, `expired`,
 `cancelled`, `failed` or `not_shown` (no surface could show it). Counting records with a
 non-empty `shown` gives the number of prompts a person saw, rather than the number of decisions.
 
@@ -328,7 +405,9 @@ When an ordinary typed operation inside the project asks, the approval shows the
 that can be kept: the command, the application, the folder and the effects it may have. The
 owner can approve once, keep the rule for the rest of the session, or remember it for the
 project. The answer carries only that choice. The broker keeps the rule it showed, so no
-surface can save a different one, and an agent can never create, widen or renew a rule.
+surface can save a different one, and an agent can never create, widen or renew a rule. A rule
+kept for the session also ends when its client asks for nothing for 30 minutes, even if the client
+is still open.
 
 Rules are checked on every operation and are never turned into stored permissions. Suspending
 or revoking one takes effect on the next operation in every session. A rule saved for one
@@ -363,6 +442,18 @@ are not listed. An `exe:` row names a path, not the file's contents or its signa
 program is at that path later gets the row. The broker keeps the programs that operations in a project were about since it
 started, so a permissions surface can offer them to the owner by name.
 
+A read that is not tied to one application can show any of them: `ui.snapshot` and `ui.find`
+without an application, `ui.hit_test`, and screen captures and screen text without a window.
+In a project such a read follows the look setting for applications that are not listed. While
+the project keeps away from an application, by a look setting of Deny or by a negative rule
+about it, the read is refused and the reason names that application; reading one application or
+window still works. On Windows, `ui.snapshot` and `ui.find` limited to `pid:N` follow the row
+of that process's program. On Linux and macOS the broker cannot tell which program a window
+belongs to, so a Deny row for a program without a driver is enforced only on Windows. On the
+other systems, a read that names such a program follows the look setting for applications that
+are not listed. `window.list` and `app.list` stay available, because they give the references
+that name one application, so the titles of open windows remain visible to the client.
+
 ### Task limits
 
 A session may work under a limit that narrows the project policy for one task: only some
@@ -377,6 +468,9 @@ working file and the copy the owner last confirmed. Only the confirmed copy has 
 edit that removes authority applies at once; an edit that adds any waits until the owner
 confirms the listed changes in Semwright. If the project folder is moved, the whole policy is
 put on hold and every operation asks until the owner confirms it again.
+
+The rules in force when an operation is about to run decide. If the owner changes a rule to Deny
+while an approval question is open, the answer to that question does not let the operation run.
 
 The audit log records, for each operation of a session that works in a project, the project,
 the digest of the policy in force, its verdict and the rule that applied. Decisions read

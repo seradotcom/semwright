@@ -45,6 +45,12 @@ The certified Ubuntu path runs the Playwright-pinned Firefox build inside the al
 
 Chrome-for-Testing/Chromium was evaluated first. Multiple exact CI builds aborted with `SIGTRAP/int3` before a usable automation endpoint appeared, even after isolated AppArmor, task-budget and address-space experiments. The production route therefore fails away from that browser rather than weakening Semwright's sandbox.
 
+## Windows
+
+On Windows the same helper runs inside the Driver Host AppContainer (LPAC) and Job Object, and launches the Chromium headless shell of the pinned Playwright release instead of Firefox. Firefox does not start in that sandbox. The browser's own sandbox and crash reporter are off, because both need process and named-pipe access the AppContainer denies, and the Driver Host boundary is the isolation layer. The `motion-node` tool entry must declare `"windows_lpac": ["registry_read", "com_activation"]` in the owner manifest: Node needs the first to initialize Winsock, and the headless shell needs the second to start. Other Host tools receive neither.
+
+Windows and Linux renders therefore use different browser engines. The same project renders the same frames and timing on both, but pixels are not identical: text rasterization, antialiasing and some compositing differ between Chromium and Firefox. Compare a render against a reference from the same platform. The `renderer` value in each result ends with the engine that produced it (`-chromium` or `-firefox`).
+
 Running `render.mjs` directly outside the Driver Host boundary fails closed.
 
 ## Launch film
