@@ -1,6 +1,7 @@
 //! Peer-authenticated local IPC, resumable bounded sessions and request cancellation.
 use crate::approval_dialog::APPROVAL_TIMEOUT;
 use crate::client_questions::ClientQuestions;
+use crate::safety::{Safety, waits_for_person};
 use semwright_core::Broker;
 use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
 #[cfg(unix)]
@@ -82,6 +83,10 @@ trait SessionOwner {
     /// Whether ending the session closes an application, with whatever is not saved in it.
     fn has_open_application(&self, session: &str) -> bool;
     fn revoke(&self, session: &str);
+    /// The person stopped the work, but the client is still there: its applications stay open.
+    fn stop(&self, session: &str);
+    /// End the unattended run, which belongs to no session.
+    fn end_run(&self);
     /// The task is over, its client is not: what the owner allowed for the task ends.
     fn end_task(&self, session: &str);
 }
@@ -94,6 +99,14 @@ impl SessionOwner for Broker {
     }
     fn revoke(&self, session: &str) {
         self.revoke_session(session);
+    }
+    fn stop(&self, session: &str) {
+        self.stop_session(session);
+    }
+    fn end_run(&self) {
+        if let Err(error) = self.end_unattended_run() {
+            tracing::warn!(code = ?error.code, "the unattended run could not be ended");
+        }
     }
     fn end_task(&self, session: &str) {
         self.end_session_task(session);
@@ -339,6 +352,12 @@ impl Sessions {
             }
         }
     }
+    fn ids(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .map(|entries| entries.keys().cloned().collect())
+            .unwrap_or_default()
+    }
     fn cancel_all(&self) {
         if let Ok(entries) = self.entries.lock() {
             for session in entries.values() {
@@ -404,6 +423,7 @@ async fn connection<S>(
     stop: CancellationToken,
     jobs: TaskTracker,
     questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -543,10 +563,29 @@ where
                 let broker = broker.clone();
                 let session = session.clone();
                 let tx = tx.clone();
-                jobs.spawn(async move{let _permit=permit;let _running=running;let _route=route;
+                // Desktop-control requests wait while the person is using the computer or
+                // has paused agent work from the tray.
+                let hold = safety
+                    .as_ref()
+                    .filter(|_| !request.dry_run)
+                    .filter(|_| {
+                        broker.describe(&request.command).is_ok_and(|descriptor| {
+                            waits_for_person(&request.command, descriptor.risk)
+                        })
+                    })
+                    .cloned();
+                let counted = safety.as_ref().map(|safety| safety.running());
+                jobs.spawn(async move{let _permit=permit;let _running=running;let _route=route;let _counted=counted;
                     let deadline=token.clone();
                     let envelope=tokio::select!{
-                        result=broker.execute(session,request_id.clone(),request.clone(),token)=>result,
+                        result=async {
+                            if let Some(safety) = &hold
+                                && let Err(error) = safety.wait_until_clear(&token).await
+                            {
+                                return Envelope::finish(request_id.clone(), request.command.clone(), "core".into(), Duration::ZERO, request.dry_run, Err(error));
+                            }
+                            broker.execute(session,request_id.clone(),request.clone(),token).await
+                        }=>result,
                         _=tokio::time::sleep(REQUEST_LIFETIME)=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),REQUEST_LIFETIME,request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request exceeded its longest lifetime").uncertain()))},
                     };
                     let _=tokio::time::timeout(Duration::from_secs(5),tx.send(ServerMessage::Result{envelope:Box::new(envelope)})).await;
@@ -701,11 +740,48 @@ pub async fn serve_with_limit(
 }
 
 /// Serve the broker; when `questions` is set, clients may answer ordinary approval questions.
-#[cfg(unix)]
 pub async fn serve_with_options(
     path: &Path,
     broker: Arc<Broker>,
     questions: Option<Arc<ClientQuestions>>,
+    stop: CancellationToken,
+    max_sessions: usize,
+) -> Result<()> {
+    serve_with_safety(path, broker, questions, None, stop, max_sessions).await
+}
+
+/// Let the person's desktop stop end the unattended run, cancel every request and revoke every
+/// session's grants. Applications stay open: their sessions go on. The run ends first, so nothing
+/// starts under it while the rest is undone.
+fn register_stop<O: SessionOwner + Send + Sync + 'static>(
+    safety: &Safety,
+    sessions: &Arc<Sessions>,
+    owner: &Arc<O>,
+) {
+    let sessions = sessions.clone();
+    let owner = Arc::downgrade(owner);
+    safety.on_stop(move || {
+        let owner = owner.upgrade();
+        if let Some(owner) = &owner {
+            owner.end_run();
+        }
+        sessions.cancel_all();
+        if let Some(owner) = owner {
+            for session in sessions.ids() {
+                owner.stop(&session);
+            }
+        }
+    });
+}
+
+/// Serve the broker. With `safety`, desktop-control requests wait while the person is using
+/// the computer or has paused agent work, and the person's stop cancels and revokes all work.
+#[cfg(unix)]
+pub async fn serve_with_safety(
+    path: &Path,
+    broker: Arc<Broker>,
+    questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
     stop: CancellationToken,
     max_sessions: usize,
 ) -> Result<()> {
@@ -730,6 +806,9 @@ pub async fn serve_with_options(
         inode: std::fs::symlink_metadata(path)?.ino(),
     };
     let sessions = Arc::new(Sessions::with_limit(max_sessions));
+    if let Some(safety) = &safety {
+        register_stop(safety, &sessions, &broker);
+    }
     let connections = Arc::new(Semaphore::new(64));
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
@@ -748,8 +827,8 @@ pub async fn serve_with_options(
                 };
                 if validate_peer(&stream).is_err(){continue;}
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
-                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();
-                handlers.spawn(async move{let _permit=permit;let _=connection(stream,broker,sessions,stop,jobs,questions).await;});
+                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();let safety=safety.clone();
+                handlers.spawn(async move{let _permit=permit;let _=connection(stream,broker,sessions,stop,jobs,questions,safety).await;});
             },
         }
     }
@@ -770,17 +849,27 @@ pub fn reserve_windows_endpoint(path: &Path) -> Result<WindowsEndpointReservatio
     })
 }
 
-/// Serve the broker; when `questions` is set, clients may answer ordinary approval questions.
+/// Serve the broker. With `safety`, desktop-control requests wait while the person is using
+/// the computer or has paused agent work, and the person's stop cancels and revokes all work.
 #[cfg(target_os = "windows")]
-pub async fn serve_with_options(
+pub async fn serve_with_safety(
     path: &Path,
     broker: Arc<Broker>,
     questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
     stop: CancellationToken,
     max_sessions: usize,
 ) -> Result<()> {
     let reservation = reserve_windows_endpoint(path)?;
-    serve_reserved_windows_endpoint(reservation, broker, questions, stop, max_sessions).await
+    serve_reserved_windows_endpoint_with_safety(
+        reservation,
+        broker,
+        questions,
+        safety,
+        stop,
+        max_sessions,
+    )
+    .await
 }
 
 /// Serve on an endpoint reserved before startup; when `questions` is set, clients may
@@ -793,7 +882,32 @@ pub async fn serve_reserved_windows_endpoint(
     stop: CancellationToken,
     max_sessions: usize,
 ) -> Result<()> {
+    serve_reserved_windows_endpoint_with_safety(
+        reservation,
+        broker,
+        questions,
+        None,
+        stop,
+        max_sessions,
+    )
+    .await
+}
+
+/// Serve on an endpoint reserved before startup, with the person's desktop safety controls
+/// when `safety` is set (see [`serve_with_safety`]).
+#[cfg(target_os = "windows")]
+pub async fn serve_reserved_windows_endpoint_with_safety(
+    reservation: WindowsEndpointReservation,
+    broker: Arc<Broker>,
+    questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
+    stop: CancellationToken,
+    max_sessions: usize,
+) -> Result<()> {
     let sessions = Arc::new(Sessions::with_limit(max_sessions));
+    if let Some(safety) = &safety {
+        register_stop(safety, &sessions, &broker);
+    }
     let connections = Arc::new(Semaphore::new(64));
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
@@ -821,8 +935,8 @@ pub async fn serve_reserved_windows_endpoint(
                 let connected = listener;
                 listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
-                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();
-                handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs,questions).await;});
+                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();let safety=safety.clone();
+                handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs,questions,safety).await;});
             },
         }
     }
@@ -924,11 +1038,43 @@ mod tests {
         assert!(!b.is_cancelled());
     }
 
+    #[test]
+    fn the_desktop_stop_cancels_every_request_and_ends_no_session() {
+        let sessions = Arc::new(Sessions::default());
+        let owner = Arc::new(FakeOwner::default());
+        let safety = Safety::default();
+        register_stop(&safety, &sessions, &owner);
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            let session = unique_id();
+            sessions
+                .entries
+                .lock()
+                .unwrap()
+                .insert(session.clone(), Session::new());
+            let token = CancellationToken::new();
+            sessions
+                .start(&session, &unique_id(), "c", token.clone())
+                .unwrap();
+            tokens.push(token);
+        }
+        safety.stop();
+        assert!(tokens.iter().all(CancellationToken::is_cancelled));
+        let mut stopped = owner.stopped.lock().unwrap().clone();
+        stopped.sort();
+        assert_eq!(stopped, sessions.ids());
+        // Ending a session would close its applications and lose what is not saved in them.
+        assert!(owner.revoked.lock().unwrap().is_empty());
+        assert_eq!(*owner.runs_ended.lock().unwrap(), 1);
+    }
+
     #[derive(Default)]
     struct FakeOwner {
         live_jobs: Mutex<BTreeSet<String>>,
         applications: Mutex<BTreeSet<String>>,
         revoked: Mutex<Vec<String>>,
+        stopped: Mutex<Vec<String>>,
+        runs_ended: Mutex<usize>,
         ended_tasks: Mutex<Vec<String>>,
     }
     impl SessionOwner for FakeOwner {
@@ -940,6 +1086,12 @@ mod tests {
         }
         fn revoke(&self, session: &str) {
             self.revoked.lock().unwrap().push(session.into());
+        }
+        fn stop(&self, session: &str) {
+            self.stopped.lock().unwrap().push(session.into());
+        }
+        fn end_run(&self) {
+            *self.runs_ended.lock().unwrap() += 1;
         }
         fn end_task(&self, session: &str) {
             self.ended_tasks.lock().unwrap().push(session.into());

@@ -50,6 +50,48 @@ func check_half_typed(root: Node, file: String) -> void:
     typed.undo()
     await wait(0.5)
     EditorInterface.set_object_edited(code, false)
+# Godot reports success for these saves. Neither may count as one.
+func check_not_written() -> void:
+    # Godot writes a longer name next to the file first, and no system takes one of over 255 characters.
+    var path := FOLDER.path_join("n".repeat(245) + ".tscn")
+    write("n.tscn", "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node3D\"]\n")
+    DirAccess.rename_absolute(FOLDER + "/n.tscn", path)
+    EditorInterface.open_scene_from_path(path)
+    await wait(1.2)
+    var root := EditorInterface.get_edited_scene_root()
+    check(root != null and root.scene_file_path == path, "the editor opened the scene that cannot be written")
+    if root == null or root.scene_file_path != path: return
+    var hash := FileAccess.get_sha256(path)
+    var clean := SaveOps.save_scene_only(Context.new(), root, false)
+    check(clean.get("_code") == "backend_failed", "a scene without changes that is not written fails: %s" % [clean])
+    root.position.x = 5
+    var failed := SaveOps.save_scene_only(Context.new(), root, false)
+    check(failed.get("_code") == "backend_failed", "a scene that is not written fails: %s" % [failed])
+    check(not SaveOps.write_open_scene(path), "a normal save that is not written fails")
+    check(FileAccess.get_sha256(path) == hash and path in EditorInterface.get_unsaved_scenes(), "the file is as it was and the scene is unsaved")
+    # Godot writes the new scene next to its file and then cannot put it in place. It even counts the
+    # scene as saved. On Windows, because the file is in use. On Linux, because it is a link to
+    # another file system.
+    path = FOLDER + "/held.tscn"
+    write("held.tscn", "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node3D\"]\n")
+    var elsewhere := "/dev/shm/semwright-held-%d.tscn" % OS.get_process_id()
+    if OS.get_name() == "Linux":
+        DirAccess.copy_absolute(path, elsewhere)
+        DirAccess.remove_absolute(path)
+        DirAccess.open(FOLDER).create_link(elsewhere, path)
+    elif OS.get_name() != "Windows": return
+    EditorInterface.open_scene_from_path(path)
+    await wait(1.2)
+    root = EditorInterface.get_edited_scene_root()
+    check(root != null and root.scene_file_path == path, "the editor opened the scene that is held")
+    if root == null or root.scene_file_path != path: return
+    root.position.x = 5
+    var holder := FileAccess.open(path, FileAccess.READ)
+    failed = SaveOps.save_scene_only(Context.new(), root, false)
+    holder.close()
+    check(failed.get("_code") == "backend_failed", "a scene that cannot replace its file fails: %s" % [failed])
+    check(not FileAccess.get_file_as_string(path).contains("5, 0, 0)") and path in EditorInterface.get_unsaved_scenes(), "the held file is as it was and the scene is unsaved")
+    if OS.get_name() == "Linux": DirAccess.remove_absolute(elsewhere)
 func run() -> void:
     DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(FOLDER))
     write("paint.tres", "[gd_resource type=\"StandardMaterial3D\" load_steps=2 format=3]\n\n[sub_resource type=\"GradientTexture1D\" id=\"T\"]\nwidth = 32\n\n[resource]\nroughness = 0.7\nalbedo_texture = SubResource(\"T\")\n")
@@ -86,6 +128,14 @@ func run() -> void:
         EditorInterface.set_object_edited(paint, true)
         paint.albedo_texture.width = 64
         EditorInterface.set_object_edited(paint.albedo_texture, true)
+        # More resources than the search goes through. Godot would write an edited one it did not reach.
+        var written := FileAccess.get_sha256(path)
+        paint.set_meta("many", range(SaveOps.MAX_VALUES).map(func(_index): return Resource.new()))
+        var too_many := SaveOps.save_scene_only(Context.new(), root, false)
+        paint.remove_meta("many")
+        check(too_many.get("_code") == "resource_exhausted", "too many resources refuse the save: %s" % [too_many])
+        check(not SaveOps._edited_in_other_files(path, 0).complete, "the search ends at its time limit")
+        check(FileAccess.get_sha256(path) == written and FileAccess.get_sha256(paint_file) == paint_hash, "nothing is written after a search that did not finish")
         var saved := SaveOps.save_scene_only(Context.new(), root, false)
         check(saved.get("applied", false), "scene-only save succeeds: %s" % [saved])
         check(FileAccess.get_file_as_string(path).contains("5, 0, 0)"), "the change is in the scene file")
@@ -105,8 +155,10 @@ func run() -> void:
         check(EditorInterface.save_scene() == OK, "a normal save succeeds")
         check(FileAccess.get_file_as_string(paint_file).contains("roughness = 0.2"), "a normal save writes the material")
         check(FileAccess.get_sha256(FOLDER + "/sky.tres") != sky_hash, "a normal save writes the default environment")
+        get_tree().root.world_3d.fallback_environment = null
+        await check_not_written()
     if failures.is_empty():
-        print("SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS: known to the editor, nothing to reload, external edits kept and not written")
+        print("SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS: known to the editor, nothing to reload, external edits kept and not written, failed writes reported")
     else:
         for failure in failures: push_error(failure)
     get_tree().quit(0 if failures.is_empty() else 1)
