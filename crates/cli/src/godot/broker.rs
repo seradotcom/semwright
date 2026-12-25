@@ -181,12 +181,7 @@ pub async fn start(daemon: &Path, config: &Path) -> Result<ipc::Client> {
             tokio::time::sleep(POLL).await;
             continue;
         }
-        let log = broker_control::log_path()?;
-        return Err(Error::unavailable(format!(
-            "The broker did not start: {}. See {}",
-            last_words(&log).unwrap_or_else(|| "it gave no reason".into()),
-            log.display()
-        )));
+        return Err(broker_control::did_not_start());
     }
 }
 
@@ -213,24 +208,4 @@ pub fn sibling(name: &str) -> Result<PathBuf> {
 /// Where the platform code expects the sandbox helper; its name has no `.exe` in that contract.
 pub fn sandbox_helper() -> Result<PathBuf> {
     Ok(sibling("semwright-sandbox")?.with_extension(""))
-}
-
-/// The last line of a broker's log, which says why it exited.
-fn last_words(log: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(log).ok()?;
-    let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(4096)))
-        .ok()?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
-    let tail = String::from_utf8_lossy(&tail);
-    let line = tail.lines().rfind(|line| !line.trim().is_empty())?;
-    Some(
-        line.trim()
-            .trim_end_matches('.')
-            .chars()
-            .take(300)
-            .collect(),
-    )
 }

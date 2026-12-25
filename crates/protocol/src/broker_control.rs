@@ -8,7 +8,7 @@ use crate::runtime_directory;
 use semwright_types::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -183,6 +183,38 @@ pub fn remove_dead_socket(socket: &Path) -> Result<bool> {
 /// Where a broker started by [`spawn`] writes its diagnostics.
 pub fn log_path() -> Result<PathBuf> {
     Ok(runtime_directory()?.join(LOG_FILE))
+}
+
+/// The last line of a broker's log, which says why it exited.
+pub fn last_words(log: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(log).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(4096)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let line = tail.lines().rfind(|line| !line.trim().is_empty())?;
+    Some(
+        line.trim()
+            .trim_end_matches('.')
+            .chars()
+            .take(600)
+            .collect(),
+    )
+}
+
+/// Why the broker that [`spawn`] started is not running, in the words of its log.
+pub fn did_not_start() -> Error {
+    let log = match log_path() {
+        Ok(log) => log,
+        Err(error) => return error,
+    };
+    Error::unavailable(format!(
+        "The broker did not start: {}. See {}",
+        last_words(&log).unwrap_or_else(|| "it gave no reason".into()),
+        log.display()
+    ))
 }
 
 /// Broker diagnostics go to an owner-only log beside the broker endpoint.

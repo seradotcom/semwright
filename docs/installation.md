@@ -65,7 +65,8 @@ asks the sibling `semwright setup` for the exact broker command, accepts only th
 `--config <absolute path>`, and starts it detached so it is shared by later sessions. Your existing
 `daemon.toml` is used unchanged; no approval console is attached, so sensitive actions still fail
 with `ConsentRequired` until you run an interactive broker. Broker output goes to
-`broker-autostart.log` in the private runtime directory. A socket left by a crashed broker is removed
+`broker-autostart.log` in the private runtime directory. When the broker does not start, the client
+gets its reason and the full path of that file. A socket left by a crashed broker is removed
 only when it is owned by you, sits in your private (0700) runtime directory and refuses connections;
 anything else is reported, not replaced. Without the flag, `semwright-mcp` behaves as before.
 

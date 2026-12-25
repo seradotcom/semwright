@@ -272,6 +272,7 @@ async fn run(args: Args) -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         config::confine_grants(&config, &protected)?;
+        config::confine_driver_folders(&config, args.config.as_deref())?;
         #[cfg(unix)]
         let home = std::env::var_os("HOME");
         #[cfg(not(unix))]

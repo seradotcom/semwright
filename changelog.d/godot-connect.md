@@ -8,3 +8,5 @@
   broker refuses a configuration in which another grant overlaps one of them.
 - An application driver that cannot start no longer stops the broker. The broker runs without it and
   says why. A `driver_only` folder that was moved or deleted only turns off the drivers that need it.
+- When an MCP client starts the broker and it stops because of its configuration, the client now shows
+  the reason and the path of the log. Before, it only said that the broker did not answer in time.
