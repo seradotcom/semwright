@@ -901,15 +901,29 @@ impl Broker {
         );
         match choice {
             FirstRun::StartWorking => {
-                projects.confirm(&policy)?;
+                if !projects.start(&policy, true)? {
+                    self.first_run_kept(project);
+                }
+                // The session works under the policy the project has, whichever answer saved
+                // it. A proposal still waits for the owner, and binding reports it as such.
                 projects.bind(session, project, task_limit)
             }
             FirstRun::SetUp => {
-                projects.propose(&policy)?;
+                if !projects.start(&policy, false)? {
+                    self.first_run_kept(project);
+                }
                 Ok(Bound::NeedsSetup)
             }
             FirstRun::Declined => Ok(Bound::NeedsSetup),
         }
+    }
+    /// The owner answered a first-run question, but by then the project had a policy or a
+    /// proposal, and that one was kept.
+    fn first_run_kept(&self, project: &str) {
+        self.event(
+            self.core_event("project_first_run_kept_existing")
+                .with_attribute("project", json!(project)),
+        );
     }
     /// Remove a remembered rule of a project for good.
     pub fn revoke_project_rule(&self, project: &str, rule: &str) -> Result<()> {
