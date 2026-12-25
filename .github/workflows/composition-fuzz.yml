@@ -1,4 +1,5 @@
 name: Composition fuzz
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 
 on:
   push:
@@ -16,6 +17,7 @@ on:
       - 'scripts/composition/ci-scope.py'
       - '.github/workflows/composition-fuzz.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/semantic-composition/**'
       - 'crates/media-time/**'
@@ -53,8 +55,13 @@ defaults:
   run:
     shell: bash
 
+concurrency:
+  group: composition-fuzz-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   scope:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -89,7 +96,7 @@ jobs:
           python scripts/composition/ci-scope.py "${args[@]}"
   fuzz:
     needs: scope
-    if: ${{ needs.scope.outputs.fuzz_ids != '[]' }}
+    if: ${{ github.event.pull_request.draft != true && (needs.scope.outputs.fuzz_ids != '[]') }}
     concurrency:
       group: composition-fuzz-${{ github.event_name }}-${{ matrix.id }}-${{ github.head_ref || github.ref_name }}
       cancel-in-progress: true
@@ -162,7 +169,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
   fuzz-gate:
-    if: always()
+    if: ${{ github.event.pull_request.draft != true && (always()) }}
     needs: [scope, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 2

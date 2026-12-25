@@ -19,6 +19,11 @@ fix SHA, new run/job and disposition. Generated command schemas/documentation mu
 consistent with their generating contracts. Never loosen an assertion or required security
 boundary just to obtain a green job.
 
+Open pull requests as drafts and mark them ready when the work is finished: drafts run a short
+set of checks and ready pull requests run the full set. See
+[pull request checks](docs/ci-pull-requests.md). Describe user-visible changes in a new file under
+[`changelog.d/`](changelog.d/README.md), not in `CHANGELOG.md`.
+
 Use the affected-area CI lanes during iteration. Heavy Rust/native-runtime work belongs in
 compatible disposable CI, not on a constrained shared device. The full final gates remain
 separate. Record source SHA, suite SHA where different, test selection/counts, runtime and

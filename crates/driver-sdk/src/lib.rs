@@ -50,6 +50,13 @@ const TOOL_SESSION_START: std::time::Duration = std::time::Duration::from_secs(6
 const MAX_TOOL_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_TOOL_SESSION_REQUEST_TIMEOUT_MS: u64 = 300_000;
 const MAX_TOOL_JOB_TIMEOUT_MS: u64 = 3_600_000;
+/// Address space a Host-mediated tool may reserve under a declared workload.
+pub const MAX_TOOL_RESERVED_ADDRESS_SPACE_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+/// Largest file a Host-mediated tool may write under a declared workload.
+pub const MAX_TOOL_WORKLOAD_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Longest time a persistent runtime-tool session may stay without a request.
+pub const MAX_TOOL_SESSION_IDLE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 3_600);
 
 fn runtime_mount(class: MountClass, logical_name: &str) -> Result<PathBuf> {
     if logical_name.is_empty()
@@ -493,8 +500,13 @@ pub struct DriverToolMount {
     /// Linux-only compute authority for the Blender session runner. Owner policy must also grant it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub nvidia_gpu: bool,
-    /// GPU-only native-tool override. All fields except address space must
-    /// equal the enclosing driver resources; the driver keeps its own limits.
+    /// Override for this tool only; the driver keeps its own limits.
+    /// The NVIDIA session runner may change nothing but its address space.
+    /// Any other Host-mediated tool declares a workload: how much address space
+    /// it may reserve, its CPU seconds and its largest file. The driver's own
+    /// `address_space_bytes` still bounds its memory: on Linux only the private
+    /// writable memory of each process, not shared memory or temporary files;
+    /// on Windows the committed memory of its whole process tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<DriverResources>,
     /// Windows LPAC capabilities this tool needs. Each is granted only to this tool's child,
@@ -511,13 +523,17 @@ impl DriverToolMount {
             ));
         }
         if let Some(resources) = &self.resources {
-            if !self.nvidia_gpu || self.name != "blender-session-runner" {
+            if self.nvidia_gpu && self.name != "blender-session-runner" {
                 return Err(Error::new(
                     ErrorCode::PolicyDenied,
-                    "Tool resource overrides require the NVIDIA Blender session runner",
+                    "GPU resource overrides require the NVIDIA Blender session runner",
                 ));
             }
-            resources.validate_with_nvidia_compute(true)?;
+            if self.nvidia_gpu {
+                resources.validate_with_nvidia_compute(true)?;
+            } else {
+                resources.validate_workload()?;
+            }
         }
         let unique_mounts = self.mounts.iter().collect::<BTreeSet<_>>();
         let unique_system_config = self.system_config.iter().collect::<BTreeSet<_>>();
@@ -585,7 +601,8 @@ pub struct DriverResources {
     pub open_files: u64,
     #[serde(default = "default_processes")]
     pub processes: u64,
-    /// Hard cumulative CPU lifetime cap enforced by the sandbox.
+    /// Hard cumulative CPU lifetime cap enforced by the sandbox, for the driver and each one-shot
+    /// tool. A persistent runtime-tool session has its own, set by the Host.
     #[serde(default = "default_cpu_seconds")]
     pub cpu_seconds: u64,
     /// Optional per-operation CPU budget on hosts with bounded process-tree accounting.
@@ -627,6 +644,28 @@ impl Default for DriverResources {
 impl DriverResources {
     fn validate(&self) -> Result<()> {
         self.validate_with_nvidia_compute(false)
+    }
+    fn validate_workload(&self) -> Result<()> {
+        if !(32..=1024).contains(&self.open_files)
+            || !(8..=256).contains(&self.processes)
+            || !(5..=86_400).contains(&self.cpu_seconds)
+            || self.operation_cpu_seconds != 0
+            || !(134_217_728..=MAX_TOOL_RESERVED_ADDRESS_SPACE_BYTES)
+                .contains(&self.address_space_bytes)
+            || !(1_048_576..=MAX_TOOL_WORKLOAD_FILE_SIZE_BYTES).contains(&self.file_size_bytes)
+        {
+            return Err(Error::invalid("Tool workload exceeds sandbox bounds"));
+        }
+        Ok(())
+    }
+    /// Whether `self` only widens what a workload may widen over `driver`.
+    fn is_workload_of(&self, driver: &Self) -> bool {
+        self.open_files == driver.open_files
+            && self.processes == driver.processes
+            && driver.operation_cpu_seconds == 0
+            && self.cpu_seconds >= driver.cpu_seconds
+            && self.address_space_bytes >= driver.address_space_bytes
+            && self.file_size_bytes >= driver.file_size_bytes
     }
     fn validate_with_nvidia_compute(&self, nvidia_compute: bool) -> Result<()> {
         let address_space_maximum = if nvidia_compute {
@@ -846,8 +885,24 @@ impl Manifest {
         for tool in &self.tools {
             tool.validate()?;
             if let Some(resources) = &tool.resources
+                && !tool.nvidia_gpu
+            {
+                if self.protocol < 7 || !self.interfaces.host_tools {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "Tool workloads require Driver Protocol v7 Host mediation",
+                    ));
+                }
+                if !resources.is_workload_of(&self.resources) {
+                    return Err(Error::new(
+                        ErrorCode::PolicyDenied,
+                        "Tool workload may change only address space, CPU seconds and file size",
+                    ));
+                }
+            }
+            if let Some(resources) = &tool.resources
+                && tool.nvidia_gpu
                 && (!self.nvidia_gpu
-                    || !tool.nvidia_gpu
                     || resources.open_files != self.resources.open_files
                     || resources.processes != self.resources.processes
                     || resources.cpu_seconds != self.resources.cpu_seconds
@@ -2346,7 +2401,9 @@ impl DriverExecutionContext {
 
     /// Start a persistent protocol-v8 runtime-tool session.
     ///
-    /// The Host owns the process and resolves all path-bearing arguments before launch.
+    /// The Host owns the process and resolves all path-bearing arguments before launch. It ends the
+    /// session when the user sessions that used it are over (see [`Driver::tool_session_ended`]), or
+    /// after `lifetime` without a request.
     pub async fn start_runtime_tool_session_args(
         &self,
         name: &str,
@@ -2370,7 +2427,7 @@ impl DriverExecutionContext {
                 "Runtime-tool session lifetime exceeds protocol bounds",
             )
         })?;
-        if lifetime_ms == 0 || lifetime_ms > MAX_TOOL_JOB_TIMEOUT_MS {
+        if lifetime.is_zero() || lifetime > MAX_TOOL_SESSION_IDLE {
             return Err(Error::invalid(
                 "Runtime-tool session lifetime exceeds bounded contract",
             ));
@@ -2601,6 +2658,8 @@ pub trait Driver: Send + 'static {
     async fn health(&mut self) -> Result<Value> {
         Ok(serde_json::json!({"healthy":true}))
     }
+    /// The Host ended a persistent runtime-tool session because its user sessions are over.
+    async fn tool_session_ended(&mut self, _session: &RuntimeToolSession) {}
 }
 
 fn valid_hello_digest(value: &str) -> bool {
@@ -2908,11 +2967,20 @@ async fn serve_v2<D: Driver>(
                         tool_jobs: tool_jobs.clone(),
                         tool_sessions: tool_sessions.clone(),
                     };
-                    let result = {
-                        let mut driver = driver.lock().await;
-                        driver
-                            .execute_with_context(&command, &descriptor_sha256, args, context)
-                            .await
+                    let cancelled = context.cancellation.clone();
+                    let result = tokio::select! {
+                        biased;
+                        // Another request can hold the driver for minutes. One that is cancelled
+                        // while it waits ends now; otherwise the Host would stop the whole driver.
+                        _ = cancelled.cancelled() => Err(Error::new(
+                            ErrorCode::Cancelled,
+                            "Cancelled before the driver could start it",
+                        )),
+                        mut driver = driver.lock() => {
+                            driver
+                                .execute_with_context(&command, &descriptor_sha256, args, context)
+                                .await
+                        }
                     };
                     drop(permit_close);
                     active.lock().await.remove(&id);
@@ -3062,8 +3130,18 @@ async fn serve_v2<D: Driver>(
                     ));
                 }
                 session.validate()?;
-                if let Some(sender) = tool_sessions.lock().await.remove(&id) {
-                    let _ = sender.send(Ok(ToolSessionReply::Closed(session)));
+                let waiter = tool_sessions.lock().await.remove(&id);
+                match waiter {
+                    Some(sender) => {
+                        let _ = sender.send(Ok(ToolSessionReply::Closed(session)));
+                    }
+                    // Nobody asked: the Host ended it.
+                    None => {
+                        let driver = driver.clone();
+                        tasks.spawn(async move {
+                            driver.lock().await.tool_session_ended(&session).await;
+                        });
+                    }
                 }
             }
             Request::ToolSessionFailure { id, error } => {
@@ -3391,10 +3469,70 @@ mod tests {
         denied = candidate.clone();
         denied.id = "mlt-video".into();
         assert_eq!(denied.validate().unwrap_err().code, ErrorCode::Unsupported);
-        denied = candidate.clone();
-        denied.nvidia_gpu = false;
-        denied.tools[0].nvidia_gpu = false;
-        assert_eq!(denied.validate().unwrap_err().code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn host_tool_workload_is_scoped_and_bounded() {
+        let mut candidate = manifest();
+        candidate.protocol = 7;
+        candidate.interfaces.host_tools = true;
+        candidate.resources.address_space_bytes = 4_294_967_296;
+        candidate.tools = vec![DriverToolMount {
+            root: "browser-runner".into(),
+            name: "browser-runner".into(),
+            sha256: "a".repeat(64),
+            mounts: vec![],
+            system_config: vec![],
+            dependencies: vec![],
+            nvidia_gpu: false,
+            resources: Some(DriverResources {
+                address_space_bytes: MAX_TOOL_RESERVED_ADDRESS_SPACE_BYTES,
+                cpu_seconds: 86_400,
+                file_size_bytes: MAX_TOOL_WORKLOAD_FILE_SIZE_BYTES,
+                ..candidate.resources.clone()
+            }),
+            windows_lpac: Vec::new(),
+        }];
+        candidate.validate().unwrap();
+
+        let refused = |change: fn(&mut Manifest)| {
+            let mut denied = candidate.clone();
+            change(&mut denied);
+            denied.validate().unwrap_err().code
+        };
+        let workload: [fn(&mut DriverResources); 4] = [
+            |tool| tool.address_space_bytes += 1,
+            |tool| tool.file_size_bytes += 1,
+            |tool| tool.cpu_seconds += 1,
+            |tool| tool.operation_cpu_seconds = 1,
+        ];
+        for change in workload {
+            let mut denied = candidate.clone();
+            change(denied.tools[0].resources.as_mut().unwrap());
+            assert_eq!(
+                denied.validate().unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+        }
+        assert_eq!(
+            refused(|manifest| manifest.tools[0].resources.as_mut().unwrap().processes += 1),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            refused(
+                |manifest| manifest.tools[0].resources.as_mut().unwrap().cpu_seconds =
+                    manifest.resources.cpu_seconds - 1
+            ),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            refused(|manifest| manifest.protocol = 6),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            refused(|manifest| manifest.resources = manifest.tools[0].resources.clone().unwrap()),
+            ErrorCode::InvalidArgument
+        );
     }
 
     #[test]
