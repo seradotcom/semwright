@@ -3,8 +3,10 @@
 //! presses. Like the card, it accepts a press only when the low-level hook saw a person's click
 //! on it, so a program that posts or injects clicks cannot change what an agent may do.
 use super::*;
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_SIZE, WM_WINDOWPOSCHANGED,
+    GetClientRect, GetWindowRect, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_SIZE,
+    WM_WINDOWPOSCHANGED,
 };
 
 const PANEL_WIDTH: i32 = 720;
@@ -381,6 +383,14 @@ fn button_at_point(panel: &Panel, point: POINT) -> Option<(usize, usize)> {
     })
 }
 
+/// Where a click is inside the panel. Called from its procedure, like `track_rect`.
+fn client_point(window: HWND, click: HookClick) -> Option<POINT> {
+    let mut point = click.point;
+    // SAFETY: `point` is a POINT the call converts in place.
+    let converted = unsafe { ScreenToClient(window, &mut point) } != 0;
+    converted.then_some(point)
+}
+
 fn track_rect(window: HWND) {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a RECT the call fills; called from this window's own procedure, where
@@ -406,27 +416,24 @@ pub(super) unsafe extern "system" fn panel_procedure(
             paint_panel(window);
             return 0;
         }
+        // As on the card, the button is the one under the click the hook saw.
         WM_LBUTTONDOWN => {
-            let point = point_from(lparam);
+            let point = person_click(window, Over::Panel, |ui| ui.last_down.take())
+                .and_then(|click| client_point(window, click));
             with_ui(|ui| {
-                let real = real_click(ui.last_down.take(), Over::Panel);
                 if let Some(panel) = ui.panel.as_mut() {
-                    panel.pressed = if real {
-                        button_at_point(panel, point)
-                    } else {
-                        None
-                    };
+                    panel.pressed = point.and_then(|point| button_at_point(panel, point));
                 }
             });
             return 0;
         }
         WM_LBUTTONUP => {
-            let point = point_from(lparam);
+            let point = person_click(window, Over::Panel, |ui| ui.last_up.take())
+                .and_then(|click| client_point(window, click));
             let pressed = with_ui(|ui| {
-                let real = real_click(ui.last_up.take(), Over::Panel);
                 let panel = ui.panel.as_mut()?;
                 let pressed = panel.pressed.take()?;
-                (real && button_at_point(panel, point) == Some(pressed))
+                (button_at_point(panel, point?) == Some(pressed))
                     .then_some((panel.revision, pressed))
             })
             .flatten();
