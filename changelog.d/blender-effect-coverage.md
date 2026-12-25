@@ -6,9 +6,9 @@
   silently and a plan could report `fully_typed` with nothing opaque. `effect.apply` names the
   first gap when it refuses a file it cannot read completely. Every plan also lists in
   `not_observed` the data no snapshot reads by design. Vertex group weights, the bytes of files
-  packed into the .blend, and custom properties named like one of Blender's own (`obj["location"]`)
-  are now read too. The snapshot schema is now
-  `blender-semantic-state/v2`.
+  packed into the .blend, and custom properties named like one of Blender's own
+  (`obj["location"]`, and on Blender 5 also like an add-on's, `scene["cycles"]`) are now read too.
+  The snapshot schema is now `blender-semantic-state/v2`.
 - Blender: mesh attributes are looked up by name right before they are read, and a name that
   cannot be read is reported as a gap instead of failing the whole snapshot. Reading a file that
   Blender 4.5 had saved again could fail with a UTF-8 decode error on an attribute name; it no
