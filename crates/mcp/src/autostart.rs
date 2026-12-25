@@ -11,7 +11,7 @@ use semwright_types::{Error, ErrorCode, Result};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -30,7 +30,13 @@ fn sibling(bin_dir: &Path, name: &str) -> PathBuf {
 
 pub struct Autostart {
     bin_dir: PathBuf,
-    last_attempt: Mutex<Option<Instant>>,
+    last_attempt: Mutex<Option<Attempt>>,
+}
+
+struct Attempt {
+    at: Instant,
+    /// Kept to learn whether it exited. Dropping it leaves the broker running.
+    broker: Option<Child>,
 }
 
 /// The broker command that `semwright setup` reports, accepted only when it is
@@ -80,7 +86,10 @@ impl Autostart {
     /// broker process was launched and the caller should wait for its endpoint.
     pub async fn ensure_started(&self, socket: &Path) -> Result<bool> {
         let mut last = self.last_attempt.lock().await;
-        if last.is_some_and(|at| at.elapsed() < RETRY_INTERVAL) {
+        if last
+            .as_ref()
+            .is_some_and(|attempt| attempt.at.elapsed() < RETRY_INTERVAL)
+        {
             return Ok(false);
         }
         #[cfg(unix)]
@@ -92,7 +101,10 @@ impl Autostart {
         }
         #[cfg(not(unix))]
         let _ = socket;
-        *last = Some(Instant::now());
+        let attempt = last.insert(Attempt {
+            at: Instant::now(),
+            broker: None,
+        });
         let setup = tokio::process::Command::new(sibling(&self.bin_dir, "semwright"))
             .args(["--json", "setup"])
             .stdin(Stdio::null())
@@ -117,8 +129,16 @@ impl Autostart {
         // cannot be retained, connections still get the same-user, same-session check.
         #[cfg(target_os = "windows")]
         let _ = semwright_protocol::retain_spawned_broker(&child);
-        drop(child);
+        attempt.broker = Some(child);
         Ok(true)
+    }
+
+    /// Why the broker of the last attempt is not running, if it exited. It also exits when another
+    /// client started one first, so this only tells something while no broker answers.
+    pub async fn stopped(&self) -> Option<Error> {
+        let mut last = self.last_attempt.lock().await;
+        let broker = last.as_mut()?.broker.as_mut()?;
+        matches!(broker.try_wait(), Ok(Some(_))).then(broker_control::did_not_start)
     }
 }
 

@@ -115,3 +115,52 @@ fn a_broken_driver_is_left_off_and_the_broker_stops_on_request() {
     assert!(status.success(), "{status}");
     assert_eq!(broker_control::published(&runtime).unwrap(), None);
 }
+
+#[test]
+fn a_broker_that_refuses_its_grants_names_them_and_the_file() {
+    if semwright_protocol::current_uid() == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let game = base.join("games/game");
+    for folder in ["home", "runtime", "games", "games/game"] {
+        private(&base.join(folder));
+    }
+    let config = base.join("daemon.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[policy]\ndriver_only = [\"game\"]\n\
+             [[policy.filesystem]]\nname = \"game\"\npath = {game:?}\nread = true\n\
+             [[policy.filesystem]]\nname = \"work\"\npath = {:?}\nread = true\n",
+            base.join("games"),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, PermissionsExt::from_mode(0o600)).unwrap();
+    let log = base.join("log");
+    let mut broker = Broker(
+        Command::new(env!("CARGO_BIN_EXE_semwrightd"))
+            .args(["--approval-dialog", "--config"])
+            .arg(&config)
+            .env_clear()
+            .env("HOME", base.join("home"))
+            .env("XDG_RUNTIME_DIR", base.join("runtime"))
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let status = wait_for("the broker did not exit", || broker.0.try_wait().unwrap());
+    assert!(!status.success());
+    // What every client shows.
+    let reason = broker_control::last_words(&log).unwrap();
+    let remedy = format!("narrow or remove \"work\" in {}", config.display());
+    assert!(
+        reason.contains("\"game\"") && reason.ends_with(&remedy),
+        "{reason}"
+    );
+}

@@ -315,18 +315,27 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
             }
         }
     }
-    // Names alone do not reserve a folder: generic commands could reach it through another grant.
-    // Leaving out only the driver would not do, because those commands would still reach it.
+    Ok(())
+}
+
+/// Refuse a grant that reaches a folder `driver_only` reserves. Names alone do not reserve one:
+/// generic commands could reach it through another grant. Leaving out only the driver would not
+/// do, because those commands would still reach it. `file` is the configuration to correct.
+pub fn confine_driver_folders(config: &Config, file: Option<&Path>) -> Result<()> {
     if let Some((open, reserved)) = config.policy.opened_driver_grant(canonical_root)? {
         let folder = reserved.path.file_name().unwrap_or_default();
         return Err(Error::new(
             ErrorCode::PolicyDenied,
             format!(
-                "Filesystem grant {:?} reaches {:?}, which `driver_only` reserves for application drivers as {:?}. To start again, narrow or remove {:?} in the broker configuration",
+                "Filesystem grant {:?} reaches {:?}, which `driver_only` reserves for application drivers as {:?}. To start again, narrow or remove {:?} in {}",
                 open.name,
                 folder.to_string_lossy(),
                 reserved.name,
-                open.name
+                open.name,
+                file.map_or_else(
+                    || "the broker configuration".into(),
+                    |file| file.display().to_string()
+                )
             ),
         ));
     }
@@ -438,7 +447,8 @@ mod tests {
                     });
             }
             config.policy.driver_only = reserved.iter().map(|name| (*name).into()).collect();
-            confine_grants(&config, std::slice::from_ref(&private))
+            confine_grants(&config, std::slice::from_ref(&private)).unwrap();
+            confine_driver_folders(&config, Some(Path::new("owner/daemon.toml")))
                 .err()
                 .map(|error| {
                     assert_eq!(error.code, ErrorCode::PolicyDenied);
@@ -447,7 +457,8 @@ mod tests {
         };
         for overlapping in ["games", "games/game", "games/game/levels"] {
             let message = refused(overlapping, &["game"]).expect(overlapping);
-            assert!(message.contains("remove \"other\"") && message.contains("as \"game\""));
+            assert!(message.contains("as \"game\""), "{message}");
+            assert!(message.ends_with("remove \"other\" in owner/daemon.toml"));
             // Both reserved, or neither.
             assert_eq!(refused(overlapping, &["game", "other"]), None);
             assert_eq!(refused(overlapping, &[]), None);
