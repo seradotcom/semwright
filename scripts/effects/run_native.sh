@@ -22,10 +22,8 @@ if [[ "$suite" == godot || "$suite" == native-all ]]; then
   cargo run --locked -p semwright-effect-conformance --example native -- godot
 fi
 if [[ "$suite" == blender || "$suite" == native-all ]]; then
-  curl --fail --location --retry 3 \
-    'https://download.blender.org/release/Blender4.5/blender-4.5.14-linux-x64.tar.xz' \
-    -o "$RUNNER_TEMP/effects-blender.tar.xz"
-  echo "9ba871ff2ecd36526b77432745980b7e6664ecd0c7ca11c48849073dcfe06da3  $RUNNER_TEMP/effects-blender.tar.xz" | sha256sum --check -
+  bash scripts/ci/fetch-blender.sh Blender4.5/blender-4.5.14-linux-x64.tar.xz \
+    9ba871ff2ecd36526b77432745980b7e6664ecd0c7ca11c48849073dcfe06da3 "$RUNNER_TEMP/effects-blender.tar.xz"
   tar -xJf "$RUNNER_TEMP/effects-blender.tar.xz" -C "$runtime"
   export BLENDER_BIN="$runtime/blender-4.5.14-linux-x64/blender"
   env -i PATH=/usr/bin:/bin LANG=C.UTF-8 "$BLENDER_BIN" --version > verification/effects/blender-version.txt

@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "linux", feature = "test-tools"))]
 
+mod stop;
+
 use semwright_backend_api::{Context, Provider};
 use semwright_driver_host::{DriverProvider, HostStdinCustody};
 use semwright_driver_sdk::{
@@ -696,6 +698,52 @@ async fn linux_v8_runtime_tool_sessions_are_provider_scoped_and_reaped() {
     );
 }
 
+/// What the person's stop does to applications that are open.
+#[tokio::test]
+#[ignore = "requires real Bubblewrap + Landlock support"]
+async fn linux_stop_keeps_applications_open_and_limits_the_running_command() {
+    let binary_dir = tempfile::tempdir().expect("fixture directory");
+    let driver = binary_dir.path().join("driver");
+    let tool = binary_dir.path().join("tool");
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-driver-fixture"), &driver).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-tool-fixture"), &tool).unwrap();
+    harden(&driver);
+    harden(&tool);
+    let workspaces = tempfile::tempdir().unwrap();
+    let config = workspaces.path().join("config");
+    std::fs::write(&config, b"config").unwrap();
+    let mut roots = vec![];
+    for (name, write) in [("tool-workspace", true), ("other-workspace", true)] {
+        let path = workspaces.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        roots.push((name, path, write));
+    }
+    roots.push(("fixture-tool-root", tool.clone(), false));
+    roots.push(("tool-config-root", config.clone(), false));
+    roots.push(("other-config-root", config, false));
+    let roots = roots
+        .into_iter()
+        .map(|(name, path, write)| FilesystemGrant {
+            name: name.into(),
+            path: path.canonicalize().unwrap(),
+            read: true,
+            write,
+        })
+        .collect::<Vec<_>>();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let provider = DriverProvider::connect(
+        manifest_v8(driver, digest(&tool)),
+        state.path(),
+        &sandbox_helper(),
+        &roots,
+        false,
+    )
+    .await
+    .expect("Linux v8 runtime-tool Driver Host");
+    stop::keeps_applications_open(provider, &workspaces.path().join("tool-workspace")).await;
+}
+
 /// An application stays open for as long as a user session needs it: there is room for many, each
 /// ends with the last user session that used it, and quiet time counts from the last request.
 #[tokio::test]
@@ -1074,6 +1122,13 @@ impl StderrHostFixture {
     }
 
     async fn connect_with_custody(custody: Option<HostStdinCustody>) -> Self {
+        Self::connect_with(custody, None).await
+    }
+
+    async fn connect_with(
+        custody: Option<HostStdinCustody>,
+        workload: Option<DriverResources>,
+    ) -> Self {
         assert!(Path::new("/usr/bin/bwrap").is_file());
         let binary_dir = tempfile::tempdir().unwrap();
         let driver = binary_dir.path().join("driver");
@@ -1106,8 +1161,10 @@ impl StderrHostFixture {
         ];
         let state = tempfile::tempdir().unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut manifest = manifest(driver, digest(&tool), 7);
+        manifest.tools[0].resources = workload;
         let provider = DriverProvider::connect_with_gpu_and_stdin_custody(
-            manifest(driver, digest(&tool), 7),
+            manifest,
             state.path(),
             &sandbox_helper(),
             &roots,
@@ -1193,6 +1250,31 @@ impl StderrHostFixture {
 
     async fn shutdown(&self) {
         Provider::shutdown(self.provider.as_ref()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires real Bubblewrap + Landlock support"]
+async fn linux_v7_runtime_tool_workload_reserves_without_writing_more() {
+    let workload = DriverResources {
+        open_files: 128,
+        processes: 16,
+        cpu_seconds: 3_600,
+        operation_cpu_seconds: 0,
+        address_space_bytes: 256 * 1024 * 1024 * 1024,
+        file_size_bytes: 2 * 1024 * 1024 * 1024,
+    };
+    // The driver's own 512 MiB still bounds what the tool can write.
+    for (workload, expected) in [
+        (None, "reserve=0 small=1 large=0"),
+        (Some(workload), "reserve=1 small=1 large=0"),
+    ] {
+        let fixture = StderrHostFixture::connect_with(None, workload).await;
+        let job = fixture.start("memory", false).await;
+        let terminal = fixture.terminal(&job).await;
+        assert_eq!(terminal["state"], "succeeded", "{terminal}");
+        assert_eq!(terminal["stderr"], expected);
+        fixture.shutdown().await;
     }
 }
 
