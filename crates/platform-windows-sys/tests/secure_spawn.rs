@@ -27,6 +27,7 @@ fn spec(network: bool) -> SandboxSpec {
             cpu_seconds: 5,
             address_space_bytes: 256 * 1024 * 1024,
             file_size_bytes: 1024 * 1024,
+            writable_memory_bytes: None,
         }),
     }
 }

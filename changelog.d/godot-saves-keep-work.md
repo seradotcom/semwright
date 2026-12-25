@@ -8,3 +8,5 @@
   `scene.save.drop_lost` accepts the loss and always needs approval.
 - Godot: `scene.save` with `save_external_resources: false` works in scenes that hold instances or
   inherit another scene. Before, it answered `Unsupported`.
+- Godot: `scene.save` fails when Godot could not write the scene file, for example because it is locked.
+  Before, it reported success.
