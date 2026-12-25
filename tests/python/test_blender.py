@@ -1001,28 +1001,33 @@ class DispatcherTests(unittest.TestCase):
         with self.assertRaises(CommandError):
             self.commands("blender.file.save_current", {"path": "scene.blend", "replace": True})
         self.assertEqual((self.root / "scene.blend").read_bytes(), b"someone else's work")
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["other.blend", "scene.blend"])
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["other.blend", "scene.blend", "scene.blend1"])
+        self.assertEqual((self.root / "scene.blend1").read_bytes(), b"keep")
 
     def test_saving_again_keeps_the_version_from_before_the_work(self):
-        self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(save_version=1))
-        scene = self.root / "scene.blend"
-        scene.write_bytes(b"before")
-        self.writer()
-        save = lambda: self.commands("blender.file.save_current", {"path": "scene.blend"})
-        versions = lambda: {p.name: p.read_bytes() for p in self.root.iterdir()}
-        self.commands("blender.file.open", {"path": "scene.blend"})
-        for _ in range(3):
-            save()
-        # Opening its own work again does not make it somebody else's.
-        self.commands("blender.file.open", {"path": "scene.blend"})
-        save()
-        self.assertEqual(versions(), {"scene.blend": b"ours 3", "scene.blend1": b"before"})
-        # Somebody else's save in between is a version worth keeping.
-        self.other_person_saves()
-        self.commands("blender.file.open", {"path": "scene.blend"})
-        save()
-        save()
-        self.assertEqual(versions(), {"scene.blend": b"ours 5", "scene.blend1": b"someone else's work"})
+        # Blender keeps no version at all when its preference is 0; there is nobody to ask then.
+        for kept in (0, 1):
+            with self.subTest(save_version=kept):
+                self.bpy.context.preferences = types.SimpleNamespace(
+                    filepaths=types.SimpleNamespace(save_version=kept))
+                name = f"scene{kept}.blend"
+                (self.root / name).write_bytes(b"before")
+                self.writer()
+                save = lambda: self.commands("blender.file.save_current", {"path": name})
+                versions = lambda: {p.name: p.read_bytes() for p in self.root.iterdir() if p.name.startswith(name)}
+                self.commands("blender.file.open", {"path": name})
+                for _ in range(3):
+                    save()
+                # Opening its own work again does not make it somebody else's.
+                self.commands("blender.file.open", {"path": name})
+                save()
+                self.assertEqual(versions(), {name: b"ours 3", f"{name}1": b"before"})
+                # Somebody else's save in between is a version worth keeping.
+                self.other_person_saves(name)
+                self.commands("blender.file.open", {"path": name})
+                save()
+                save()
+                self.assertEqual(versions(), {name: b"ours 5", f"{name}1": b"someone else's work"})
 
     def test_save_keeps_the_previous_versions_like_blender(self):
         self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(save_version=2))

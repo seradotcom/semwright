@@ -133,16 +133,21 @@ open now: a scene never replaces a file it did not come from. The check compares
 write time.
 
 `blender.file.save_current` saves the scene back to its own file with the same check and no `replace`,
-so nobody else's work is at stake. It is an ordinary change: a permission for the task covers it, while
-`blender.file.save` is approved each time. Because it can run many times without a question, it does
-not let the session's own versions push out the one from before: `.blend1` keeps what was there when
-the session first saved.
+so nobody else's work is at stake. In the Blender you have open it is approved each time, like
+`blender.file.save`, because the scene can hold edits of yours that you have not saved.
+`driver.blender.file.save_current` does the same in the driver's own Blender, which belongs to one
+session. There it is an ordinary change, and a permission for the task covers it.
+
+Because it can run many times without a question, it always keeps the version from before the work,
+also when Blender's **Save Versions** preference is 0: `.blend1` has what was there when the session
+first saved, and the session's own versions do not push it out.
 
 The preset does not relax confirmations. Opening a `.blend` over the current scene, saving over an
 existing file, deleting objects and rendering stay destructive, and the broker asks you to approve
-them **on the broker's own terminal**. The first task needs none of them: it only adds to the scene,
-saves a new copy that never replaces a file, and reads that copy back without opening it. Restart
-the broker so it reads the new policy:
+them **on the broker's own terminal**. The exceptions are `driver.blender.file.open` and
+`driver.blender.file.save_current`, in the driver's own Blender. The first task needs none of them: it
+only adds to the scene, saves a new copy that never replaces a file, and reads that copy back without
+opening it. Restart the broker so it reads the new policy:
 
 ```sh
 semwrightd --config <path to daemon.toml>
