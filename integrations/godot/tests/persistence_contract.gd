@@ -148,8 +148,25 @@ libraries = {
     check(refusal(race_car, "node.remove", {"target": "Spoiler"}).is_empty(), "a node added by the inheriting scene can be removed")
     race_car.queue_free()
 
+    # The script file changes while the editor keeps the text it loaded, and nodes named through another one.
+    write("named.gd", "extends Node2D\n@onready var box = $Box\n@onready var title := box.get_node(\"Title\") as Node2D\nfunc _ready():\n\t$Box/Price.visible = false\n")
+    write("shop.tscn", "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"res://persistence_fixture/named.gd\" id=\"1\"]\n\n[node name=\"Shop\" type=\"Node2D\"]\nscript = ExtResource(\"1\")\n\n[node name=\"Box\" type=\"Node2D\" parent=\".\"]\n\n[node name=\"Title\" type=\"Node2D\" parent=\"Box\"]\n\n[node name=\"Price\" type=\"Node2D\" parent=\"Box\"]\n\n[node name=\"Title2\" type=\"Node2D\" parent=\".\"]\n")
+    var shop := open("shop.tscn")
+    var blocked := func(path: String, op: String): return Array(PersistenceOps.references(shop, shop.get_node(path), op).blocking)
+    for op in ["node.rename", "node.reparent", "node.remove"]:
+        check(blocked.call("Box/Title", op) == ["\"Title\" in the script res://persistence_fixture/named.gd of the scene root"], "a node named through another one is found: %s %s" % [op, blocked.call("Box/Title", op)])
+        check(blocked.call("Box/Price", op) == ["\"Box/Price\" in the script res://persistence_fixture/named.gd of the scene root"], "a path followed by a property is found: %s %s" % [op, blocked.call("Box/Price", op)])
+        check(blocked.call("Title2", op).is_empty(), "a node that no script names is free: %s" % op)
+    write("named.gd", "extends Node2D\n@onready var box = $Box\n@onready var title := box.get_node(\"Name\") as Node2D\n")
+    check(blocked.call("Box/Title", "node.rename").is_empty(), "a script that already has the new name allows the rename: %s" % [blocked.call("Box/Title", "node.rename")])
+    shop.queue_free()
+
     var paths := Array(PersistenceOps.script_node_paths("var a = $A/B\nvar b = $\"C D/E\"\nvar c = %Hud\nvar d = get_node(\"../F\")\nGetNode<Label>(\"G/H\");\nvar e = 7 % count\nprint(\"%s\" % name)\n# $Nope\n// GetNode(\"Nope\")\n"))
     check(paths == ["A/B", "C D/E", "%Hud", "../F", "G/H"], "script paths: %s" % [paths])
+    var through := func(source: String): return PersistenceOps.script_node_references(source, PersistenceOps._node_variables(source, {})).map(func(found): return "%s>%s" % [found.through, found.path])
+    check(through.call("var a = $\"%Box\"\nself.a.get_node(\"T\")\nget_node(\"B\").get_node(\"C\")\nother.a.get_node(\"D\")") == [">%Box", "%Box>T", ">B", "B>C", ">D"], "nodes named through another one")
+    check(through.call("private Box _b;\n_b = GetNode<Box>(\"Box\");\nthis._b.GetNode<Label>(\"T\");\nGetParent().GetNode(\"S\");") == [">Box", "Box>T", "..>S"], "nodes named through another one in C#")
+    check(through.call("var a = b\nvar b = a\na.get_node(\"X\")") == [">X"], "variables that name each other end")
 
     write("lost.tscn", "[gd_scene format=3]\n\n[ext_resource type=\"Texture2D\" path=\"res://gone.png\" id=\"1\"]\n\n[node name=\"Lost\" type=\"Node2D\"]\n")
     var failure := PersistenceOps.open_failure(FOLDER.path_join("lost.tscn"))

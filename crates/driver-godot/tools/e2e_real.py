@@ -168,6 +168,25 @@ modulate = Color(1, 0, 0, 1)
 position = Vector2(8, 8)
 """
 
+ADOPTED_SHOP = """[gd_scene format=3]
+
+[ext_resource type="Script" path="res://adopted/shop.gd" id="1_shop"]
+
+[node name="Shop" type="Node2D"]
+script = ExtResource("1_shop")
+
+[node name="Box" type="Node2D" parent="."]
+
+[node name="Title" type="Node2D" parent="Box"]
+"""
+ADOPTED_SHOP_SCRIPT = """class_name AdoptedShop
+extends Node2D
+@onready var box := $Box
+@onready var title := box.get_node("Title") as Node2D
+func same() -> AdoptedShop:
+    return self
+"""
+
 # A scene larger than one page. Its script stands in for a person working in the editor: it moves
 # the last node when the file appears.
 ADOPTED_CROWD_NODES = 700
@@ -242,9 +261,10 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
     )
     # A third-party add-on scene: Semwright may open it but never changes it.
     (project / "adopted").mkdir()
-    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("desk", ADOPTED_DESK), ("crowd", ADOPTED_CROWD), ("table", ADOPTED_TABLE)):
+    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("desk", ADOPTED_DESK), ("shop", ADOPTED_SHOP), ("crowd", ADOPTED_CROWD), ("table", ADOPTED_TABLE)):
         (project / "adopted" / f"{name}.tscn").write_text(text)
     (project / "adopted" / "crowd.gd").write_text(ADOPTED_CROWD_SCRIPT)
+    (project / "adopted" / "shop.gd").write_text(ADOPTED_SHOP_SCRIPT)
     (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
     (project / "addons" / "vendor" / "panel.tscn").write_text(
         '[gd_scene format=3]\n\n[node name="Panel" type="Control"]\n\n'
@@ -571,6 +591,22 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         saved = mutate("driver.godot.scene.save", {"save_external_resources": False})
         assert saved["affected"] == ["res://adopted/desk.tscn"], saved
         assert "Vector2(5, 6)" in desk.read_text(), desk.read_text()
+
+        # A script names the node through another one and declares a class. The rename waits until the
+        # script has the new name, and then goes through.
+        mutate("driver.godot.scene.open", {"path": "res://adopted/shop.tscn"})
+        refused, _ = execute_failure(driver, caps, "driver.godot.node.rename", {
+            "target": "Box/Title", "name": "Label", "session": sid, "expect": st, "dry_run": False,
+        }, "adopted-shop-rename")
+        assert refused["scene_refusal"]["reason"] == "broken_references", refused
+        assert refused["candidates"] == ['"Title" in the script res://adopted/shop.gd of the scene root'], refused
+        mutate("driver.godot.script.write", {
+            "path": "res://adopted/shop.gd",
+            "source": ADOPTED_SHOP_SCRIPT.replace('"Title"', '"Label"'),
+            "expected_sha256": hashlib.sha256(ADOPTED_SHOP_SCRIPT.encode()).hexdigest(),
+        })
+        mutate("driver.godot.node.rename", {"target": "Box/Title", "name": "Label"})
+        mutate("driver.godot.scene.save", {})
 
         # A large scene is read whole, in pages, and a change a person makes anywhere in it ends the
         # stamp an edit was planned with.
