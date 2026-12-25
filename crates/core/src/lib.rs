@@ -541,6 +541,29 @@ impl Broker {
             Err(_) => true,
         }
     }
+    /// Whether an application, such as Blender with an open file, stays open for `session`.
+    pub fn session_has_open_application(&self, session: &str) -> bool {
+        match self.registry.read() {
+            Ok(catalog) => catalog.providers.values().any(|lease| {
+                lease
+                    .host_driver
+                    .as_ref()
+                    .is_some_and(|driver| driver.has_open_application(session))
+            }),
+            Err(_) => true,
+        }
+    }
+    /// `session` asked for nothing for a long time, although its client is still there. Rules the
+    /// owner allowed for the task end, and so does the answer for one application; its open
+    /// applications and its project stay.
+    pub fn end_session_task(&self, session: &str) {
+        if let Some(projects) = self.projects() {
+            projects.end_task(session);
+        }
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.end_task(session);
+        }
+    }
     /// Trusted host initialization: keep project permission policies in `directory`, which
     /// must be outside every folder granted to applications.
     pub fn configure_project_policies(&self, directory: &std::path::Path) -> Result<()> {
@@ -926,6 +949,9 @@ impl Broker {
         if let Ok(catalog) = self.registry.read() {
             for lease in catalog.providers.values() {
                 lease.operation_gate.revoke_session(session);
+                if let Some(driver) = &lease.host_driver {
+                    driver.end_user_session(session);
+                }
             }
         }
         if let Ok(mut jobs) = self.jobs.lock() {

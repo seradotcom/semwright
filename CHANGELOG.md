@@ -2,13 +2,32 @@
 
 ## Unreleased
 
-- The question before `driver.blender.effect.apply` changes a file now lists the changes by
-  datablock, with each property and the value it gets, instead of the raw operation list and two
-  state digests. The question before `governed.blender.adopt` lists them the same way when they
-  fit. An operation the list cannot show faithfully makes the question show the raw arguments.
+- Any app that ships an MCP server reached by URL can sit behind Semwright in one step:
+  `semwright mcp connect <url>` adds it, shows its tools with a suggested risk for each, and with
+  your consent grants Semwright permission to use it. `semwright mcp import` finds such servers in
+  the settings of Claude Desktop, Claude Code, Cursor, VS Code, Windsurf and Gemini CLI.
+- Remote MCP servers over Streamable HTTP: `https` anywhere, plain `http` only on this computer.
+  Bearer tokens live in their own owner-only file, are sent only to the configured origin (no
+  redirects are followed) and never appear in output. The broker connects in the background and
+  reconnects when the app restarts, so a closed app never blocks it. Semwright checks a remote
+  server's tool list right before each call, and sends nothing when the tool has changed.
+- Imported MCP tools can be reviewed per tool (`semwright mcp upstream review`). A tool reviewed as
+  `read_only` runs without an approval prompt; ordinary changes follow `confirm_mutations` like
+  driver operations; destructive and code-running tools still ask every time. A review is pinned to
+  the tool's name, title, description, schemas and annotations, so a tool whose definition changes
+  asks every time again. Server annotations only produce suggestions and never lower risk on their
+  own.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
+- Blender: the shared data guard now covers every property, name and custom property that Blender
+  keeps in shared data, also when an Object shows it as its own. Before, some of those changes reached
+  the other objects without the refusal. `semantic.rename`, `semantic.custom.set` and
+  `semantic.custom.remove` accept `allow_shared` like the other guarded commands. Data linked from
+  another .blend file is protected in the same cases.
+- Blender: generic property writes refuse the values that hold a mesh or curves together and the flags
+  that Blender only uses while it runs, and numbers of hair curves that Blender cannot use. A wrong
+  one could close Blender or leave a file that it cannot open.
 - Blender: a render no longer replaces a picture that this session did not render itself. It is
   refused with a known outcome, like a save, an export or a new LibreOffice document whose name is
   taken, and all of them now say so instead of a redacted `Conflict`.
@@ -39,6 +58,23 @@
   See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
+- Blender stays open for as long as the client that uses it is connected, and closes when that client
+  ends. Before, Semwright closed it, and lost the changes that were not saved, after 30 quiet
+  minutes, after an hour, or after five minutes of processor time, which a few renders can take. Up
+  to 16 clients can have their own Blender at once, and the same number their own LibreOffice; the
+  limit was two.
+- Blender: when a command is cancelled or takes too long, Blender finishes it and stays open with its
+  document. Before, one Blender that did not answer closed the Blender of every client. An answer
+  over 256 KiB no longer closes it either, and when Blender did close, the next answer says so.
+- Blender stays open with its document when it cannot read or write a file, for example a damaged
+  .blend, a read-only folder or a full disk. Before, a save that failed closed Blender, and lost the
+  work it was meant to keep.
+- A client can send any number of requests. Before, every one after the first 4,096 was refused, the
+  one to save as well. When the broker has no place for another client, it no longer ends a quiet
+  one that has an application open.
+- A permission given for the task ends when its client asks for nothing for 30 minutes, also when the
+  client stays open.
+- LibreOffice: asking for a sheet or cell that does not exist no longer makes LibreOffice start again.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
@@ -59,6 +95,9 @@
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
   also ended the session permission just given. All other driver error text is still redacted.
+- When a driver refuses a call because a reference is out of date, the error now says to look the
+  item up again and use the new reference. Before, it only said that the operation was rejected or
+  that the driver reported an error. The driver's own text is still redacted.
 - An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
   while a question is open, a late approval is refused with that rule's reason. An operation that
   waited behind the question also follows the rules in force when it runs.
@@ -326,6 +365,12 @@
   A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
   operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
   other risk.
+- Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
+  reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
+  startup than the default limit, so they could not run before. Network and file access do not
+  change, and memory keeps the driver's own bound: private writable memory of each process on
+  Linux, where shared memory and temporary files are not covered, and committed memory of the
+  whole process tree on Windows.
 
 ## 1.1.0
 

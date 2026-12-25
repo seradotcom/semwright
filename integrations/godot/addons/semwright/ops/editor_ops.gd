@@ -1,6 +1,7 @@
 @tool
 extends RefCounted
 
+const LostSettingsOps = preload("res://addons/semwright/ops/lost_settings_ops.gd")
 const MAX_SELECTION := 256
 
 static func state(ctx, _args: Dictionary) -> Dictionary:
@@ -63,6 +64,9 @@ static func run_start(ctx, args: Dictionary) -> Dictionary:
     var affected: Array[String] = [mode]
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, affected, "dry-run")
+    # Godot saves every scene with unsaved changes before it runs the project.
+    var refused := LostSettingsOps.guard(LostSettingsOps.unsaved_roots())
+    if not refused.is_empty(): return refused
     match mode:
         "main":
             EditorInterface.play_main_scene()

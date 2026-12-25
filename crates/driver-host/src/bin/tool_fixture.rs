@@ -54,7 +54,14 @@ fn session_loop(prefix: Option<String>) -> std::io::Result<()> {
         }
         let mut payload = vec![0u8; length];
         input.read_exact(&mut payload)?;
-        let response = if let Some(prefix) = &prefix {
+        let response = if payload == b"slow" {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            payload
+        } else if payload == b"answer-too-large" {
+            vec![b'x'; MAX_FRAME + 1]
+        } else if payload == b"crash" {
+            std::process::exit(18);
+        } else if let Some(prefix) = &prefix {
             let mut response = prefix.as_bytes().to_vec();
             response.push(b'|');
             response.extend_from_slice(&payload);
@@ -77,6 +84,37 @@ fn session_loop(prefix: Option<String>) -> std::io::Result<()> {
     }
 }
 
+/// Reserve and commit private memory the way a browser engine does.
+#[cfg(target_os = "linux")]
+fn memory_report() -> String {
+    let map = |bytes: usize, protection| {
+        // SAFETY: an anonymous private mapping at a kernel-chosen address.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                protection,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        u8::from(mapping != libc::MAP_FAILED)
+    };
+    const GIB: usize = 1024 * 1024 * 1024;
+    format!(
+        "reserve={} small={} large={}",
+        map(8 * GIB, libc::PROT_NONE),
+        map(GIB / 16, libc::PROT_READ | libc::PROT_WRITE),
+        map(GIB, libc::PROT_READ | libc::PROT_WRITE),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn memory_report() -> String {
+    "unsupported".into()
+}
+
 fn stderr_fixture(case: &str) -> std::io::Result<i32> {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
@@ -87,6 +125,7 @@ fn stderr_fixture(case: &str) -> std::io::Result<i32> {
         "exit2" => {
             stderr.write_all(b"fixture diagnostic\0stderr\n")?;
         }
+        "memory" => stderr.write_all(memory_report().as_bytes())?,
         "stdout_overflow" => {
             // This original effect is durable before stdout exceeds its limit.
             // Exclusive creation also refuses reuse of this fixture attempt.

@@ -1,4 +1,5 @@
 name: Godot driver integration
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -17,6 +18,7 @@ on:
       - "scripts/dev/ci-driver-bwrap-profile.sh"
       - ".github/workflows/godot-integration.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/driver-godot/**"
       - "integrations/godot/**"
@@ -40,7 +42,7 @@ env:
 
 jobs:
   conformance:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -80,7 +82,7 @@ jobs:
           retention-days: 14
 
   real-godot:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -108,7 +110,7 @@ jobs:
           install_godot 4.8 282e94c68452b889e85f8ce42bc08ddc3bab8fce0633c567ddd4856c02e1942a
           echo "GODOT_BIN=$RUNNER_TEMP/godot/Godot_v4.7.2-stable_linux.x86_64" >> "$GITHUB_ENV"
           echo "GODOT_4_8_BIN=$RUNNER_TEMP/godot/Godot_v4.8-stable_linux.x86_64" >> "$GITHUB_ENV"
-      - name: Native readback, scene-only save and persistence contracts
+      - name: Native readback, scene-only save, persistence and lost settings contracts
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/godot-native-contracts"
@@ -117,7 +119,7 @@ jobs:
           cp integrations/godot/tests/*_contract.gd "$fixture/tests/"
           printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Native Contracts"' > "$fixture/project.godot"
           for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
-            for contract in readback scene_save persistence; do
+            for contract in readback scene_save persistence lost_settings; do
               log="verification/godot-real-ci/${contract}-contract-$(basename "$godot").log"
               timeout 90 "$godot" --headless --path "$fixture" \
                 --script "res://tests/${contract}_contract.gd" 2>&1 | tee "$log"
@@ -126,6 +128,19 @@ jobs:
                 exit 1
               fi
             done
+          done
+      - name: Scene-only save in the open editor
+        run: |
+          set -euo pipefail
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            fixture="$(mktemp -d "$RUNNER_TEMP/godot-scene-save-editor.XXXXXX")"
+            mkdir -p "$fixture/addons"
+            cp -R integrations/godot/addons/semwright integrations/godot/tests/scene_save_editor "$fixture/addons/"
+            printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Scene Save"' \
+              '[editor_plugins]' 'enabled=PackedStringArray("res://addons/scene_save_editor/plugin.cfg")' > "$fixture/project.godot"
+            log="verification/godot-real-ci/scene-save-editor-$(basename "$godot").log"
+            timeout 90 "$godot" --headless --editor --path "$fixture" 2>&1 | tee "$log"
+            grep -q "^SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS:" "$log"
           done
       - name: Adoption protection contract with a real GDExtension
         run: |
