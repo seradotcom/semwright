@@ -417,7 +417,12 @@ class Server:
                 result = self.dispatch(job.request["command"], job.request["args"])
                 job.response = {"id": job.request["id"], "ok": True, "data": result}
             except CommandError as error:
-                job.response = {"id": job.request["id"], "ok": False, "error": {"code": error.code}}
+                failure = {"code": error.code}
+                refusal = getattr(error, "file_refusal", None)
+                if refusal is not None:
+                    # One fixed word; the broker checks it and writes the message.
+                    failure["file"] = refusal
+                job.response = {"id": job.request["id"], "ok": False, "error": failure}
             except Exception:
                 # No Python tracebacks/paths/document contents are returned or logged.
                 job.response = {"id": job.request["id"], "ok": False, "error": {"code": "BackendFailed"}}

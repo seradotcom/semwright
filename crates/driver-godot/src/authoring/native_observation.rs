@@ -176,6 +176,7 @@ pub enum NativeVerifyResult {
 }
 
 impl NativeVerifyResult {
+    #[cfg(target_os = "linux")]
     pub(crate) fn binding(&self) -> &NativeEvidenceBinding {
         match self {
             Self::Inspect { binding, .. }
@@ -777,7 +778,9 @@ impl NativeObservation {
         ensure(
             self.process_id.parse::<u32>().is_ok_and(|pid| pid > 0)
                 && self.engine_version.len() <= 128
-                && self.engine_version.starts_with("4.7.2.stable"),
+                && ["4.7.2.stable", "4.8.0.stable"]
+                    .iter()
+                    .any(|version| self.engine_version.starts_with(version)),
             "Native process/runtime identity mismatch",
         )?;
         ensure(

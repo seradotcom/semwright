@@ -14,8 +14,9 @@ use semwright_platform_api::launch::{
     SANDBOX_HOST_TOOL_CHILD_ENV, SANDBOX_HOST_TOOL_CWD_ENV, SANDBOX_HOST_TOOL_TYPED_ARGS_ENV,
     SANDBOX_MOUNTS_ENV, SANDBOX_TOOLS_ENV, SandboxChildControl, SandboxCpuAccounting,
     SandboxLauncher, SandboxProcess, SandboxSpec, SandboxStderrObserver, SandboxStderrTerminal,
-    SealedToolSource, WorkspaceMountBinding, decode_materialized_mounts, decode_materialized_tools,
-    encode_materialized_mounts, encode_materialized_tools, resolve_host_tool_args,
+    SealedToolSource, WindowsLpacCapability, WorkspaceMountBinding, decode_materialized_mounts,
+    decode_materialized_tools, encode_materialized_mounts, encode_materialized_tools,
+    resolve_host_tool_args,
 };
 use semwright_types::{Error, ErrorCode, Result, unique_id};
 use sha2::{Digest, Sha256};
@@ -42,17 +43,17 @@ use windows::Win32::{
         TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, WAIT_OBJECT_0,
     },
     Security::{
-        ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-        AclSizeInformation,
+        ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACE_REVISION, ACL, ACL_SIZE_INFORMATION,
+        AclSizeInformation, AddAccessAllowedAceEx, AddAce,
         Authorization::{
             ConvertSidToStringSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
             GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
             SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
             TRUSTEE_IS_USER, TRUSTEE_W,
         },
-        CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName,
-        EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-        INHERIT_ONLY_ACE,
+        CONTAINER_INHERIT_ACE, CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+        DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
+        GetSecurityDescriptorControl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl,
         Isolation::{
             CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
         },
@@ -73,12 +74,13 @@ use windows::Win32::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
         FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle,
         OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         Com::CoTaskMemFree,
+        Memory::{LPTR, LocalAlloc},
         Pipes::CreatePipe,
         SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
@@ -694,6 +696,16 @@ pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u
     read_verified_private_data_file(&path, max_bytes, true, true)
 }
 
+/// Say which folder a check refused and what to choose instead. This is for the owner's command
+/// line and the daemon's start; a caller that answers a client must replace the message, because
+/// it holds a local path.
+fn refused_folder(reason: &str, folder: &Path) -> String {
+    format!(
+        "{reason}: \"{}\". Choose a folder that other accounts cannot read or change, such as a new one directly in your user folder",
+        folder.display()
+    )
+}
+
 /// Retain the selected setup directory and its ancestors while setup writes.
 /// Existing ACLs are verified rather than modified.
 pub struct PrivateSetupDirectory {
@@ -715,7 +727,10 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         let file = options.open(ancestor).map_err(|_| {
             Error::new(
                 ErrorCode::PermissionDenied,
-                "Setup directory ancestry could not be safely retained",
+                refused_folder(
+                    "Setup directory ancestry could not be safely retained",
+                    ancestor,
+                ),
             )
         })?;
         let metadata = info(&file)?;
@@ -724,7 +739,10 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         {
             return Err(Error::new(
                 ErrorCode::PermissionDenied,
-                "Setup directory ancestry must be non-reparse directories",
+                refused_folder(
+                    "Setup directory ancestry must be non-reparse directories",
+                    ancestor,
+                ),
             ));
         }
         // The volume anchor is retained against deletion/rename; its owner and
@@ -732,12 +750,7 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         if index != 0 {
             verify_trusted_file_acl(&file, "setup directory", index + 1 == count, true).map_err(
                 |mut error| {
-                    error.message = format!(
-                        "{} (setup path component {} of {})",
-                        error.message,
-                        index,
-                        count - 1
-                    );
+                    error.message = refused_folder(&error.message, ancestor);
                     error
                 },
             )?;
@@ -1062,7 +1075,7 @@ struct LocalAcl(*mut ACL);
 impl Drop for LocalAcl {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: SetEntriesInAclW allocates this ACL with LocalAlloc.
+            // SAFETY: this ACL comes from LocalAlloc, directly or through SetEntriesInAclW.
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(self.0.cast())));
             }
@@ -1534,8 +1547,106 @@ fn mount_acl_with_ace(
     Ok(LocalAcl(updated))
 }
 
+/// Whether a grant also lets its folders be entered. Windows needs the traverse right to make a
+/// folder the current directory, and that bit means execute on a file, so it cannot be part of the
+/// entry that files inherit.
+fn grants_folder_traverse(
+    permissions: u32,
+    inheritance: windows::Win32::Security::ACE_FLAGS,
+) -> bool {
+    inheritance == SUB_CONTAINERS_AND_OBJECTS_INHERIT && permissions & FILE_TRAVERSE.0 == 0
+}
+
+/// Allow the requested rights and, for a folder mount without execute, add a second entry that only
+/// folders inherit and that holds only the traverse right.
+fn set_mount_allow(
+    path: &[u16],
+    sid: PSID,
+    permissions: u32,
+    inheritance: windows::Win32::Security::ACE_FLAGS,
+) -> Result<()> {
+    let (dacl, _descriptor) = named_dacl(path)?;
+    let mut updated = mount_acl_with_ace(dacl, sid, GRANT_ACCESS, permissions, inheritance)?;
+    if grants_folder_traverse(permissions, inheritance) {
+        updated = acl_with_folder_traverse(&updated, sid)?;
+    }
+    apply_mount_acl(path, &updated)
+}
+
+/// Copy `source` and add the traverse entry directly after the explicit allow entry of `sid`.
+/// `SetEntriesInAclW` could fold both entries of one trustee into a single wider one.
+fn acl_with_folder_traverse(source: &LocalAcl, sid: PSID) -> Result<LocalAcl> {
+    let failed = || {
+        Error::new(
+            ErrorCode::SandboxDenied,
+            "Windows sandbox folder traverse ACE could not be constructed",
+        )
+    };
+    // SAFETY: source owns a valid ACL, sid is live, and every copied entry comes from GetAce on
+    // that ACL. The new allocation is sized for all of them plus one simple allow entry, and
+    // LocalAcl releases it on every path.
+    unsafe {
+        let mut info = ACL_SIZE_INFORMATION::default();
+        GetAclInformation(
+            source.0,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+        .map_err(|_| failed())?;
+        let entry_bytes =
+            std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) as u32 + GetLengthSid(sid);
+        let bytes = info
+            .AclBytesInUse
+            .checked_add(entry_bytes)
+            .ok_or_else(failed)?;
+        let revision = ACE_REVISION(u32::from((*source.0).AclRevision));
+        let updated = LocalAcl(
+            LocalAlloc(LPTR, bytes as usize)
+                .map_err(|_| failed())?
+                .0
+                .cast::<ACL>(),
+        );
+        InitializeAcl(updated.0, bytes, revision).map_err(|_| failed())?;
+        let mut added = false;
+        for index in 0..info.AceCount {
+            let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+            GetAce(source.0, index, &mut raw).map_err(|_| failed())?;
+            let header = &*raw.cast::<ACE_HEADER>();
+            AddAce(
+                updated.0,
+                revision,
+                u32::MAX,
+                raw,
+                u32::from(header.AceSize),
+            )
+            .map_err(|_| failed())?;
+            if added
+                || u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                || u32::from(header.AceFlags) & INHERITED_ACE.0 != 0
+            {
+                continue;
+            }
+            let entry = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+            let entry_sid = PSID((&entry.SidStart as *const u32).cast_mut().cast());
+            if EqualSid(entry_sid, sid).is_ok() {
+                AddAccessAllowedAceEx(
+                    updated.0,
+                    revision,
+                    CONTAINER_INHERIT_ACE,
+                    FILE_TRAVERSE.0,
+                    sid,
+                )
+                .map_err(|_| failed())?;
+                added = true;
+            }
+        }
+        if added { Ok(updated) } else { Err(failed()) }
+    }
+}
+
 fn apply_mount_acl(path: &[u16], updated: &LocalAcl) -> Result<()> {
-    // SAFETY: path is NUL-terminated and updated owns a valid SetEntriesInAclW ACL.
+    // SAFETY: path is NUL-terminated and updated owns a valid ACL.
     let status = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path.as_ptr()),
@@ -1805,10 +1916,9 @@ impl WindowsMountGrant {
                 "Windows sandbox mount deny ACE verification failed",
             ));
         }
-        if let Err(error) = set_mount_ace(
+        if let Err(error) = set_mount_allow(
             &prepared.path,
             owned_sid,
-            GRANT_ACCESS,
             prepared.permissions,
             prepared.inheritance,
         ) {
@@ -1820,12 +1930,20 @@ impl WindowsMountGrant {
             owned_sid,
             prepared.permissions,
             prepared.inheritance,
-        )? || !dacl_has_deny(
-            &prepared.path,
-            owned_sid,
-            prepared.denied_permissions,
-            prepared.inheritance,
-        )? {
+        )? || (grants_folder_traverse(prepared.permissions, prepared.inheritance)
+            && !dacl_has_grant(
+                &prepared.path,
+                owned_sid,
+                FILE_TRAVERSE.0,
+                CONTAINER_INHERIT_ACE,
+            )?)
+            || !dacl_has_deny(
+                &prepared.path,
+                owned_sid,
+                prepared.denied_permissions,
+                prepared.inheritance,
+            )?
+        {
             revoke_mount_sid(&prepared.path, owned_sid)?;
             return Err(Error::new(
                 ErrorCode::SandboxDenied,
@@ -2722,8 +2840,9 @@ impl SandboxLauncher for WindowsSandbox {
             "filesystem_mounts": "driver_appcontainer_sid_acl_v1",
             "plugin_mcp_mounts": "fail_closed_pending_portable_mount_lookup",
             "network": "internetClient_capability_only_when_requested",
-            "registry_read": "lpac_registryRead_for_network_or_typed_host_tools",
-            "com_activation": "lpac_lpacCom_for_typed_host_tools",
+            "registry_read": "lpac_registryRead_for_network_or_declaring_host_tools",
+            "com_activation": "lpac_lpacCom_for_declaring_host_tools",
+            "window_creation": "lpac_lpacAppExperience_for_declaring_host_tools",
             "sealed_tools": "host_mediated_driver_protocol_v4_plus",
             "driver_child_process_creation": "denied",
             "driver_sandbox_marker": DRIVER_SANDBOX_MARKER,
@@ -2768,18 +2887,25 @@ impl WindowsSandbox {
         // LPAC strips the registry access that ordinary AppContainers inherit. Winsock
         // initialization depends on read-only system networking configuration, so grant the
         // documented LPAC registryRead capability when ambient network was explicitly
-        // owner-authorized, and to typed Host-tool children: runtime tools such as Node
-        // initialize Winsock at startup even when they never open a socket, and abort
-        // without it. This remains process-scoped and does not grant network, change
-        // filesystem mounts, loopback policy, or the AppContainer profile's network
-        // capability declaration.
-        // The typed-args marker counts only together with the Host-tool child marker, which
-        // host_tool_cross_arch has already validated as an isolated, network-free tool child.
+        // owner-authorized, and to a typed Host-tool child whose pinned manifest entry
+        // declares it: runtime tools such as Node initialize Winsock at startup even when they
+        // never open a socket, and abort without it. This remains process-scoped and does not
+        // grant network, change filesystem mounts, loopback policy, or the AppContainer
+        // profile's network capability declaration.
+        // A declaration counts only together with the typed-args and Host-tool child markers,
+        // which host_tool_cross_arch has already validated as an isolated, network-free child.
         let host_tool_child = spec
             .environment
             .iter()
             .any(|(name, value)| name == SANDBOX_HOST_TOOL_CHILD_ENV && value == "1");
-        let winsock_registry_read = spec.network || (typed_host_tool && host_tool_child);
+        if !spec.windows_lpac.is_empty() && !(typed_host_tool && host_tool_child) {
+            return Err(Error::new(
+                ErrorCode::SandboxDenied,
+                "Windows LPAC capabilities require a typed Host-tool child",
+            ));
+        }
+        let declared = |capability| spec.windows_lpac.contains(&capability);
+        let winsock_registry_read = spec.network || declared(WindowsLpacCapability::RegistryRead);
         let network_registry_sid = winsock_registry_read
             .then(|| named_capability_sid("registryRead"))
             .transpose()?;
@@ -2793,12 +2919,24 @@ impl WindowsSandbox {
         // reach. A browser engine hosted by a typed Host tool (the Motion Canvas renderer)
         // activates them during startup and aborts with a release CHECK without them, in
         // single- and multi-process mode alike. The documented lpacCom capability restores
-        // only that activation: the child stays LPAC, network-denied unless separately
-        // granted, and limited to its Host-selected mounts.
-        let com_activation_sid = (typed_host_tool && host_tool_child)
+        // only that activation, and only for a tool that declares it: the child stays LPAC,
+        // network-denied unless separately granted, and limited to its Host-selected mounts.
+        let com_activation_sid = declared(WindowsLpacCapability::ComActivation)
             .then(|| named_capability_sid("lpacCom"))
             .transpose()?;
         if let Some(sid) = com_activation_sid.as_ref() {
+            capability_entries.push(SID_AND_ATTRIBUTES {
+                Sid: PSID(sid.as_ptr().cast_mut().cast()),
+                Attributes: SE_GROUP_ENABLED as u32,
+            });
+        }
+        // Windows ends an LPAC process that creates its first window without this capability
+        // (exit code 0xc0000602). Only a tool that declares it opens a window, such as a game
+        // engine recording a movie.
+        let window_creation_sid = declared(WindowsLpacCapability::WindowCreation)
+            .then(|| named_capability_sid("lpacAppExperience"))
+            .transpose()?;
+        if let Some(sid) = window_creation_sid.as_ref() {
             capability_entries.push(SID_AND_ATTRIBUTES {
                 Sid: PSID(sid.as_ptr().cast_mut().cast()),
                 Attributes: SE_GROUP_ENABLED as u32,
@@ -2909,7 +3047,14 @@ impl WindowsSandbox {
                 }
             });
         let memory_limit = limits
-            .map(|limit| usize::try_from(limit.address_space_bytes))
+            // Job memory counts committed pages, so a reservation is never charged.
+            .map(|limit| {
+                usize::try_from(
+                    limit
+                        .writable_memory_bytes
+                        .unwrap_or(limit.address_space_bytes),
+                )
+            })
             .transpose()
             .map_err(|_| {
                 Error::new(
@@ -3199,6 +3344,29 @@ mod verifier_tests {
             .expect("verify workspace grant"),
             "workspace grant must carry the requested rights and inheritance"
         );
+        assert!(
+            dacl_has_grant(
+                &prepared.path,
+                profile.sid,
+                FILE_TRAVERSE.0,
+                CONTAINER_INHERIT_ACE,
+            )
+            .expect("verify folder traverse grant"),
+            "folders in the workspace grant must allow entering them"
+        );
+        let inherited_folder = directory.path().join("inherited");
+        std::fs::create_dir(&inherited_folder).expect("create inherited folder");
+        let inherited_folder = wide_null(inherited_folder.as_os_str()).expect("wide folder path");
+        assert!(
+            dacl_has_grant(
+                &inherited_folder,
+                profile.sid,
+                FILE_TRAVERSE.0,
+                CONTAINER_INHERIT_ACE,
+            )
+            .expect("verify inherited folder traverse"),
+            "folders created under the workspace grant must allow entering them"
+        );
 
         let inherited_file = directory.path().join("inherited.txt");
         std::fs::write(&inherited_file, b"inheritance").expect("create inherited fixture");
@@ -3207,6 +3375,17 @@ mod verifier_tests {
             dacl_has_sid(&inherited_path, profile.sid).expect("verify inherited workspace ACE"),
             "files created under the active workspace grant must inherit the AppContainer SID"
         );
+        for inheritance in [
+            NO_INHERITANCE,
+            CONTAINER_INHERIT_ACE,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        ] {
+            assert!(
+                !dacl_has_grant(&inherited_path, profile.sid, FILE_TRAVERSE.0, inheritance)
+                    .expect("verify inherited file rights"),
+                "the folder traverse right must never reach a file, where it means execute"
+            );
+        }
 
         grant.revoke().expect("revoke workspace authority");
         assert!(

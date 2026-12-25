@@ -760,6 +760,23 @@ impl ProjectPolicy {
         }
     }
 
+    /// An application this policy keeps the project away from, by its row or by a negative
+    /// rule, and which of them does.
+    pub fn kept_away(&self) -> Option<(&str, Source)> {
+        self.never
+            .iter()
+            .find_map(|never| match never {
+                Never::App(app) => Some((app.as_str(), Source::Never(never.clone()))),
+                _ => None,
+            })
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|(_, access)| access.look == Setting::Deny)
+                    .map(|(app, _)| (app.as_str(), Source::App(app.clone())))
+            })
+    }
+
     fn evaluate_parts(&self, request: &ProjectRequest<'_>, task: Option<&TaskLimit>) -> Outcome {
         if let Some(never) = self.never.iter().find(|never| never.forbids(request)) {
             return Outcome::new(

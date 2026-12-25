@@ -16,9 +16,10 @@ OWNED = ("crates/effect-conformance/", "scripts/effects/", "docs/effects/")
 WORKFLOW = ".github/workflows/effect-conformance.yml"
 COMPOSITION_CONTRACT = "26602e4b25929be869d69ef28fef4dd9713180d7"
 DEFAULT_BASE = "a6b5bebbb022ae1e29c2b8e1ec3d4358cee7fb35"
-DEPENDENCY_VERSION = 6
+DEPENDENCY_VERSION = 7
 COMPOSITION_COMPONENT_SOURCE = "8fa191250ae68274182570c65f067f7a60f85625"
-HOST_COMPONENT_SOURCE = "8fa191250ae68274182570c65f067f7a60f85625"
+PROJECT_GRAPH_COMPONENT_SOURCE = "c948068ed87fefb5874e02a16da744d5fed49e0d"
+HOST_COMPONENT_SOURCE = "c948068ed87fefb5874e02a16da744d5fed49e0d"
 
 
 def git(*args):
@@ -36,7 +37,7 @@ def build(source, base, output):
         git("cat-file", "-e", value + "^{commit}")
     if git("rev-parse", source + ":crates/semantic-composition") != git("rev-parse", COMPOSITION_COMPONENT_SOURCE + ":crates/semantic-composition"):
         raise ValueError("Composition shared contract changed; review and version the backup dependency first")
-    if git("rev-parse", source + ":crates/project-graph") != git("rev-parse", base + ":crates/project-graph"):
+    if git("rev-parse", source + ":crates/project-graph") != git("rev-parse", PROJECT_GRAPH_COMPONENT_SOURCE + ":crates/project-graph"):
         raise ValueError("Project Graph P0 changed; review and version the backup dependency first")
     for path in ["crates/driver-sdk", "crates/driver-host"]:
         if git("rev-parse", source + ":" + path) != git("rev-parse", HOST_COMPONENT_SOURCE + ":" + path):
@@ -77,6 +78,7 @@ def build(source, base, output):
                 "patch_base_sha": base, "contract_sha": COMPOSITION_CONTRACT,
                 "dependency_version": DEPENDENCY_VERSION,
                 "composition_component_source": COMPOSITION_COMPONENT_SOURCE,
+                "project_graph_component_source": PROJECT_GRAPH_COMPONENT_SOURCE,
                 "host_component_source": HOST_COMPONENT_SOURCE,
                 "main_baseline_sha": "b736d41b61c4a4146c9e75c16796e251b025e69f",
                 "files": {name: sha(data) for name, data in files.items()},
@@ -92,6 +94,7 @@ Source: {source}
 Patch base: {base}
 Historical Composition contract: {COMPOSITION_CONTRACT}
 Reviewed Composition implementation: {COMPOSITION_COMPONENT_SOURCE}
+Reviewed Project Graph: {PROJECT_GRAPH_COMPONENT_SOURCE}
 Reviewed Host transport: {HOST_COMPONENT_SOURCE}
 Dependency version: {DEPENDENCY_VERSION}
 PR: https://github.com/seradotcom/semwright/pull/172

@@ -117,7 +117,7 @@ async fn wait_for_answer(fd: &AsyncFd<File>, cancellation: &CancellationToken) -
             ErrorCode::Cancelled,
             "Approval request cancelled before dispatch",
         )),
-        value = tokio::time::timeout(std::time::Duration::from_secs(120), line(fd)) => {
+        value = tokio::time::timeout(crate::approval_dialog::APPROVAL_TIMEOUT, line(fd)) => {
             value.unwrap_or_else(|_| Err(Error::new(
                 ErrorCode::ConsentRequired,
                 "Approval expired before dispatch",
@@ -166,9 +166,10 @@ impl Approver for Console {
         write(
             &fd,
             match answer {
-                ApprovalAnswer::Once | ApprovalAnswer::Task | ApprovalAnswer::Remember => {
-                    b"Approved once.\n".as_slice()
-                }
+                ApprovalAnswer::Once
+                | ApprovalAnswer::Task
+                | ApprovalAnswer::Remember
+                | ApprovalAnswer::Application(_) => b"Approved once.\n".as_slice(),
                 ApprovalAnswer::Session(_) => b"Approved; session permission recorded.\n",
                 ApprovalAnswer::Declined => b"Declined.\n",
             },

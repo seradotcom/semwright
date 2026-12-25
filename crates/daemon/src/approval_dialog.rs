@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// How long a question stays open before it counts as declined.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(semwright_types::APPROVAL_WAIT_SECONDS);
 pub const TITLE: &str = "Semwright approval";
 pub const APPROVE_ONCE: &str = "Approve once";
 pub const APPROVE_SESSION: &str = "Approve for this session";
@@ -90,7 +90,7 @@ pub fn offer_notes(approval: &Approval, labels: &[&str]) -> String {
     }
     if let Some(offer) = &approval.remember {
         notes.push_str("\n\n");
-        notes.push_str(&offer_note(offer));
+        notes.push_str(&offer_note(offer, labels));
     }
     notes
 }
@@ -309,7 +309,7 @@ mod platform {
     /// value is parsed as AppleScript. Cancel (Escape) and the timeout raise or report decline.
     const SCRIPT: [&str; 6] = [
         "on run argv",
-        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 4 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after 120",
+        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 4 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after 300",
         "if gave up of answer then return \"\"",
         "return button returned of answer",
         "end run",
@@ -495,6 +495,8 @@ mod tests {
             escalation: None,
             pairing: None,
             remember: None,
+            application: None,
+            subject: None,
             shown: Default::default(),
         }
     }
@@ -616,6 +618,14 @@ mod tests {
         assert!(body.contains(APPROVE_TASK));
         // The task choice replaced the session one, so its note is not shown.
         assert!(!body.contains(APPROVE_SESSION));
+    }
+
+    #[test]
+    fn the_question_explains_only_the_choices_it_shows() {
+        // The macOS dialog has room for three buttons and leaves the task choice out.
+        let notes = offer_notes(&remembering(true), &[APPROVE_ONCE, REMEMBER, DECLINE]);
+        assert!(notes.contains(REMEMBER));
+        assert!(!notes.contains(APPROVE_TASK));
     }
 
     fn question_text(approval: &Approval) -> (String, String) {
