@@ -14,6 +14,7 @@ use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
 use semwright_daemon::approval_dialog::DesktopDialog;
 use semwright_daemon::client_questions::{ClientQuestions, RoutedApprover};
 use semwright_daemon::console::Console;
+use semwright_daemon::safety::Safety;
 use semwright_daemon::{config, server};
 use semwright_driver_host::DriverProvider;
 use semwright_federation::{
@@ -316,11 +317,15 @@ async fn run(args: Args) -> Result<()> {
             )?))
         };
         let mut questions = None;
+        let mut safety = None;
         let approver: Arc<dyn Approver> = if args.approval_console {
             Arc::new(Console)
         } else if args.approval_dialog {
-            let window: Arc<dyn Approver> = match DesktopDialog::validate() {
-                Ok(()) => Arc::new(DesktopDialog),
+            let window: Arc<dyn Approver> = match desktop_approver() {
+                Ok((approver, controls)) => {
+                    safety = controls;
+                    approver
+                }
                 Err(error) => {
                     tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
                     Arc::new(NoApprover)
@@ -543,18 +548,25 @@ async fn run(args: Args) -> Result<()> {
             "broker ready; authorization defaults deny side effects"
         );
         #[cfg(target_os = "windows")]
-        let result = server::serve_reserved_windows_endpoint(
+        let result = server::serve_reserved_windows_endpoint_with_safety(
             endpoint,
             broker,
             questions,
+            safety,
             stop.clone(),
             max_sessions,
         )
         .await;
         #[cfg(not(target_os = "windows"))]
-        let result =
-            server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions)
-                .await;
+        let result = server::serve_with_safety(
+            &socket,
+            broker,
+            questions,
+            safety,
+            stop.clone(),
+            max_sessions,
+        )
+        .await;
         stop.cancel();
         for task in recovery_tasks {
             task.abort();
@@ -649,6 +661,26 @@ mod data_root_grant_tests {
             vec![runtime, state]
         );
     }
+}
+
+/// The broker's own approval surface. On Windows, a card that never takes focus, with a tray
+/// indicator, pause and a stop shortcut; it falls back to the modal window if the card cannot
+/// start. Elsewhere, the modal approval window.
+type DesktopApprover = (Arc<dyn Approver>, Option<Arc<Safety>>);
+
+fn desktop_approver() -> Result<DesktopApprover> {
+    #[cfg(target_os = "windows")]
+    {
+        let safety = Arc::new(Safety::default());
+        match semwright_daemon::approval_card::windows::start(safety.clone()) {
+            Ok(card) => return Ok((Arc::new(card), Some(safety))),
+            Err(error) => {
+                tracing::warn!(%error, "approval card unavailable; using the approval window");
+            }
+        }
+    }
+    DesktopDialog::validate()?;
+    Ok((Arc::new(DesktopDialog), None))
 }
 
 #[cfg(test)]
