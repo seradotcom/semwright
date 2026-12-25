@@ -834,6 +834,14 @@ class DispatcherTests(unittest.TestCase):
         self.bpy.ops.wm = types.SimpleNamespace(open_mainfile=lambda **kwargs: calls.append(kwargs) or {"FINISHED"})
         self.commands("blender.file.open", {"path": "safe.blend"})
         self.assertIs(calls[0]["use_scripts"], False)
+        self.assertIs(calls[0]["load_ui"], True)
+
+    def test_open_leaves_the_windows_alone_when_the_person_chose_that_in_blender(self):
+        (Path(self.temp.name) / "safe.blend").write_bytes(b"fixture")
+        calls = []
+        self.bpy.ops.wm = types.SimpleNamespace(open_mainfile=lambda **kwargs: calls.append(kwargs) or {"FINISHED"})
+        self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(use_load_ui=False))
+        self.commands("blender.file.open", {"path": "safe.blend"})
         self.assertIs(calls[0]["load_ui"], False)
 
     def test_save_is_copy_and_private(self):
