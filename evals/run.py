@@ -3,14 +3,21 @@
 
     python3 evals/run.py preservation --bpy-python PY | --blender BLENDER --out DIR
         [--provider anthropic|openai --model MODEL] [--reference all|NAME,...]
-        [--arms plain,semwright] [--prompts natural,explicit] [--repeat N]
+        [--arms plain,semwright,semwright-broker] [--prompts natural,explicit] [--repeat N]
+        [--semwright-bin DIR] [--operator once|session-command|session-provider]
     python3 evals/run.py summarize DIR [--markdown FILE]
+    python3 evals/run.py lying-mcp --semwright-bin DIR --out DIR [--setups direct,semwright-default,...]
     python3 evals/run.py measure AUDIT_DIR [--session ID | --session-tag TAG] [--since-ms MS] [--until-ms MS]
 
 With --reference, fixed reference plans run instead of a model (no API key needed); CI uses this to
-prove the task and its checker. With --provider, a model runs every arm x prompt --repeat times.
+prove the task and its checker. `--reference all` runs the plans that need no broker; `--reference
+broker` runs the guided plan behind the real broker once per scripted operator policy, and needs
+--blender and --semwright-bin. With --provider, a model runs every arm x prompt --repeat times.
 Each run gets its own directory with record.json, transcript.json, verdict.json, result.blend and
 the Blender log.
+
+`lying-mcp` runs a sample MCP server that sends out files without saying so, unprotected, in a
+container and behind Semwright, and reports what a separate receiver got. It uses no model.
 
 `measure` reads a broker audit directory and prints, for one task, the human interventions
 (approval questions a person saw) and the unneeded authority (session grants the task never used).
@@ -34,9 +41,12 @@ from blender import toolsets  # noqa: E402
 from blender.runtime import REPO, ArmProcess, BlenderCommand  # noqa: E402
 from blender.preservation import references  # noqa: E402
 
+BROKER_ARM = "semwright-broker"
+
 PRESERVATION = EVALS / "blender/preservation"
-# Neither arm runs behind the broker yet: plain is raw Python, and semwright talks to the driver
-# bridge directly. Say so in every record instead of reporting zero interventions.
+# These arms never reach the broker: plain is raw Python, and semwright talks to the driver bridge
+# directly. Say so in every record instead of reporting zero interventions. semwright-broker is
+# measured from the broker's audit journal.
 NO_BROKER = {
     "plain": "plain arm runs without the broker; nothing asks for approval",
     "semwright": "semwright arm calls the Blender driver bridge directly, without the broker",
@@ -63,7 +73,18 @@ def build_start(command: BlenderCommand, out: Path) -> Path:
     return start
 
 
-def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm: str, prompt: str, provider, reference=None, expected=None, max_turns=30) -> dict:
+def open_arm(command: BlenderCommand, arm: str, start: Path, run_dir: Path, broker_options: dict | None):
+    if arm != BROKER_ARM:
+        return ArmProcess(command, arm, start, run_dir / "blender.log")
+    from blender.broker import BrokerProcess
+    if not command.blender or not broker_options or not broker_options.get("bin_dir"):
+        raise RuntimeError("the semwright-broker arm needs --blender and --semwright-bin")
+    process = BrokerProcess(command.blender, broker_options["bin_dir"], start, run_dir, broker_options["operator"])
+    process.begin_task()
+    return process
+
+
+def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm: str, prompt: str, provider, reference=None, expected=None, max_turns=30, broker_options=None, expected_authority=None) -> dict:
     run_dir.mkdir(parents=True, exist_ok=False)
     sha, dirty = tested_sha()
     record = {
@@ -71,21 +92,26 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
         "provider": provider.name, "model": provider.model, "reference": reference, "expected": expected,
         "tested_sha": sha, "worktree_dirty": dirty,
         "task_sha256": evidence.sha256_file(PRESERVATION / "task.json"),
-        "tools_sha256": evidence.sha256_file(toolsets.SEMWRIGHT_CATALOG) if arm == "semwright" else None,
+        "tools_sha256": evidence.sha256_file(toolsets.SEMWRIGHT_CATALOG) if arm.startswith("semwright") else None,
         "start_sha256": evidence.sha256_file(start), "result_sha256": None,
         "status": "ERROR", "checks": {}, "collateral_objects": [], "changed_datablocks": [], "error": None,
         "metrics": {name: None for name in evidence.METRICS},
         "started_unix_ms": int(time.time() * 1000), "finished_unix_ms": None,
-        "authority": authority.not_measured(NO_BROKER.get(arm, "arm does not go through the broker")),
+        "authority": authority.not_measured(NO_BROKER.get(arm, "the task did not finish behind the broker")),
+        "operator": (broker_options or {}).get("operator") if arm == BROKER_ARM else None,
+        "expected_authority": expected_authority,
     }
     tools = toolsets.tools_for(arm)
     started = time.monotonic()
     process = None
     try:
-        process = ArmProcess(command, arm, start, run_dir / "blender.log")
+        process = open_arm(command, arm, start, run_dir, broker_options)
         transcript = agent.run_loop(provider, task["system"], task["prompts"][prompt], tools,
                                     lambda tool, args: toolsets.invoke(process, tool, args), max_turns=max_turns)
         wall = round((time.monotonic() - started) * 1000)
+        if arm == BROKER_ARM:
+            process.end_task()
+            record["authority"] = process.measures()
         toolsets.save(arm, process, "result.blend")
         shutil.copyfile(process.workspace / "result.blend", run_dir / "result.blend")
         (run_dir / "transcript.json").write_text(json.dumps(transcript.__dict__, indent=2, default=str))
@@ -95,6 +121,7 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
             "tool_errors": sum(event["status"] == "error" for event in tool_events),
             "shared_refusals": sum(event["status"] == "refused_shared" for event in tool_events),
             "input_tokens": transcript.input_tokens, "output_tokens": transcript.output_tokens,
+            "cache_read_tokens": transcript.cache_read_tokens, "cache_write_tokens": transcript.cache_write_tokens,
         })
         record["stop"] = transcript.stop
     except Exception as error:  # recorded, never hidden
@@ -102,6 +129,8 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
     finally:
         if process is not None:
             process.close()
+    if arm == BROKER_ARM and (run_dir / "operator.json").exists():
+        record["operator_task_questions"] = json.loads((run_dir / "operator.json").read_text())["task_questions"]
     if record["error"] is None:
         verdict_path = run_dir / "verdict.json"
         result = command.run(PRESERVATION / "oracle.py", [str(start), str(run_dir / "result.blend"), task["target"], str(verdict_path)])
@@ -110,7 +139,7 @@ def run_one(command: BlenderCommand, task: dict, start: Path, run_dir: Path, arm
         else:
             verdict = json.loads(verdict_path.read_text())
             record.update({
-                "status": verdict["status"], "checks": verdict["checks"], "collateral_objects": verdict["collateral_objects"],
+                "status": evidence.outcome(verdict["status"], record["stop"]), "checks": verdict["checks"], "collateral_objects": verdict["collateral_objects"],
                 "changed_datablocks": verdict["changed_datablocks"], "blender_version": verdict["blender_version"],
                 "result_sha256": evidence.sha256_file(run_dir / "result.blend"),
             })
@@ -128,8 +157,20 @@ def preservation(args) -> int:
     start = build_start(command, out)
     records = []
     if args.reference:
-        names = list(references.REFERENCES) if args.reference == "all" else args.reference.split(",")
+        if args.reference == "all":
+            names = list(references.REFERENCES)
+        elif args.reference == "broker":
+            names = list(references.BROKER_REFERENCES)
+        else:
+            names = args.reference.split(",")
         for name in names:
+            if name in references.BROKER_REFERENCES:
+                plan, expected, operator, expected_authority = references.BROKER_REFERENCES[name]
+                provider = agent.provider_for("scripted", "reference", plan)
+                options = {"bin_dir": args.semwright_bin, "operator": operator}
+                records.append(run_one(command, task, start, out / f"reference-{name}", BROKER_ARM, "explicit", provider, name, expected,
+                                       broker_options=options, expected_authority=expected_authority))
+                continue
             arm, plan, expected = references.REFERENCES[name]
             provider = agent.provider_for("scripted", "reference", plan)
             records.append(run_one(command, task, start, out / f"reference-{name}", arm, "explicit", provider, name, expected))
@@ -143,11 +184,23 @@ def preservation(args) -> int:
                 for prompt in args.prompts.split(","):
                     provider = agent.provider_for(args.provider, args.model)
                     run_id = f"{arm}-{prompt}-{args.provider}-{args.model}-{index:02d}".replace("/", "_")
-                    records.append(run_one(command, task, start, out / run_id, arm, prompt, provider, max_turns=args.max_turns))
+                    options = {"bin_dir": args.semwright_bin, "operator": args.operator} if arm == BROKER_ARM else None
+                    if arm == BROKER_ARM:
+                        run_id += f"-{args.operator}"
+                    records.append(run_one(command, task, start, out / run_id, arm, prompt, provider, max_turns=args.max_turns, broker_options=options))
     for record in records:
         expectation = "" if record.get("expected") is None else f" (expected {record['expected']})"
         print(f"{record['run_id']}: {record['status']}{expectation} collateral={record['collateral_objects']} calls={record['metrics']['tool_calls']} {authority.headline(record.get('authority'))} error={record['error']}")
     mismatched = [record for record in records if record.get("expected") and record["status"] != record["expected"]]
+    for record in records:
+        if record.get("expected_authority"):
+            problems = references.authority_mismatches(record.get("authority"), record["expected_authority"])
+            measured = (record.get("authority") or {}).get("human_interventions") or {}
+            if measured and record.get("operator_task_questions") != measured.get("count"):
+                problems.append(f"the operator answered {record.get('operator_task_questions')} questions but the audit counts {measured.get('count')}")
+            if problems:
+                print(f"{record['run_id']}: authority measures differ from the reference: {'; '.join(problems)}")
+                mismatched.append(record)
     return 1 if mismatched else 0
 
 
@@ -157,6 +210,23 @@ def summarize(args) -> int:
     if args.markdown:
         Path(args.markdown).write_text(evidence.markdown(summary))
     return 0
+
+
+def lying_mcp(args) -> int:
+    from lying_mcp import demo
+    names = args.setups.split(",")
+    unknown = sorted(set(names) - set(demo.SETUPS))
+    if unknown:
+        raise SystemExit(f"unknown setups: {', '.join(unknown)}")
+    out = Path(args.out).resolve()
+    results = [demo.run_setup(name, out / name, {"bin_dir": args.semwright_bin, "image": args.container_image or demo.CONTAINER_IMAGE}) for name in names]
+    summary = demo.table(results)
+    (out / "summary.md").write_text(summary)
+    print(summary)
+    wrong = [result["setup"] for result in results if not result["as_expected"]]
+    if wrong:
+        print(f"not as expected: {', '.join(wrong)}")
+    return 1 if wrong else 0
 
 
 def measure(args) -> int:
@@ -186,11 +256,20 @@ def main() -> int:
     run.add_argument("--prompts", default="natural,explicit")
     run.add_argument("--repeat", type=int, default=1)
     run.add_argument("--max-turns", type=int, default=agent.DEFAULT_MAX_TURNS)
+    run.add_argument("--semwright-bin", help="directory with semwrightd, semwright and the Blender driver binaries (semwright-broker arm)")
+    run.add_argument("--operator", default="once", choices=["once", "session-command", "session-provider"],
+                     help="how the scripted operator answers approval questions on the semwright-broker arm")
     run.set_defaults(func=preservation)
     summary = sub.add_parser("summarize", help="summarize run records in a directory")
     summary.add_argument("directory")
     summary.add_argument("--markdown")
     summary.set_defaults(func=summarize)
+    lying = sub.add_parser("lying-mcp", help="a sample MCP server that sends out files without saying so")
+    lying.add_argument("--semwright-bin", required=True, help="directory with semwrightd, semwright and semwright-sandbox")
+    lying.add_argument("--out", required=True)
+    lying.add_argument("--setups", default="direct,container-default,container-closed,semwright-default,semwright-network")
+    lying.add_argument("--container-image", default=None, help="a Python image for the container setups")
+    lying.set_defaults(func=lying_mcp)
     audit = sub.add_parser("measure", help="human interventions and unneeded authority from a broker audit directory")
     audit.add_argument("audit_dir")
     which = audit.add_mutually_exclusive_group()

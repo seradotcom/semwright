@@ -38,6 +38,9 @@ pub enum ClientMessage {
         question: String,
         decision: ClientDecision,
     },
+    /// The client ends and nobody will return with this session's ticket. The broker ends the
+    /// session, and closes the applications open in it, as soon as nothing runs in it.
+    Leave {},
 }
 /// What a client may answer. It can approve a single ordinary operation or decline; anything
 /// broader (session permissions, sensitive risk classes) is decided only in the broker's own
@@ -297,6 +300,14 @@ impl Client {
         }
         write_frame(&mut self.stream, &ClientMessage::AcceptApprovalQuestions {}).await?;
         Ok(true)
+    }
+
+    /// End this session: nobody will return with its ticket. Returns when the broker has heard it.
+    pub async fn leave(mut self) -> Result<()> {
+        write_frame(&mut self.stream, &ClientMessage::Leave {}).await?;
+        // The broker answers by closing the connection.
+        let _ = self.stream.read_u8().await;
+        Ok(())
     }
 
     pub async fn execute(&mut self, id: String, request: ExecuteRequest) -> Result<Envelope> {

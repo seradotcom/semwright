@@ -198,6 +198,7 @@ impl Host {
             sealed_tools: vec![],
             network: manifest.network,
             nvidia_gpu: false,
+            windows_lpac: Vec::new(),
             limits: None,
         };
         if cancellation.is_cancelled() {

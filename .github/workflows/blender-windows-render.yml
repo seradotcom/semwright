@@ -1,0 +1,94 @@
+name: Blender Windows render
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'crates/driver-blender/**'
+      - 'adapters/blender/semwright_blender/**'
+      - 'crates/driver-host/**'
+      - 'crates/platform-windows-sys/**'
+      - 'crates/platform-host/**'
+      - 'crates/platform-api/**'
+      - 'crates/driver-sdk/**'
+      - 'Cargo.lock'
+      - '.github/workflows/blender-windows-render.yml'
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: blender-windows-render-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # The session runner hashes the multi-hundred-megabyte blender.exe on every start.
+  CARGO_PROFILE_DEV_OPT_LEVEL: 1
+  CARGO_PROFILE_TEST_OPT_LEVEL: 1
+  # Pinned official release; the digest, not the host, decides what is accepted.
+  BLENDER_RELEASE_PATH: Blender4.5/blender-4.5.17-windows-x64.zip
+  BLENDER_SHA256: 282b9bfc14065d6341c0d70d83992f80bde09d99e0099bff260c94bbec93803d
+
+jobs:
+  windows-render:
+    if: ${{ github.event.pull_request.draft != true }}
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: blender-windows-render
+      - name: Fetch and verify the pinned Blender release
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blender.zip"
+          verified=""
+          for host in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release \
+              https://mirror.clarkson.edu/blender/release https://ftp.nluug.nl/pub/graphics/blender/release; do
+            rm -f "$archive"
+            if curl --fail --location --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors --retry-delay 10 \
+                --silent --show-error --output "$archive" "$host/$BLENDER_RELEASE_PATH"; then
+              if echo "$BLENDER_SHA256  $archive" | sha256sum --check --status; then verified="$host"; break; fi
+              echo "Digest mismatch from $host; trying the next mirror" >&2
+            else
+              echo "Download failed from $host; trying the next mirror" >&2
+            fi
+          done
+          test -n "$verified"
+          echo "Verified $BLENDER_RELEASE_PATH from $verified"
+          7z x -y -bd -o"$RUNNER_TEMP/blender" "$archive" > /dev/null
+          rm -f "$archive"
+          root=$(find "$RUNNER_TEMP/blender" -mindepth 1 -maxdepth 1 -type d -name 'blender-*')
+          test -f "$root/blender.exe"
+          mkdir -p verification/blender-windows
+          "$root/blender.exe" --version 2>&1 | sed -n 1,3p | tee verification/blender-windows/blender-version.log
+          sha256sum "$root/blender.exe" | tee verification/blender-windows/blender-exe.sha256
+          echo "BLENDER_ROOT=$(cygpath -w "$root")" >> "$GITHUB_ENV"
+      - name: Blender driver checks on Windows
+        run: |
+          cargo clippy --locked -p semwright-driver-blender --bins --test windows_live -- -D warnings
+      - name: Real Blender session through the Windows Driver Host sandbox
+        env:
+          SEMWRIGHT_TEST_BLENDER: '1'
+          SEMWRIGHT_TEST_BLENDER_EVIDENCE: ${{ github.workspace }}\verification\blender-windows\artifacts
+        run: |
+          SEMWRIGHT_TEST_BLENDER_ROOT="$BLENDER_ROOT" \
+            cargo test --locked -p semwright-driver-blender --test windows_live -- --ignored --nocapture 2>&1 |
+            tee verification/blender-windows/render.log
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: blender-windows-render-evidence
+          path: verification/blender-windows
+          if-no-files-found: warn

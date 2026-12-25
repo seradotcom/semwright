@@ -1667,6 +1667,7 @@ struct ScriptedApprover {
     prompts: AtomicUsize,
     offers: Mutex<Vec<Option<semwright_core::GrantOffer>>>,
     escalations: Mutex<Vec<Option<&'static str>>>,
+    summaries: Mutex<Vec<String>>,
 }
 impl ScriptedApprover {
     fn new(answer: semwright_core::ApprovalAnswer) -> Arc<Self> {
@@ -1675,6 +1676,7 @@ impl ScriptedApprover {
             prompts: AtomicUsize::new(0),
             offers: Mutex::new(Vec::new()),
             escalations: Mutex::new(Vec::new()),
+            summaries: Mutex::new(Vec::new()),
         })
     }
     fn prompts(&self) -> usize {
@@ -1692,6 +1694,7 @@ impl semwright_core::Approver for ScriptedApprover {
         approval.shown.mark("window");
         self.offers.lock().unwrap().push(approval.grant_offer);
         self.escalations.lock().unwrap().push(approval.escalation);
+        self.summaries.lock().unwrap().push(approval.summary);
         Ok(self.answer)
     }
 }
@@ -2226,6 +2229,131 @@ async fn the_owner_chooses_how_a_new_project_starts() {
             .unwrap();
         let asked = setup.intros.lock().unwrap().len();
         assert_eq!(asked, if choice == FirstRun::Declined { 2 } else { 1 });
+        fixture.broker.shutdown().await;
+    }
+}
+
+/// Leaves every question open until the test answers it, by the folder it asks about.
+#[derive(Default)]
+struct WaitingSetup {
+    open: Mutex<
+        std::collections::BTreeMap<
+            String,
+            tokio::sync::oneshot::Sender<semwright_core::project_policy::FirstRun>,
+        >,
+    >,
+}
+impl WaitingSetup {
+    async fn wait_for(&self, questions: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.open.lock().unwrap().len() < questions {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    fn answer(&self, folder: &str, choice: semwright_core::project_policy::FirstRun) {
+        let answer = self.open.lock().unwrap().remove(folder).unwrap();
+        answer.send(choice).unwrap();
+    }
+}
+#[async_trait]
+impl semwright_core::project_policy::ProjectSetup for WaitingSetup {
+    async fn first_run(
+        &self,
+        intro: semwright_core::project_policy::ProjectIntro,
+        _: CancellationToken,
+    ) -> Result<semwright_core::project_policy::FirstRun> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        self.open.lock().unwrap().insert(intro.root, answer);
+        Ok(answered.await.unwrap())
+    }
+}
+
+#[tokio::test]
+async fn a_second_first_run_answer_keeps_what_the_first_one_saved() {
+    use semwright_core::project_policy::{Bound, FirstRun};
+    use semwright_policy::{Effect, Loaded, ProjectRequest, Rule};
+    for (first, second) in [
+        (FirstRun::StartWorking, FirstRun::StartWorking),
+        (FirstRun::StartWorking, FirstRun::SetUp),
+        (FirstRun::SetUp, FirstRun::StartWorking),
+        (FirstRun::SetUp, FirstRun::SetUp),
+    ] {
+        let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+        let projects = fixture.broker.projects().unwrap();
+        let setup = Arc::new(WaitingSetup::default());
+        fixture.broker.configure_project_setup(setup.clone());
+        let ask = |session: String, folder: &str| {
+            let root = fixture._dir.path().join(folder);
+            std::fs::create_dir_all(&root).unwrap();
+            let root = std::fs::canonicalize(root).unwrap();
+            let root = root.to_str().unwrap().to_string();
+            let (broker, asked) = (fixture.broker.clone(), root.clone());
+            let bound = tokio::spawn(async move {
+                broker
+                    .use_project(
+                        &session,
+                        "fresh",
+                        Some("Fresh"),
+                        Some(&asked),
+                        None,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            (root, bound)
+        };
+        let (kept_root, kept) = ask(session.clone(), "first");
+        let (late_root, late) = ask(unique_id(), "second");
+        setup.wait_for(2).await;
+
+        setup.answer(&kept_root, first);
+        let started = matches!(kept.await.unwrap(), Bound::Active(_));
+        assert_eq!(started, first == FirstRun::StartWorking);
+        if started {
+            // The owner remembers a rule while the second question still waits.
+            let request = ProjectRequest {
+                command: "material.set",
+                risk: Risk::MutatingReversible,
+                app: Some("org.example.Editor"),
+                provider: "driver:editor",
+                provider_version: Some("1.0.0"),
+                typed: true,
+                path: Some("assets/robot.blend"),
+                effects: &[Effect::ModifyFile].into(),
+            };
+            let rule = Rule::from_request(&request, "r1", "approval card", 0).unwrap();
+            projects.remember("fresh", rule).unwrap();
+        }
+        let before = projects.store().load("fresh").unwrap();
+
+        setup.answer(&late_root, second);
+        let late = late.await.unwrap();
+        assert_eq!(projects.store().load("fresh").unwrap(), before);
+        match before {
+            Loaded::Confirmed(policy) => {
+                assert_eq!(policy.root, kept_root);
+                assert_eq!(policy.rules.len(), 1);
+            }
+            Loaded::Pending {
+                active, proposed, ..
+            } => {
+                assert!(active.is_none());
+                assert_eq!(proposed.root, kept_root);
+            }
+            Loaded::Missing => panic!("the first answer saved nothing"),
+        }
+        // Only a confirmed policy puts the second session to work, and it is the kept one.
+        match late {
+            Bound::Active(active) => {
+                assert!(started && second == FirstRun::StartWorking);
+                assert_eq!(active.policy.root, kept_root);
+            }
+            Bound::NeedsSetup => assert!(!started || second == FirstRun::SetUp),
+        }
         fixture.broker.shutdown().await;
     }
 }
@@ -3118,6 +3246,35 @@ fn night(max_operations: u64) -> Value {
 }
 
 #[tokio::test]
+async fn the_persons_stop_ends_an_unattended_run_for_every_session() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    // Nothing to end is not an error.
+    fixture.broker.end_unattended_run().unwrap();
+    let session = unique_id();
+    let started = fixture.run(&session, "run.start", night(100)).await;
+    assert!(started.ok, "{started:?}");
+
+    fixture.broker.end_unattended_run().unwrap();
+    fixture.broker.revoke_session(&session);
+
+    // A client that comes back does not continue under the run or its budget.
+    let returned = unique_id();
+    let status = fixture.run(&returned, "run.status", json!({})).await;
+    let status = status.data.unwrap();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["end_reason"], "stopped");
+    let calls = fixture.provider.calls.load(Ordering::SeqCst);
+    let held = fixture.call(&returned, "count").await;
+    assert_eq!(held.error.unwrap().code, ErrorCode::PolicyDenied);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), calls);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_unattended_run_defers_questions_and_never_adds_authority() {
     let fixture = GrantFixture::new(
         ApprovalAnswer::Session(GrantScope::Provider),
@@ -3134,6 +3291,13 @@ async fn an_unattended_run_defers_questions_and_never_adds_authority() {
         "allow_after_confirmation"
     );
     assert_eq!(fixture.approver.prompts(), 2);
+    // The owner is told, in words, the one thing a run extends.
+    let asked = fixture.approver.summaries.lock().unwrap().last().cloned();
+    assert!(
+        asked.as_deref().is_some_and(|summary| summary
+            .contains("session permissions you already gave do not expire when idle")),
+        "{asked:?}"
+    );
     let run = started.data.as_ref().unwrap()["run"]
         .as_str()
         .unwrap()

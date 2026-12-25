@@ -38,6 +38,21 @@ pub struct UiActionTarget {
     /// never gets an app permission.
     pub web_content: bool,
 }
+/// What a backend reports about the running application behind an `app` value it issued, for
+/// a permission that covers working in that application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRun {
+    /// Same format as [`UiActionTarget::process`].
+    pub process: String,
+    /// The process shows content of other origins or applications: a web browser, an
+    /// application that is built on or embeds a web engine, or a system host for other
+    /// programs' windows. One answer for the process would cover all of them, so none is
+    /// offered.
+    pub shared: bool,
+    /// What is typed or opened in the program can run (a terminal, the shell). Typing there and
+    /// pressing a control ask every time.
+    pub runs_input: bool,
+}
 
 #[async_trait]
 pub trait Backend: Send + Sync {
@@ -82,6 +97,26 @@ pub trait Backend: Send + Sync {
             ErrorCode::Unsupported,
             "Backend does not validate this target type",
         ))
+    }
+    /// The running program behind a window or UI reference: its executable or package, process
+    /// id and start time. `None` (the default) when the backend cannot name it. The reference
+    /// is validated first, so the answer is about the process the reference was issued for.
+    async fn app_identity(
+        &self,
+        _target: &NativeTarget,
+    ) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
+    /// The running program an `app` argument names, for reads that are scoped to one
+    /// application without a reference. `None` (the default) when the backend cannot tell
+    /// which program that is; the read then counts as one that may reach every application.
+    async fn app_named(&self, _app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
+    /// The running application an `app` value of this backend stands for. `None` (the default)
+    /// keeps one approval per operation.
+    async fn app_run(&self, _app: &str) -> Result<Option<AppRun>> {
+        Ok(None)
     }
     /// The app process and name of the control behind a UI reference, so that a per-app
     /// session permission can be pinned to that process. `None` (the default) keeps one

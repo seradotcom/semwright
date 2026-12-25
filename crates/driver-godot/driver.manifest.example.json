@@ -9,7 +9,7 @@
   "application": {
     "desktop_id": "org.godotengine.Godot",
     "process_names": ["godot", "godot4"],
-    "supported_versions": ["4.7.2"]
+    "supported_versions": ["4.7.2", "4.8"]
   },
   "transport": "stdio_v1",
   "mounts": [

@@ -79,9 +79,12 @@ fn fixture() -> Fixture {
             .unwrap();
     let runtime_sha256 = digest(&runtime);
     if let Some(templates) = std::env::var_os("SEMWRIGHT_TEST_GODOT_EXPORT_TEMPLATES") {
+        // The templates archive names the version Godot looks them up under.
+        let version = std::fs::read_to_string(Path::new(&templates).join("version.txt")).unwrap();
         let destination = artifacts
             .path()
-            .join(".semwright-home/data/godot/export_templates/4.7.2.stable");
+            .join(".semwright-home/data/godot/export_templates")
+            .join(version.trim());
         copy_tree(&PathBuf::from(templates), &destination);
     }
     std::fs::write(
@@ -229,6 +232,7 @@ fn manifest(executable: PathBuf, runtime_sha256: String) -> Manifest {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "godot-export-runtime".into(),
@@ -239,6 +243,7 @@ fn manifest(executable: PathBuf, runtime_sha256: String) -> Manifest {
                 dependencies: vec!["godot".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ],
         network: false,
@@ -504,9 +509,10 @@ async fn hosted_authoring(test_name: &str) -> HostedAuthoring {
     }
 }
 
+// Removing the provider is the authenticated shutdown. A second one is refused, because a closed
+// driver cannot acknowledge it.
 async fn shutdown_hosted(host: HostedAuthoring) {
     host.broker.remove_provider("driver:godot").await.unwrap();
-    Provider::shutdown(host.provider.as_ref()).await.unwrap();
 }
 
 #[tokio::test]
@@ -1122,7 +1128,6 @@ async fn empty_project_authoring_flows_through_broker_driver_host_and_provider()
     );
 
     broker.remove_provider("driver:godot").await.unwrap();
-    Provider::shutdown(provider.as_ref()).await.unwrap();
 }
 
 #[tokio::test]

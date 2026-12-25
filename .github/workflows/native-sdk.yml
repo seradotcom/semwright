@@ -1,4 +1,5 @@
 name: Native SDK canonical
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   push:
     branches: [main]
@@ -22,6 +23,7 @@ on:
       - '.github/workflows/native-sdk.yml'
       - '.circleci/config.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/native-sdk/**'
       - 'examples/native/**'
@@ -55,12 +57,13 @@ permissions:
   contents: read
 concurrency:
   group: native-sdk-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     shell: bash
 jobs:
   metadata:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -79,6 +82,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   file-profile:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -120,6 +124,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   portable:
+    if: ${{ github.event.pull_request.draft != true }}
     strategy:
       fail-fast: false
       matrix:
@@ -158,6 +163,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   driver:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -187,6 +193,7 @@ jobs:
           retention-days: 7
 
   binding:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -227,6 +234,7 @@ jobs:
           retention-days: 7
 
   package-clean-room:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
