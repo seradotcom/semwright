@@ -489,7 +489,11 @@ class Commands:
             target = self.workspace.path(args["path"], ".blend", existing=True)
             state = file_state(target)
             # Opening user-provided .blend files must not authorize embedded Python/driver scripts.
-            result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=False, use_scripts=False)
+            # A save writes the windows that are open. Without its own, a file would lose its layout,
+            # and at the next save every text, image or mask that only one of its editors was using.
+            filepaths = getattr(getattr(bpy.context, "preferences", None), "filepaths", None)
+            windows = getattr(filepaths, "use_load_ui", True)
+            result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=windows, use_scripts=False)
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Open did not finish")
             self.seen.opened(target, state)
