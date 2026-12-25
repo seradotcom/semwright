@@ -403,6 +403,9 @@ On Windows the question is a card that names the project and its folder, with **
 working**, **Set up permissions** and **Decline**. On macOS and Linux there is no first-run
 question yet, so a project without a policy keeps asking about each operation.
 
+If two sessions ask about the same project, the first answer decides. A later one never replaces
+the policy, the remembered rules or the proposal that the project already has.
+
 ### Remembering an approval
 
 When an ordinary typed operation inside the project asks, the approval shows the exact rule
@@ -496,6 +499,7 @@ tools can still use them, and a process running as the same user can rewrite the
 the confirmed copy detects an edited working file, it does not stop that. Keeping an agent to
 Semwright alone, or running it under another account, closes that gap; Semwright does not do
 it for you.
+
 ### What Semwright can guarantee
 
 A driver is not the same as a safe operation, and Semwright governs only what passes through its

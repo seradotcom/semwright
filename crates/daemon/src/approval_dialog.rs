@@ -90,7 +90,7 @@ pub fn offer_notes(approval: &Approval, labels: &[&str]) -> String {
     }
     if let Some(offer) = &approval.remember {
         notes.push_str("\n\n");
-        notes.push_str(&offer_note(offer));
+        notes.push_str(&offer_note(offer, labels));
     }
     notes
 }
@@ -618,6 +618,14 @@ mod tests {
         assert!(body.contains(APPROVE_TASK));
         // The task choice replaced the session one, so its note is not shown.
         assert!(!body.contains(APPROVE_SESSION));
+    }
+
+    #[test]
+    fn the_question_explains_only_the_choices_it_shows() {
+        // The macOS dialog has room for three buttons and leaves the task choice out.
+        let notes = offer_notes(&remembering(true), &[APPROVE_ONCE, REMEMBER, DECLINE]);
+        assert!(notes.contains(REMEMBER));
+        assert!(!notes.contains(APPROVE_TASK));
     }
 
     fn question_text(approval: &Approval) -> (String, String) {
