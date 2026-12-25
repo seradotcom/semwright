@@ -3,6 +3,9 @@ use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus,
 };
+use semwright_platform_api::launch::{
+    MAX_RESERVED_ADDRESS_SPACE_BYTES, MAX_WORKLOAD_FILE_SIZE_BYTES, MAX_WRITABLE_MEMORY_BYTES,
+};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -19,6 +22,9 @@ pub fn main() {
         std::process::exit(125);
     }
 }
+
+const MIN_ADDRESS_SPACE: u64 = 134_217_728;
+const MAX_FILE_SIZE: u64 = 1_073_741_824;
 
 fn bounded_limit(
     value: Option<String>,
@@ -67,6 +73,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cpu = 20u64;
     let mut address_space = 536_870_912u64;
     let mut file_size = 16_777_216u64;
+    let mut writable_memory = None;
     let mut nvidia_gpu = false;
 
     loop {
@@ -121,13 +128,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if !seen.insert(argument.clone()) {
                     return Err("duplicate sandbox resource limit".into());
                 }
-                address_space = bounded_limit(args.next(), 134_217_728, 8_589_934_592)?;
+                address_space = bounded_limit(
+                    args.next(),
+                    MIN_ADDRESS_SPACE,
+                    MAX_RESERVED_ADDRESS_SPACE_BYTES,
+                )?;
             }
             "--limit-fsize" => {
                 if !seen.insert(argument.clone()) {
                     return Err("duplicate sandbox resource limit".into());
                 }
-                file_size = bounded_limit(args.next(), 1_048_576, 1_073_741_824)?;
+                file_size = bounded_limit(args.next(), 1_048_576, MAX_WORKLOAD_FILE_SIZE_BYTES)?;
+            }
+            "--limit-data" => {
+                if !seen.insert(argument.clone()) {
+                    return Err("duplicate sandbox resource limit".into());
+                }
+                writable_memory = Some(bounded_limit(
+                    args.next(),
+                    MIN_ADDRESS_SPACE,
+                    MAX_WRITABLE_MEMORY_BYTES,
+                )?);
             }
             "--" => break,
             _ => return Err("invalid sandbox arguments".into()),
@@ -146,8 +167,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("sandbox executable arguments exceed bounds".into());
     }
-    validate_nvidia_address_space(address_space, nvidia_gpu)?;
-    apply_limits(nofile, nproc, cpu, address_space, file_size)?;
+    validate_memory_limits(address_space, file_size, writable_memory, nvidia_gpu)?;
+    apply_limits(
+        nofile,
+        nproc,
+        cpu,
+        address_space,
+        file_size,
+        writable_memory,
+    )?;
     if nvidia_gpu {
         if std::env::var("SEMWRIGHT_NVIDIA_GPU").as_deref() != Ok("1") {
             return Err("NVIDIA handoff requires the platform compute grant".into());
@@ -174,17 +202,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Err(Box::new(error))
 }
 
-fn validate_nvidia_address_space(
-    value: u64,
+/// A process may reserve addresses beyond the memory bound only while the
+/// memory it can make writable is bounded separately.
+fn validate_memory_limits(
+    address_space: u64,
+    file_size: u64,
+    writable_memory: Option<u64>,
     nvidia_gpu: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let maximum = if nvidia_gpu {
-        8_589_934_592
-    } else {
-        4_294_967_296
+    let (address_space_maximum, file_size_maximum) = match (writable_memory, nvidia_gpu) {
+        (Some(_), true) => return Err("workload and NVIDIA grants are exclusive".into()),
+        (Some(writable), false) if writable > address_space => {
+            return Err("writable memory exceeds the address space".into());
+        }
+        (Some(_), false) => (
+            MAX_RESERVED_ADDRESS_SPACE_BYTES,
+            MAX_WORKLOAD_FILE_SIZE_BYTES,
+        ),
+        (None, true) => (8_589_934_592, MAX_FILE_SIZE),
+        (None, false) => (MAX_WRITABLE_MEMORY_BYTES, MAX_FILE_SIZE),
     };
-    if !(134_217_728..=maximum).contains(&value) {
-        return Err("address space exceeds the selected CPU/GPU sandbox bound".into());
+    if !(MIN_ADDRESS_SPACE..=address_space_maximum).contains(&address_space) {
+        return Err("address space exceeds the selected sandbox bound".into());
+    }
+    if file_size > file_size_maximum {
+        return Err("file size exceeds the selected sandbox bound".into());
     }
     Ok(())
 }
@@ -195,6 +237,7 @@ fn apply_limits(
     cpu: u64,
     address_space: u64,
     file_size: u64,
+    writable_memory: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: prctl with PR_SET_NO_NEW_PRIVS takes integer options only.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
@@ -207,7 +250,11 @@ fn apply_limits(
         (libc::RLIMIT_AS, address_space),
         (libc::RLIMIT_FSIZE, file_size),
         (libc::RLIMIT_CORE, 0),
-    ] {
+    ]
+    .into_iter()
+    // Since Linux 4.7 this counts every private writable mapping, not only brk.
+    .chain(writable_memory.map(|bytes| (libc::RLIMIT_DATA, bytes)))
+    {
         let limits = libc::rlimit {
             rlim_cur: limit as libc::rlim_t,
             rlim_max: limit as libc::rlim_t,
@@ -607,7 +654,7 @@ fn run_nvidia_native_child(
     }
     let plan = decode_nvidia_policy(&read_nvidia_policy_fd(fd)?)?;
     let [nofile, nproc, cpu, address_space, file_size] = plan.limits;
-    apply_limits(nofile, nproc, cpu, address_space, file_size)?;
+    apply_limits(nofile, nproc, cpu, address_space, file_size, None)?;
     let task_root = nvidia_own_task_root(std::process::id())?;
     install_landlock(plan.writable, plan.readable, true, Some(task_root))?;
     let error = Command::new(NVIDIA_NATIVE_EXECUTABLE)
@@ -725,11 +772,22 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_native_address_space_is_eight_gib_only_for_gpu_policy() {
-        assert!(validate_nvidia_address_space(4_294_967_296, false).is_ok());
-        assert!(validate_nvidia_address_space(4_294_967_297, false).is_err());
-        assert!(validate_nvidia_address_space(8_589_934_592, true).is_ok());
-        assert!(validate_nvidia_address_space(8_589_934_593, true).is_err());
+    fn address_space_above_four_gib_needs_a_gpu_or_a_writable_memory_bound() {
+        let check = |address_space, writable, gpu| {
+            validate_memory_limits(address_space, 16_777_216, writable, gpu)
+        };
+        assert!(check(4_294_967_296, None, false).is_ok());
+        assert!(check(4_294_967_297, None, false).is_err());
+        assert!(check(8_589_934_592, None, true).is_ok());
+        assert!(check(8_589_934_593, None, true).is_err());
+        let writable = Some(4_294_967_296);
+        assert!(check(MAX_RESERVED_ADDRESS_SPACE_BYTES, writable, false).is_ok());
+        assert!(check(MAX_RESERVED_ADDRESS_SPACE_BYTES + 1, writable, false).is_err());
+        assert!(check(MAX_RESERVED_ADDRESS_SPACE_BYTES, writable, true).is_err());
+        assert!(check(4_294_967_295, writable, false).is_err());
+        let large_file = MAX_FILE_SIZE + 1;
+        assert!(validate_memory_limits(4_294_967_296, large_file, None, false).is_err());
+        assert!(validate_memory_limits(4_294_967_296, large_file, writable, false).is_ok());
         let mut plan = nvidia_test_policy();
         plan.limits[3] = 8_589_934_592;
         let bytes = encode_nvidia_policy(&plan).unwrap();

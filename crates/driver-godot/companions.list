@@ -11,6 +11,7 @@ addons/semwright/ops/editor_ops.gd=../../integrations/godot/addons/semwright/ops
 addons/semwright/ops/export_preset_ops.gd=../../integrations/godot/addons/semwright/ops/export_preset_ops.gd
 addons/semwright/ops/gridmap_ops.gd=../../integrations/godot/addons/semwright/ops/gridmap_ops.gd
 addons/semwright/ops/localization_ops.gd=../../integrations/godot/addons/semwright/ops/localization_ops.gd
+addons/semwright/ops/lost_settings_ops.gd=../../integrations/godot/addons/semwright/ops/lost_settings_ops.gd
 addons/semwright/ops/multiplayer_ops.gd=../../integrations/godot/addons/semwright/ops/multiplayer_ops.gd
 addons/semwright/ops/navigation_ops.gd=../../integrations/godot/addons/semwright/ops/navigation_ops.gd
 addons/semwright/ops/particles_ops.gd=../../integrations/godot/addons/semwright/ops/particles_ops.gd
