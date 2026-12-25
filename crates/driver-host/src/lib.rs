@@ -8,6 +8,7 @@ mod profile_observation;
 mod runtime_stderr;
 mod startup_stderr;
 mod stdin_custody;
+mod tool_sessions;
 mod voice_alignment;
 #[cfg(any(target_os = "linux", test))]
 mod voice_profile_scripts;
@@ -64,7 +65,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, RwLock as StdRwLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 #[cfg(target_os = "linux")]
 use std::{ffi::CString, os::fd::FromRawFd};
@@ -339,9 +340,8 @@ trait HostToolExecutor: Send + Sync {
 const MAX_HOST_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_HOST_TOOL_CALLS: usize = 8;
 const MAX_HOST_TOOL_JOBS: usize = 8;
-const MAX_HOST_TOOL_SESSIONS: usize = 2;
 const MAX_HOST_TOOL_SESSION_FRAME_BYTES: usize = 256 * 1024;
-const MAX_HOST_TOOL_SESSION_LIFETIME_MS: u64 = 3_600_000;
+const MAX_DROPPED_SESSION_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 struct HostToolJobEntry {
@@ -393,18 +393,6 @@ fn host_tool_system_config_mounts(
     Ok(by_root)
 }
 
-struct HostToolSessionState {
-    process: SandboxProcess,
-    stdin: SandboxStdin,
-    stdout: SandboxStdout,
-    expires_at: Instant,
-}
-
-#[derive(Clone)]
-struct HostToolSessionEntry {
-    state: Arc<Mutex<HostToolSessionState>>,
-}
-
 async fn write_host_tool_session_frame(output: &mut SandboxStdin, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_HOST_TOOL_SESSION_FRAME_BYTES {
         return Err(Error::new(
@@ -424,11 +412,26 @@ async fn write_host_tool_session_frame(output: &mut SandboxStdin, payload: &[u8]
     Ok(())
 }
 
+/// An answer over the bound is read to its end and dropped, so `ResourceExhausted` leaves the
+/// session in order for the next request. After any other error it cannot be used again.
 async fn read_host_tool_session_frame(input: &mut SandboxStdout) -> Result<Vec<u8>> {
     let mut header = [0u8; 4];
     input.read_exact(&mut header).await?;
     let length = u32::from_be_bytes(header) as usize;
     if length > MAX_HOST_TOOL_SESSION_FRAME_BYTES {
+        if length > MAX_DROPPED_SESSION_FRAME_BYTES {
+            return Err(Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Runtime-tool session response length is not credible",
+            ));
+        }
+        let mut chunk = [0u8; 8192];
+        let mut left = length;
+        while left > 0 {
+            let part = left.min(chunk.len());
+            input.read_exact(&mut chunk[..part]).await?;
+            left -= part;
+        }
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
             "Runtime-tool session response exceeds Host bound",
@@ -437,12 +440,6 @@ async fn read_host_tool_session_frame(input: &mut SandboxStdout) -> Result<Vec<u
     let mut payload = vec![0u8; length];
     input.read_exact(&mut payload).await?;
     Ok(payload)
-}
-
-async fn reap_host_tool_session(entry: HostToolSessionEntry) {
-    let mut state = entry.state.lock().await;
-    let _ = state.process.kill().await;
-    let _ = state.process.wait().await;
 }
 
 #[cfg(target_os = "windows")]
@@ -627,6 +624,7 @@ impl HostToolExecutor for HostToolBroker {
         let mut spec = self.template.clone();
         spec.staged_executable = tool.staged.0.clone();
         spec.args = prepared_args;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -724,12 +722,11 @@ impl HostToolExecutor for HostToolBroker {
             Some(limit) => ResourceLimits {
                 open_files: limit.open_files,
                 processes: limit.processes,
-                cpu_seconds: limit
-                    .cpu_seconds
-                    .min(timeout_cpu_seconds)
+                cpu_seconds: tool_cpu_seconds(&limit, timeout_cpu_seconds)
                     .min(remaining_operation_cpu.unwrap_or(u64::MAX)),
                 address_space_bytes: limit.address_space_bytes,
                 file_size_bytes: limit.file_size_bytes,
+                writable_memory_bytes: limit.writable_memory_bytes,
             },
             None => ResourceLimits {
                 open_files: 64,
@@ -737,6 +734,7 @@ impl HostToolExecutor for HostToolBroker {
                 cpu_seconds: timeout_cpu_seconds.min(remaining_operation_cpu.unwrap_or(u64::MAX)),
                 address_space_bytes: 512 * 1024 * 1024,
                 file_size_bytes: 16 * 1024 * 1024,
+                writable_memory_bytes: None,
             },
         });
 
@@ -786,12 +784,15 @@ impl HostToolExecutor for HostToolBroker {
             let captured_stderr = stderr.finish().await?;
             #[cfg(feature = "tool-failure-diagnostics")]
             if exit_code != 0 {
-                let tail = &captured_stderr[captured_stderr.len().saturating_sub(4096)..];
+                let tail = |bytes: &[u8]| {
+                    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]).into_owned()
+                };
                 eprintln!(
-                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stderr_tail=\n{}",
+                    "host tool exited nonzero: exit={:#010x} stdout_bytes={} stdout_tail=\n{}\nstderr_tail=\n{}",
                     exit_code as u32,
                     stdout.len(),
-                    String::from_utf8_lossy(tail)
+                    tail(&stdout),
+                    tail(&captured_stderr)
                 );
             }
             let output = ToolExecutionOutput {
@@ -911,6 +912,7 @@ impl HostToolExecutor for HostToolBroker {
         let mut spec = self.template.clone();
         spec.staged_executable = tool.staged.0.clone();
         spec.args = prepared_args;
+        apply_session_limits(spec.limits.as_mut(), contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -991,12 +993,80 @@ impl HostToolExecutor for HostToolBroker {
     }
 }
 
+/// Apply a tool's declared workload. The reservation grows, and the driver's own
+/// bound still applies to memory: private writable memory of each process on
+/// Linux, where shared memory and temporary files are not covered, and committed
+/// memory of the whole process tree on Windows.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn apply_tool_workload(
+    limits: Option<&mut ResourceLimits>,
+    contract: &DriverToolMount,
+) -> Result<()> {
+    let Some(resources) = contract.resources.as_ref().filter(|_| !contract.nvidia_gpu) else {
+        return Ok(());
+    };
+    let limits = limits.ok_or_else(|| {
+        Error::new(
+            ErrorCode::PolicyDenied,
+            "Tool workload requires an existing bounded resource template",
+        )
+    })?;
+    if resources.open_files != limits.open_files
+        || resources.processes != limits.processes
+        || resources.operation_cpu_seconds != 0
+        || resources.cpu_seconds < limits.cpu_seconds
+        || resources.address_space_bytes < limits.address_space_bytes
+        || resources.file_size_bytes < limits.file_size_bytes
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "Tool workload may only widen address space, CPU seconds and file size",
+        ));
+    }
+    limits.writable_memory_bytes = Some(limits.address_space_bytes);
+    limits.address_space_bytes = resources.address_space_bytes;
+    limits.cpu_seconds = resources.cpu_seconds;
+    limits.file_size_bytes = resources.file_size_bytes;
+    Ok(())
+}
+
+/// CPU seconds for one tool process. A declared workload keeps its own bound,
+/// because parallel encoders spend more CPU than wall time and the deadline
+/// still ends the whole process tree.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn tool_cpu_seconds(limits: &ResourceLimits, deadline: u64) -> u64 {
+    if limits.writable_memory_bytes.is_some() {
+        limits.cpu_seconds
+    } else {
+        limits.cpu_seconds.min(deadline)
+    }
+}
+
+/// The manifest's limits, checked first, and then the processor time of a whole session.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn apply_session_limits(
+    mut limits: Option<&mut ResourceLimits>,
+    contract: &DriverToolMount,
+) -> Result<()> {
+    apply_tool_workload(limits.as_deref_mut(), contract)?;
+    if let Some(limits) = limits {
+        limits.cpu_seconds = tool_sessions::CPU_SECONDS;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_session_limits(spec: &mut SandboxSpec, contract: &DriverToolMount) -> Result<()> {
+    apply_linux_gpu_tool_resources(spec, contract)?;
+    apply_session_limits(spec.limits.as_mut(), contract)
+}
+
 #[cfg(target_os = "linux")]
 fn apply_linux_gpu_tool_resources(
     spec: &mut SandboxSpec,
     contract: &DriverToolMount,
 ) -> Result<()> {
-    let Some(resources) = &contract.resources else {
+    let Some(resources) = contract.resources.as_ref().filter(|_| contract.nvidia_gpu) else {
         return Ok(());
     };
     if !spec.nvidia_gpu || !contract.nvidia_gpu || contract.name != "blender-session-runner" {
@@ -1205,6 +1275,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
         spec.args = prepared_args;
         spec.nvidia_gpu = self.nvidia_gpu && contract.nvidia_gpu;
         apply_linux_gpu_tool_resources(&mut spec, contract)?;
+        apply_tool_workload(spec.limits.as_mut(), contract)?;
         let voice_profile = self.voice_profile_scripts.for_tool(name)?;
         let mut selected_mounts = contract
             .mounts
@@ -1291,9 +1362,10 @@ impl HostToolExecutor for LinuxHostToolBroker {
             Some(limit) => ResourceLimits {
                 open_files: limit.open_files,
                 processes: limit.processes,
-                cpu_seconds: limit.cpu_seconds.min(timeout_cpu_seconds),
+                cpu_seconds: tool_cpu_seconds(&limit, timeout_cpu_seconds),
                 address_space_bytes: limit.address_space_bytes,
                 file_size_bytes: limit.file_size_bytes,
+                writable_memory_bytes: limit.writable_memory_bytes,
             },
             None => ResourceLimits {
                 open_files: 64,
@@ -1301,6 +1373,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
                 cpu_seconds: timeout_cpu_seconds,
                 address_space_bytes: 512 * 1024 * 1024,
                 file_size_bytes: 16 * 1024 * 1024,
+                writable_memory_bytes: None,
             },
         });
 
@@ -1434,7 +1507,7 @@ impl HostToolExecutor for LinuxHostToolBroker {
         spec.staged_executable = tool.staged.0.clone();
         spec.args = prepared_args;
         spec.nvidia_gpu = self.nvidia_gpu && contract.nvidia_gpu;
-        apply_linux_gpu_tool_resources(&mut spec, contract)?;
+        apply_linux_session_limits(&mut spec, contract)?;
         let mut selected_mounts = contract
             .mounts
             .iter()
@@ -2035,15 +2108,19 @@ struct PendingResponse {
     allows_host_tools: bool,
     owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     session: Option<String>,
+    /// Cancelled when the caller stops the command, before the driver knows.
+    caller: CancellationToken,
     cancellation: CancellationToken,
     charged_tool_cpu_seconds: Arc<Mutex<u64>>,
     native_mux: Option<Arc<native_mux::Observation>>,
     voice_alignment: Option<Arc<voice_alignment::Observation>>,
 }
 
+#[derive(Clone)]
 struct V2Io {
     input: Arc<Mutex<SandboxStdin>>,
     pending: Arc<Mutex<BTreeMap<String, PendingResponse>>>,
+    tool_sessions: Arc<tool_sessions::Sessions>,
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -2053,6 +2130,16 @@ enum ProtocolIo {
 }
 
 impl V2Io {
+    /// Must be called inside the runtime that serves the driver.
+    fn new(input: SandboxStdin) -> Self {
+        let input = Arc::new(Mutex::new(input));
+        Self {
+            pending: Arc::default(),
+            tool_sessions: tool_sessions::Sessions::new(input.clone()),
+            input,
+        }
+    }
+
     async fn begin(&self, request: &Request, id: &str) -> Result<oneshot::Receiver<Response>> {
         self.begin_with_owner_scope(request, id, None).await
     }
@@ -2063,7 +2150,8 @@ impl V2Io {
         id: &str,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
     ) -> Result<oneshot::Receiver<Response>> {
-        self.begin_observed(request, id, owner_scope, None, None)
+        let caller = CancellationToken::new();
+        self.begin_observed(request, id, caller, owner_scope, None, None)
             .await
     }
 
@@ -2071,6 +2159,7 @@ impl V2Io {
         &self,
         request: &Request,
         id: &str,
+        caller: CancellationToken,
         owner_scope: Option<Arc<dyn OwnerOperationAuthority>>,
         native_mux: Option<Arc<native_mux::Observation>>,
         voice_alignment: Option<Arc<voice_alignment::Observation>>,
@@ -2114,6 +2203,7 @@ impl V2Io {
                     allows_host_tools,
                     owner_scope,
                     session,
+                    caller,
                     cancellation,
                     charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
                     native_mux,
@@ -2333,8 +2423,7 @@ struct V2ReaderProtocol {
 
 fn spawn_v2_reader(
     mut output: SandboxStdout,
-    input: Arc<Mutex<SandboxStdin>>,
-    pending: Arc<Mutex<BTreeMap<String, PendingResponse>>>,
+    io: V2Io,
     signals: broadcast::Sender<ProviderSignal>,
     reader_protocol: V2ReaderProtocol,
     tool_broker: Option<Arc<dyn HostToolExecutor>>,
@@ -2347,10 +2436,14 @@ fn spawn_v2_reader(
         interfaces,
         version: protocol,
     } = reader_protocol;
+    let V2Io {
+        input,
+        pending,
+        tool_sessions: host_tool_sessions,
+    } = io;
     let tool_calls = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     let tool_parents = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     let host_tool_jobs = Arc::new(Mutex::new(BTreeMap::<String, HostToolJobEntry>::new()));
-    let host_tool_sessions = Arc::new(Mutex::new(BTreeMap::<String, HostToolSessionEntry>::new()));
     tokio::spawn(async move {
         let mut clean_shutdown_eof = false;
         loop {
@@ -3306,7 +3399,7 @@ fn spawn_v2_reader(
                         && voice_alignment::is_ordinary_tool(&name)
                         && validate_runtime_tool_args(&args).is_ok()
                         && cwd.as_ref().is_none_or(|cwd| cwd.validate().is_ok())
-                        && (1..=MAX_HOST_TOOL_SESSION_LIFETIME_MS).contains(&lifetime_ms)
+                        && (1..=tool_sessions::MAX_IDLE_MS).contains(&lifetime_ms)
                         && parent_state.is_some();
                     let registered = if valid {
                         let mut calls = tool_calls.lock().await;
@@ -3321,6 +3414,7 @@ fn spawn_v2_reader(
                         break;
                     }
 
+                    let user = parent_state.and_then(|(_, _, session)| session);
                     let input = input.clone();
                     let pending = pending.clone();
                     let broker = tool_broker.clone();
@@ -3339,15 +3433,10 @@ fn spawn_v2_reader(
                                 ),
                             },
                             Some(broker) => {
-                                let capacity_available =
-                                    host_tool_sessions.lock().await.len() < MAX_HOST_TOOL_SESSIONS;
-                                if !capacity_available {
+                                if let Err(error) = host_tool_sessions.admit(&parent) {
                                     Request::ToolSessionFailure {
                                         id: id.clone(),
-                                        error: Error::new(
-                                            ErrorCode::ResourceExhausted,
-                                            "Driver Host has too many persistent runtime-tool sessions",
-                                        ),
+                                        error,
                                     }
                                 } else {
                                     match broker.start_session(&name, args, cwd).await {
@@ -3366,63 +3455,28 @@ fn spawn_v2_reader(
                                                     let session = RuntimeToolSession {
                                                         id: format!("tool-session-{}", unique_id()),
                                                     };
-                                                    let entry = HostToolSessionEntry {
-                                                        state: Arc::new(Mutex::new(
-                                                            HostToolSessionState {
+                                                    let inserted = host_tool_sessions
+                                                        .insert(
+                                                            &parent,
+                                                            session.id.clone(),
+                                                            tool_sessions::Channel {
                                                                 process,
                                                                 stdin,
                                                                 stdout,
-                                                                expires_at: Instant::now()
-                                                                    + Duration::from_millis(
-                                                                        lifetime_ms,
-                                                                    ),
                                                             },
-                                                        )),
-                                                    };
-                                                    let inserted = {
-                                                        let mut sessions =
-                                                            host_tool_sessions.lock().await;
-                                                        if sessions.len() >= MAX_HOST_TOOL_SESSIONS
-                                                        {
-                                                            false
-                                                        } else {
-                                                            sessions
-                                                                .insert(
-                                                                    session.id.clone(),
-                                                                    entry.clone(),
-                                                                )
-                                                                .is_none()
-                                                        }
-                                                    };
-                                                    if inserted {
-                                                        let sessions = host_tool_sessions.clone();
-                                                        let session_id = session.id.clone();
-                                                        tokio::spawn(async move {
-                                                            tokio::time::sleep(
-                                                                Duration::from_millis(lifetime_ms),
-                                                            )
-                                                            .await;
-                                                            if let Some(entry) = sessions
-                                                                .lock()
-                                                                .await
-                                                                .remove(&session_id)
-                                                            {
-                                                                reap_host_tool_session(entry).await;
-                                                            }
-                                                        });
-                                                        Request::ToolSessionStarted {
+                                                            user,
+                                                            Duration::from_millis(lifetime_ms),
+                                                        )
+                                                        .await;
+                                                    match inserted {
+                                                        Ok(()) => Request::ToolSessionStarted {
                                                             id: id.clone(),
                                                             session,
-                                                        }
-                                                    } else {
-                                                        reap_host_tool_session(entry).await;
-                                                        Request::ToolSessionFailure {
+                                                        },
+                                                        Err(error) => Request::ToolSessionFailure {
                                                             id: id.clone(),
-                                                            error: Error::new(
-                                                                ErrorCode::ResourceExhausted,
-                                                                "Driver Host has too many persistent runtime-tool sessions",
-                                                            ),
-                                                        }
+                                                            error,
+                                                        },
                                                     }
                                                 }
                                                 _ => {
@@ -3450,11 +3504,8 @@ fn spawn_v2_reader(
                             })
                         };
                         if !parent_active {
-                            if let Request::ToolSessionStarted { session, .. } = &request
-                                && let Some(entry) =
-                                    host_tool_sessions.lock().await.remove(&session.id)
-                            {
-                                reap_host_tool_session(entry).await;
+                            if let Request::ToolSessionStarted { session, .. } = &request {
+                                host_tool_sessions.close(&session.id).await;
                             }
                             return;
                         }
@@ -3476,6 +3527,7 @@ fn spawn_v2_reader(
                     let parent_state = {
                         let pending = pending.lock().await;
                         ordinary_host_tool_parent(&pending, &id, &parent)
+                            .zip(pending.get(&parent).map(|entry| entry.caller.clone()))
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3496,9 +3548,8 @@ fn spawn_v2_reader(
                         break;
                     }
 
-                    let parent_cancellation = parent_state
-                        .expect("validated runtime-tool session parent")
-                        .0;
+                    let ((parent_cancellation, _, user), caller) =
+                        parent_state.expect("validated runtime-tool session parent");
                     let input = input.clone();
                     let tool_calls = tool_calls.clone();
                     let tool_parents = tool_parents.clone();
@@ -3506,83 +3557,40 @@ fn spawn_v2_reader(
                     let terminate_call = terminate.clone();
                     let closed_call = closed.clone();
                     tokio::spawn(async move {
-                        let entry = host_tool_sessions.lock().await.get(&session.id).cloned();
-                        let request = match entry {
-                            Some(entry) => {
-                                let exchange = {
-                                    let mut state = entry.state.lock().await;
-                                    if Instant::now() >= state.expires_at {
-                                        Err(Error::new(
-                                            ErrorCode::Timeout,
-                                            "Persistent runtime-tool session expired",
-                                        ))
-                                    } else {
-                                        let io = async {
-                                            write_host_tool_session_frame(
-                                                &mut state.stdin,
-                                                &payload,
-                                            )
-                                            .await?;
-                                            read_host_tool_session_frame(&mut state.stdout).await
-                                        };
-                                        tokio::select! {
-                                            biased;
-                                            _ = parent_cancellation.cancelled() => Err(
-                                                Error::new(
-                                                    ErrorCode::Cancelled,
-                                                    "Runtime-tool session request cancelled",
-                                                )
-                                            ),
-                                            result = tokio::time::timeout(
-                                                Duration::from_millis(timeout_ms),
-                                                io,
-                                            ) => match result {
-                                                Ok(result) => result,
-                                                Err(_) => Err(Error::new(
-                                                    ErrorCode::Timeout,
-                                                    "Runtime-tool session request timed out",
-                                                )),
-                                            },
-                                        }
-                                    }
-                                };
-                                match exchange {
-                                    Ok(payload) => Request::ToolSessionFrame {
-                                        id: id.clone(),
-                                        session: session.clone(),
-                                        payload,
-                                    },
-                                    Err(error) => {
-                                        if let Some(entry) =
-                                            host_tool_sessions.lock().await.remove(&session.id)
-                                        {
-                                            reap_host_tool_session(entry).await;
-                                        }
-                                        Request::ToolSessionFailure {
-                                            id: id.clone(),
-                                            error: Error::new(
-                                                error.code,
-                                                "Persistent runtime-tool session request failed and the session was reaped",
-                                            ),
-                                        }
-                                    }
-                                }
+                        let reply = async |answer: Result<Vec<u8>>| {
+                            let request = match answer {
+                                Ok(payload) => Request::ToolSessionFrame {
+                                    id: id.clone(),
+                                    session: session.clone(),
+                                    payload,
+                                },
+                                Err(error) => Request::ToolSessionFailure {
+                                    id: id.clone(),
+                                    error,
+                                },
+                            };
+                            tool_calls.lock().await.remove(&id);
+                            tool_parents.lock().await.remove(&parent);
+                            let mut input = input.lock().await;
+                            if write_frame(&mut *input, &request).await.is_err() {
+                                terminate_call.cancel();
+                                closed_call.cancel();
                             }
-                            None => Request::ToolSessionFailure {
-                                id: id.clone(),
-                                error: Error::new(
-                                    ErrorCode::NotFound,
-                                    "Persistent runtime-tool session is unknown or already closed",
-                                ),
-                            },
                         };
-                        tool_calls.lock().await.remove(&id);
-                        tool_parents.lock().await.remove(&parent);
-                        let mut input = input.lock().await;
-                        if write_frame(&mut *input, &request).await.is_err() {
-                            terminate_call.cancel();
-                            closed_call.cancel();
-                        }
+                        host_tool_sessions
+                            .exchange(
+                                &session.id,
+                                tool_sessions::Parent {
+                                    request: &parent,
+                                    user: user.as_deref(),
+                                    caller: &caller,
+                                },
+                                payload,
+                                Duration::from_millis(timeout_ms),
+                                &parent_cancellation,
+                                reply,
+                            )
+                            .await;
                     });
                 }
                 Response::ToolSessionClose {
@@ -3598,46 +3606,35 @@ fn spawn_v2_reader(
                         && interfaces.host_tools
                         && session.validate().is_ok()
                         && parent_state.is_some();
-                    let registered = if valid {
-                        let mut calls = tool_calls.lock().await;
-                        let mut parents = tool_parents.lock().await;
-                        register_host_tool_call(&mut calls, &mut parents, &id, &parent)
-                    } else {
-                        false
-                    };
-                    if !registered {
+                    // Closing is also how a driver cleans up after a request that is still under way,
+                    // so it neither waits for that request nor holds up the other sessions.
+                    if !valid {
                         terminate.cancel();
                         closed.cancel();
                         break;
                     }
-                    let entry = host_tool_sessions.lock().await.get(&session.id).cloned();
-                    let request = match entry {
-                        Some(_) => {
-                            let removed = host_tool_sessions.lock().await.remove(&session.id);
-                            if let Some(entry) = removed {
-                                reap_host_tool_session(entry).await;
+                    let input = input.clone();
+                    let host_tool_sessions = host_tool_sessions.clone();
+                    let terminate_call = terminate.clone();
+                    let closed_call = closed.clone();
+                    tokio::spawn(async move {
+                        let request = if host_tool_sessions.close(&session.id).await {
+                            Request::ToolSessionClosed { id, session }
+                        } else {
+                            Request::ToolSessionFailure {
+                                id,
+                                error: Error::new(
+                                    ErrorCode::NotFound,
+                                    "Persistent runtime-tool session is unknown or already closed",
+                                ),
                             }
-                            Request::ToolSessionClosed {
-                                id: id.clone(),
-                                session,
-                            }
+                        };
+                        let mut input = input.lock().await;
+                        if write_frame(&mut *input, &request).await.is_err() {
+                            terminate_call.cancel();
+                            closed_call.cancel();
                         }
-                        None => Request::ToolSessionFailure {
-                            id: id.clone(),
-                            error: Error::new(
-                                ErrorCode::NotFound,
-                                "Persistent runtime-tool session is unknown or already closed",
-                            ),
-                        },
-                    };
-                    tool_calls.lock().await.remove(&id);
-                    tool_parents.lock().await.remove(&parent);
-                    let mut input = input.lock().await;
-                    if write_frame(&mut *input, &request).await.is_err() {
-                        terminate.cancel();
-                        closed.cancel();
-                        break;
-                    }
+                    });
                 }
                 other => {
                     let Some(id) = response_id(&other).map(str::to_owned) else {
@@ -3690,13 +3687,7 @@ fn spawn_v2_reader(
         for (_, job) in jobs {
             job.cancellation.cancel();
         }
-        let sessions = {
-            let mut sessions = host_tool_sessions.lock().await;
-            std::mem::take(&mut *sessions)
-        };
-        for (_, session) in sessions {
-            reap_host_tool_session(session).await;
-        }
+        host_tool_sessions.close_all().await;
         let _ = signals.send(ProviderSignal::Disconnected);
     });
 }
@@ -3818,6 +3809,7 @@ fn sandbox_spec(
             cpu_seconds: manifest.resources.cpu_seconds,
             address_space_bytes: manifest.resources.address_space_bytes,
             file_size_bytes: manifest.resources.file_size_bytes,
+            writable_memory_bytes: None,
         }),
     })
 }
@@ -3946,6 +3938,7 @@ fn sandbox_spec_windows(
             cpu_seconds: manifest.resources.cpu_seconds,
             address_space_bytes: manifest.resources.address_space_bytes,
             file_size_bytes: manifest.resources.file_size_bytes,
+            writable_memory_bytes: None,
         }),
     })
 }
@@ -4377,13 +4370,11 @@ impl DriverProvider {
             let owner_operations = Arc::new(operation_permits::OwnerOperations::default());
             let (protocol_io, signals) = if manifest.protocol >= 2 {
                 let (signals, _) = broadcast::channel(128);
-                let pending = Arc::new(Mutex::new(BTreeMap::new()));
                 let Io { input, output } = io;
-                let input = Arc::new(Mutex::new(input));
+                let io = V2Io::new(input);
                 spawn_v2_reader(
                     output,
-                    input.clone(),
-                    pending.clone(),
+                    io.clone(),
                     signals.clone(),
                     V2ReaderProtocol {
                         interfaces: manifest.interfaces,
@@ -4397,7 +4388,7 @@ impl DriverProvider {
                     closed.clone(),
                     terminate.clone(),
                 );
-                (ProtocolIo::V2(V2Io { input, pending }), Some(signals))
+                (ProtocolIo::V2(io), Some(signals))
             } else {
                 (ProtocolIo::V1(Mutex::new(io)), None)
             };
@@ -4764,13 +4755,11 @@ impl DriverProvider {
             let owner_operations = Arc::new(operation_permits::OwnerOperations::default());
             let (protocol_io, signals) = if manifest.protocol >= 2 {
                 let (signals, _) = broadcast::channel(128);
-                let pending = Arc::new(Mutex::new(BTreeMap::new()));
                 let Io { input, output } = io;
-                let input = Arc::new(Mutex::new(input));
+                let io = V2Io::new(input);
                 spawn_v2_reader(
                     output,
-                    input.clone(),
-                    pending.clone(),
+                    io.clone(),
                     signals.clone(),
                     V2ReaderProtocol {
                         interfaces: manifest.interfaces,
@@ -4784,7 +4773,7 @@ impl DriverProvider {
                     closed.clone(),
                     terminate.clone(),
                 );
-                (ProtocolIo::V2(V2Io { input, pending }), Some(signals))
+                (ProtocolIo::V2(io), Some(signals))
             } else {
                 (ProtocolIo::V1(Mutex::new(io)), None)
             };
@@ -4840,6 +4829,30 @@ impl DriverProvider {
                 _loopback: loopback,
                 _tools: sealed_tools,
             }))
+        }
+    }
+
+    /// Whether an application process stays open for this user session.
+    pub fn has_open_application(&self, session: &str) -> bool {
+        match &self.io {
+            ProtocolIo::V1(_) => false,
+            ProtocolIo::V2(io) => io.tool_sessions.has_user(session),
+        }
+    }
+
+    /// A user session is over: stop the application processes that only it was using.
+    pub fn end_user_session(&self, session: &str) {
+        if let ProtocolIo::V2(io) = &self.io {
+            io.tool_sessions.end_user(session);
+        }
+    }
+
+    /// The person stopped all work, but this user session goes on: its application processes stay
+    /// open, except one that is still working when its time to finish is over. Cancel its commands
+    /// first.
+    pub fn stop_user_session(&self, session: &str) {
+        if let ProtocolIo::V2(io) = &self.io {
+            io.tool_sessions.stop_user(session);
         }
     }
 
@@ -5115,6 +5128,8 @@ impl DriverProvider {
             context: request_context,
         };
 
+        // The outer error means that the driver is broken and has to stop. The inner one ends this
+        // request only: the driver answered, and other sessions keep their applications.
         let response_future = async {
             match &self.io {
                 ProtocolIo::V1(io) => {
@@ -5128,76 +5143,86 @@ impl DriverProvider {
                                 "Driver v1 execution cancelled by terminating its isolated process",
                             ).uncertain())
                         }
-                        response = request(&mut io, &execute, timeout) => response
+                        response = request(&mut io, &execute, timeout) => response.map(Ok)
                     }
                 }
                 ProtocolIo::V2(io) => {
-                    let receiver = io
+                    let mut receiver = io
                         .begin_observed(
                             &execute,
                             &id,
+                            context.cancellation.clone(),
                             owner_scope,
                             native_mux,
                             voice_alignment.clone(),
                         )
                         .await?;
-                    let response_future = async {
-                        match tokio::time::timeout(timeout, receiver).await {
-                            Ok(Ok(response)) => Ok(response),
-                            Ok(Err(_)) => Err(Error::unavailable("Driver response channel closed")),
-                            Err(_) => {
-                                io.cancel_pending(&id).await;
-                                Err(Error::new(ErrorCode::Timeout, "Driver execution timed out"))
-                            }
+                    let answered = |answer: std::result::Result<Response, _>| {
+                        answer.map(Ok).map_err(|_: oneshot::error::RecvError| {
+                            Error::unavailable("Driver response channel closed")
+                        })
+                    };
+                    let stopped = tokio::select! {
+                        answer = &mut receiver => return answered(answer),
+                        _ = tokio::time::sleep(timeout) => {
+                            Error::new(ErrorCode::Timeout, "Driver execution timed out")
+                        }
+                        _ = context.cancellation.cancelled() => {
+                            Error::new(ErrorCode::Cancelled, "Driver execution cancelled")
                         }
                     };
-                    tokio::pin!(response_future);
-                    if self.interfaces.cooperative_cancellation {
-                        tokio::select! {
-                            response = &mut response_future => response,
-                            _ = context.cancellation.cancelled() => {
-                                let cancel_id = unique_id();
-                                let ack = io.request(
-                                    &Request::Cancel {
-                                        id: cancel_id.clone(),
-                                        target: id.clone(),
-                                    },
-                                    &cancel_id,
-                                    Duration::from_secs(2),
-                                ).await?;
-                                match ack {
-                                    Response::Cancelled { id: response_id, target, .. }
-                                        if response_id == cancel_id && target == id => {}
-                                    _ => {
-                                        self.terminate.cancel();
-                                        return Err(Error::new(
-                                            ErrorCode::ProtocolMismatch,
-                                            "Driver cancellation acknowledgement mismatch",
-                                        ).uncertain());
-                                    }
-                                }
-                                match tokio::time::timeout(Duration::from_secs(3), &mut response_future).await {
-                                    Ok(response) => response,
-                                    Err(_) => {
-                                        self.terminate.cancel();
-                                        Err(Error::new(
-                                            ErrorCode::Cancelled,
-                                            "Driver accepted cancellation but did not terminate the request",
-                                        ).uncertain())
-                                    }
-                                }
-                            }
+                    if !self.interfaces.cooperative_cancellation {
+                        if stopped.code == ErrorCode::Timeout {
+                            io.cancel_pending(&id).await;
+                            return Err(stopped);
                         }
-                    } else {
-                        tokio::select! {
-                            response = &mut response_future => response,
-                            _ = context.cancellation.cancelled() => {
-                                self.terminate.cancel();
-                                Err(Error::new(
-                                    ErrorCode::Cancelled,
-                                    "Driver execution cancelled; child has no cooperative cancellation contract",
-                                ).uncertain())
-                            }
+                        self.terminate.cancel();
+                        return Err(Error::new(
+                            ErrorCode::Cancelled,
+                            "Driver execution cancelled; child has no cooperative cancellation contract",
+                        ).uncertain());
+                    }
+                    // The request stays pending until the driver answers it. An answer to a request
+                    // that is not pending counts as a broken driver, and stopping that would close
+                    // the applications of every session.
+                    let cancel_id = unique_id();
+                    let ack = io
+                        .request(
+                            &Request::Cancel {
+                                id: cancel_id.clone(),
+                                target: id.clone(),
+                            },
+                            &cancel_id,
+                            Duration::from_secs(2),
+                        )
+                        .await?;
+                    match ack {
+                        Response::Cancelled {
+                            id: response_id,
+                            target,
+                            ..
+                        } if response_id == cancel_id && target == id => {}
+                        _ => {
+                            self.terminate.cancel();
+                            return Err(Error::new(
+                                ErrorCode::ProtocolMismatch,
+                                "Driver cancellation acknowledgement mismatch",
+                            )
+                            .uncertain());
+                        }
+                    }
+                    match tokio::time::timeout(Duration::from_secs(3), &mut receiver).await {
+                        Ok(Ok(Response::Failure { .. })) if stopped.code == ErrorCode::Timeout => {
+                            Ok(Err(stopped))
+                        }
+                        Ok(answer) => answered(answer),
+                        Err(_) => {
+                            self.terminate.cancel();
+                            Err(Error::new(
+                                ErrorCode::Cancelled,
+                                "Driver accepted cancellation but did not terminate the request",
+                            )
+                            .uncertain())
                         }
                     }
                 }
@@ -5243,8 +5268,24 @@ impl DriverProvider {
         };
 
         match response {
-            Ok(response) => {
-                let value = Self::execution_result(response, &id)?;
+            Ok(Err(stopped)) => Err(stopped.uncertain()),
+            Ok(Ok(response)) => {
+                let nothing_done = matches!(
+                    &response,
+                    Response::Failure { error, .. } if error.outcome_known
+                );
+                let value = match Self::execution_result(response, &id) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let refusal = match &self.io {
+                            ProtocolIo::V2(io) => {
+                                io.tool_sessions.take_refusal(&id, error.code, nothing_done)
+                            }
+                            ProtocolIo::V1(_) => None,
+                        };
+                        return Err(refusal.unwrap_or(error));
+                    }
+                };
                 if voice_alignment
                     .as_ref()
                     .is_some_and(|trace| !trace.matches_result(&value))
@@ -5280,24 +5321,31 @@ impl DriverProvider {
                     "driver failure before redaction: code={:?} message={}",
                     error.code, error.message
                 );
-                // A typed shared-data refusal happens before the driver changes anything, so
-                // its outcome is known. The message is rebuilt here from bounded names; the
+                // A typed refusal happens before the driver changes anything, so its outcome is
+                // known. The message is rebuilt here from bounded names or a fixed reason; the
                 // driver's own text still does not cross.
-                if error.code == ErrorCode::Conflict
-                    && error.outcome_known
-                    && let Some(mut refusal) =
-                        error.shared_data.and_then(|detail| detail.into_error())
+                if error.outcome_known
+                    && let Some(mut refusal) = error
+                        .file_refusal
+                        .map(|reason| reason.into_error())
+                        .or_else(|| error.shared_data.and_then(|detail| detail.into_error()))
+                        .or_else(|| error.scene_refusal.and_then(|detail| detail.into_error()))
+                    && refusal.code == error.code
                 {
                     refusal.shared_data = None;
+                    refusal.file_refusal = None;
+                    refusal.scene_refusal = None;
                     return Err(refusal);
                 }
                 // Retain existing text redaction. Only a fixed typed, bounded
                 // compatibility field crosses this boundary; it grants no authority.
-                let mut public = Error::new(
-                    error.code,
-                    "Driver reported an error; untrusted payload was redacted",
-                )
-                .uncertain();
+                // The wording depends only on the error code, never on what the driver wrote.
+                let message = if error.code == ErrorCode::StaleReference {
+                    "Something this call refers to is out of date. Look it up again and use the new reference; the driver's own text was redacted"
+                } else {
+                    "Driver reported an error; untrusted payload was redacted"
+                };
+                let mut public = Error::new(error.code, message).uncertain();
                 public.native_diagnostic = error.native_diagnostic.filter(|d| d.is_valid());
                 Err(public)
             }
@@ -5646,17 +5694,15 @@ sys.exit(23 if mode == "nonzero" else 0)
                 .spawn()
                 .expect("real bounded shutdown child");
             let mut child = SandboxProcess::from_tokio_child(child).unwrap();
-            let input = Arc::new(Mutex::new(child.take_stdin().unwrap()));
+            let io = V2Io::new(child.take_stdin().unwrap());
             let output = child.take_stdout().unwrap();
-            let pending = Arc::new(Mutex::new(BTreeMap::new()));
             let owner = Arc::new(operation_permits::OwnerOperations::default());
             let closed = CancellationToken::new();
             let terminate = CancellationToken::new();
             let (signals, _) = broadcast::channel(8);
             spawn_v2_reader(
                 output,
-                input.clone(),
-                pending.clone(),
+                io.clone(),
                 signals,
                 V2ReaderProtocol {
                     interfaces: DriverInterfaces::default(),
@@ -5676,7 +5722,7 @@ sys.exit(23 if mode == "nonzero" else 0)
                 monitor_closed.cancel();
             });
             Self {
-                io: V2Io { input, pending },
+                io,
                 owner,
                 closed,
                 terminate,
@@ -5792,6 +5838,7 @@ mod host_tool_protocol_tests {
             allows_host_tools,
             owner_scope: None,
             session: allows_host_tools.then(|| "session-a".into()),
+            caller: CancellationToken::new(),
             cancellation: CancellationToken::new(),
             charged_tool_cpu_seconds: Arc::new(Mutex::new(0)),
             native_mux: None,
@@ -5896,7 +5943,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_failures_are_redacted_except_a_typed_shared_data_refusal() {
+    fn driver_failures_are_redacted_except_a_typed_refusal() {
         let failure = |error: Error| {
             DriverProvider::execution_result(
                 Response::Failure {
@@ -5928,6 +5975,37 @@ mod tests {
         assert!(public.outcome_known);
         assert!(public.shared_data.is_none());
 
+        // A refused save says why, also without the driver's text.
+        let reason = semwright_types::FileRefusal::ChangedOnDisk;
+        let mut sent_file = reason.into_error();
+        sent_file.message = "driver text".into();
+        let public = failure(sent_file.clone());
+        assert_eq!(public.code, ErrorCode::Conflict);
+        assert_eq!(public.message, reason.into_error().message);
+        assert!(public.outcome_known);
+        assert!(public.file_refusal.is_none());
+        let mut file_other_code = sent_file.clone();
+        file_other_code.code = ErrorCode::BackendFailed;
+        let scene = semwright_types::SceneRefusal {
+            reason: semwright_types::SceneRefusalReason::InheritedNode,
+            subject: "Body/Lamp".into(),
+            file: Some("res://car.tscn".into()),
+            names: vec![],
+            count: 0,
+        };
+        let mut sent_scene = scene.into_error().unwrap();
+        let expected = sent_scene.message.clone();
+        sent_scene.message = "driver text".into();
+        let public = failure(sent_scene.clone());
+        assert_eq!(public.code, ErrorCode::PermissionDenied);
+        assert_eq!(public.message, expected);
+        assert!(public.outcome_known);
+        assert!(public.scene_refusal.is_none());
+        let mut scene_other_code = sent_scene.clone();
+        scene_other_code.code = ErrorCode::BackendFailed;
+        let mut scene_out_of_bounds = sent_scene.clone();
+        scene_out_of_bounds.scene_refusal.as_mut().unwrap().file = None;
+
         // Everything else stays redacted with an uncertain outcome.
         let mut other_code = sent.clone();
         other_code.code = ErrorCode::BackendFailed;
@@ -5938,6 +6016,11 @@ mod tests {
             other_code,
             out_of_bounds,
             sent.uncertain(),
+            file_other_code,
+            sent_file.uncertain(),
+            scene_other_code,
+            scene_out_of_bounds,
+            sent_scene.uncertain(),
         ] {
             let public = failure(error);
             assert_eq!(
@@ -5947,7 +6030,15 @@ mod tests {
             assert!(public.candidates.is_empty());
             assert!(!public.outcome_known);
             assert!(public.shared_data.is_none());
+            assert!(public.scene_refusal.is_none());
         }
+
+        // An out-of-date reference says what to do next, still without the driver's text.
+        let public = failure(Error::new(ErrorCode::StaleReference, "driver text"));
+        assert_eq!(public.code, ErrorCode::StaleReference);
+        assert!(public.message.contains("Look it up again"));
+        assert!(!public.message.contains("driver text"));
+        assert!(!public.outcome_known);
     }
 
     #[cfg(target_os = "linux")]
@@ -6048,10 +6139,16 @@ mod tests {
         assert_eq!(limits.open_files, original.open_files);
         assert_eq!(limits.processes, original.processes);
         assert_eq!(limits.file_size_bytes, original.file_size_bytes);
+        let mut session = baseline.clone();
+        session.nvidia_gpu = true;
+        apply_linux_session_limits(&mut session, &contract).unwrap();
+        let session = session.limits.unwrap();
+        assert_eq!(session.address_space_bytes, 8_589_934_592);
+        assert_eq!(session.cpu_seconds, tool_sessions::CPU_SECONDS);
         for change in 0..4 {
             let mut denied = contract.clone();
             match change {
-                0 => denied.nvidia_gpu = false,
+                0 => denied.resources.as_mut().unwrap().cpu_seconds += 1,
                 1 => denied.name = "mlt-render".into(),
                 2 => denied.resources.as_mut().unwrap().address_space_bytes += 1,
                 _ => denied.resources.as_mut().unwrap().processes += 1,
@@ -6073,6 +6170,59 @@ mod tests {
             child.limits.as_ref().unwrap().address_space_bytes,
             4_294_967_296
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn tool_workload_reserves_more_without_writing_more() {
+        let driver = ResourceLimits {
+            open_files: 256,
+            processes: 128,
+            cpu_seconds: 300,
+            address_space_bytes: 4_294_967_296,
+            file_size_bytes: 1_073_741_824,
+            writable_memory_bytes: None,
+        };
+        let mut contract = DriverToolMount {
+            root: "browser-runner".into(),
+            name: "browser-runner".into(),
+            sha256: "a".repeat(64),
+            mounts: vec![],
+            system_config: vec![],
+            dependencies: vec![],
+            nvidia_gpu: false,
+            resources: Some(semwright_driver_sdk::DriverResources {
+                open_files: 256,
+                processes: 128,
+                cpu_seconds: 7_200,
+                operation_cpu_seconds: 0,
+                address_space_bytes: 274_877_906_944,
+                file_size_bytes: 8_589_934_592,
+            }),
+            windows_lpac: Vec::new(),
+        };
+        let mut limits = driver.clone();
+        apply_tool_workload(Some(&mut limits), &contract).unwrap();
+        assert_eq!(limits.writable_memory_bytes, Some(4_294_967_296));
+        assert_eq!(limits.address_space_bytes, 274_877_906_944);
+        assert_eq!(limits.file_size_bytes, 8_589_934_592);
+        assert_eq!(tool_cpu_seconds(&limits, 600), 7_200);
+        assert_eq!(tool_cpu_seconds(&driver, 60), 60);
+        // A session has more processor time than this workload asks for.
+        let mut session = driver.clone();
+        apply_session_limits(Some(&mut session), &contract).unwrap();
+        assert_eq!(session.cpu_seconds, tool_sessions::CPU_SECONDS);
+        assert_eq!(session.address_space_bytes, 274_877_906_944);
+        assert_eq!(session.writable_memory_bytes, Some(4_294_967_296));
+
+        contract.resources.as_mut().unwrap().processes += 1;
+        assert!(apply_tool_workload(Some(&mut driver.clone()), &contract).is_err());
+        assert!(apply_tool_workload(None, &contract).is_err());
+        contract.resources = None;
+        let mut limits = driver.clone();
+        apply_tool_workload(Some(&mut limits), &contract).unwrap();
+        assert_eq!(limits.writable_memory_bytes, None);
+        assert_eq!(limits.address_space_bytes, driver.address_space_bytes);
     }
 
     #[test]
@@ -6368,8 +6518,10 @@ mod owner_operation_pending_tests {
     async fn duplicate_pending_request_keeps_original_owner_and_receiver() {
         let (writer, _reader) = tokio::io::duplex(8192);
         let input: SandboxStdin = Box::new(writer);
+        let input = Arc::new(Mutex::new(input));
         let io = V2Io {
-            input: Arc::new(Mutex::new(input)),
+            tool_sessions: tool_sessions::Sessions::new(input.clone()),
+            input,
             pending: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let id = "0123456789abcdef0123456789abcdef";
@@ -6414,8 +6566,10 @@ mod pending_request_custody_regression_tests {
     async fn duplicate_pending_request_keeps_original_receiver() {
         let (writer, _reader) = tokio::io::duplex(8192);
         let input: SandboxStdin = Box::new(writer);
+        let input = Arc::new(Mutex::new(input));
         let io = V2Io {
-            input: Arc::new(Mutex::new(input)),
+            tool_sessions: tool_sessions::Sessions::new(input.clone()),
+            input,
             pending: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let id = "0123456789abcdef0123456789abcdef";

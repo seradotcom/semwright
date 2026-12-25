@@ -68,6 +68,19 @@ Effects are arithmetic on 2D canvas pixels, not WebGL. They need no GPU, so they
 same sandbox as every other render and repeated renders give the same frames. The cost is CPU
 time that grows with the node's area and the number of effects.
 
+Extra time per frame for one effect that covers a full 1920x1080 frame, with default
+parameters. Measured in Chromium on a 4-core Linux machine, 10 frames each; use it to choose
+`timeout_ms`, not as a guarantee:
+
+| Effect | Seconds per frame |
+|---|---|
+| `liquid_glass` with `frost` 8 | 1.6 |
+| `rgb_split`, `wave` | 0.3 |
+| `pixelate` | 0.1 |
+| `block_dissolve` (`progress` 0.5) | under 0.1 |
+
+CI renders the effects in the Linux sandbox (Firefox) and in the Windows sandbox (Chromium).
+
 ### Limits
 
 - Glass sees what was already painted in the same render target. Place it after its
@@ -76,6 +89,9 @@ time that grows with the node's area and the number of effects.
 - Over a transparent area, glass shows only its tint and highlight.
 - `rgb_split`, `pixelate` and `wave` paint outside the node, which enlarges its observed
   drawing bounds.
+- A node that extends past the frame is drawn with extra room, so effects stay correct at the
+  frame edge. The extra room is at most 1024 canvas pixels per side, and children that Motion
+  Canvas caches themselves are still cut at the frame.
 - An effect draws its node and children together. Native text and coordinate observations of
   those children are therefore reported as `UNKNOWN`, never guessed.
 

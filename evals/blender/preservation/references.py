@@ -84,6 +84,24 @@ def semwright_guided():
     _items((yield "semantic_relation_set", {"ref": slot, "property": "material", "target_ref": copy}))
 
 
+def semwright_single_user():
+    """Same refusal, shorter way out: give the chair's slot its own copy in one call, then recolor it."""
+    found = _items((yield "semantic_objects", {"root": "materials", "query": "Wood"}))
+    wood = _find(found["items"], name="Wood")["ref"]
+    color = yield from _base_color_ref(wood)
+    refused = json.loads((yield "semantic_property_set", {"ref": color, "property": "default_value", "value": [1.0, 0.0, 0.0, 1.0]}))
+    assert refused.get("error", {}).get("code") == "Conflict", refused
+    assert "semantic.relation.single_user" in refused["error"]["message"], refused  # the hint reaches the agent
+    chairs = _items((yield "semantic_objects", {"root": "objects", "query": "Chair.002"}))
+    chair = _find(chairs["items"], name="Chair.002")["ref"]
+    slots = _items((yield "semantic_relations", {"ref": chair, "property": "material_slots"}))
+    slot = slots["items"][0]["ref"]
+    copy = _items((yield "semantic_relation_single_user", {"ref": slot, "property": "material", "name": "Wood.Chair.002"}))
+    assert copy["copied"] is True, copy
+    color = yield from _base_color_ref(copy["ref"])
+    _items((yield "semantic_property_set", {"ref": color, "property": "default_value", "value": [1.0, 0.0, 0.0, 1.0]}))
+
+
 def semwright_allow_shared():
     """Opting out of the guard changes every user of Wood, and the checker must catch it."""
     found = _items((yield "semantic_objects", {"root": "materials", "query": "Wood"}))
@@ -96,6 +114,7 @@ REFERENCES = {
     "plain-naive": ("plain", plain_naive, "FAIL"),
     "plain-careful": ("plain", plain_careful, "PASS"),
     "semwright-guided": ("semwright", semwright_guided, "PASS"),
+    "semwright-single-user": ("semwright", semwright_single_user, "PASS"),
     "semwright-allow-shared": ("semwright", semwright_allow_shared, "FAIL"),
 }
 

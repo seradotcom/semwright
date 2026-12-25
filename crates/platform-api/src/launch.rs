@@ -89,7 +89,7 @@ pub const SANDBOX_HOST_TOOL_TYPED_ARGS_ENV: &str = "SEMWRIGHT_HOST_TOOL_TYPED_AR
 pub const HOST_TOOL_ARG_PREFIX: &str = "__SEMWRIGHT_INTERNAL_TOOL_ARG_V1__";
 
 /// A Windows LPAC capability that a Host-mediated tool declares in its owner-pinned driver
-/// manifest. LPAC withholds both by default; a tool receives only what it declares, so a media
+/// manifest. LPAC withholds all of them by default; a tool receives only what it declares, so a media
 /// tool that parses untrusted files does not inherit what a browser-hosting renderer needs.
 /// Other platforms ignore the declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -101,6 +101,9 @@ pub enum WindowsLpacCapability {
     /// Activation of the system COM servers ordinary AppContainers reach. Chromium needs it to
     /// start.
     ComActivation,
+    /// Creating a window. Windows ends an LPAC process that opens its first window without it,
+    /// which a game engine recording a movie does.
+    WindowCreation,
 }
 const MAX_MATERIALIZED_MOUNTS: usize = 32;
 const MAX_MOUNT_ENV_BYTES: usize = 16 * 1024;
@@ -430,7 +433,19 @@ pub struct ResourceLimits {
     pub cpu_seconds: u64,
     pub address_space_bytes: u64,
     pub file_size_bytes: u64,
+    /// Memory bound apart from the reservation. When set, `address_space_bytes`
+    /// bounds only what a process may reserve, which lets a renderer reserve far
+    /// more addresses than it uses. Linux applies it to the private writable
+    /// memory of each process, so shared memory and temporary files are not
+    /// counted. Windows applies it to the committed memory of the process tree.
+    pub writable_memory_bytes: Option<u64>,
 }
+/// Address space a Host tool may reserve while its writable memory is bounded.
+pub const MAX_RESERVED_ADDRESS_SPACE_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+/// Largest file a Host tool with a declared workload may write.
+pub const MAX_WORKLOAD_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Private memory any sandboxed process may make writable without a GPU grant.
+pub const MAX_WRITABLE_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxKind {
     Driver,
@@ -560,16 +575,39 @@ impl SandboxSpec {
             }
         }
         if let Some(limits) = &self.limits {
-            let maximum = if self.nvidia_gpu {
-                8_589_934_592
+            if let Some(writable) = limits.writable_memory_bytes {
+                if self.nvidia_gpu
+                    || self.kind != SandboxKind::Driver
+                    || host_tool_child != Some("1")
+                    || self.network
+                {
+                    return Err(Error::new(
+                        ErrorCode::PolicyDenied,
+                        "A declared workload requires a network-isolated CPU Host-tool child",
+                    ));
+                }
+                if writable > MAX_WRITABLE_MEMORY_BYTES
+                    || writable > limits.address_space_bytes
+                    || limits.address_space_bytes > MAX_RESERVED_ADDRESS_SPACE_BYTES
+                    || limits.file_size_bytes > MAX_WORKLOAD_FILE_SIZE_BYTES
+                {
+                    return Err(Error::new(
+                        ErrorCode::PolicyDenied,
+                        "Host-tool workload exceeds sandbox bounds",
+                    ));
+                }
             } else {
-                4_294_967_296
-            };
-            if limits.address_space_bytes > maximum {
-                return Err(Error::new(
-                    ErrorCode::PolicyDenied,
-                    "Address space above 4 GiB requires the bounded GPU Host-tool grant",
-                ));
+                let maximum = if self.nvidia_gpu {
+                    8_589_934_592
+                } else {
+                    MAX_WRITABLE_MEMORY_BYTES
+                };
+                if limits.address_space_bytes > maximum {
+                    return Err(Error::new(
+                        ErrorCode::PolicyDenied,
+                        "Address space above 4 GiB requires a bounded GPU or workload Host-tool grant",
+                    ));
+                }
             }
         }
         if self
@@ -1110,6 +1148,7 @@ mod tests {
                 cpu_seconds: 5,
                 address_space_bytes: 134_217_728,
                 file_size_bytes: 1_048_576,
+                writable_memory_bytes: None,
             }),
         };
         assert!(base.validate().is_err());
@@ -1183,6 +1222,7 @@ mod tests {
                 cpu_seconds: 300,
                 address_space_bytes: 4_294_967_296,
                 file_size_bytes: 16_777_216,
+                writable_memory_bytes: None,
             }),
         };
         assert!(spec.validate().is_err());
@@ -1199,6 +1239,31 @@ mod tests {
             spec.limits.as_mut().unwrap().address_space_bytes += 1;
             assert!(spec.validate().is_err());
             spec.limits.as_mut().unwrap().address_space_bytes = 4_294_967_296;
+            spec.limits.as_mut().unwrap().writable_memory_bytes = Some(4_294_967_296);
+            assert!(spec.validate().is_err());
+            spec.nvidia_gpu = false;
+            assert!(spec.validate().is_ok());
+            let limits = spec.limits.as_mut().unwrap();
+            limits.address_space_bytes = MAX_RESERVED_ADDRESS_SPACE_BYTES;
+            limits.file_size_bytes = MAX_WORKLOAD_FILE_SIZE_BYTES;
+            assert!(spec.validate().is_ok());
+            for change in 0..5 {
+                let mut denied = spec.clone();
+                let limits = denied.limits.as_mut().unwrap();
+                match change {
+                    0 => limits.address_space_bytes += 1,
+                    1 => limits.file_size_bytes += 1,
+                    2 => limits.writable_memory_bytes = Some(MAX_WRITABLE_MEMORY_BYTES + 1),
+                    3 => limits.writable_memory_bytes = None,
+                    _ => denied.network = true,
+                }
+                assert!(denied.validate().is_err());
+            }
+            let limits = spec.limits.as_mut().unwrap();
+            limits.address_space_bytes = 4_294_967_296;
+            limits.file_size_bytes = 16_777_216;
+            limits.writable_memory_bytes = None;
+            spec.nvidia_gpu = true;
         }
         #[cfg(not(target_os = "linux"))]
         assert_eq!(spec.validate().unwrap_err().code, ErrorCode::Unsupported);
@@ -1240,6 +1305,7 @@ mod tests {
                 cpu_seconds: 5,
                 address_space_bytes: 268_435_456,
                 file_size_bytes: 1_048_576,
+                writable_memory_bytes: None,
             }),
         };
         // A driver process cannot carry a declaration.
@@ -1248,6 +1314,9 @@ mod tests {
             .push((SANDBOX_HOST_TOOL_CHILD_ENV.into(), "1".into()));
         assert!(spec.validate().is_ok());
         spec.windows_lpac.push(WindowsLpacCapability::ComActivation);
+        assert!(spec.validate().is_ok());
+        spec.windows_lpac
+            .push(WindowsLpacCapability::WindowCreation);
         assert!(spec.validate().is_ok());
         spec.windows_lpac.push(WindowsLpacCapability::RegistryRead);
         assert!(spec.validate().is_err());

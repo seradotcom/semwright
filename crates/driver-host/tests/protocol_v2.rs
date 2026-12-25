@@ -175,6 +175,38 @@ async fn protocol_v2_streams_events_progress_artifacts_and_cancels_cooperatively
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Cancelled);
 
+    // The driver runs one request at a time. Who gives up while waiting hears that at once, and the
+    // requests of the others go on.
+    let mut others = tokio::task::JoinSet::new();
+    let run = |name: String, cancellation: CancellationToken| {
+        let (provider, long) = (provider.clone(), long.clone());
+        async move {
+            let context = Context {
+                session: name.clone(),
+                request_id: format!("job-{name}"),
+                cancellation,
+            };
+            Provider::execute(provider.as_ref(), &context, &long, &serde_json::json!({})).await
+        }
+    };
+    for index in 0..9 {
+        others.spawn(run(format!("v2-queue-{index}"), CancellationToken::new()));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancellation = CancellationToken::new();
+    let last = tokio::spawn(run("v2-queue-last".into(), cancellation.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancellation.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(1), last)
+        .await
+        .expect("a waiting request is cancelled at once")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    while let Some(other) = others.join_next().await {
+        assert_eq!(other.unwrap().expect("the others go on")["done"], true);
+    }
+
     let disconnect = Provider::capabilities(provider.as_ref())
         .await
         .unwrap()

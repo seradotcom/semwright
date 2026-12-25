@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "linux", feature = "test-tools"))]
 
+mod stop;
+
 use semwright_backend_api::{Context, Provider};
 use semwright_driver_host::{DriverProvider, HostStdinCustody};
 use semwright_driver_sdk::{
@@ -696,6 +698,208 @@ async fn linux_v8_runtime_tool_sessions_are_provider_scoped_and_reaped() {
     );
 }
 
+/// What the person's stop does to applications that are open.
+#[tokio::test]
+#[ignore = "requires real Bubblewrap + Landlock support"]
+async fn linux_stop_keeps_applications_open_and_limits_the_running_command() {
+    let binary_dir = tempfile::tempdir().expect("fixture directory");
+    let driver = binary_dir.path().join("driver");
+    let tool = binary_dir.path().join("tool");
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-driver-fixture"), &driver).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-tool-fixture"), &tool).unwrap();
+    harden(&driver);
+    harden(&tool);
+    let workspaces = tempfile::tempdir().unwrap();
+    let config = workspaces.path().join("config");
+    std::fs::write(&config, b"config").unwrap();
+    let mut roots = vec![];
+    for (name, write) in [("tool-workspace", true), ("other-workspace", true)] {
+        let path = workspaces.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        roots.push((name, path, write));
+    }
+    roots.push(("fixture-tool-root", tool.clone(), false));
+    roots.push(("tool-config-root", config.clone(), false));
+    roots.push(("other-config-root", config, false));
+    let roots = roots
+        .into_iter()
+        .map(|(name, path, write)| FilesystemGrant {
+            name: name.into(),
+            path: path.canonicalize().unwrap(),
+            read: true,
+            write,
+        })
+        .collect::<Vec<_>>();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let provider = DriverProvider::connect(
+        manifest_v8(driver, digest(&tool)),
+        state.path(),
+        &sandbox_helper(),
+        &roots,
+        false,
+    )
+    .await
+    .expect("Linux v8 runtime-tool Driver Host");
+    stop::keeps_applications_open(provider, &workspaces.path().join("tool-workspace")).await;
+}
+
+/// An application stays open for as long as a user session needs it: there is room for many, each
+/// ends with the last user session that used it, and quiet time counts from the last request.
+#[tokio::test]
+#[ignore = "requires real Bubblewrap + Landlock support"]
+async fn linux_runtime_tool_sessions_last_as_long_as_their_user_sessions() {
+    let binary_dir = tempfile::tempdir().expect("fixture directory");
+    let driver = binary_dir.path().join("driver");
+    let tool = binary_dir.path().join("tool");
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-driver-fixture"), &driver).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-tool-fixture"), &tool).unwrap();
+    harden(&driver);
+    harden(&tool);
+    let workspaces = tempfile::tempdir().unwrap();
+    let config = workspaces.path().join("config");
+    std::fs::write(&config, b"config").unwrap();
+    let mut roots = vec![];
+    for (name, write) in [("tool-workspace", true), ("other-workspace", true)] {
+        let path = workspaces.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        roots.push((name, path, write));
+    }
+    roots.push(("fixture-tool-root", tool.clone(), false));
+    roots.push(("tool-config-root", config.clone(), false));
+    roots.push(("other-config-root", config, false));
+    let roots = roots
+        .into_iter()
+        .map(|(name, path, write)| FilesystemGrant {
+            name: name.into(),
+            path: path.canonicalize().unwrap(),
+            read: true,
+            write,
+        })
+        .collect::<Vec<_>>();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let provider = DriverProvider::connect(
+        manifest_v8(driver, digest(&tool)),
+        state.path(),
+        &sandbox_helper(),
+        &roots,
+        false,
+    )
+    .await
+    .expect("Linux v8 runtime-tool Driver Host");
+    let descriptor = Provider::capabilities(provider.as_ref())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|capability| capability.descriptor.name == "driver.fixture.tool_session")
+        .unwrap()
+        .descriptor;
+    let mut request = 0;
+    let mut run = |session: &str, args: serde_json::Value| {
+        request += 1;
+        let (provider, descriptor) = (provider.clone(), descriptor.clone());
+        let context = Context {
+            session: session.into(),
+            request_id: format!("linux-session-life-{request}"),
+            cancellation: CancellationToken::new(),
+        };
+        async move { Provider::execute(provider.as_ref(), &context, &descriptor, &args).await }
+    };
+    let ask = |id: &str, payload: &str| serde_json::json!({"action":"request","session":id,"payload":payload});
+    let say = |id: &str| ask(id, "hello");
+
+    let mut open = vec![];
+    for user in 0..16 {
+        let started = run(
+            &format!("user-{user}"),
+            serde_json::json!({"action":"start"}),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("session {user}: {error:?}"));
+        open.push(started["session"].as_str().unwrap().to_owned());
+    }
+    // The next one hears why, in words of the Host, and that nothing was started.
+    let full = run("user-16", serde_json::json!({"action":"start"}))
+        .await
+        .unwrap_err();
+    assert_eq!(full.code, ErrorCode::ResourceExhausted);
+    assert!(
+        full.message.starts_with("16 sessions already have"),
+        "{full:?}"
+    );
+    assert!(full.outcome_known, "{full:?}");
+
+    // Session 1 is also used by user 2, so it outlives user 1. Session 0 ends with user 0.
+    run("user-2", say(&open[1])).await.expect("shared session");
+    provider.end_user_session("user-0");
+    provider.end_user_session("user-1");
+    let mut ended = String::new();
+    for _ in 0..80 {
+        ended = run("user-2", serde_json::json!({"action":"ended"}))
+            .await
+            .unwrap()["session"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if !ended.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(ended, open[0], "the driver hears which session is over");
+    let gone = run("user-0", say(&open[0])).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    // A request that comes late from a user session that is over neither keeps an application open
+    // nor starts one.
+    for late in [say(&open[1]), serde_json::json!({"action":"start"})] {
+        let refused = run("user-1", late).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Cancelled, "{refused:?}");
+    }
+    assert!(!provider.has_open_application("user-1"));
+    assert!(provider.has_open_application("user-2"));
+    for id in &open[1..] {
+        run("user-2", say(id)).await.expect("the others stay open");
+    }
+
+    // The manifest allows a request five seconds. One that needs longer ends alone.
+    let slow = run("user-5", ask(&open[5], "slow")).await.unwrap_err();
+    assert_eq!(slow.code, ErrorCode::Timeout, "{slow:?}");
+    assert!(!slow.outcome_known);
+    run("user-4", say(&open[4])).await.expect("still there");
+    run("user-5", say(&open[5])).await.expect("still open");
+
+    // An answer that is too large costs only the answer. A crash is told as what it is.
+    let large = run("user-3", ask(&open[3], "answer-too-large"))
+        .await
+        .unwrap_err();
+    assert_eq!(large.code, ErrorCode::ResourceExhausted);
+    assert!(large.message.contains("stays open"), "{large:?}");
+    run("user-3", say(&open[3])).await.expect("still open");
+    let crash = run("user-3", ask(&open[3], "crash")).await.unwrap_err();
+    assert_eq!(crash.code, ErrorCode::Unavailable);
+    assert!(crash.message.contains("not saved are lost"), "{crash:?}");
+    run("user-4", say(&open[4])).await.expect("only its own");
+
+    // Its place is free again. This one ends after 1.5 seconds without a request, not in total.
+    let brief = run(
+        "user-16",
+        serde_json::json!({"action":"start","lifetime_ms":1500}),
+    )
+    .await
+    .expect("a free place");
+    let brief = brief["session"].as_str().unwrap().to_owned();
+    for _ in 0..5 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        run("user-16", say(&brief)).await.expect("still in use");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+    let quiet = run("user-16", say(&brief)).await.unwrap_err();
+    assert_eq!(quiet.code, ErrorCode::NotFound);
+
+    Provider::shutdown(provider.as_ref()).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires real Bubblewrap + Landlock support"]
 async fn linux_v6_runtime_tool_jobs_are_detached_session_bound_and_cancellable() {
@@ -918,6 +1122,13 @@ impl StderrHostFixture {
     }
 
     async fn connect_with_custody(custody: Option<HostStdinCustody>) -> Self {
+        Self::connect_with(custody, None).await
+    }
+
+    async fn connect_with(
+        custody: Option<HostStdinCustody>,
+        workload: Option<DriverResources>,
+    ) -> Self {
         assert!(Path::new("/usr/bin/bwrap").is_file());
         let binary_dir = tempfile::tempdir().unwrap();
         let driver = binary_dir.path().join("driver");
@@ -950,8 +1161,10 @@ impl StderrHostFixture {
         ];
         let state = tempfile::tempdir().unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut manifest = manifest(driver, digest(&tool), 7);
+        manifest.tools[0].resources = workload;
         let provider = DriverProvider::connect_with_gpu_and_stdin_custody(
-            manifest(driver, digest(&tool), 7),
+            manifest,
             state.path(),
             &sandbox_helper(),
             &roots,
@@ -1037,6 +1250,31 @@ impl StderrHostFixture {
 
     async fn shutdown(&self) {
         Provider::shutdown(self.provider.as_ref()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires real Bubblewrap + Landlock support"]
+async fn linux_v7_runtime_tool_workload_reserves_without_writing_more() {
+    let workload = DriverResources {
+        open_files: 128,
+        processes: 16,
+        cpu_seconds: 3_600,
+        operation_cpu_seconds: 0,
+        address_space_bytes: 256 * 1024 * 1024 * 1024,
+        file_size_bytes: 2 * 1024 * 1024 * 1024,
+    };
+    // The driver's own 512 MiB still bounds what the tool can write.
+    for (workload, expected) in [
+        (None, "reserve=0 small=1 large=0"),
+        (Some(workload), "reserve=1 small=1 large=0"),
+    ] {
+        let fixture = StderrHostFixture::connect_with(None, workload).await;
+        let job = fixture.start("memory", false).await;
+        let terminal = fixture.terminal(&job).await;
+        assert_eq!(terminal["state"], "succeeded", "{terminal}");
+        assert_eq!(terminal["stderr"], expected);
+        fixture.shutdown().await;
     }
 }
 
