@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: atspi-noble-backport-${{ github.ref }}
+  group: atspi-noble-backport-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 
 jobs:

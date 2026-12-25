@@ -33,7 +33,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: obs-${{ github.ref }}-${{ github.event_name }}
+  group: obs-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0
