@@ -3797,6 +3797,17 @@ def _idprop_value(value, walk, path, budget):
     raise ValueError("unsupported custom property value")
 
 
+def _python_properties_share_custom_storage():
+    try:
+        import bpy
+
+        return tuple(bpy.app.version[:2]) < (5, 0)
+    except Exception:
+        # Outside Blender, or a version that cannot be read: skipping the key is the reading that
+        # was used before, and the RNA property that holds the value is still hashed.
+        return True
+
+
 def _custom_properties(hasher, owner, rna, path, walk):
     """Hash custom (ID) properties, which RNA does not list.
 
@@ -3815,13 +3826,17 @@ def _custom_properties(hasher, owner, rna, path, walk):
         hasher.add(["unreadable", f"{path}[custom]"])
         walk.gap("unreadable_custom_properties", path)
         return
-    # Only a property registered from Python keeps its value under its own name. A key named like
-    # one of Blender's own properties (obj["location"]) is a separate value and is read.
-    registered = {
-        str(getattr(prop, "identifier", ""))
-        for prop in getattr(rna, "properties", ())
-        if getattr(prop, "is_runtime", False)
-    }
+    # A key named like one of Blender's own properties (obj["location"]) is a separate value and is
+    # read. Before Blender 5.0 a property registered from Python kept its value under its own name
+    # among the custom ones, so that key is the RNA property's storage and is skipped. Since 5.0
+    # that storage is apart, and a key of the same name (scene["cycles"]) is a separate value too.
+    registered = set()
+    if _python_properties_share_custom_storage():
+        registered = {
+            str(getattr(prop, "identifier", ""))
+            for prop in getattr(rna, "properties", ())
+            if getattr(prop, "is_runtime", False)
+        }
     names = [name for name in names if name not in registered]
     if not names:
         return

@@ -193,6 +193,24 @@ body["location"] = "dock"
 assert changed(base, snapshot()) == {("objects", "Body"): {"content"}}, "obj['location'] is not obj.location"
 del body["location"]
 
+# 6f2. Since Blender 5.0, properties registered from Python (Cycles' scene.cycles) are stored apart
+# from custom ones, so a custom key of the same name is a separate value and must be read.
+assert hasattr(scene, "cycles"), "the bundled Cycles add-on registers scene.cycles"
+if bpy.app.version >= (5, 0, 0):
+    samples = scene.cycles.samples
+    base = snapshot()
+    scene["cycles"] = "render farm A"
+    print(f"scene['cycles']={scene['cycles']!r} scene.cycles.samples={scene.cycles.samples} (was {samples})")
+    assert scene.cycles.samples == samples, "the custom key is not the add-on's settings"
+    step = snapshot()
+    assert changed(base, step) == {("scenes", scene.name): {"content"}}, changed(base, step)
+    base = step
+    scene["cycles"] = "render farm B"
+    assert changed(base, snapshot()) == {("scenes", scene.name): {"content"}}, "scene['cycles'] is read"
+    del scene["cycles"]
+else:
+    print(f"scene.keys() include cycles: {'cycles' in scene.keys()}")
+
 # 6g. Vertex group weights are neither attributes nor RNA values; repainting them is still seen.
 weighted = bpy.data.meshes.new("Weighted")
 weighted.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
