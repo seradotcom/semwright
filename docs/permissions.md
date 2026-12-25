@@ -498,7 +498,9 @@ the digest of the policy in force, its verdict and the rule that applied. Decisi
 policy allows (looking, editing per application, and each kind of effect: files, output, the
 screen, code and publishing, and sharing the desktop), the rules remembered from approvals with
 how often and when each was last used, and any change that waits for the owner. A rule unused
-for 30 days is marked for review. Each rule can be suspended, resumed or revoked.
+for 30 days is marked for review. Each rule can be suspended, resumed or revoked. A rule stopped by
+an integration update was written for the earlier version, so it can only be revoked: choose
+**Remember for this project** the next time Semwright asks to keep it for the new one.
 
 Edits to the policy rows apply only when you press **Save**. A change that adds authority, made
 by editing the working file or by choosing **Set up permissions** on the first-run card, is shown
@@ -508,7 +510,8 @@ the window asks you to look again.
 Choosing **Set up permissions** opens this window on the new project without taking focus.
 
 Like the approval card, the window takes only real mouse clicks: a click another program sends or
-injects does nothing. macOS and Linux have no permissions window yet.
+injects does nothing. Buttons wait a moment after the content changes, so a double click cannot
+confirm something you have not read. macOS and Linux have no permissions window yet.
 
 ### What this does not cover
 

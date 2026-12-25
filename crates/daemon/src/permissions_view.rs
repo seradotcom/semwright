@@ -4,7 +4,7 @@
 //! rows of a project, its remembered rules with their state and last use, and any change that
 //! waits for the owner. Every change applies only through [`PermissionsBackend`], after a press
 //! that the surface proved to be a real click; agents and clients never reach these functions.
-use crate::project_card::{shown, shown_folder};
+use crate::project_card::{REMEMBER, shown, shown_folder};
 use semwright_core::Broker;
 use semwright_policy::{
     AppAccess, Change, Effect, Guarantee, INTEGRATED_NOTICE, Loaded, ProjectPolicy, Rule,
@@ -41,7 +41,7 @@ impl PermissionsBackend for Broker {
         self.projects()?.store().working_problem(project)
     }
     fn confirm(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<()> {
-        if projects(self)?.confirm_seen(seen, policy)? {
+        if self.confirm_project_policy(seen, policy)? {
             Ok(())
         } else {
             Err(changed())
@@ -351,7 +351,7 @@ fn rule_lines(rule: &Rule, now: u64) -> Vec<Line> {
     };
     let mut meta = format!("{state} · {used} · {}", Guarantee::TypedOperation.label());
     if let Some(reason) = &rule.stopped_because {
-        meta.push_str(&format!(" · {reason}"));
+        meta.push_str(&format!(" · {}", shown(reason)));
     }
     if rule.state == RuleState::Active && needs_review(rule, now) {
         meta.push_str(&format!(
@@ -359,10 +359,13 @@ fn rule_lines(rule: &Rule, now: u64) -> Vec<Line> {
         ));
     }
     let mut buttons = Vec::new();
-    if rule.state == RuleState::Active {
-        buttons.push(button("Suspend", Action::Suspend(rule.id.clone())));
-    } else {
-        buttons.push(button("Resume", Action::Resume(rule.id.clone())));
+    match rule.state {
+        RuleState::Active => buttons.push(button("Suspend", Action::Suspend(rule.id.clone()))),
+        RuleState::Suspended => buttons.push(button("Resume", Action::Resume(rule.id.clone()))),
+        // It is written for the earlier version of the integration, so it cannot work again.
+        RuleState::Review => meta.push_str(&format!(
+            ". To allow this again, choose \"{REMEMBER}\" the next time Semwright asks, and revoke this rule"
+        )),
     }
     buttons.push(button("Revoke", Action::Revoke(rule.id.clone())));
     vec![
@@ -425,7 +428,7 @@ impl Editor {
         }
         let mut lines = Vec::new();
         if let Some(message) = &self.message {
-            lines.push(line(LineKind::Note, message.clone()));
+            lines.push(line(LineKind::Note, shown(message)));
         }
         let Some(project) = self.project().map(str::to_string) else {
             lines.push(line(
@@ -455,7 +458,10 @@ impl Editor {
             Err(error) => {
                 lines.push(line(
                     LineKind::Text,
-                    format!("The policy of {project} cannot be read: {error}"),
+                    format!(
+                        "The policy of {project} cannot be read: {}",
+                        shown(&error.to_string())
+                    ),
                 ));
                 return Screen {
                     title: format!("Semwright permissions: {project}"),
@@ -466,7 +472,7 @@ impl Editor {
         if let Some(problem) = backend.working_problem(&project) {
             lines.push(line(
                 LineKind::Note,
-                format!("The edited policy file is ignored: {problem}"),
+                format!("The edited policy file is ignored: {}", shown(&problem)),
             ));
         }
         self.seen = Some(loaded.clone());
@@ -513,7 +519,10 @@ impl Editor {
                 if let Some(reason) = &confirmed.held {
                     lines.push(line(
                         LineKind::Heading,
-                        format!("On hold: {reason}. Every operation asks until you confirm the policy again."),
+                        format!(
+                            "On hold: {}. Every operation asks until you confirm the policy again.",
+                            shown(reason)
+                        ),
                     ));
                     let mut again = line(LineKind::Text, "");
                     again.buttons = vec![button("Confirm again", Action::Save)];
@@ -616,10 +625,25 @@ impl Editor {
                     .iter_mut()
                     .find(|entry| entry.id == *rule)
                     .ok_or_else(|| Error::invalid("That rule no longer exists"))?;
+                if entry.state == RuleState::Review {
+                    return Err(changed());
+                }
                 entry.state = RuleState::Active;
                 entry.stopped_because = None;
                 backend.confirm(&seen, &policy)?;
-                self.message = Some("Rule resumed.".into());
+                // Its program or folder may still be a different one.
+                let resumed = matches!(backend.load(&project)?, Loaded::Confirmed(now) if now
+                    .rules
+                    .iter()
+                    .any(|entry| entry.id == *rule && entry.state == RuleState::Active));
+                self.message = Some(
+                    if resumed {
+                        "Rule resumed."
+                    } else {
+                        "The rule stopped again: what it depends on is still different. See the reason next to it."
+                    }
+                    .into(),
+                );
             }
             _ => {
                 return Err(changed());
@@ -722,6 +746,8 @@ pub(crate) mod tests {
     pub(crate) struct StoreBackend {
         store: ProjectStore,
         calls: Mutex<Vec<String>>,
+        /// What the broker would check a saved policy against.
+        conditions: Mutex<Option<semwright_policy::Conditions>>,
     }
 
     impl PermissionsBackend for StoreBackend {
@@ -739,7 +765,13 @@ pub(crate) mod tests {
                 return Err(changed());
             }
             self.calls.lock().unwrap().push("confirm".into());
-            self.store.confirm(policy)
+            self.store.confirm(policy)?;
+            if let Some(conditions) = self.conditions.lock().unwrap().as_ref() {
+                let mut policy = policy.clone();
+                policy.revalidate(conditions);
+                self.store.save_narrowing(&policy)?;
+            }
+            Ok(())
         }
         fn suspend(&self, project: &str, rule: &str) -> Result<()> {
             self.calls.lock().unwrap().push(format!("suspend {rule}"));
@@ -769,6 +801,7 @@ pub(crate) mod tests {
             let backend = StoreBackend {
                 store,
                 calls: Mutex::default(),
+                conditions: Mutex::default(),
             };
             (std::sync::Arc::new(backend), dir)
         }
@@ -822,6 +855,7 @@ pub(crate) mod tests {
         StoreBackend {
             store,
             calls: Mutex::default(),
+            conditions: Mutex::default(),
         }
     }
 
@@ -1016,6 +1050,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rule_stopped_by_an_update_is_not_offered_to_resume() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut policy = backend.confirmed("robot").unwrap();
+        policy.rules[0].state = RuleState::Review;
+        policy.rules[0].stopped_because = Some("The integration was updated".into());
+        backend.store.confirm(&policy).unwrap();
+        let mut editor = Editor::default();
+        let screen = editor.screen(&backend, NOW);
+        let (index, rule) = find(&screen, "driver.blender.export.gltf");
+        let labels: Vec<_> = rule.buttons.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Revoke"]);
+        assert!(screen.lines[index + 1].text.contains(REMEMBER));
+        editor.press(&backend, &Action::Resume("r1".into()), NOW);
+        assert_eq!(backend.confirmed("robot").unwrap(), policy);
+    }
+
+    #[test]
+    fn a_rule_whose_program_is_still_another_one_does_not_claim_to_resume() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut policy = backend.confirmed("robot").unwrap();
+        policy.tie_to_program("blender", "exe:/apps/blender".into());
+        backend.store.confirm(&policy).unwrap();
+        backend.suspend("robot", "r1").unwrap();
+        *backend.conditions.lock().unwrap() = Some(semwright_policy::Conditions {
+            root: policy.root.clone(),
+            executables: [("blender".to_string(), "exe:/other/blender".to_string())].into(),
+            provider_versions: Default::default(),
+        });
+        let mut editor = Editor::default();
+        editor.screen(&backend, NOW);
+        let resume = Action::Resume("r1".into());
+        find(&editor.press(&backend, &resume, NOW), "stopped again");
+        *backend.conditions.lock().unwrap() = None;
+        find(&editor.press(&backend, &resume, NOW), "Rule resumed.");
+    }
+
+    #[test]
     fn the_window_shows_hidden_characters_as_codes() {
         let dir = private_dir();
         let backend = backend(&dir);
@@ -1027,6 +1100,23 @@ pub(crate) mod tests {
         )
         .unwrap();
         backend.store.propose(&proposed).unwrap();
+        let mut held = backend.confirmed("robot").unwrap();
+        held.held = Some("moved\u{202e}".into());
+        backend.store.confirm(&held).unwrap();
+        backend
+            .store
+            .save_narrowing(&{
+                held.suspend("r1", "stopped\u{202e}").unwrap();
+                held
+            })
+            .unwrap();
+        let mut editor = Editor {
+            index: 1,
+            ..Default::default()
+        };
+        let screen = editor.screen(&backend, NOW);
+        find(&screen, r"On hold: moved\u{202e}.");
+        find(&screen, r"stopped\u{202e}");
         let screen = Editor::default().screen(&backend, NOW);
         assert_eq!(screen.title, r"Semwright permissions: Film\u{202e}");
         find(&screen, r"Folder: /film\u{200b}");
