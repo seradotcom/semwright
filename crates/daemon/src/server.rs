@@ -1,13 +1,14 @@
 //! Peer-authenticated local IPC, resumable bounded sessions and request cancellation.
 use crate::approval_dialog::APPROVAL_TIMEOUT;
 use crate::client_questions::ClientQuestions;
+use crate::safety::{Safety, waits_for_person};
 use semwright_core::Broker;
 use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
 #[cfg(unix)]
 use semwright_protocol::{current_uid, private_directory};
 use semwright_types::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -29,20 +30,32 @@ struct Active {
     token: CancellationToken,
     connection: String,
 }
+/// Request IDs remembered per session. Only the newest are kept: a long chat never runs out.
+const SEEN_REQUESTS: usize = 4_096;
 struct Session {
+    /// When its client was last heard of.
     touched: Instant,
+    /// When its client last asked for something. Being there is not a request.
+    worked: Instant,
     seen: BTreeSet<String>,
+    /// The entries of `seen`, oldest first.
+    order: VecDeque<String>,
     active: BTreeMap<String, Active>,
     /// Live IPC connections attached to this session. A connected client is never evicted.
     connections: usize,
+    /// Its client said that it ends and does not come back.
+    left: bool,
 }
 impl Session {
     fn new() -> Self {
         Self {
             touched: Instant::now(),
+            worked: Instant::now(),
             seen: BTreeSet::new(),
+            order: VecDeque::new(),
             active: BTreeMap::new(),
             connections: 0,
+            left: false,
         }
     }
 }
@@ -57,19 +70,46 @@ const REQUEST_LIFETIME: Duration = Duration::from_secs(APPROVAL_TIMEOUT.as_secs(
 /// A client that waits for an answer sends nothing meanwhile, so its connection outlives the
 /// request it waits for.
 const CONNECTION_IDLE_EXPIRY: Duration = Duration::from_secs(REQUEST_LIFETIME.as_secs() + 30);
+/// A session whose client has gone without a word. `semwright-mcp` calls in every ten minutes while
+/// it runs, so a quiet chat keeps its session and the applications open in it, and says so when it
+/// ends.
 const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(1800);
+/// How often the broker looks for sessions to end. A much longer gap means the computer slept.
+const SESSION_CHECK: Duration = Duration::from_secs(60);
 
 /// Session-scoped broker state the IPC layer must consult before forgetting a session.
 trait SessionOwner {
     fn has_live_jobs(&self, session: &str) -> bool;
+    /// Whether ending the session closes an application, with whatever is not saved in it.
+    fn has_open_application(&self, session: &str) -> bool;
     fn revoke(&self, session: &str);
+    /// The person stopped the work, but the client is still there: its applications stay open.
+    fn stop(&self, session: &str);
+    /// End the unattended run, which belongs to no session.
+    fn end_run(&self);
+    /// The task is over, its client is not: what the owner allowed for the task ends.
+    fn end_task(&self, session: &str);
 }
 impl SessionOwner for Broker {
     fn has_live_jobs(&self, session: &str) -> bool {
         self.session_has_live_jobs(session)
     }
+    fn has_open_application(&self, session: &str) -> bool {
+        self.session_has_open_application(session)
+    }
     fn revoke(&self, session: &str) {
         self.revoke_session(session);
+    }
+    fn stop(&self, session: &str) {
+        self.stop_session(session);
+    }
+    fn end_run(&self) {
+        if let Err(error) = self.end_unattended_run() {
+            tracing::warn!(code = ?error.code, "the unattended run could not be ended");
+        }
+    }
+    fn end_task(&self, session: &str) {
+        self.end_session_task(session);
     }
 }
 
@@ -85,6 +125,7 @@ struct Sessions {
     entries: Mutex<BTreeMap<String, Session>>,
     limit: usize,
     idle_expiry: Duration,
+    checked: Mutex<Instant>,
 }
 impl Default for Sessions {
     fn default() -> Self {
@@ -97,6 +138,7 @@ impl Sessions {
             entries: Mutex::new(BTreeMap::new()),
             limit: limit.clamp(MIN_MAX_SESSIONS, MAX_MAX_SESSIONS),
             idle_expiry: SESSION_IDLE_EXPIRY,
+            checked: Mutex::new(Instant::now()),
         }
     }
     /// Disconnected, with no in-flight request and no unfinished job. Revoking such a
@@ -118,33 +160,72 @@ impl Sessions {
         }
         usage
     }
-    fn handshake(&self, ticket: Option<String>, owner: &dyn SessionOwner) -> Result<String> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| Error::new(ErrorCode::Internal, "Session store lock poisoned"))?;
+    /// Forget the sessions whose client has gone, except `returning`, whose client is here now.
+    fn expire(
+        &self,
+        entries: &mut BTreeMap<String, Session>,
+        returning: Option<&String>,
+        owner: &dyn SessionOwner,
+    ) {
+        if let Ok(mut checked) = self.checked.lock() {
+            // On some systems the clock runs while the computer sleeps. No client could call in
+            // during that time, so it does not count against any of them.
+            let asleep = checked.elapsed().saturating_sub(SESSION_CHECK * 2);
+            if !asleep.is_zero() {
+                for session in entries.values_mut() {
+                    session.touched = (session.touched + asleep).min(Instant::now());
+                }
+            }
+            *checked = Instant::now();
+        }
         let expired: Vec<_> = entries
             .iter()
-            .filter(|(id, s)| s.touched.elapsed() > self.idle_expiry && Self::idle(id, s, owner))
+            .filter(|(id, s)| {
+                (s.left || s.touched.elapsed() > self.idle_expiry)
+                    && Self::idle(id, s, owner)
+                    && Some(*id) != returning
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
             entries.remove(&id);
             owner.revoke(&id);
         }
+        for (id, session) in entries.iter_mut() {
+            if session.worked.elapsed() > self.idle_expiry && Self::idle(id, session, owner) {
+                owner.end_task(id);
+                session.worked = Instant::now();
+            }
+        }
+    }
+    /// The periodic check: without it the applications of the last client would stay open until
+    /// another one connects.
+    fn check(&self, owner: &dyn SessionOwner) {
+        if let Ok(mut entries) = self.entries.lock() {
+            self.expire(&mut entries, None, owner);
+        }
+    }
+    fn handshake(&self, ticket: Option<String>, owner: &dyn SessionOwner) -> Result<String> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Session store lock poisoned"))?;
+        self.expire(&mut entries, ticket.as_ref(), owner);
         if let Some(ticket) = ticket {
             valid_id(&ticket)?;
             let session=entries.get_mut(&ticket).ok_or_else(||Error::new(ErrorCode::StaleReference,"Broker session expired or belongs to an earlier broker process; reconnect with a fresh session"))?;
             session.touched = Instant::now();
             session.connections += 1;
+            session.left = false;
             return Ok(ticket);
         }
         if entries.len() >= self.limit {
             // Under pressure, admit the new client by forgetting the least recently used
-            // idle session instead of waiting for the expiry above.
+            // idle session instead of waiting for the expiry above. Never one with an open
+            // application: its client may only be quiet, and unsaved work would go with it.
             let reclaim = entries
                 .iter()
-                .filter(|(id, s)| Self::idle(id, s, owner))
+                .filter(|(id, s)| Self::idle(id, s, owner) && !owner.has_open_application(id))
                 .min_by_key(|(_, s)| s.touched)
                 .map(|(id, _)| id.clone());
             match reclaim {
@@ -166,13 +247,14 @@ impl Sessions {
                         limit = self.limit,
                         connected = usage.connected,
                         running = usage.running,
-                        "rejected a new broker session: every session is connected or has unfinished work"
+                        idle = usage.idle,
+                        "rejected a new broker session: every session is connected, has unfinished work or keeps an application open"
                     );
                     return Err(Error::new(
                         ErrorCode::ResourceExhausted,
                         format!(
-                            "Broker session limit reached: {} sessions have a connected client and {} have unfinished work (limit {}). Close Semwright clients you no longer use, let running work finish, or raise max_sessions in the broker configuration (at most {MAX_MAX_SESSIONS})",
-                            usage.connected, usage.running, self.limit
+                            "Broker session limit reached: {} sessions have a connected client, {} have unfinished work and {} keep an application open (limit {}). Close Semwright clients you no longer use, let running work finish, or raise max_sessions in the broker configuration (at most {MAX_MAX_SESSIONS})",
+                            usage.connected, usage.running, usage.idle, self.limit
                         ),
                     ));
                 }
@@ -192,6 +274,14 @@ impl Sessions {
             state.touched = Instant::now();
         }
     }
+    /// Its client does not come back. The next check ends the session, once nothing runs in it.
+    fn leave(&self, session: &str) {
+        if let Ok(mut entries) = self.entries.lock()
+            && let Some(state) = entries.get_mut(session)
+        {
+            state.left = true;
+        }
+    }
     fn start(
         &self,
         session: &str,
@@ -207,19 +297,26 @@ impl Sessions {
         let state = entries
             .get_mut(session)
             .ok_or_else(|| Error::new(ErrorCode::StaleReference, "Session is no longer active"))?;
-        if state.seen.contains(id) {
+        if state.seen.contains(id) || state.active.contains_key(id) {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "Request id was already used in this session; replaying mutations is forbidden",
             ));
         }
-        if state.active.len() >= 16 || state.seen.len() >= 4096 {
+        if state.active.len() >= 16 {
             return Err(Error::new(
                 ErrorCode::ResourceExhausted,
-                "Session request budget exhausted",
+                "Session already has too many requests in flight",
             ));
         }
         state.touched = Instant::now();
+        state.worked = Instant::now();
+        if state.order.len() >= SEEN_REQUESTS
+            && let Some(oldest) = state.order.pop_front()
+        {
+            state.seen.remove(&oldest);
+        }
+        state.order.push_back(id.into());
         state.seen.insert(id.into());
         state.active.insert(
             id.into(),
@@ -236,6 +333,7 @@ impl Sessions {
         {
             state.active.remove(id);
             state.touched = Instant::now();
+            state.worked = Instant::now();
         }
     }
     fn cancel(&self, session: &str, id: &str) {
@@ -253,6 +351,12 @@ impl Sessions {
                 active.token.cancel();
             }
         }
+    }
+    fn ids(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .map(|entries| entries.keys().cloned().collect())
+            .unwrap_or_default()
     }
     fn cancel_all(&self) {
         if let Ok(entries) = self.entries.lock() {
@@ -319,6 +423,7 @@ async fn connection<S>(
     stop: CancellationToken,
     jobs: TaskTracker,
     questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -354,7 +459,7 @@ where
             return Ok(());
         }
     };
-    let _attachment = Attachment {
+    let attachment = Attachment {
         sessions: sessions.clone(),
         session: session.clone(),
     };
@@ -391,6 +496,7 @@ where
     let permits = Arc::new(Semaphore::new(8));
     // Set only by this connection's own AcceptApprovalQuestions, and only when the broker offers it.
     let mut answering: Option<Arc<ClientQuestions>> = None;
+    let mut left = false;
     loop {
         let message = tokio::select! {_ = local_stop.cancelled()=>break,message=tokio::time::timeout(CONNECTION_IDLE_EXPIRY,read_frame::<_,ClientMessage>(&mut read))=>match message{Ok(Ok(message))=>message,_=>break}};
         match message {
@@ -457,10 +563,29 @@ where
                 let broker = broker.clone();
                 let session = session.clone();
                 let tx = tx.clone();
-                jobs.spawn(async move{let _permit=permit;let _running=running;let _route=route;
+                // Desktop-control requests wait while the person is using the computer or
+                // has paused agent work from the tray.
+                let hold = safety
+                    .as_ref()
+                    .filter(|_| !request.dry_run)
+                    .filter(|_| {
+                        broker.describe(&request.command).is_ok_and(|descriptor| {
+                            waits_for_person(&request.command, descriptor.risk)
+                        })
+                    })
+                    .cloned();
+                let counted = safety.as_ref().map(|safety| safety.running());
+                jobs.spawn(async move{let _permit=permit;let _running=running;let _route=route;let _counted=counted;
                     let deadline=token.clone();
                     let envelope=tokio::select!{
-                        result=broker.execute(session,request_id.clone(),request.clone(),token)=>result,
+                        result=async {
+                            if let Some(safety) = &hold
+                                && let Err(error) = safety.wait_until_clear(&token).await
+                            {
+                                return Envelope::finish(request_id.clone(), request.command.clone(), "core".into(), Duration::ZERO, request.dry_run, Err(error));
+                            }
+                            broker.execute(session,request_id.clone(),request.clone(),token).await
+                        }=>result,
                         _=tokio::time::sleep(REQUEST_LIFETIME)=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),REQUEST_LIFETIME,request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request exceeded its longest lifetime").uncertain()))},
                     };
                     let _=tokio::time::timeout(Duration::from_secs(5),tx.send(ServerMessage::Result{envelope:Box::new(envelope)})).await;
@@ -478,6 +603,10 @@ where
                 if let Some(questions) = &answering {
                     questions.answer(&id, &question, decision);
                 }
+            }
+            ClientMessage::Leave {} => {
+                left = true;
+                break;
             }
             ClientMessage::Ping {} => {
                 if tx.send(ServerMessage::Pong).await.is_err() {
@@ -574,6 +703,11 @@ where
     if let Some(task) = subscription {
         task.abort();
     }
+    if left {
+        sessions.leave(&session);
+        drop(attachment);
+        sessions.check(broker.as_ref());
+    }
     drop(tx);
     let _ = writer.await;
     Ok(())
@@ -606,11 +740,48 @@ pub async fn serve_with_limit(
 }
 
 /// Serve the broker; when `questions` is set, clients may answer ordinary approval questions.
-#[cfg(unix)]
 pub async fn serve_with_options(
     path: &Path,
     broker: Arc<Broker>,
     questions: Option<Arc<ClientQuestions>>,
+    stop: CancellationToken,
+    max_sessions: usize,
+) -> Result<()> {
+    serve_with_safety(path, broker, questions, None, stop, max_sessions).await
+}
+
+/// Let the person's desktop stop end the unattended run, cancel every request and revoke every
+/// session's grants. Applications stay open: their sessions go on. The run ends first, so nothing
+/// starts under it while the rest is undone.
+fn register_stop<O: SessionOwner + Send + Sync + 'static>(
+    safety: &Safety,
+    sessions: &Arc<Sessions>,
+    owner: &Arc<O>,
+) {
+    let sessions = sessions.clone();
+    let owner = Arc::downgrade(owner);
+    safety.on_stop(move || {
+        let owner = owner.upgrade();
+        if let Some(owner) = &owner {
+            owner.end_run();
+        }
+        sessions.cancel_all();
+        if let Some(owner) = owner {
+            for session in sessions.ids() {
+                owner.stop(&session);
+            }
+        }
+    });
+}
+
+/// Serve the broker. With `safety`, desktop-control requests wait while the person is using
+/// the computer or has paused agent work, and the person's stop cancels and revokes all work.
+#[cfg(unix)]
+pub async fn serve_with_safety(
+    path: &Path,
+    broker: Arc<Broker>,
+    questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
     stop: CancellationToken,
     max_sessions: usize,
 ) -> Result<()> {
@@ -635,13 +806,19 @@ pub async fn serve_with_options(
         inode: std::fs::symlink_metadata(path)?.ino(),
     };
     let sessions = Arc::new(Sessions::with_limit(max_sessions));
+    if let Some(safety) = &safety {
+        register_stop(safety, &sessions, &broker);
+    }
     let connections = Arc::new(Semaphore::new(64));
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
     let mut accept_errors = AcceptErrors::default();
+    let mut check = tokio::time::interval(SESSION_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _=stop.cancelled()=>break,
+            _=check.tick()=>sessions.check(&*broker),
             joined=handlers.join_next(),if !handlers.is_empty()=>{let _=joined;},
             accepted=listener.accept()=>{
                 let stream = match accepted {
@@ -650,8 +827,8 @@ pub async fn serve_with_options(
                 };
                 if validate_peer(&stream).is_err(){continue;}
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
-                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();
-                handlers.spawn(async move{let _permit=permit;let _=connection(stream,broker,sessions,stop,jobs,questions).await;});
+                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();let safety=safety.clone();
+                handlers.spawn(async move{let _permit=permit;let _=connection(stream,broker,sessions,stop,jobs,questions,safety).await;});
             },
         }
     }
@@ -672,17 +849,27 @@ pub fn reserve_windows_endpoint(path: &Path) -> Result<WindowsEndpointReservatio
     })
 }
 
-/// Serve the broker; when `questions` is set, clients may answer ordinary approval questions.
+/// Serve the broker. With `safety`, desktop-control requests wait while the person is using
+/// the computer or has paused agent work, and the person's stop cancels and revokes all work.
 #[cfg(target_os = "windows")]
-pub async fn serve_with_options(
+pub async fn serve_with_safety(
     path: &Path,
     broker: Arc<Broker>,
     questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
     stop: CancellationToken,
     max_sessions: usize,
 ) -> Result<()> {
     let reservation = reserve_windows_endpoint(path)?;
-    serve_reserved_windows_endpoint(reservation, broker, questions, stop, max_sessions).await
+    serve_reserved_windows_endpoint_with_safety(
+        reservation,
+        broker,
+        questions,
+        safety,
+        stop,
+        max_sessions,
+    )
+    .await
 }
 
 /// Serve on an endpoint reserved before startup; when `questions` is set, clients may
@@ -695,16 +882,44 @@ pub async fn serve_reserved_windows_endpoint(
     stop: CancellationToken,
     max_sessions: usize,
 ) -> Result<()> {
+    serve_reserved_windows_endpoint_with_safety(
+        reservation,
+        broker,
+        questions,
+        None,
+        stop,
+        max_sessions,
+    )
+    .await
+}
+
+/// Serve on an endpoint reserved before startup, with the person's desktop safety controls
+/// when `safety` is set (see [`serve_with_safety`]).
+#[cfg(target_os = "windows")]
+pub async fn serve_reserved_windows_endpoint_with_safety(
+    reservation: WindowsEndpointReservation,
+    broker: Arc<Broker>,
+    questions: Option<Arc<ClientQuestions>>,
+    safety: Option<Arc<Safety>>,
+    stop: CancellationToken,
+    max_sessions: usize,
+) -> Result<()> {
     let sessions = Arc::new(Sessions::with_limit(max_sessions));
+    if let Some(safety) = &safety {
+        register_stop(safety, &sessions, &broker);
+    }
     let connections = Arc::new(Semaphore::new(64));
     let jobs = TaskTracker::new();
     let mut handlers = JoinSet::new();
     let WindowsEndpointReservation { path, mut listener } = reservation;
     let mut accept_errors = AcceptErrors::default();
+    let mut check = tokio::time::interval(SESSION_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             _=stop.cancelled()=>break,
+            _=check.tick()=>sessions.check(&*broker),
             joined=handlers.join_next(),if !handlers.is_empty()=>{let _=joined;},
             connected=listener.connect()=>{
                 if let Err(error) = connected {
@@ -720,8 +935,8 @@ pub async fn serve_reserved_windows_endpoint(
                 let connected = listener;
                 listener = semwright_platform_services::windows_pipe_server(&path, false)?;
                 let Ok(permit)=connections.clone().try_acquire_owned()else{continue};
-                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();
-                handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs,questions).await;});
+                let broker=broker.clone();let sessions=sessions.clone();let stop=stop.clone();let jobs=jobs.clone();let questions=questions.clone();let safety=safety.clone();
+                handlers.spawn(async move{let _permit=permit;let _=connection(connected,broker,sessions,stop,jobs,questions,safety).await;});
             },
         }
     }
@@ -823,17 +1038,63 @@ mod tests {
         assert!(!b.is_cancelled());
     }
 
+    #[test]
+    fn the_desktop_stop_cancels_every_request_and_ends_no_session() {
+        let sessions = Arc::new(Sessions::default());
+        let owner = Arc::new(FakeOwner::default());
+        let safety = Safety::default();
+        register_stop(&safety, &sessions, &owner);
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            let session = unique_id();
+            sessions
+                .entries
+                .lock()
+                .unwrap()
+                .insert(session.clone(), Session::new());
+            let token = CancellationToken::new();
+            sessions
+                .start(&session, &unique_id(), "c", token.clone())
+                .unwrap();
+            tokens.push(token);
+        }
+        safety.stop();
+        assert!(tokens.iter().all(CancellationToken::is_cancelled));
+        let mut stopped = owner.stopped.lock().unwrap().clone();
+        stopped.sort();
+        assert_eq!(stopped, sessions.ids());
+        // Ending a session would close its applications and lose what is not saved in them.
+        assert!(owner.revoked.lock().unwrap().is_empty());
+        assert_eq!(*owner.runs_ended.lock().unwrap(), 1);
+    }
+
     #[derive(Default)]
     struct FakeOwner {
         live_jobs: Mutex<BTreeSet<String>>,
+        applications: Mutex<BTreeSet<String>>,
         revoked: Mutex<Vec<String>>,
+        stopped: Mutex<Vec<String>>,
+        runs_ended: Mutex<usize>,
+        ended_tasks: Mutex<Vec<String>>,
     }
     impl SessionOwner for FakeOwner {
         fn has_live_jobs(&self, session: &str) -> bool {
             self.live_jobs.lock().unwrap().contains(session)
         }
+        fn has_open_application(&self, session: &str) -> bool {
+            self.applications.lock().unwrap().contains(session)
+        }
         fn revoke(&self, session: &str) {
             self.revoked.lock().unwrap().push(session.into());
+        }
+        fn stop(&self, session: &str) {
+            self.stopped.lock().unwrap().push(session.into());
+        }
+        fn end_run(&self) {
+            *self.runs_ended.lock().unwrap() += 1;
+        }
+        fn end_task(&self, session: &str) {
+            self.ended_tasks.lock().unwrap().push(session.into());
         }
     }
     fn age(sessions: &Sessions, session: &str) {
@@ -918,6 +1179,103 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_session_with_an_open_application_keeps_its_place() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::with_limit(MIN_MAX_SESSIONS);
+        let quiet: Vec<_> = (0..MIN_MAX_SESSIONS)
+            .map(|_| {
+                let id = sessions.handshake(None, &owner).unwrap();
+                sessions.detach(&id);
+                id
+            })
+            .collect();
+        owner
+            .applications
+            .lock()
+            .unwrap()
+            .extend(quiet[..3].to_vec());
+        for id in &quiet[..3] {
+            age(&sessions, id);
+        }
+        // The only one without an application leaves, although it is the newest.
+        let new = sessions.handshake(None, &owner).unwrap();
+        assert_eq!(*owner.revoked.lock().unwrap(), quiet[3..]);
+        let error = sessions.handshake(None, &owner).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceExhausted);
+        assert!(error.message.contains("3 keep an application open"));
+        sessions.detach(&new);
+        assert!(sessions.handshake(None, &owner).is_ok());
+        assert!(!owner.revoked.lock().unwrap().contains(&quiet[0]));
+    }
+
+    #[test]
+    fn what_was_allowed_for_a_task_ends_when_its_client_asks_for_nothing() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions {
+            idle_expiry: Duration::from_millis(500),
+            ..Sessions::default()
+        };
+        let quiet = sessions.handshake(None, &owner).unwrap();
+        let working = sessions.handshake(None, &owner).unwrap();
+        let request = unique_id();
+        for id in [&quiet, &working] {
+            sessions
+                .start(id, &request, "c", CancellationToken::new())
+                .unwrap();
+        }
+        sessions.finish(&quiet, &request);
+        for id in [&quiet, &working] {
+            sessions.detach(id);
+            let mut entries = sessions.entries.lock().unwrap();
+            let state = entries.get_mut(id).unwrap();
+            state.worked = state.worked.checked_sub(Duration::from_secs(1)).unwrap();
+        }
+        // Its client is there, and that does not keep the task.
+        sessions.handshake(Some(quiet.clone()), &owner).unwrap();
+        sessions.detach(&quiet);
+        sessions.check(&owner);
+        assert_eq!(*owner.ended_tasks.lock().unwrap(), vec![quiet]);
+        assert!(owner.revoked.lock().unwrap().is_empty());
+        // The end of a long command counts as work too.
+        sessions.finish(&working, &request);
+        sessions.check(&owner);
+        assert_eq!(owner.ended_tasks.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_long_chat_never_runs_out_of_requests() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::default();
+        let id = sessions.handshake(None, &owner).unwrap();
+        let slow = unique_id();
+        sessions
+            .start(&id, &slow, "c", CancellationToken::new())
+            .unwrap();
+        let mut last = String::new();
+        for _ in 0..SEEN_REQUESTS + 10 {
+            last = unique_id();
+            sessions
+                .start(&id, &last, "c", CancellationToken::new())
+                .unwrap();
+            sessions.finish(&id, &last);
+        }
+        // Neither a recent request nor one that still runs can be sent again.
+        for id_in_use in [&last, &slow] {
+            assert_eq!(
+                sessions
+                    .start(&id, id_in_use, "c", CancellationToken::new())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Conflict
+            );
+        }
+        assert_eq!(
+            sessions.entries.lock().unwrap()[&id].seen.len(),
+            SEEN_REQUESTS
+        );
+    }
+
+    #[test]
     fn a_session_stays_connected_until_every_connection_detaches() {
         let owner = FakeOwner::default();
         let sessions = Sessions::default();
@@ -951,6 +1309,92 @@ mod tests {
         let revoked = owner.revoked.lock().unwrap().clone();
         assert_eq!(revoked.len(), 2);
         assert!(revoked.contains(&working) && revoked.contains(&other));
+    }
+
+    #[test]
+    fn a_client_that_is_still_there_keeps_its_session() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions {
+            idle_expiry: Duration::from_millis(500),
+            ..Sessions::default()
+        };
+        let quiet = sessions.handshake(None, &owner).unwrap();
+        let gone = sessions.handshake(None, &owner).unwrap();
+        for id in [&quiet, &gone] {
+            sessions.detach(id);
+            age(&sessions, id);
+        }
+        // Back after the limit, and nobody looked in between: the session is still its own.
+        assert_eq!(
+            sessions.handshake(Some(quiet.clone()), &owner).unwrap(),
+            quiet
+        );
+        assert_eq!(*owner.revoked.lock().unwrap(), vec![gone]);
+        sessions.detach(&quiet);
+        sessions.check(&owner);
+        assert_eq!(owner.revoked.lock().unwrap().len(), 1);
+        // Nobody has to connect for a session to end.
+        age(&sessions, &quiet);
+        sessions.check(&owner);
+        assert_eq!(owner.revoked.lock().unwrap().last(), Some(&quiet));
+        assert!(sessions.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_client_that_leaves_ends_its_session_when_its_work_is_done() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::default();
+        let [first, busy, back] = [(); 3].map(|()| sessions.handshake(None, &owner).unwrap());
+        owner.live_jobs.lock().unwrap().insert(busy.clone());
+        for id in [&first, &busy, &back] {
+            sessions.leave(id);
+            sessions.detach(id);
+        }
+        // A client that returns after all did not leave.
+        sessions.handshake(Some(back.clone()), &owner).unwrap();
+        sessions.detach(&back);
+        assert_eq!(*owner.revoked.lock().unwrap(), vec![first]);
+        owner.live_jobs.lock().unwrap().clear();
+        sessions.check(&owner);
+        assert_eq!(owner.revoked.lock().unwrap().last(), Some(&busy));
+        sessions.check(&owner);
+        assert_eq!(
+            sessions.entries.lock().unwrap().keys().collect::<Vec<_>>(),
+            [&back]
+        );
+    }
+
+    #[test]
+    fn the_time_a_computer_sleeps_does_not_end_a_session() {
+        let owner = FakeOwner::default();
+        let sessions = Sessions::default();
+        let id = sessions.handshake(None, &owner).unwrap();
+        sessions.detach(&id);
+        // As if the last check and the last contact were nine hours ago, both before the sleep.
+        let slept = Duration::from_secs(9 * 3600);
+        let Some(before) = Instant::now().checked_sub(slept) else {
+            return; // The clock started less than nine hours ago.
+        };
+        sessions
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .touched = before;
+        *sessions.checked.lock().unwrap() = before;
+        sessions.check(&owner);
+        assert!(owner.revoked.lock().unwrap().is_empty());
+        // Awake the whole time, the same silence ends it.
+        sessions
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .touched = before;
+        sessions.check(&owner);
+        assert_eq!(*owner.revoked.lock().unwrap(), vec![id]);
     }
 
     #[tokio::test]

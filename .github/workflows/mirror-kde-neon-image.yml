@@ -5,6 +5,12 @@ name: Mirror the KDE neon test image
 #
 # To move to a newer image: run this on main with the new digest, then update
 # the digest in live-plasma.yml.
+#
+# If the KDE registry answers this workflow with 403, make the same copy from
+# another machine: download the image by digest to an OCI layout, then upload it
+# with regctl. ghcr.io refuses chunks over 4 MiB.
+#   regctl registry set ghcr.io --blob-chunk 4194304 --blob-max 4194304
+#   regctl image copy "ocidir://image@$DIGEST" "$TARGET:user-FIRST_12_HEX_DIGITS"
 defaults:
   run:
     shell: bash

@@ -3121,6 +3121,35 @@ fn night(max_operations: u64) -> Value {
 }
 
 #[tokio::test]
+async fn the_persons_stop_ends_an_unattended_run_for_every_session() {
+    let fixture = GrantFixture::new(
+        ApprovalAnswer::Session(GrantScope::Provider),
+        SessionGrantConfig::default(),
+    )
+    .await;
+    // Nothing to end is not an error.
+    fixture.broker.end_unattended_run().unwrap();
+    let session = unique_id();
+    let started = fixture.run(&session, "run.start", night(100)).await;
+    assert!(started.ok, "{started:?}");
+
+    fixture.broker.end_unattended_run().unwrap();
+    fixture.broker.revoke_session(&session);
+
+    // A client that comes back does not continue under the run or its budget.
+    let returned = unique_id();
+    let status = fixture.run(&returned, "run.status", json!({})).await;
+    let status = status.data.unwrap();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["end_reason"], "stopped");
+    let calls = fixture.provider.calls.load(Ordering::SeqCst);
+    let held = fixture.call(&returned, "count").await;
+    assert_eq!(held.error.unwrap().code, ErrorCode::PolicyDenied);
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), calls);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_unattended_run_defers_questions_and_never_adds_authority() {
     let fixture = GrantFixture::new(
         ApprovalAnswer::Session(GrantScope::Provider),

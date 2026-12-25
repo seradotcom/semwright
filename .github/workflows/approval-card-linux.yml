@@ -1,4 +1,5 @@
 name: Approval card on Linux displays
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -9,6 +10,7 @@ on:
       - 'crates/approval-surface/**'
       - '.github/workflows/approval-card-linux.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/approval-surface/**'
       - '.github/workflows/approval-card-linux.yml'
@@ -25,7 +27,7 @@ env:
 
 jobs:
   displays:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -42,7 +44,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb xserver-xephyr xwayland weston sway foot grim fonts-dejavu-core
+            xvfb xserver-xephyr xwayland weston sway foot grim fonts-dejavu-core \
+            mutter dbus
       - name: Build
         run: cargo test --locked -p semwright-approval-surface --no-run
       - name: X11
@@ -59,4 +62,14 @@ jobs:
         run: >-
           timeout --signal=TERM --kill-after=5s 120s
           cargo test --locked -p semwright-approval-surface --test xwayland_display
+          -- --ignored --nocapture --test-threads=1
+      - name: GNOME
+        run: >-
+          timeout --signal=TERM --kill-after=5s 120s
+          cargo test --locked -p semwright-approval-surface --test gnome_display
+          -- --ignored --nocapture --test-threads=1
+      - name: Session services that fail
+        run: >-
+          timeout --signal=TERM --kill-after=5s 120s
+          cargo test --locked -p semwright-approval-surface --test session_services
           -- --ignored --nocapture --test-threads=1

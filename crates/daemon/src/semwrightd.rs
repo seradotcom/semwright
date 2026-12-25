@@ -8,11 +8,13 @@ mod host_stdin_custody;
 ))]
 mod private_custody;
 mod recovery;
+mod remote_mcp;
 use clap::Parser;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
 use semwright_daemon::approval_dialog::DesktopDialog;
 use semwright_daemon::client_questions::{ClientQuestions, RoutedApprover};
 use semwright_daemon::console::Console;
+use semwright_daemon::safety::Safety;
 use semwright_daemon::{config, server};
 use semwright_driver_host::DriverProvider;
 use semwright_federation::{
@@ -70,6 +72,16 @@ fn protected_runtime_paths(runtime: &Path, state: &Path, data_root: Option<&Path
         protected.push(root.to_path_buf());
     }
     protected
+}
+
+/// The MCP upstream registry and the folder with bearer tokens of remote upstreams, where
+/// they exist. Both stay out of reach of every filesystem grant.
+fn protected_upstream_paths(registry: &Path) -> Result<Vec<PathBuf>> {
+    let secrets = semwright_federation::remote::secret_directory(registry)?;
+    Ok([registry.to_path_buf(), secrets]
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect())
 }
 
 fn main() {
@@ -183,10 +195,17 @@ async fn run(args: Args) -> Result<()> {
             .cloned()
             .collect::<Vec<_>>();
         upstreams.extend(registry.upstreams.into_iter().filter(|entry| entry.enabled));
+        let remote_upstreams = registry
+            .remote
+            .into_iter()
+            .filter(|entry| entry.enabled)
+            .collect::<Vec<_>>();
         let mut upstream_slugs = BTreeSet::new();
         if upstreams
             .iter()
-            .any(|entry| !upstream_slugs.insert(entry.slug.clone()))
+            .map(|entry| &entry.slug)
+            .chain(remote_upstreams.iter().map(|entry| &entry.slug))
+            .any(|slug| !upstream_slugs.insert(slug.clone()))
         {
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -210,10 +229,8 @@ async fn run(args: Args) -> Result<()> {
         if let Some(path) = &args.config {
             protected.push(path.clone());
         }
-        if let Some(path) = &upstream_registry_path
-            && path.exists()
-        {
-            protected.push(path.clone());
+        if let Some(path) = &upstream_registry_path {
+            protected.extend(protected_upstream_paths(path)?);
         }
         for path in config.plugins.iter().chain(&config.drivers) {
             if path.exists() {
@@ -300,11 +317,15 @@ async fn run(args: Args) -> Result<()> {
             )?))
         };
         let mut questions = None;
+        let mut safety = None;
         let approver: Arc<dyn Approver> = if args.approval_console {
             Arc::new(Console)
         } else if args.approval_dialog {
-            let window: Arc<dyn Approver> = match DesktopDialog::validate() {
-                Ok(()) => Arc::new(DesktopDialog),
+            let window: Arc<dyn Approver> = match desktop_approver() {
+                Ok((approver, controls)) => {
+                    safety = controls;
+                    approver
+                }
                 Err(error) => {
                     tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
                     Arc::new(NoApprover)
@@ -466,7 +487,7 @@ async fn run(args: Args) -> Result<()> {
             }
         }
 
-        if args.fake && !upstreams.is_empty() {
+        if args.fake && !(upstreams.is_empty() && remote_upstreams.is_empty()) {
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
                 "Fake mode cannot launch trusted MCP upstream processes",
@@ -481,6 +502,18 @@ async fn run(args: Args) -> Result<()> {
             )
             .await?;
             broker.mount_provider(provider).await?;
+        }
+        // Remote upstreams connect in the background and reconnect after the server
+        // restarts; an application that is not running never blocks the broker.
+        if let Some(path) = &upstream_registry_path {
+            for upstream in remote_upstreams {
+                recovery_tasks.push(tokio::spawn(remote_mcp::supervise(
+                    broker.clone(),
+                    upstream,
+                    path.clone(),
+                    stop.child_token(),
+                )));
+            }
         }
         // Learned workflows may depend on configured plugins, drivers, or federated MCPs.
         // Restore them only after all owner-configured providers are present in the catalog.
@@ -515,18 +548,25 @@ async fn run(args: Args) -> Result<()> {
             "broker ready; authorization defaults deny side effects"
         );
         #[cfg(target_os = "windows")]
-        let result = server::serve_reserved_windows_endpoint(
+        let result = server::serve_reserved_windows_endpoint_with_safety(
             endpoint,
             broker,
             questions,
+            safety,
             stop.clone(),
             max_sessions,
         )
         .await;
         #[cfg(not(target_os = "windows"))]
-        let result =
-            server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions)
-                .await;
+        let result = server::serve_with_safety(
+            &socket,
+            broker,
+            questions,
+            safety,
+            stop.clone(),
+            max_sessions,
+        )
+        .await;
         stop.cancel();
         for task in recovery_tasks {
             task.abort();
@@ -620,6 +660,72 @@ mod data_root_grant_tests {
             protected_runtime_paths(&runtime, &state, None),
             vec![runtime, state]
         );
+    }
+}
+
+/// The broker's own approval surface. On Windows, a card that never takes focus, with a tray
+/// indicator, pause and a stop shortcut; it falls back to the modal window if the card cannot
+/// start. Elsewhere, the modal approval window.
+type DesktopApprover = (Arc<dyn Approver>, Option<Arc<Safety>>);
+
+fn desktop_approver() -> Result<DesktopApprover> {
+    #[cfg(target_os = "windows")]
+    {
+        let safety = Arc::new(Safety::default());
+        match semwright_daemon::approval_card::windows::start(safety.clone()) {
+            Ok(card) => return Ok((Arc::new(card), Some(safety))),
+            Err(error) => {
+                tracing::warn!(%error, "approval card unavailable; using the approval window");
+            }
+        }
+    }
+    DesktopDialog::validate()?;
+    Ok((Arc::new(DesktopDialog), None))
+}
+
+#[cfg(test)]
+mod upstream_token_grant_tests {
+    use super::*;
+
+    fn confine(path: &Path, protected: &[PathBuf]) -> Result<()> {
+        let mut config = config::Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "test-scope".into(),
+                path: path.to_path_buf(),
+                read: true,
+                write: false,
+            });
+        config::confine_grants(&config, protected)
+    }
+
+    #[test]
+    fn grants_that_reach_stored_tokens_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let base = temp.path().to_path_buf();
+        #[cfg(not(windows))]
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let config_dir = base.join("config");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        semwright_platform_services::private_directory(&config_dir).unwrap();
+        let registry = config_dir.join("mcp-upstreams.toml");
+        assert!(protected_upstream_paths(&registry).unwrap().is_empty());
+
+        // Only the token folder exists, so only it can cause the refusals below.
+        semwright_federation::remote::save_token(&registry, "figma", "s3cret").unwrap();
+        let secrets = semwright_federation::remote::secret_directory(&registry).unwrap();
+        let protected = protected_upstream_paths(&registry).unwrap();
+        assert_eq!(protected, vec![secrets.clone()]);
+
+        for path in [&secrets, &config_dir, &base] {
+            let error = confine(path, &protected).expect_err("the grant reaches the tokens");
+            assert_eq!(error.code, ErrorCode::PolicyDenied, "{}", path.display());
+        }
+        confine(&workspace, &protected).unwrap();
     }
 }
 

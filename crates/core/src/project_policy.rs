@@ -384,6 +384,13 @@ impl ProjectPolicies {
         }
     }
 
+    /// Forget the rules allowed for the task of `session`. Its project and its limit stay.
+    pub fn end_task(&self, session: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.task_rules.remove(session);
+        }
+    }
+
     /// Keep `rule` for `session` only, after the owner chose that on a Semwright surface.
     pub fn allow_for_task(&self, session: &str, rule: Rule) -> Result<()> {
         let mut state = self.state.lock().map_err(poisoned)?;
@@ -1844,6 +1851,19 @@ mod tests {
                 .rules
                 .is_empty()
         );
+        fixture.policies.end_task("s1");
+        let later = decide(
+            &fixture,
+            "s1",
+            Decision::RequireConfirmation,
+            &export,
+            args.clone(),
+        );
+        assert_eq!(later.combined, Decision::RequireConfirmation);
+        fixture
+            .policies
+            .allow_for_task("s1", later.remember.unwrap().rule)
+            .unwrap();
         fixture.policies.revoke_session("s1");
         fixture.policies.bind("s1", "robotgame", None).unwrap();
         let again = decide(&fixture, "s1", Decision::RequireConfirmation, &export, args);
