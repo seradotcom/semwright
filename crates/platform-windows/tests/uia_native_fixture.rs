@@ -774,12 +774,22 @@ async fn interactive_windows_input_pointer_clipboard_and_focus_drift() {
     let (button_x, button_y) = fixture_button_points(hwnd)[0];
     // SAFETY: coordinates are inside the live fixture button.
     unsafe { SetCursorPos(button_x, button_y) }.expect("position cursor over fixture button");
+    let click = json!({"_target":window_target.clone(),"button":"left"});
+    let moved_by_someone_else = backend
+        .execute(&ctx, "pointer.click", &click)
+        .await
+        .expect_err("a pointer this session did not place must not click");
+    assert_eq!(moved_by_someone_else.code, ErrorCode::StaleReference);
     backend
         .execute(
             &ctx,
-            "pointer.click",
-            &json!({"_target":window_target.clone(),"button":"left"}),
+            "pointer.move",
+            &json!({"_target":window_target.clone(),"dx":1,"dy":1}),
         )
+        .await
+        .expect("place the pointer inside the fixture button");
+    backend
+        .execute(&ctx, "pointer.click", &click)
         .await
         .expect("synthetic pointer click");
     tokio::time::sleep(Duration::from_millis(120)).await;

@@ -32,6 +32,34 @@ impl Client {
             .await
             .map(|answer| answer["payload"].as_str().unwrap().to_owned())
     }
+    /// End the chat of `user` in the middle of a minute of work, with the person's stop before or
+    /// after that.
+    async fn leaves_at_work(
+        &self,
+        user: &str,
+        written: impl Fn() -> u64,
+        stopped_first: Option<bool>,
+    ) -> Instant {
+        let session = self.open(user).await;
+        let before = written();
+        let stop = CancellationToken::new();
+        let args = json!({"action":"request","session":session,"payload":"work:600"});
+        let (_, left) = tokio::join!(self.run(user, args, &stop), async {
+            while written() == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop.cancel();
+            if stopped_first == Some(true) {
+                self.provider.stop_user_session(user);
+            }
+            self.provider.end_user_session(user);
+            if stopped_first == Some(false) {
+                self.provider.stop_ending_applications();
+            }
+            Instant::now()
+        });
+        left
+    }
 }
 
 /// Idle applications keep their unsaved change, a short command finishes, a long one is closed at
@@ -87,11 +115,25 @@ pub async fn keeps_applications_open(provider: Arc<DriverProvider>, workspace: &
         assert_eq!(written(), end, "nothing is written after the limit");
         assert!(end < before + 600);
     }
+    // A chat that ends, before the stop or after it, gives the stopped command no more time. Neither
+    // does one whose driver is closed.
+    for (user, stopped_first) in [("gone-chat", Some(true)), ("left-chat", Some(false))] {
+        let stopped = client.leaves_at_work(user, &written, stopped_first).await;
+        tokio::time::sleep_until(stopped + Duration::from_secs(12)).await;
+        let end = written();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(written(), end, "{user}: nothing is written after the limit");
+    }
     let kept = client.ask("quiet-chat", &idle, "unsaved").await.unwrap();
     assert_eq!(kept, "kept");
     let closed = client.ask("busy-chat", &busy, "unsaved").await.unwrap_err();
     assert_eq!(closed.code, ErrorCode::NotFound, "{closed:?}");
     let again = client.open("busy-chat").await;
     client.ask("busy-chat", &again, "hello").await.unwrap();
+    client.leaves_at_work("last-chat", &written, None).await;
     Provider::shutdown(client.provider.as_ref()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let end = written();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(written(), end, "nothing is written without a driver");
 }

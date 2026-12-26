@@ -384,8 +384,8 @@ async fn run(args: Args) -> Result<()> {
         if let Some(window) = &permissions_window {
             window.attach(semwright_daemon::permissions_view::broker_backend(&broker));
         }
-        if let Some(governed) = &config.governed_blender {
-            broker.configure_governed_blender(governed.clone())?;
+        if !config.governed.is_empty() {
+            broker.configure_governed(config.governed.clone())?;
         }
         for path in &config.plugins {
             broker.install_manifest(config::manifest(path)?)?;

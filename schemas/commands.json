@@ -968,16 +968,22 @@
     ]
   },
   {
-    "name": "governed.blender.propose",
+    "name": "governed.propose",
     "version": "1.0",
-    "description": "Run the configured Blender MCP code tool on a shadow copy of a workspace .blend, then express its effect as typed changes plus declared opaque residue. The real file is not modified.",
+    "description": "Run a governed profile's MCP code tool on a shadow copy of a workspace document, then express its effect as typed changes plus declared opaque residue through the profile's effect adapter, or as one whole-document change when the profile has none. The real file is not modified.",
     "input_schema": {
       "type": "object",
       "properties": {
-        "blend": {
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+        },
+        "document": {
           "type": "string",
           "maxLength": 1024,
-          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*$"
         },
         "code": {
           "type": "string",
@@ -986,7 +992,8 @@
         }
       },
       "required": [
-        "blend",
+        "profile",
+        "document",
         "code"
       ],
       "additionalProperties": false
@@ -1002,7 +1009,11 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
         },
-        "blend": {
+        "profile": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "document": {
           "type": "string",
           "maxLength": 1024
         },
@@ -1041,6 +1052,14 @@
           "maximum": 16
         },
         "upstream_result": {},
+        "not_observed": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
         "upstream_result_bytes": {
           "type": "integer",
           "minimum": 0
@@ -1053,7 +1072,8 @@
       "required": [
         "plan_id",
         "plan_digest",
-        "blend",
+        "profile",
+        "document",
         "base_sha256",
         "target_sha256",
         "typed",
@@ -1067,7 +1087,7 @@
       "additionalProperties": false
     },
     "requires": [
-      "governed.blender"
+      "governed"
     ],
     "risk": "mutating",
     "idempotency": "non_idempotent",
@@ -1079,9 +1099,9 @@
     ]
   },
   {
-    "name": "governed.blender.apply",
+    "name": "governed.apply",
     "version": "1.0",
-    "description": "Replay a proposed plan's typed changes on the real .blend through the Blender driver; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.",
+    "description": "Replay a proposed plan's typed changes on the real document through the profile's effect adapter; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1111,7 +1131,11 @@
           "type": "string",
           "pattern": "^[0-9a-f]{32}$"
         },
-        "blend": {
+        "profile": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "document": {
           "type": "string",
           "maxLength": 1024
         },
@@ -1125,6 +1149,14 @@
         "persisted": {
           "type": "boolean"
         },
+        "changed_on_save": {
+          "type": "array",
+          "maxItems": 17,
+          "items": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
         "dropped_opaque": {
           "type": "array",
           "maxItems": 1024,
@@ -1133,20 +1165,30 @@
             "additionalProperties": true,
             "maxProperties": 16
           }
+        },
+        "route_fidelity": {
+          "type": "string",
+          "enum": [
+            "typed_after_shadow",
+            "bulk_after_shadow",
+            "opaque_adopt"
+          ]
         }
       },
       "required": [
         "plan_id",
-        "blend",
+        "profile",
+        "document",
         "applied",
         "verified",
         "persisted",
-        "dropped_opaque"
+        "dropped_opaque",
+        "route_fidelity"
       ],
       "additionalProperties": false
     },
     "requires": [
-      "governed.blender"
+      "governed"
     ],
     "risk": "mutating",
     "idempotency": "non_idempotent",
@@ -1158,9 +1200,9 @@
     ]
   },
   {
-    "name": "governed.blender.adopt",
+    "name": "governed.adopt",
     "version": "1.0",
-    "description": "Replace the real .blend with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.",
+    "description": "Replace the real document with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1186,7 +1228,11 @@
           "type": "string",
           "pattern": "^[0-9a-f]{32}$"
         },
-        "blend": {
+        "profile": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "document": {
           "type": "string",
           "maxLength": 1024
         },
@@ -1205,19 +1251,29 @@
             "additionalProperties": true,
             "maxProperties": 16
           }
+        },
+        "route_fidelity": {
+          "type": "string",
+          "enum": [
+            "typed_after_shadow",
+            "bulk_after_shadow",
+            "opaque_adopt"
+          ]
         }
       },
       "required": [
         "plan_id",
-        "blend",
+        "profile",
+        "document",
         "adopted_sha256",
         "verified",
-        "opaque"
+        "opaque",
+        "route_fidelity"
       ],
       "additionalProperties": false
     },
     "requires": [
-      "governed.blender"
+      "governed"
     ],
     "risk": "destructive",
     "idempotency": "non_idempotent",
@@ -1229,9 +1285,9 @@
     ]
   },
   {
-    "name": "governed.blender.discard",
+    "name": "governed.discard",
     "version": "1.0",
-    "description": "Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the shadow directory.",
+    "description": "Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the profile's shadow directory.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1269,7 +1325,7 @@
       "additionalProperties": false
     },
     "requires": [
-      "governed.blender"
+      "governed"
     ],
     "risk": "mutating",
     "idempotency": "idempotent",
@@ -6348,7 +6404,7 @@
   {
     "name": "pointer.click",
     "version": "1.0",
-    "description": "Click the current pointer position; requires an explicit live window reference.",
+    "description": "Click the current pointer position; requires an explicit live window reference. On Windows the pointer must still be where an earlier pointer.move, pointer.click_at or pointer.drag of the same session left it.",
     "input_schema": {
       "type": "object",
       "properties": {

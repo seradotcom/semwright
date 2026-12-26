@@ -18,8 +18,23 @@ mod places;
 const APPS: [&str; 3] = ["blender", "godot", "libreoffice"];
 /// The read-only commands of the drivers that say what a change reaches and where.
 const BLENDER_OUTSIDE: &str = "driver.blender.semantic.outside";
+const BLENDER_STILL_OPENS: &str = "driver.blender.file.still_opens";
+/// The commands that put the scene in the place of a file that others work with.
+const BLENDER_SAVES: [&str; 2] = [
+    "driver.blender.file.save",
+    "driver.blender.file.save_current",
+];
 const GODOT_SESSIONS: &str = "driver.godot.session.list";
 const GODOT_PROJECT: &str = "driver.godot.project.inspect";
+/// Opens the question about a change outside the part. The part follows, as JSON strings.
+pub const PART_OUTSIDE: &str = "This changes something outside ";
+/// Opens the same question when nothing can tell what the change reaches.
+pub const PART_UNKNOWN: &str = "Semwright cannot tell whether this stays inside ";
+/// Opens the question about a save that could leave a file nobody can open. The path follows, as
+/// a JSON string.
+pub const SAVE_TOO_HEAVY: &str = "The scene got too heavy: a second Blender could not open and play it in 25 seconds. If it is saved, ";
+/// Opens the same question when the check could not be made.
+pub const SAVE_NOT_TRIED: &str = "Semwright could not try whether ";
 
 /// Whether a command changes a document through the program's own window, or ends the program.
 /// Moving a window or bringing it to the front changes nothing in it.
@@ -47,6 +62,8 @@ enum Works {
     InWindow,
     /// In the application these names stand for.
     In(Vec<String>),
+    /// In the application of the governed profile the request names, or of its plan.
+    Governed,
     /// Nothing the broker knows says where.
     Unknown,
 }
@@ -76,14 +93,14 @@ fn works(descriptor: &CommandDescriptor, metadata: &Metadata, processes: &[Strin
                 .collect(),
         ),
         SourceKind::Builtin if works_a_window(name) => Works::InWindow,
-        // These change the .blend itself, by a copy over it or through other commands.
+        // These change a governed document, by a copy over it or through other commands.
         SourceKind::Builtin
             if matches!(
                 name,
-                "governed.blender.adopt" | "governed.blender.apply" | "governed.blender.propose"
+                "governed.adopt" | "governed.apply" | "governed.propose"
             ) =>
         {
-            Works::In(vec!["blender".into()])
+            Works::Governed
         }
         SourceKind::Builtin => metadata
             .app
@@ -158,7 +175,7 @@ fn question(part: &BTreeSet<String>, answer: Option<&Outside>) -> Option<String>
     let part = quoted(part);
     let Some(answer) = answer.filter(|answer| answer.known) else {
         return Some(format!(
-            "Semwright cannot tell whether this stays inside {part}, the part this task was given."
+            "{PART_UNKNOWN}{part}, the part this task was given."
         ));
     };
     if answer.count == 0 && answer.outside.is_empty() {
@@ -182,8 +199,20 @@ fn question(part: &BTreeSet<String>, answer: Option<&Outside>) -> Option<String>
         named.push_str(&format!("; and {more} more"));
     }
     Some(format!(
-        "This changes something outside {part}, the part this task was given: {named}."
+        "{PART_OUTSIDE}{part}, the part this task was given: {named}."
     ))
+}
+
+/// The question about a save that stays inside the part, or `None` when the project still opens.
+/// The path comes from the request and is not trusted.
+fn save_question(path: &Value, answer: &Value) -> Option<String> {
+    match answer["still_opens"].as_str() {
+        Some("yes") => None,
+        Some("no") => Some(format!("{SAVE_TOO_HEAVY}{path} may not open any more.")),
+        _ => Some(format!(
+            "{SAVE_NOT_TRIED}{path} would still open after this save."
+        )),
+    }
 }
 
 impl Broker {
@@ -228,6 +257,7 @@ impl Broker {
         &self,
         session: &str,
         descriptor: &CommandDescriptor,
+        args: &Value,
         metadata: &Metadata,
         reference: Option<&Reference>,
         provider: Option<&ProviderLease>,
@@ -251,6 +281,13 @@ impl Broker {
             Works::Unknown => None,
             Works::In(names) => Some(names),
             Works::InWindow => self.window_program(reference).await.map(|name| vec![name]),
+            // A profile without an adapter, or with one that names no application that has parts,
+            // cannot be placed, so every part is asked about.
+            Works::Governed => self
+                .governed()
+                .and_then(|governed| governed.application(args))
+                .filter(|app| APPS.iter().any(|known| names_app(known, app)))
+                .map(|app| vec![app]),
         };
         Ok(APPS
             .into_iter()
@@ -363,7 +400,14 @@ impl Broker {
         provider: Option<&ProviderLease>,
     ) -> Result<Option<String>> {
         let Some((app, part)) = self
-            .part_of(&context.session, descriptor, metadata, reference, provider)
+            .part_of(
+                &context.session,
+                descriptor,
+                args,
+                metadata,
+                reference,
+                provider,
+            )
             .await?
         else {
             return Ok(None);
@@ -388,7 +432,23 @@ impl Broker {
                     })?
             }
         };
-        Ok(question(&part, answer.as_ref()))
+        if let Some(question) = question(&part, answer.as_ref()) {
+            return Ok(Some(question));
+        }
+        if app != "blender" || !BLENDER_SAVES.contains(&descriptor.name.as_str()) {
+            return Ok(None);
+        }
+        // A scene can be saved in a second and still be too heavy for anybody to open. A driver
+        // that cannot try it leaves the owner to decide.
+        let mut request = json!({"path":args["path"]});
+        if let Some(replace) = args.get("replace") {
+            request["replace"] = replace.clone();
+        }
+        let answer = self
+            .ask_driver(context, descriptor, provider, BLENDER_STILL_OPENS, &request)
+            .await?
+            .unwrap_or_default();
+        Ok(save_question(&args["path"], &answer))
     }
 }
 
@@ -429,7 +489,7 @@ mod tests {
             "artifact.handoff",
             "clipboard.write",
             "filesystem.write",
-            "governed.blender.discard",
+            "governed.discard",
             "notifications.send",
             "permissions.revoke",
             "plugin.install",
@@ -472,6 +532,7 @@ mod tests {
                         || name.starts_with("project."),
                     "{name} changes something and a part does not look at it"
                 ),
+                Works::Governed => assert!(name.starts_with("governed."), "{name}"),
                 Works::Unknown => panic!("{name}"),
             }
         }

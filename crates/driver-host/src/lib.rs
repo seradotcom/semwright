@@ -4869,6 +4869,14 @@ impl DriverProvider {
         }
     }
 
+    /// The same for application processes whose user sessions are already over and that are still
+    /// working before they end.
+    pub fn stop_ending_applications(&self) {
+        if let ProtocolIo::V2(io) = &self.io {
+            io.tool_sessions.stop_ending();
+        }
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }

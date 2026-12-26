@@ -9,6 +9,7 @@ mod jobs;
 mod project_graph;
 pub mod project_policy;
 pub use desktop_hold::{DesktopHold, waits_for_person};
+pub use parts::{PART_OUTSIDE, PART_UNKNOWN, SAVE_NOT_TRIED, SAVE_TOO_HEAVY};
 pub use project_graph::RebuildCatalogSnapshot;
 mod native_reads;
 mod operation_permits;
@@ -164,10 +165,10 @@ pub struct Approval {
     pub shown: ApprovalShown,
 }
 /// Opens the question about a write that would replace a file the agent did not write.
-const REPLACE_NOTICE: &str =
+pub const REPLACE_NOTICE: &str =
     "This replaces a file that already exists. Its current contents will be lost.";
 /// Follows [`REPLACE_NOTICE`] when nothing can tell whether the file changes meanwhile.
-const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
+pub const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
 /// Builtin commands that can only stop something or give up authority. They run also when the
 /// record of changes is full: refusing them would leave more going on, not less.
 const STOPPING_COMMANDS: [&str; 8] = [
@@ -497,7 +498,7 @@ pub struct Broker {
     first_run_questions: StdMutex<BTreeMap<String, usize>>,
     /// The part of an application's document each session was given.
     parts: StdMutex<parts::Parts>,
-    governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
+    governed_profiles: StdRwLock<Option<Arc<governed::GovernedController>>>,
     /// The exact file copies the owner approved by adopting a governed plan, by session.
     approved_handoffs: StdMutex<Vec<(String, Value)>>,
     unattended: StdMutex<unattended::Unattended>,
@@ -572,7 +573,7 @@ impl Broker {
             project_setup: StdRwLock::new(None),
             first_run_questions: StdMutex::new(BTreeMap::new()),
             parts: StdMutex::new(parts::Parts::default()),
-            governed_blender: StdRwLock::new(None),
+            governed_profiles: StdRwLock::new(None),
             approved_handoffs: StdMutex::default(),
             unattended: StdMutex::new(unattended::Unattended::default()),
             desktop_locked: StdRwLock::new(None),
@@ -1056,6 +1057,10 @@ impl Broker {
         self.release_session(session);
         self.for_each_driver(|driver| driver.stop_user_session(session));
     }
+    /// The same limit for applications that are still working although their session is over.
+    pub fn stop_ending_applications(&self) {
+        self.for_each_driver(|driver| driver.stop_ending_applications());
+    }
     fn for_each_driver(&self, act: impl Fn(&semwright_driver_host::DriverProvider)) {
         if let Ok(catalog) = self.registry.read() {
             for lease in catalog.providers.values() {
@@ -1274,38 +1279,43 @@ impl Broker {
         }
         Ok(())
     }
-    pub fn configure_governed_blender(
-        &self,
-        config: governed::GovernedBlenderConfig,
-    ) -> Result<()> {
-        if !self
-            .policy
-            .config()
-            .filesystem
-            .iter()
-            .any(|root| root.name == config.root && root.read && root.write)
-        {
+    pub fn configure_governed(&self, profiles: Vec<governed::GovernedProfileConfig>) -> Result<()> {
+        let service = Arc::new(governed::GovernedController::new(profiles)?);
+        let filesystem = &self.policy.config().filesystem;
+        if let Some(profile) = service.profiles().find(|profile| {
+            !filesystem
+                .iter()
+                .any(|root| root.name == profile.root && root.read && root.write)
+        }) {
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
-                "Governed Blender root must be a readable and writable filesystem grant",
+                format!(
+                    "Governed profile {} root must be a readable and writable filesystem grant",
+                    profile.name
+                ),
             ));
         }
-        let service = Arc::new(governed::GovernedBlender::new(config)?);
+        service.check_folders(|root| {
+            filesystem
+                .iter()
+                .find(|grant| grant.name == root)
+                .map(|grant| grant.path.clone())
+        })?;
         let mut state = self
-            .governed_blender
+            .governed_profiles
             .write()
             .map_err(|_| Error::new(ErrorCode::Internal, "Governed service lock poisoned"))?;
         if state.is_some() {
             return Err(Error::new(
                 ErrorCode::Conflict,
-                "Governed Blender service already configured",
+                "Governed profiles already configured",
             ));
         }
         *state = Some(service);
         Ok(())
     }
-    fn governed(&self) -> Option<Arc<governed::GovernedBlender>> {
-        self.governed_blender
+    fn governed(&self) -> Option<Arc<governed::GovernedController>> {
+        self.governed_profiles
             .read()
             .ok()
             .and_then(|state| state.as_ref().cloned())
@@ -2462,12 +2472,12 @@ impl Broker {
             audit.decision("deny");
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
-                "This upstream tool runs code in a live Blender session; use governed.blender.propose, which runs it on a shadow copy",
+                "This upstream tool runs code in a live application session; use governed.propose, which runs it on a shadow copy",
             ));
         }
         // Governed commands only orchestrate nested broker calls, each with its own policy,
         // approval and audit pass, so no gate is held across them.
-        if request.command.starts_with("governed.blender.") {
+        if request.command.starts_with("governed.") {
             *selected = "core".into();
             audit.backend(selected);
             audit.executed_provider("semwright-core", None);
@@ -2478,21 +2488,29 @@ impl Broker {
                 ));
             }
             let governed = self.governed().ok_or_else(|| {
-                Error::unavailable("Governed Blender is not configured by the owner")
+                Error::unavailable("No governed profile is configured by the owner")
             })?;
             let executor = self.session_executor(session);
             let output = match request.command.as_str() {
-                "governed.blender.propose" => {
+                "governed.propose" => {
+                    governed.check_folders_exist(&request.args, |root| {
+                        self.policy
+                            .config()
+                            .filesystem
+                            .iter()
+                            .find(|grant| grant.name == root)
+                            .map(|grant| grant.path.clone())
+                    })?;
                     governed
                         .propose(&executor, session, &request.args, cancellation)
                         .await?
                 }
-                "governed.blender.apply" => {
+                "governed.apply" => {
                     governed
                         .apply(&executor, session, &request.args, cancellation)
                         .await?
                 }
-                "governed.blender.adopt" => {
+                "governed.adopt" => {
                     // The copies it makes are of files, so a part is asked about here. The tool
                     // that proposes and the command that applies are asked about on their own.
                     let part_question = self
@@ -2580,7 +2598,7 @@ impl Broker {
                     drop(approved);
                     adopted?
                 }
-                "governed.blender.discard" => governed.discard(session, &request.args)?,
+                "governed.discard" => governed.discard(session, &request.args)?,
                 _ => {
                     return Err(Error::new(
                         ErrorCode::Unsupported,
@@ -2923,6 +2941,15 @@ impl Broker {
                 audit.decision("allow_under_grant");
                 covered_by = Some(grant.clone());
             } else {
+                // On the card the person answers with the mouse, so the pointer would end on the
+                // button and the host would refuse the click. Nobody is asked for nothing.
+                if hold.is_some() && request.command == "pointer.click" {
+                    audit.decision("deny");
+                    return Err(Error::new(
+                        ErrorCode::StaleReference,
+                        "Answering a question about this click would move the pointer, so it was not asked; use pointer.click_at, which carries its position",
+                    ));
+                }
                 let escalation = match &authorization {
                     Authorization::Escalated {
                         grant,

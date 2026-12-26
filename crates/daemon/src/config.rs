@@ -38,9 +38,10 @@ pub struct Config {
     /// Trusted executables explicitly selected by the owner. Tool calls remain policy-gated.
     #[serde(default)]
     pub trusted_mcp_stdio_upstreams: Vec<StdioUpstreamConfig>,
-    /// Owner opt-in to govern a code-running Blender MCP tool through shadow copies.
+    /// Owner opt-in to govern code-running MCP tools through shadow copies, one `[[governed]]`
+    /// table per application profile.
     #[serde(default)]
-    pub governed_blender: Option<semwright_core::governed::GovernedBlenderConfig>,
+    pub governed: Vec<semwright_core::governed::GovernedProfileConfig>,
     #[serde(default)]
     pub plugins: Vec<PathBuf>,
     #[serde(default)]
@@ -86,7 +87,7 @@ impl Default for Config {
             blender_socket: None,
             blender_endpoint: None,
             trusted_mcp_stdio_upstreams: vec![],
-            governed_blender: None,
+            governed: Vec::new(),
             plugins: vec![],
             drivers: vec![],
             driver_network: false,
@@ -795,32 +796,56 @@ search_path = true
     }
 
     #[test]
-    fn governed_blender_configuration_is_explicit_and_strict() {
+    fn governed_profiles_are_explicit_and_strict() {
         let parsed: Config = toml::from_str(
             r#"
-[governed_blender]
+[[governed]]
+name = "blender"
 tool = "mcp.blender.execute_blender_code_for_cli"
 code_argument = "code"
 path_argument = "blend_file"
 denied_tools = ["mcp.blender.execute_blender_code"]
 root = "blender_workspace"
 upstream_shadow_directory = "/workspace/shadow"
+document_suffix = ".blend"
+semantic_type = "model/3d"
+media_type = "application/x-blender"
+adapter = "driver.blender"
+
+[[governed]]
+name = "notes"
+tool = "mcp.notes.run"
+code_argument = "script"
+path_argument = "file"
+root = "notes_workspace"
+upstream_shadow_directory = "/workspace/shadow"
+document_suffix = ".txt"
 "#,
         )
         .unwrap();
-        let governed = parsed.governed_blender.unwrap();
-        assert_eq!(governed.shadow_directory, "semwright-shadow");
-        assert_eq!(governed.frozen_directory, "semwright-frozen");
-        assert!(governed.validate().is_ok());
+        assert_eq!(parsed.governed.len(), 2);
+        let blender = &parsed.governed[0];
+        assert_eq!(blender.shadow_directory, "semwright-shadow");
+        assert_eq!(blender.frozen_directory, "semwright-frozen");
+        assert_eq!(blender.adapter.as_deref(), Some("driver.blender"));
+        assert!(parsed.governed[1].adapter.is_none());
+        assert!(
+            parsed
+                .governed
+                .iter()
+                .all(|profile| profile.validate().is_ok())
+        );
         assert!(
             toml::from_str::<Config>(
                 r#"
-[governed_blender]
+[[governed]]
+name = "blender"
 tool = "mcp.blender.run"
 code_argument = "code"
 path_argument = "blend_file"
 root = "blender_workspace"
 upstream_shadow_directory = "/workspace/shadow"
+document_suffix = ".blend"
 apply_without_approval = true
 "#
             )
