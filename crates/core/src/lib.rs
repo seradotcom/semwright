@@ -2,6 +2,7 @@
 pub mod audit;
 mod catalog;
 mod declines;
+mod effect_summary;
 pub mod governed;
 mod jobs;
 mod project_graph;
@@ -2826,18 +2827,28 @@ impl Broker {
                         unattended::START_NOTICE,
                         confirmation_summary(&request.command, &request.args)
                     )
-                } else if let Some(file) = existing.as_ref().filter(|file| !file.own) {
-                    let unseen = if file.unseen {
-                        format!(" {UNSEEN_NOTICE}")
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "{REPLACE_NOTICE}{unseen} {}",
-                        confirmation_summary(&request.command, &request.args)
-                    )
                 } else {
-                    confirmation_summary(&request.command, &request.args)
+                    let changes = if request.command == effect_summary::EFFECT_APPLY {
+                        // The owner reads the changes by datablock, not the operation list.
+                        effect_summary::apply_summary(&request.args).unwrap_or_else(|| {
+                            confirmation_summary(&request.command, &request.args)
+                        })
+                    } else {
+                        confirmation_summary(&request.command, &request.args)
+                    };
+                    match existing.as_ref().filter(|file| !file.own) {
+                        // Replacing a file the session did not make is said first, whatever the
+                        // changes are.
+                        Some(file) => {
+                            let unseen = if file.unseen {
+                                format!(" {UNSEEN_NOTICE}")
+                            } else {
+                                String::new()
+                            };
+                            format!("{REPLACE_NOTICE}{unseen} {changes}")
+                        }
+                        None => changes,
+                    }
                 };
                 if displayed_summary_len(&summary) > MAX_APPROVAL_SUMMARY_CHARS {
                     audit.decision("deny");
