@@ -4,11 +4,13 @@
 //! are waiting. Like the approval window, the card belongs to the broker: no client or agent
 //! can see or answer it, and only real mouse clicks press its buttons (the desktop surface
 //! enforces that). The person's stop declines every question at once.
+use crate::project_card::{FIRST_RUN_BUTTONS, first_run_choice, first_run_question};
 use crate::{
-    approval_dialog::{answer, buttons, choice_for_label, describe, session_note},
+    approval_dialog::{answer, buttons, choice_for_label, describe, offer_notes},
     safety::{Safety, waits_for_person},
 };
 use async_trait::async_trait;
+use semwright_core::project_policy::{FirstRun, ProjectIntro, ProjectSetup};
 use semwright_core::{Approval, ApprovalAnswer, Approver};
 use semwright_types::{Error, ErrorCode, Result};
 use std::{
@@ -69,10 +71,7 @@ impl Presses {
 /// The card text: what is asked, what the session option covers, and when it expires.
 pub fn card_question(approval: &Approval) -> (String, String) {
     let (heading, mut body) = describe(approval);
-    if let Some(offer) = &approval.grant_offer {
-        body.push_str("\n\n");
-        body.push_str(&session_note(offer));
-    }
+    body.push_str(&offer_notes(approval, &buttons(approval)));
     body.push_str(&format!(
         "\n\nThe agent waits for your answer and Semwright holds its own desktop control. No answer within {} minutes declines.",
         CARD_TIMEOUT.as_secs() / 60
@@ -158,19 +157,28 @@ impl CardApprover {
     }
 }
 
-#[async_trait]
-impl Approver for CardApprover {
-    async fn approve(
+/// How one shown card ended.
+enum Ended {
+    Pressed(&'static str),
+    Stopped,
+}
+
+impl CardApprover {
+    /// Wait for this question's turn, show it, and return the label the person pressed, or
+    /// `Stopped` when they stopped all agent work. `on_shown` runs once the card is visible.
+    async fn ask(
         &self,
-        approval: Approval,
-        cancellation: CancellationToken,
-    ) -> Result<ApprovalAnswer> {
+        heading: &str,
+        body: &str,
+        labels: &[&'static str],
+        cancellation: &CancellationToken,
+        stop: &CancellationToken,
+        on_shown: impl FnOnce(),
+    ) -> Result<Ended> {
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
         let counted = self.safety.approval_waiting();
-        let holds_desktop = waits_for_person(&approval.command, approval.risk);
-        let stop = self.safety.stop_token();
         // Wait for this question's turn. The semaphore is fair, so questions are shown in the
         // order they arrived.
         let permit = {
@@ -180,15 +188,12 @@ impl Approver for CardApprover {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(cancelled()),
-                _ = stop.cancelled() => return Ok(ApprovalAnswer::Declined),
+                _ = stop.cancelled() => return Ok(Ended::Stopped),
                 permit = self.turn.acquire() => permit
                     .map_err(|_| Error::new(ErrorCode::Internal, "Approval queue closed"))?,
             }
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let offered = approval.grant_offer.is_some();
-        let labels = buttons(&approval);
-        let (heading, body) = card_question(&approval);
         let pressed = self.presses.expect(id);
         if let Ok(mut shown) = self.shown.lock() {
             *shown = Some(id);
@@ -196,31 +201,54 @@ impl Approver for CardApprover {
         let shown = Shown { approver: self, id };
         self.surface.show(
             id,
-            &heading,
-            &body,
-            &labels,
+            heading,
+            body,
+            labels,
             self.queued.load(Ordering::Acquire),
         );
-        // Recorded in the operation's audit record: the card is on screen now, not just queued.
-        approval.shown.mark("window");
+        on_shown();
         let outcome = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(cancelled()),
-            _ = stop.cancelled() => Ok(ApprovalAnswer::Declined),
+            _ = stop.cancelled() => Ok(Ended::Stopped),
             _ = tokio::time::sleep(self.timeout) => Err(Error::new(
                 ErrorCode::ConsentRequired,
                 "Approval expired before dispatch",
             )),
             index = pressed => Ok(match index.ok().and_then(|index| labels.get(index)) {
-                Some(label) => answer(choice_for_label(label), offered),
-                None => ApprovalAnswer::Declined,
+                Some(label) => Ended::Pressed(label),
+                None => Ended::Stopped,
             }),
         };
         drop((shown, permit, counted));
-        let answer = outcome?;
+        outcome
+    }
+}
+
+#[async_trait]
+impl Approver for CardApprover {
+    async fn approve(
+        &self,
+        approval: Approval,
+        cancellation: CancellationToken,
+    ) -> Result<ApprovalAnswer> {
+        let stop = self.safety.stop_token();
+        let labels = buttons(&approval);
+        let (heading, body) = card_question(&approval);
+        // Recorded in the operation's audit record: the card is on screen, not just queued.
+        let ended = self
+            .ask(&heading, &body, &labels, &cancellation, &stop, || {
+                approval.shown.mark("window")
+            })
+            .await?;
+        let answer = match ended {
+            Ended::Pressed(label) => answer(choice_for_label(label), &approval),
+            Ended::Stopped => ApprovalAnswer::Declined,
+        };
         // The person kept using the computer while the card waited, or paused the agent. An
         // approved desktop action waits for them again instead of running over them.
-        if holds_desktop && answer != ApprovalAnswer::Declined {
+        if answer != ApprovalAnswer::Declined && waits_for_person(&approval.command, approval.risk)
+        {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => return Ok(ApprovalAnswer::Declined),
@@ -228,6 +256,36 @@ impl Approver for CardApprover {
             }
         }
         Ok(answer)
+    }
+}
+
+#[async_trait]
+impl ProjectSetup for CardApprover {
+    async fn first_run(
+        &self,
+        intro: ProjectIntro,
+        cancellation: CancellationToken,
+    ) -> Result<FirstRun> {
+        let stop = self.safety.stop_token();
+        let (heading, mut body) = first_run_question(&intro);
+        body.push_str(&format!(
+            "\n\nThe agent waits for your choice. No answer within {} minutes declines.",
+            CARD_TIMEOUT.as_secs() / 60
+        ));
+        let ended = self
+            .ask(
+                &heading,
+                &body,
+                &FIRST_RUN_BUTTONS,
+                &cancellation,
+                &stop,
+                || {},
+            )
+            .await?;
+        Ok(match ended {
+            Ended::Pressed(label) => first_run_choice(label),
+            Ended::Stopped => FirstRun::Declined,
+        })
     }
 }
 
@@ -446,6 +504,68 @@ mod tests {
                 "hide 2".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn first_run_waits_its_turn_and_returns_only_the_choice() {
+        let (surface, presses, _, approver) = setup(CARD_TIMEOUT);
+        let question = spawn(
+            &approver,
+            approval("a.first", false),
+            CancellationToken::new(),
+        );
+        settle().await;
+        let setup_card = {
+            let approver = approver.clone();
+            tokio::spawn(async move {
+                approver
+                    .first_run(
+                        ProjectIntro {
+                            id: "robot-game".into(),
+                            name: "RobotGame".into(),
+                            root: "C:\\Users\\user\\RobotGame".into(),
+                            driver_apps: vec!["blender".into()],
+                        },
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        settle().await;
+        presses.pressed(1, 1);
+        assert_eq!(question.await.unwrap().unwrap(), ApprovalAnswer::Declined);
+        settle().await;
+        presses.pressed(2, 0);
+        assert_eq!(setup_card.await.unwrap().unwrap(), FirstRun::StartWorking);
+        assert!(surface.lines().contains(&format!(
+            "show 2 Let agents work in this folder? [{}|{}|{DECLINE}] +0",
+            crate::project_card::START_WORKING,
+            crate::project_card::SET_UP,
+        )));
+    }
+
+    #[tokio::test]
+    async fn stop_declines_a_first_run_card() {
+        let (_, _, safety, approver) = setup(CARD_TIMEOUT);
+        let setup_card = {
+            let approver = approver.clone();
+            tokio::spawn(async move {
+                approver
+                    .first_run(
+                        ProjectIntro {
+                            id: "p".into(),
+                            name: "P".into(),
+                            root: "C:\\Users\\user\\P".into(),
+                            driver_apps: Vec::new(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        settle().await;
+        safety.stop();
+        assert_eq!(setup_card.await.unwrap().unwrap(), FirstRun::Declined);
     }
 
     #[tokio::test]

@@ -90,6 +90,20 @@ fn curated_capabilities() -> Result<Vec<Capability>> {
         descriptor.name = format!("driver.{}", descriptor.name);
         descriptor.requires = vec![DRIVER_SCOPE.into()];
         descriptor.backends = vec![DRIVER_SCOPE.into()];
+        // The add-on opens over the scene a person may be working on, and saves what they have not
+        // saved in it. This Blender belongs to the session alone, so opening can only replace what
+        // the session itself did not save, and saving only writes what the session did.
+        if descriptor.name == "driver.blender.file.open" {
+            descriptor.description = "Open a workspace .blend in this session's own Blender, without scripts. Unsaved changes of the session are discarded.".into();
+        }
+        if matches!(
+            descriptor.name.as_str(),
+            "driver.blender.file.open" | "driver.blender.file.save_current"
+        ) {
+            descriptor.risk = Risk::Mutating;
+            descriptor.idempotency = Idempotency::Idempotent;
+            descriptor.interactive_consent = false;
+        }
         let object_type = descriptor
             .name
             .split('.')
@@ -104,7 +118,9 @@ fn curated_capabilities() -> Result<Vec<Capability>> {
             .unwrap_or_default();
         let mut tags = vec!["blender".into(), "native".into(), "curated".into()];
         match descriptor.name.as_str() {
-            "driver.blender.file.save" | "driver.blender.export.glb" => {
+            "driver.blender.file.save"
+            | "driver.blender.file.save_current"
+            | "driver.blender.export.glb" => {
                 tags.push(semwright_driver_sdk::artifact_output_tag("model/3d")?)
             }
             "driver.blender.render" => {
@@ -3197,6 +3213,29 @@ mod tests {
         assert_eq!(replace.descriptor.risk, Risk::Destructive);
         assert_eq!(replace.descriptor.idempotency, Idempotency::Idempotent);
         assert!(replace.descriptor.risk.sensitive());
+    }
+
+    #[test]
+    fn only_in_its_own_blender_a_session_opens_and_saves_without_asking_every_time() {
+        let rows: Vec<CommandDescriptor> = serde_json::from_str(LEGACY_DESCRIPTORS).unwrap();
+        for (name, asks_every_time) in [
+            ("blender.file.open", false),
+            ("blender.file.save_current", false),
+            ("blender.file.save", true),
+        ] {
+            // The Blender a person has open.
+            let theirs = rows.iter().find(|row| row.name == name).unwrap();
+            assert_eq!(theirs.risk, Risk::Destructive, "{name}");
+            assert!(theirs.interactive_consent, "{name}");
+            let own = capability(&format!("driver.{name}")).unwrap().descriptor;
+            let risk = if asks_every_time {
+                Risk::Destructive
+            } else {
+                Risk::Mutating
+            };
+            assert_eq!(own.risk, risk, "driver.{name}");
+            assert_eq!(own.interactive_consent, asks_every_time, "driver.{name}");
+        }
     }
 
     #[test]
