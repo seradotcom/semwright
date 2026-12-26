@@ -1,0 +1,45 @@
+name: Hosted installer scripts
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'scripts/install/**'
+      - 'tests/python/test_windows_installer.py'
+      - '.github/workflows/installer-scripts.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/install/**'
+      - 'tests/python/test_windows_installer.py'
+      - '.github/workflows/installer-scripts.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: installer-scripts-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  windows:
+    name: Windows installer contracts
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run the Windows installer against a stand-in CLI
+        run: |
+          python - <<'PY'
+          import re, subprocess, sys
+          result = subprocess.run([sys.executable, "-m", "unittest", "-v",
+                                   "tests.python.test_windows_installer"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, encoding="utf-8", errors="replace")
+          print(result.stdout, flush=True)
+          if result.returncode or not re.search(r"^Ran 2 tests in ", result.stdout, re.MULTILINE) \
+                  or not re.search(r"^OK$", result.stdout, re.MULTILINE):
+              raise SystemExit("Expected two passing Windows installer contracts")
+          PY
