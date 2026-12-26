@@ -48,6 +48,15 @@ class CiAffectedAreasTests(unittest.TestCase):
         self.assertTrue(areas["runtime_tools"])
         self.assertTrue(areas["native_figma"])
 
+    def test_effect_crates_run_the_core_gate(self):
+        # The governed profiles and the native drivers build on these crates,
+        # so a change in them alone must still be compiled and tested.
+        for path in (
+            "crates/effect-governance/src/governed.rs",
+            "crates/effect-conformance/src/lib.rs",
+        ):
+            self.assertTrue(MODULE.classify([path])["core_rust"], path)
+
     def test_lockfile_change_runs_dependency_and_core_gates(self):
         areas = MODULE.classify(["Cargo.lock"])
         self.assertTrue(areas["core_rust"])
