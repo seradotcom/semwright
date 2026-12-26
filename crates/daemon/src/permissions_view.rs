@@ -706,7 +706,7 @@ pub fn never_text(never: &Never) -> String {
         Never::Delete => "Never delete".into(),
         Never::Overwrite => "Never overwrite existing files".into(),
         Never::OutsideProject => "Never leave the project folder".into(),
-        Never::Publish => "Never publish or send outside".into(),
+        Never::Publish => "Never publish".into(),
         Never::RunCode => "Never run code".into(),
         Never::Install => "Never install extensions".into(),
         Never::Clipboard => "Never use the clipboard".into(),
@@ -715,10 +715,43 @@ pub fn never_text(never: &Never) -> String {
     }
 }
 
+/// What a negative rule can promise: the same as the row about the same thing.
+fn never_guarantee(never: &Never) -> Guarantee {
+    match never {
+        Never::Clipboard => row_guarantee(&RowKey::Effect(Effect::Clipboard)),
+        Never::App(app) => row_guarantee(&RowKey::Edit(Some(app.clone()))),
+        Never::Command(command)
+            if [
+                "ui.",
+                "input.",
+                "pointer.",
+                "screen.",
+                "clipboard.",
+                "window.",
+            ]
+            .iter()
+            .any(|family| command.starts_with(family)) =>
+        {
+            Guarantee::VisualInteraction
+        }
+        Never::Delete
+        | Never::Overwrite
+        | Never::OutsideProject
+        | Never::Publish
+        | Never::RunCode
+        | Never::Install
+        | Never::Command(_) => Guarantee::TypedOperation,
+    }
+}
+
 fn never_line(policy: &ProjectPolicy, never: Never) -> Line {
     let on = policy.never.contains(&never);
     Line {
-        text: never_text(&never),
+        text: format!(
+            "{}  ·  {}",
+            never_text(&never),
+            never_guarantee(&never).label()
+        ),
         kind: LineKind::Text,
         buttons: vec![
             Button {
@@ -742,7 +775,7 @@ fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
         line(LineKind::Heading, "Never"),
         line(
             LineKind::Note,
-            "A rule here wins over every row, remembered rule, task permission and approval for the session.",
+            "A rule here wins over every row, remembered rule, permission and approval. It applies to commands whose effect Semwright knows: clicks and typing in an application follow the rows above.",
         ),
     ];
     for never in NEVER_CHOICES {
@@ -1032,9 +1065,39 @@ pub(crate) mod tests {
             .never
             .insert(Never::Command("driver.blender.render".into()));
         backend.store.confirm(&policy).unwrap();
-        let screen = Editor::default().screen(&backend, NOW);
-        let (_, row) = find(&screen, "Never run driver.blender.render");
+        let mut editor = Editor::default();
+        let screen = editor.screen(&backend, NOW);
+        let (index, row) = find(&screen, "Never run driver.blender.render");
         assert!(row.buttons[0].selected);
+        assert_eq!(row.buttons[1].label, "Off");
+        let off = screen.action(index, 1).unwrap().clone();
+        editor.press(&backend, &off, NOW);
+        editor.press(&backend, &Action::Save, NOW);
+        let Loaded::Confirmed(saved) = backend.load("robot").unwrap() else {
+            unreachable!()
+        };
+        assert!(saved.never.is_empty());
+    }
+
+    #[test]
+    fn negative_rules_say_what_they_can_recognise() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let screen = Editor::default().screen(&backend, NOW);
+        assert!(find(&screen, "clicks and typing").1.kind == LineKind::Note);
+        for (text, guarantee) in [
+            ("Never delete", Guarantee::TypedOperation),
+            ("Never publish", Guarantee::TypedOperation),
+            ("Never use blender", Guarantee::TypedOperation),
+            ("Never use the clipboard", Guarantee::VisualInteraction),
+        ] {
+            let row = find(&screen, text).1;
+            assert_eq!(row.text, format!("{text}  ·  {}", guarantee.label()));
+        }
+        assert_eq!(
+            never_guarantee(&Never::Command("ui.invoke".into())),
+            Guarantee::VisualInteraction
+        );
     }
 
     #[test]
