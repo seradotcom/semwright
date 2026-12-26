@@ -27,10 +27,10 @@ impl FileRefusal {
     fn text(self) -> &'static str {
         match self {
             Self::ChangedOnDisk => {
-                "Nothing was saved: the file changed on disk after this session last read it, so saving would erase someone else's work. Tell the user. Save under a new name with file.save_new, or open the file again and repeat the changes on it. Pass replace: true only if the user agrees to lose what is on disk"
+                "Nothing was saved: the file changed on disk after this session last read it, so saving would erase someone else's work. Tell the user. Save under a new name with file.save_new, or open the file again and repeat the changes on it. Use file.save with replace: true only if the user agrees to lose what is on disk"
             }
             Self::NotOpened => {
-                "Nothing was saved: a file with this name already exists and it is not the one open in this session. Choose a new name, or open that file first. Pass replace: true only if the user agrees to lose what is on disk"
+                "Nothing was saved: a file with this name already exists and it is not the one open in this session. Choose a new name, or open that file first. Use file.save with replace: true only if the user agrees to lose what is on disk"
             }
             Self::InUse => {
                 "Nothing was changed: the document is open in another program, which may hold changes that are not saved yet. Try again in a moment. If it stays open, tell the user"
