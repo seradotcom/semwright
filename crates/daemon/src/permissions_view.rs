@@ -6,6 +6,7 @@
 //! that the surface proved to be a real click; agents and clients never reach these functions.
 use crate::project_card::{REMEMBER, shown, shown_folder};
 use semwright_core::Broker;
+use semwright_core::project_policy::{SeenApp, app_label};
 use semwright_policy::{
     AppAccess, Change, Effect, Guarantee, INTEGRATED_NOTICE, Loaded, Never, ProjectPolicy, Rule,
     RuleState, Setting,
@@ -27,6 +28,11 @@ pub trait PermissionsBackend: Send + Sync {
     fn confirm(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<()>;
     fn suspend(&self, project: &str, rule: &str) -> Result<()>;
     fn revoke(&self, project: &str, rule: &str) -> Result<()>;
+    /// Programs without a driver that operations touched since the broker started, most
+    /// recent first, so the owner can give them their own rows.
+    fn seen_apps(&self) -> Vec<SeenApp> {
+        Vec::new()
+    }
 }
 
 impl PermissionsBackend for Broker {
@@ -52,6 +58,11 @@ impl PermissionsBackend for Broker {
     }
     fn revoke(&self, project: &str, rule: &str) -> Result<()> {
         self.revoke_project_rule(project, rule)
+    }
+    fn seen_apps(&self) -> Vec<SeenApp> {
+        self.projects()
+            .map(|projects| projects.seen_apps())
+            .unwrap_or_default()
     }
 }
 
@@ -89,6 +100,11 @@ impl PermissionsBackend for WeakBroker {
     }
     fn revoke(&self, project: &str, rule: &str) -> Result<()> {
         PermissionsBackend::revoke(self.broker()?.as_ref(), project, rule)
+    }
+    fn seen_apps(&self) -> Vec<SeenApp> {
+        self.broker()
+            .map(|broker| PermissionsBackend::seen_apps(broker.as_ref()))
+            .unwrap_or_default()
     }
 }
 
@@ -139,6 +155,10 @@ pub enum Action {
     Set(RowKey, Setting),
     /// Turn a negative rule on or off in the draft.
     SetNever(Never, bool),
+    /// Give a program without a driver its own rows in the draft, starting at Ask.
+    AddProgram(String),
+    /// Take a program's own rows out of the draft; it falls back to "Other applications".
+    RemoveProgram(String),
     Save,
     Discard,
     ConfirmPending,
@@ -245,13 +265,35 @@ pub fn row_guarantee(key: &RowKey) -> Guarantee {
             | Effect::PointerInput
             | Effect::KeyboardInput,
         ) => Guarantee::VisualInteraction,
+        RowKey::Look(Some(app)) | RowKey::Edit(Some(app)) if is_program(app) => {
+            Guarantee::VisualInteraction
+        }
         _ => Guarantee::TypedOperation,
     }
 }
 
+/// Whether a policy application is a program without a driver (`exe:` or `package:`), named
+/// by what the platform read from the running process.
+pub fn is_program(app: &str) -> bool {
+    app.starts_with("exe:") || app.starts_with("package:")
+}
+
+/// How an application is named in the window: the short program name for programs, the
+/// driver's application name otherwise.
+pub fn app_name(app: &str) -> String {
+    if is_program(app) {
+        shown(&app_label(app))
+    } else {
+        shown(app)
+    }
+}
+
+/// Changes in a program without a driver are free-form input, which always asks, so its
+/// "change" row offers only Ask and Deny.
 fn allows_allow(key: &RowKey) -> bool {
     match key {
         RowKey::Effect(effect) => effect.delegable(),
+        RowKey::Edit(Some(app)) => !is_program(app),
         _ => true,
     }
 }
@@ -272,9 +314,12 @@ fn setting_of(policy: &ProjectPolicy, key: &RowKey) -> Setting {
 /// Change one row of `policy`. Allowing an effect that cannot be delegated is refused.
 pub fn set_row(policy: &mut ProjectPolicy, key: &RowKey, setting: Setting) -> Result<()> {
     if setting == Setting::Allow && !allows_allow(key) {
-        return Err(Error::invalid(
-            "Deleting, running code, publishing and installing can only ask or be denied",
-        ));
+        return Err(Error::invalid(match key {
+            RowKey::Edit(_) => {
+                "Changes in a program without a driver always ask; they can only ask or be denied"
+            }
+            _ => "Deleting, running code, publishing and installing can only ask or be denied",
+        }));
     }
     let access = |policy: &mut ProjectPolicy, app: &Option<String>| -> Result<()> {
         if let Some(app) = app
@@ -301,6 +346,40 @@ pub fn set_row(policy: &mut ProjectPolicy, key: &RowKey, setting: Setting) -> Re
             policy.effects.insert(*effect, setting);
         }
     }
+    policy.validate()
+}
+
+/// Give a program without a driver its own rows, starting at Ask for both. Only program names
+/// (`exe:`, `package:`) can be added here; driver applications come with their driver.
+pub fn add_program(policy: &mut ProjectPolicy, app: &str) -> Result<()> {
+    if !is_program(app) {
+        return Err(Error::invalid(
+            "Only programs without a driver can be added here",
+        ));
+    }
+    if policy.apps.contains_key(app) {
+        return Ok(());
+    }
+    policy.apps.insert(
+        app.to_string(),
+        AppAccess {
+            look: Setting::Ask,
+            edit: Setting::Ask,
+            ..AppAccess::default()
+        },
+    );
+    policy.validate()
+}
+
+/// Take a program's own rows out; it falls back to the rows for other applications. A
+/// "Never use" rule for it stays.
+pub fn remove_program(policy: &mut ProjectPolicy, app: &str) -> Result<()> {
+    if !is_program(app) {
+        return Err(Error::invalid(
+            "Rows for an application with a driver cannot be removed here",
+        ));
+    }
+    policy.apps.remove(app);
     policy.validate()
 }
 
@@ -505,7 +584,7 @@ impl Editor {
                 }
                 lines.push(decide);
                 lines.push(line(LineKind::Heading, "Proposed policy"));
-                lines.extend(policy_lines(&proposed, now, false));
+                lines.extend(policy_lines(&proposed, now, false, &[]));
             }
             Loaded::Confirmed(confirmed) => {
                 title = format!("Semwright permissions: {}", shown(&confirmed.name));
@@ -533,6 +612,7 @@ impl Editor {
                 if self.draft.is_some() {
                     lines.push(line(LineKind::Heading, "Unsaved changes"));
                     lines.extend(change_lines(&confirmed.changes_to(&edited)));
+                    lines.extend(unchanged_rows(&confirmed, &edited));
                     let mut save = line(LineKind::Text, "");
                     save.buttons = vec![
                         button("Save changes", Action::Save),
@@ -540,7 +620,7 @@ impl Editor {
                     ];
                     lines.push(save);
                 }
-                lines.extend(policy_lines(&edited, now, true));
+                lines.extend(policy_lines(&edited, now, true, &backend.seen_apps()));
             }
         }
         lines.push(line(LineKind::Heading, "Outside Semwright"));
@@ -555,6 +635,29 @@ impl Editor {
             self.message = Some(error.to_string());
         }
         self.screen(backend, now)
+    }
+
+    /// Change the draft that starts from `confirmed`. A draft equal to it is dropped.
+    fn edit(
+        &mut self,
+        confirmed: ProjectPolicy,
+        change: impl FnOnce(&mut ProjectPolicy) -> Result<()>,
+    ) -> Result<()> {
+        let mut draft = match self.draft.take() {
+            Some((_, draft)) => draft,
+            None => confirmed.clone(),
+        };
+        let kept = draft.clone();
+        if let Err(error) = change(&mut draft) {
+            if kept != confirmed {
+                self.draft = Some((confirmed, kept));
+            }
+            return Err(error);
+        }
+        if draft != confirmed {
+            self.draft = Some((confirmed, draft));
+        }
+        Ok(())
     }
 
     fn apply(&mut self, backend: &dyn PermissionsBackend, action: &Action) -> Result<()> {
@@ -579,28 +682,23 @@ impl Editor {
         let seen = self.seen.clone().ok_or_else(changed)?;
         match (action, seen.clone()) {
             (Action::Set(key, setting), Loaded::Confirmed(confirmed)) => {
-                let mut draft = match self.draft.take() {
-                    Some((_, draft)) => draft,
-                    None => (*confirmed).clone(),
-                };
-                set_row(&mut draft, key, *setting)?;
-                if draft != *confirmed {
-                    self.draft = Some((*confirmed, draft));
-                }
+                self.edit(*confirmed, |draft| set_row(draft, key, *setting))?;
             }
             (Action::SetNever(never, on), Loaded::Confirmed(confirmed)) => {
-                let mut draft = match self.draft.take() {
-                    Some((_, draft)) => draft,
-                    None => (*confirmed).clone(),
-                };
-                if *on {
-                    draft.never.insert(never.clone());
-                } else {
-                    draft.never.remove(never);
-                }
-                if draft != *confirmed {
-                    self.draft = Some((*confirmed, draft));
-                }
+                self.edit(*confirmed, |draft| {
+                    if *on {
+                        draft.never.insert(never.clone());
+                    } else {
+                        draft.never.remove(never);
+                    }
+                    Ok(())
+                })?;
+            }
+            (Action::AddProgram(app), Loaded::Confirmed(confirmed)) => {
+                self.edit(*confirmed, |draft| add_program(draft, app))?;
+            }
+            (Action::RemoveProgram(app), Loaded::Confirmed(confirmed)) => {
+                self.edit(*confirmed, |draft| remove_program(draft, app))?;
             }
             (Action::Save, Loaded::Confirmed(confirmed)) => {
                 let mut policy = match self.draft.take() {
@@ -689,6 +787,28 @@ fn change_lines(changes: &[Change]) -> Vec<Line> {
         .collect()
 }
 
+/// Applications whose rows were added or removed without changing what is allowed, which the
+/// list of changes leaves out. Without these lines the owner would save something unsaid.
+fn unchanged_rows(confirmed: &ProjectPolicy, edited: &ProjectPolicy) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut compare = |from: &ProjectPolicy, to: &ProjectPolicy, what: &str| {
+        for (app, access) in &to.apps {
+            let other = &from.other_apps;
+            if !from.apps.contains_key(app)
+                && (access.look, access.edit) == (other.look, other.edit)
+            {
+                lines.push(line(
+                    LineKind::Text,
+                    format!("{}: {what}; what it allows stays the same", app_name(app)),
+                ));
+            }
+        }
+    };
+    compare(confirmed, edited, "gets its own rows");
+    compare(edited, confirmed, "loses its own rows");
+    lines
+}
+
 /// The negative rules Semwright can enforce, always offered, in this order.
 pub const NEVER_CHOICES: [Never; 7] = [
     Never::Delete,
@@ -710,7 +830,7 @@ pub fn never_text(never: &Never) -> String {
         Never::RunCode => "Never run code".into(),
         Never::Install => "Never install extensions".into(),
         Never::Clipboard => "Never use the clipboard".into(),
-        Never::App(app) => format!("Never use {}", shown(app)),
+        Never::App(app) => format!("Never use {}", app_name(app)),
         Never::Command(command) => format!("Never run {}", shown(command)),
     }
 }
@@ -768,6 +888,66 @@ fn never_line(policy: &ProjectPolicy, never: Never) -> Line {
     }
 }
 
+/// Rows for programs without a driver, then the programs operations touched that have no row
+/// yet, each with a button to add one.
+fn program_lines(policy: &ProjectPolicy, seen: &[SeenApp]) -> Vec<Line> {
+    let programs: Vec<&String> = policy.apps.keys().filter(|app| is_program(app)).collect();
+    let unlisted: Vec<&SeenApp> = seen
+        .iter()
+        .filter(|seen| is_program(&seen.app) && !policy.apps.contains_key(&seen.app))
+        .collect();
+    if programs.is_empty() && unlisted.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        line(LineKind::Heading, "Programs without a driver"),
+        line(
+            LineKind::Note,
+            "Semwright sees these through their windows and UI elements. Changes in them are typed or clicked like a person would, so they always ask or are denied.",
+        ),
+    ];
+    for app in programs {
+        let name = app_name(app);
+        let mut title = line(LineKind::Text, format!("{name}  ({})", program_path(app)));
+        title.buttons = vec![button("Remove rows", Action::RemoveProgram(app.clone()))];
+        lines.push(title);
+        lines.push(row(
+            policy,
+            RowKey::Look(Some(app.clone())),
+            &format!("{name}: look"),
+        ));
+        lines.push(row(
+            policy,
+            RowKey::Edit(Some(app.clone())),
+            &format!("{name}: change"),
+        ));
+    }
+    if !unlisted.is_empty() {
+        lines.push(line(
+            LineKind::Note,
+            "Used since Semwright started, now under \"Other applications\":",
+        ));
+        for seen in unlisted {
+            let mut entry = line(
+                LineKind::Text,
+                format!("{}  ({})", shown(&seen.label), program_path(&seen.app)),
+            );
+            entry.buttons = vec![button("Add rows", Action::AddProgram(seen.app.clone()))];
+            lines.push(entry);
+        }
+    }
+    lines
+}
+
+/// The executable path or package family a program name holds.
+fn program_path(app: &str) -> String {
+    shown_folder(
+        app.strip_prefix("exe:")
+            .or_else(|| app.strip_prefix("package:"))
+            .unwrap_or(app),
+    )
+}
+
 /// The "Never" section: fixed choices, one per listed application, then any other negative
 /// rule the policy file holds (which can only be turned off here).
 fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
@@ -775,7 +955,7 @@ fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
         line(LineKind::Heading, "Never"),
         line(
             LineKind::Note,
-            "A rule here wins over every row, remembered rule, permission and approval. It applies to commands whose effect Semwright knows: clicks and typing in an application follow the rows above.",
+            "A rule here wins over every row, remembered rule, permission and approval. It applies to commands whose effect Semwright knows: clicks and typing in an application follow the rows above, unless a rule says never to use that program.",
         ),
     ];
     for never in NEVER_CHOICES {
@@ -795,7 +975,7 @@ fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
     lines
 }
 
-fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
+fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool, seen: &[SeenApp]) -> Vec<Line> {
     let mut lines = vec![
         line(
             LineKind::Note,
@@ -804,7 +984,7 @@ fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
         line(LineKind::Note, summary(policy, now)),
         line(LineKind::Heading, "Applications"),
     ];
-    for app in policy.apps.keys() {
+    for app in policy.apps.keys().filter(|app| !is_program(app)) {
         lines.push(row(
             policy,
             RowKey::Look(Some(app.clone())),
@@ -816,6 +996,7 @@ fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
             &format!("{}: change", shown(app)),
         ));
     }
+    lines.extend(program_lines(policy, seen));
     lines.push(row(policy, RowKey::Look(None), "Other applications: look"));
     lines.push(row(
         policy,
@@ -863,6 +1044,7 @@ pub(crate) mod tests {
     pub(crate) struct StoreBackend {
         store: ProjectStore,
         calls: Mutex<Vec<String>>,
+        seen: Mutex<Vec<SeenApp>>,
         /// What the broker would check a saved policy against.
         conditions: Mutex<Option<semwright_policy::Conditions>>,
     }
@@ -906,6 +1088,9 @@ pub(crate) mod tests {
             policy.revoke(rule)?;
             self.store.save_narrowing(&policy)
         }
+        fn seen_apps(&self) -> Vec<SeenApp> {
+            self.seen.lock().unwrap().clone()
+        }
     }
 
     impl StoreBackend {
@@ -918,6 +1103,7 @@ pub(crate) mod tests {
             let backend = StoreBackend {
                 store,
                 calls: Mutex::default(),
+                seen: Mutex::default(),
                 conditions: Mutex::default(),
             };
             (std::sync::Arc::new(backend), dir)
@@ -972,6 +1158,7 @@ pub(crate) mod tests {
         StoreBackend {
             store,
             calls: Mutex::default(),
+            seen: Mutex::default(),
             conditions: Mutex::default(),
         }
     }
@@ -1010,6 +1197,86 @@ pub(crate) mod tests {
                 .starts_with("0 rules in use, 1 unused")
         );
         assert!(find(&screen, "can still").1.kind == LineKind::Note);
+    }
+
+    const NOTEPAD: &str = r"exe:c:\windows\system32\notepad.exe";
+
+    fn buttons(line: &Line) -> Vec<&str> {
+        line.buttons.iter().map(|b| b.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_program_without_a_driver_gets_rows_that_cannot_allow_changes() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        backend.seen.lock().unwrap().push(SeenApp {
+            app: NOTEPAD.into(),
+            label: "notepad.exe".into(),
+            last_seen: NOW - 60,
+        });
+        let mut editor = Editor::default();
+        let screen = editor.screen(&backend, NOW);
+        let (index, offer) = find(&screen, "notepad.exe  (c:\\windows\\system32\\notepad.exe)");
+        assert_eq!(buttons(offer), ["Add rows"]);
+        assert!(find(&screen, "Programs without a driver").1.kind == LineKind::Heading);
+
+        // Adding drafts Ask for both rows; nothing is saved yet.
+        let screen = editor.press(
+            &backend,
+            &screen.lines[index].buttons[0].action.clone(),
+            NOW,
+        );
+        assert!(
+            !backend
+                .confirmed("robot")
+                .unwrap()
+                .apps
+                .contains_key(NOTEPAD)
+        );
+        let (_, look) = find(&screen, "notepad.exe: look");
+        assert_eq!(buttons(look), ["Allow", "Ask", "Deny"]);
+        assert!(look.text.contains(Guarantee::VisualInteraction.label()));
+        let (_, change) = find(&screen, "notepad.exe: change");
+        assert_eq!(buttons(change), ["Ask", "Deny"]);
+        assert!(change.buttons[0].selected);
+        assert!(find(&screen, "Never use notepad.exe").1.buttons.len() == 2);
+
+        // Allowing changes is refused even when asked for directly.
+        let mut draft = backend.confirmed("robot").unwrap();
+        add_program(&mut draft, NOTEPAD).unwrap();
+        assert!(
+            set_row(
+                &mut draft,
+                &RowKey::Edit(Some(NOTEPAD.into())),
+                Setting::Allow
+            )
+            .is_err()
+        );
+        assert!(add_program(&mut draft, "org.example.Editor").is_err());
+
+        let screen = editor.press(
+            &backend,
+            &Action::Set(RowKey::Look(Some(NOTEPAD.into())), Setting::Allow),
+            NOW,
+        );
+        assert!(
+            screen
+                .lines
+                .iter()
+                .any(|line| buttons(line).contains(&"Save changes"))
+        );
+        editor.press(&backend, &Action::Save, NOW);
+        let saved = backend.confirmed("robot").unwrap();
+        assert_eq!(saved.apps[NOTEPAD].look, Setting::Allow);
+        assert_eq!(saved.apps[NOTEPAD].edit, Setting::Ask);
+
+        // Removing the rows puts the program back under "Other applications" and offers it again.
+        let screen = editor.press(&backend, &Action::RemoveProgram(NOTEPAD.into()), NOW);
+        assert_eq!(
+            buttons(find(&screen, "c:\\windows\\system32\\notepad.exe)").1),
+            ["Add rows"]
+        );
+        assert!(remove_program(&mut draft, "blender").is_err());
     }
 
     #[test]
@@ -1159,6 +1426,37 @@ pub(crate) mod tests {
             panic!("confirmed policy expected");
         };
         assert_eq!(saved.effects[&Effect::ModifyFile], Setting::Allow);
+    }
+
+    #[test]
+    fn rows_added_or_removed_without_a_change_are_said() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let paint = "exe:c:/windows/paint.exe".to_string();
+        let mut editor = Editor::default();
+        editor.screen(&backend, NOW);
+        let screen = editor.press(&backend, &Action::AddProgram(paint.clone()), NOW);
+        let (index, _) = find(&screen, "Unsaved changes");
+        assert_eq!(
+            screen.lines[index + 1].text,
+            "paint.exe: gets its own rows; what it allows stays the same"
+        );
+        // A row that does change something is in the list of changes instead.
+        let deny = Action::Set(RowKey::Look(Some(paint.clone())), Setting::Deny);
+        let screen = editor.press(&backend, &deny, NOW);
+        assert!(
+            !screen
+                .lines
+                .iter()
+                .any(|l| l.text.contains("its own rows;"))
+        );
+        assert!(screen.lines[index + 1].text.contains("ask becomes deny"));
+
+        editor.press(&backend, &Action::Discard, NOW);
+        editor.press(&backend, &Action::AddProgram(paint.clone()), NOW);
+        editor.press(&backend, &Action::Save, NOW);
+        let screen = editor.press(&backend, &Action::RemoveProgram(paint), NOW);
+        find(&screen, "paint.exe: loses its own rows");
     }
 
     #[test]
