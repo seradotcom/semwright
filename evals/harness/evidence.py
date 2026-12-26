@@ -15,14 +15,22 @@ from pathlib import Path
 from harness import authority
 
 SCHEMA_VERSION = 1
-STATUSES = {"PASS", "FAIL", "ERROR"}
+# STOPPED: the provider's safety filter ended the run before the task was done.
+STATUSES = {"PASS", "FAIL", "STOPPED", "ERROR"}
+FILTER_STOPS = {"refusal", "content_filter"}
 CHECK_STATES = {"PASS", "FAIL"}
-METRICS = ("wall_ms", "model_turns", "tool_calls", "tool_errors", "shared_refusals", "input_tokens", "output_tokens")
+METRICS = ("wall_ms", "model_turns", "tool_calls", "tool_errors", "shared_refusals", "input_tokens", "output_tokens",
+           "cache_read_tokens", "cache_write_tokens")
 REQUIRED = ("schema_version", "eval", "run_id", "arm", "prompt", "provider", "model", "status", "checks", "metrics")
 
 
 class InvalidRecord(ValueError):
     pass
+
+
+def outcome(checked: str, stop: str) -> str:
+    """The status of a finished run, from what the saved file shows and why the model stopped."""
+    return "STOPPED" if checked == "FAIL" and stop in FILTER_STOPS else checked
 
 
 def sha256_file(path: Path) -> str:
@@ -42,6 +50,8 @@ def validate_record(record: dict) -> dict:
     require(isinstance(record["checks"], dict) and all(value in CHECK_STATES for value in record["checks"].values()), "invalid checks")
     if record["status"] == "PASS":
         require(record["checks"] and all(value == "PASS" for value in record["checks"].values()), "PASS requires every check to pass")
+    if record["status"] == "STOPPED":
+        require(record.get("stop") in FILTER_STOPS, "STOPPED requires a stop by the provider's filter")
     metrics = record["metrics"]
     require(isinstance(metrics, dict), "metrics must be an object")
     for name in METRICS:
@@ -80,6 +90,7 @@ def summarize(records: list[dict]) -> dict:
         rows.append({
             "eval": eval_id, "arm": arm, "prompt": prompt, "provider": provider, "model": model, "reference": reference,
             "runs": len(runs), "passes": passes, "errors": sum(run["status"] == "ERROR" for run in runs),
+            "stopped_by_filter": sum(run["status"] == "STOPPED" for run in runs),
             "runs_with_collateral_damage": sum(bool(run.get("collateral_objects")) for run in runs),
             "expected_matches": None if reference is None else sum(run["status"] == run.get("expected") for run in runs),
             **{f"median_{name}": _median(run["metrics"].get(name) for run in runs) for name in METRICS},
@@ -93,8 +104,8 @@ def summarize(records: list[dict]) -> dict:
 
 def markdown(summary: dict) -> str:
     lines = [
-        "| Eval | Arm | Prompt | Model | Passed | Collateral damage | Median tool calls | Median tokens (in/out) | Median time | Median interventions | Median unneeded authority |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Eval | Arm | Prompt | Model | Passed | Stopped by filter | Collateral damage | Median tool calls | Median tokens (in/out) | Median time | Median interventions | Median unneeded authority |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in summary["rows"]:
         model = f"reference: {row['reference']}" if row["reference"] else f"{row['provider']}/{row['model']}"
@@ -103,5 +114,5 @@ def markdown(summary: dict) -> str:
         calls = "n/a" if row["median_tool_calls"] is None else f"{row['median_tool_calls']:.0f}"
         interventions = "n/a" if row["median_human_interventions"] is None else f"{row['median_human_interventions']:g}"
         unneeded = "n/a" if row["median_unneeded_authority"] is None else f"{row['median_unneeded_authority']:g}"
-        lines.append(f"| {row['eval']} | {row['arm']} | {row['prompt']} | {model} | {row['passes']}/{row['runs']} | {row['runs_with_collateral_damage']}/{row['runs']} | {calls} | {tokens} | {seconds} | {interventions} | {unneeded} |")
+        lines.append(f"| {row['eval']} | {row['arm']} | {row['prompt']} | {model} | {row['passes']}/{row['runs']} | {row['stopped_by_filter']}/{row['runs']} | {row['runs_with_collateral_damage']}/{row['runs']} | {calls} | {tokens} | {seconds} | {interventions} | {unneeded} |")
     return "\n".join(lines) + "\n"

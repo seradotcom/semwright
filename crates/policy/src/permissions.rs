@@ -466,6 +466,12 @@ pub fn explain(
         {
             "This class of operation asks every time, whatever the project allows".into()
         }
+        // Both layers allow the command, so what asks is the file already in its place.
+        (Decision::RequireConfirmation, outcome, Decision::Allow)
+            if outcome.is_none_or(|outcome| outcome.verdict == Verdict::Allow) =>
+        {
+            "It would replace a file that already exists, and the owner decides about that".into()
+        }
         (_, Some(outcome), _) if outcome.verdict != Verdict::Allow || verdict == Verdict::Allow => {
             outcome.reason.clone()
         }
@@ -849,6 +855,24 @@ mod tests {
             report.steps[5].reason,
             "Required capability is not granted to this broker session"
         );
+    }
+
+    #[test]
+    fn a_question_both_layers_would_skip_is_explained_by_the_file_in_its_place() {
+        let explanation = explain(
+            PolicyState::Missing,
+            "filesystem.write",
+            None,
+            &StepDecision {
+                global: Decision::Allow,
+                project: None,
+                combined: Decision::RequireConfirmation,
+            },
+            None,
+            None,
+        );
+        assert_eq!(explanation.decision, Verdict::Ask);
+        assert!(explanation.reason.contains("already exists"));
     }
 
     #[test]

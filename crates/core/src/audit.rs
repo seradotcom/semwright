@@ -1,5 +1,7 @@
 //! Append-only metadata journal with bounded rotation and a SHA-256 hash chain.
 //! This detects accidental corruption, not a malicious process with the same Unix UID.
+//! Rotation forgets requests that changed nothing; the others are kept apart, see `audit/kept.rs`.
+mod kept;
 #[cfg(unix)]
 use semwright_protocol::current_uid;
 use semwright_protocol::private_directory;
@@ -14,8 +16,12 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+/// The longest record accepted when reading a journal.
+const MAX_LINE: usize = 8192;
+/// Records held in memory for `audit.tail`, of each kind.
+const TAIL: usize = 500;
 pub(super) const NATIVE_MUX: &str = "driver.mlt-video.av.mux";
 const MLT_PROVIDER: &str = "driver:mlt-video";
 
@@ -87,6 +93,10 @@ pub struct Record {
     pub unix_ms: u64,
     pub phase: String,
     pub command: String,
+    /// The most the operation could do. A dry run is read-only. Absent when the command is
+    /// unknown and in journals written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Risk>,
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_request_id: Option<String>,
@@ -115,12 +125,47 @@ pub struct Record {
     pub previous: String,
     pub hash: String,
 }
+impl Record {
+    /// Whether something may have changed, or a person was asked. A request that failed with a
+    /// known outcome changed nothing, and refused requests cost nothing to send, so keeping
+    /// them would let a client fill the space the others need.
+    fn matters(&self) -> bool {
+        let asked = self
+            .approval
+            .as_ref()
+            .is_some_and(|approval| !approval.shown.is_empty());
+        asked
+            || (self.risk != Some(Risk::ReadOnly)
+                && !(self.ok == Some(false) && self.outcome_known))
+    }
+}
+/// The latest records, oldest first.
+#[derive(Default)]
+struct Tail(VecDeque<Record>);
+impl Tail {
+    fn push(&mut self, record: Record) {
+        if self.0.len() == TAIL {
+            self.0.pop_front();
+        }
+        self.0.push_back(record);
+    }
+    fn last(&self, limit: usize) -> Vec<Record> {
+        self.0
+            .iter()
+            .skip(self.0.len().saturating_sub(limit))
+            .cloned()
+            .collect()
+    }
+}
 struct State {
     file: File,
     bytes: u64,
     sequence: u64,
     previous: String,
-    tail: VecDeque<Record>,
+    tail: Tail,
+    /// Finished operations that [`Record::matters`], which other requests cannot push out.
+    changes: Tail,
+    kept: kept::Kept,
 }
 pub struct Audit {
     /// Exclusive OS lock held for the journal's lifetime. Two brokers that share a
@@ -219,6 +264,21 @@ fn tag(session: &str) -> String {
 }
 impl Audit {
     pub fn open(directory: &Path, max_bytes: u64, retention: usize) -> Result<Arc<Self>> {
+        Self::open_keeping(
+            directory,
+            max_bytes,
+            retention,
+            kept::KEEP_BYTES,
+            kept::KEEP_FOR,
+        )
+    }
+    fn open_keeping(
+        directory: &Path,
+        max_bytes: u64,
+        retention: usize,
+        keep_bytes: u64,
+        keep_for: Duration,
+    ) -> Result<Arc<Self>> {
         private_directory(directory)?;
         if !(65536..=67_108_864).contains(&max_bytes) || !(1..=16).contains(&retention) {
             return Err(Error::invalid("Audit rotation limits are out of range"));
@@ -233,13 +293,14 @@ impl Audit {
                 "Audit file exceeds the configured bound; inspect it offline",
             ));
         }
-        let mut tail = VecDeque::new();
+        let kept = kept::Kept::open(directory, max_bytes, keep_bytes, keep_for)?;
+        let mut tail = Tail::default();
         let mut previous = String::new();
         let mut sequence = 0;
         let reader = BufReader::new(file.try_clone()?);
         for line in reader.lines() {
             let line = line?;
-            if line.len() > 8192 {
+            if line.len() > MAX_LINE {
                 return Err(Error::new(ErrorCode::Conflict, "Audit line exceeds budget"));
             }
             let record: Record = serde_json::from_str(&line).map_err(|_| {
@@ -259,11 +320,9 @@ impl Audit {
             }
             sequence = record.sequence;
             previous = record.hash.clone();
-            if tail.len() == 500 {
-                tail.pop_front();
-            }
-            tail.push_back(record);
+            tail.push(record);
         }
+        let changes = earlier_changes(&path, retention, &kept)?;
         Ok(Arc::new(Self {
             _writer_lock: writer_lock,
             path,
@@ -275,16 +334,21 @@ impl Audit {
                 sequence,
                 previous,
                 tail,
+                changes,
+                kept,
             }),
         }))
     }
     fn append(&self, mut record: Record) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::new(ErrorCode::Internal, "Audit lock poisoned"))?;
+        let mut state = self.lock()?;
         if state.bytes >= self.max_bytes {
             state.file.sync_all()?;
+            let oldest = self
+                .path
+                .with_extension(format!("jsonl.{}", self.retention));
+            if oldest.exists() {
+                state.kept.take_from(&oldest)?;
+            }
             for index in (1..self.retention).rev() {
                 let old = self.path.with_extension(format!("jsonl.{index}"));
                 let new = self.path.with_extension(format!("jsonl.{}", index + 1));
@@ -306,23 +370,35 @@ impl Audit {
         state.bytes += line.len() as u64;
         state.sequence = record.sequence;
         state.previous = record.hash.clone();
-        if state.tail.len() == 500 {
-            state.tail.pop_front();
+        if record.phase != "start" && record.matters() {
+            state.changes.push(record.clone());
         }
-        state.tail.push_back(record);
+        state.tail.push(record);
         Ok(())
     }
+    /// The latest `limit` records.
     pub fn tail(&self, limit: usize) -> Result<Vec<Record>> {
-        let state = self
-            .state
+        Ok(self.lock()?.tail.last(limit))
+    }
+    /// The latest `limit` operations that may have changed something or that a person was asked
+    /// about, however many other requests came after them.
+    pub fn changes(&self, limit: usize) -> Result<Vec<Record>> {
+        Ok(self.lock()?.changes.last(limit))
+    }
+    /// Refuse an operation of this risk when its record could no longer be kept.
+    pub fn require_room(&self, risk: Risk) -> Result<()> {
+        if risk != Risk::ReadOnly && self.lock()?.kept.full()? {
+            return Err(Error::new(
+                ErrorCode::ResourceExhausted,
+                "The record of past changes is full, so no change is allowed. The owner must move the kept-*.jsonl files out of the audit folder",
+            ));
+        }
+        Ok(())
+    }
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+        self.state
             .lock()
-            .map_err(|_| Error::new(ErrorCode::Internal, "Audit lock poisoned"))?;
-        Ok(state
-            .tail
-            .iter()
-            .skip(state.tail.len().saturating_sub(limit.min(500)))
-            .cloned()
-            .collect())
+            .map_err(|_| Error::new(ErrorCode::Internal, "Audit lock poisoned"))
     }
     pub(super) fn verified_native_mux(
         &self,
@@ -335,14 +411,12 @@ impl Audit {
         if request_id.len() != 32 || !request_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Ok(None);
         }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| Error::new(ErrorCode::Internal, "Audit lock poisoned"))?;
+        let state = self.lock()?;
         let session_digest = hex::encode(Sha256::digest(session.as_bytes()));
         let session_tag = &session_digest[..16];
         let mut records = state
             .tail
+            .0
             .iter()
             .filter(|row| row.session_tag == session_tag && row.request_id == request_id);
         let (Some(start), Some(finish), None) = (records.next(), records.next(), records.next())
@@ -382,11 +456,12 @@ impl Audit {
         session: &str,
         provenance: Option<InvocationProvenance>,
     ) -> Result<Scope> {
-        self.begin_with_parent_provenance(command, id, session, provenance, None)
+        self.begin_with_parent_provenance(command, None, id, session, provenance, None)
     }
     pub fn begin_with_parent_provenance(
         self: &Arc<Self>,
         command: &str,
+        risk: Option<Risk>,
         id: &str,
         session: &str,
         provenance: Option<InvocationProvenance>,
@@ -397,6 +472,7 @@ impl Audit {
             unix_ms: now(),
             phase: "start".into(),
             command: command.into(),
+            risk,
             request_id: safe_id(id),
             parent_request_id: parent_request_id.map(safe_id),
             session_tag: tag(session),
@@ -425,6 +501,32 @@ impl Audit {
             finished: false,
         })
     }
+}
+/// What [`Audit::changes`] shows after a restart: the newest first, until there are enough.
+fn earlier_changes(path: &Path, retention: usize, kept: &kept::Kept) -> Result<Tail> {
+    let mut found = vec![];
+    let mut add = |records: Vec<Record>| {
+        found.extend(
+            records
+                .into_iter()
+                .rev()
+                .filter(|record| record.phase != "start" && record.matters()),
+        );
+        found.len() >= TAIL
+    };
+    let mut enough = add(kept::read(path)?);
+    for index in 1..=retention {
+        let rotated = path.with_extension(format!("jsonl.{index}"));
+        if enough || !rotated.exists() {
+            break;
+        }
+        enough = add(kept::read(&rotated)?);
+    }
+    if !enough {
+        add(kept.newest());
+    }
+    found.truncate(TAIL);
+    Ok(Tail(found.into_iter().rev().collect()))
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -836,6 +938,7 @@ mod tests {
             let mut scope = a
                 .begin_with_parent_provenance(
                     "driver.fixture.ping",
+                    None,
                     "22222222222222222222222222222222",
                     "test-session",
                     None,
@@ -916,6 +1019,7 @@ mod tests {
             audit
                 .begin_with_parent_provenance(
                     "driver.fixture.mutate",
+                    None,
                     ABANDONED,
                     "original-session",
                     None,
@@ -926,6 +1030,7 @@ mod tests {
         let mut completed = audit
             .begin_with_parent_provenance(
                 "driver.fixture.read",
+                None,
                 FINISHED,
                 "original-session",
                 None,
@@ -1067,5 +1172,238 @@ mod tests {
         assert!(
             matches!(Audit::open(directory.path(), 65536, 2), Err(error) if error.code == ErrorCode::PermissionDenied)
         );
+    }
+
+    /// A journal small enough to rotate every few hundred requests.
+    fn small(directory: &Path, keep_bytes: u64, keep_for: Duration) -> Arc<Audit> {
+        Audit::open_keeping(directory, 65536, 2, keep_bytes, keep_for).unwrap()
+    }
+    fn request(audit: &Arc<Audit>, risk: Risk, result: Result<serde_json::Value>) -> String {
+        let id = unique_id();
+        audit
+            .begin_with_parent_provenance("fixture.run", Some(risk), &id, "s", None, None)
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        id
+    }
+    /// More harmless requests than the whole journal can hold.
+    fn flood(audit: &Arc<Audit>) {
+        for index in 0..600 {
+            if index % 2 == 0 {
+                request(audit, Risk::ReadOnly, Ok(serde_json::json!({})));
+            } else {
+                let refused = Err(Error::new(ErrorCode::PolicyDenied, "no"));
+                request(audit, Risk::Destructive, refused);
+            }
+        }
+    }
+    fn kept(directory: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("kept-")
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_flood_of_requests_cannot_push_a_change_or_a_question_out() {
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        let audit = small(&directory, kept::KEEP_BYTES, kept::KEEP_FOR);
+        let changed = request(&audit, Risk::Mutating, Ok(serde_json::json!({})));
+        let uncertain = request(
+            &audit,
+            Risk::Mutating,
+            Err(Error::unavailable("lost").uncertain()),
+        );
+        let asked = unique_id();
+        let mut scope = audit
+            .begin_with_parent_provenance(
+                "fixture.delete",
+                Some(Risk::Destructive),
+                &asked,
+                "s",
+                None,
+                None,
+            )
+            .unwrap();
+        scope.approval(ApprovalTrace {
+            shown: vec!["window".into()],
+            answer: "declined".into(),
+        });
+        scope
+            .finish(&Err(Error::new(ErrorCode::PolicyDenied, "declined")))
+            .unwrap();
+        drop(scope);
+        // Still running while the journal turns over several times.
+        let running = unique_id();
+        let mut unfinished = audit
+            .begin_with_parent_provenance(
+                "fixture.long",
+                Some(Risk::Mutating),
+                &running,
+                "s",
+                None,
+                None,
+            )
+            .unwrap();
+        flood(&audit);
+
+        assert!(
+            !["", ".1", ".2"].iter().any(|suffix| {
+                std::fs::read_to_string(directory.join(format!("audit.jsonl{suffix}")))
+                    .unwrap()
+                    .contains(&changed)
+            }),
+            "the flood should have rotated the journal past the change"
+        );
+        let files = kept(&directory);
+        assert_eq!(files.len(), 1);
+        let rows = kept::read(&files[0]).unwrap();
+        let (first, rest) = rows.split_at(4);
+        assert_eq!(
+            first
+                .iter()
+                .map(|row| (row.request_id.as_str(), row.phase.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (changed.as_str(), "finish"),
+                (uncertain.as_str(), "finish"),
+                (asked.as_str(), "finish"),
+                (running.as_str(), "start"),
+            ]
+        );
+        // Of the flood, only a request cut in two by a rotation can be here.
+        assert!(rest.len() < 10 && rest.iter().all(|row| row.phase == "start"));
+        for row in &rows {
+            assert_eq!(hash(row).unwrap(), row.hash);
+        }
+        let ids = |audit: &Arc<Audit>| {
+            audit
+                .changes(10)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.request_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&audit), [&*changed, &*uncertain, &*asked]);
+        assert!(
+            audit
+                .tail(500)
+                .unwrap()
+                .iter()
+                .all(|row| row.request_id != changed)
+        );
+        unfinished.finish(&Ok(serde_json::json!({}))).unwrap();
+        drop(unfinished);
+        drop(audit);
+        // The owner still sees them after a restart.
+        let audit = small(&directory, kept::KEEP_BYTES, kept::KEEP_FOR);
+        assert_eq!(ids(&audit), [&*changed, &*uncertain, &*asked, &*running]);
+    }
+
+    #[test]
+    fn repeating_an_interrupted_copy_keeps_each_record_once() {
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        let audit = small(&directory, kept::KEEP_BYTES, kept::KEEP_FOR);
+        for _ in 0..3 {
+            request(&audit, Risk::Mutating, Ok(serde_json::json!({})));
+        }
+        drop(audit);
+        let journal = directory.join("audit.jsonl");
+        let mut store =
+            kept::Kept::open(&directory, 65536, kept::KEEP_BYTES, kept::KEEP_FOR).unwrap();
+        store.take_from(&journal).unwrap();
+        store.take_from(&journal).unwrap();
+        assert_eq!(store.newest().len(), 3);
+        assert_eq!(kept(&directory).len(), 1);
+        // Stopped in the middle of a line: the next copy starts on a new one.
+        let path = kept(&directory).remove(0);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 40]).unwrap();
+        assert_eq!(store.newest().len(), 2);
+        store.take_from(&journal).unwrap();
+        assert_eq!(store.newest().len(), 3);
+    }
+
+    #[test]
+    fn a_damaged_line_is_kept_as_it_is_and_stops_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        let audit = small(&directory, kept::KEEP_BYTES, kept::KEEP_FOR);
+        let changed = request(&audit, Risk::Mutating, Ok(serde_json::json!({})));
+        // A disk fault or another program leaves bytes that are not text in a rotated file.
+        let damaged = b"{\"sequence\":\xff\xfe\x00}\n";
+        OpenOptions::new()
+            .append(true)
+            .open(directory.join("audit.jsonl"))
+            .unwrap()
+            .write_all(damaged)
+            .unwrap();
+        flood(&audit);
+        let files = kept(&directory);
+        let bytes = std::fs::read(&files[0]).unwrap();
+        assert!(bytes.windows(damaged.len()).any(|part| part == damaged));
+        assert!(
+            kept::read(&files[0])
+                .unwrap()
+                .iter()
+                .any(|row| row.request_id == changed)
+        );
+        assert!(audit.require_room(Risk::Mutating).is_ok());
+        drop(audit);
+        // Nor does one in a rotated file that a new broker reads.
+        OpenOptions::new()
+            .append(true)
+            .open(directory.join("audit.jsonl.1"))
+            .unwrap()
+            .write_all(damaged)
+            .unwrap();
+        let audit = small(&directory, kept::KEEP_BYTES, kept::KEEP_FOR);
+        assert!(
+            audit
+                .changes(10)
+                .unwrap()
+                .iter()
+                .any(|row| row.request_id == changed)
+        );
+    }
+
+    #[test]
+    fn a_full_record_of_changes_stops_changes_until_the_owner_makes_room() {
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        let audit = small(&directory, 1, kept::KEEP_FOR);
+        assert!(audit.require_room(Risk::Destructive).is_ok());
+        request(&audit, Risk::Mutating, Ok(serde_json::json!({})));
+        flood(&audit);
+        let refused = audit.require_room(Risk::MutatingReversible).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::ResourceExhausted);
+        assert!(refused.outcome_known);
+        assert!(audit.require_room(Risk::ReadOnly).is_ok());
+        for path in kept(&directory) {
+            std::fs::rename(&path, d.path().join(path.file_name().unwrap())).unwrap();
+        }
+        assert!(audit.require_room(Risk::MutatingReversible).is_ok());
+    }
+
+    #[test]
+    fn kept_records_expire_only_after_their_time() {
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        let audit = small(&directory, kept::KEEP_BYTES, Duration::ZERO);
+        request(&audit, Risk::Mutating, Ok(serde_json::json!({})));
+        flood(&audit);
+        assert!(kept(&directory).is_empty());
     }
 }

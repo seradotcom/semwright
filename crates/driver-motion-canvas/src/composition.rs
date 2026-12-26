@@ -300,8 +300,9 @@ pub fn catalog() -> Result<Vec<Capability>> {
         cap.tags.push("composition".into());
         cap.object_types.push("motion-film".into());
         if cap.descriptor.name == "driver.motion-canvas.composition.plan" {
-            cap.descriptor.version = "1.1".into();
+            cap.descriptor.version = "1.2".into();
             cap.tags.push("film-v2-subject-blend-v1".into());
+            cap.tags.push("film-motion-library-v1".into());
         }
     }
     Ok(caps)
@@ -1146,18 +1147,16 @@ fn apply_repair(
 mod repair_tests {
     use super::*;
     #[test]
-    fn subject_blend_capability_negotiation_is_explicit() {
+    fn film_extension_capability_negotiation_is_explicit() {
         let caps = catalog().unwrap();
         let plan = caps
             .iter()
             .find(|cap| cap.descriptor.name == "driver.motion-canvas.composition.plan")
             .unwrap();
-        assert_eq!(plan.descriptor.version, "1.1");
-        assert!(
-            plan.tags
-                .iter()
-                .any(|tag| tag == "film-v2-subject-blend-v1")
-        );
+        assert_eq!(plan.descriptor.version, "1.2");
+        for expected in ["film-v2-subject-blend-v1", "film-motion-library-v1"] {
+            assert!(plan.tags.iter().any(|tag| tag == expected));
+        }
     }
 
     use semwright_media_time::Rational as Q;

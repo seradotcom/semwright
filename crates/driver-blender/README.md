@@ -50,15 +50,27 @@ change by its effect. `plan` takes two workspace files, a base and a target prod
 (for example by a script run against a copy), and replays the difference on an unsaved copy of the
 base using only typed semantic mutations: datablock and object creation, property and pointer
 sets, collection link/unlink and datablock removal. It repeats until the replay stops changing and
-reports the typed changes, what remains opaque (geometry, node trees, modifiers, read-only
-relations, rejected values, budget gaps), and digests of the replayed and target states. It
+reports the typed changes, what remains opaque (geometry, node trees, modifiers, custom
+properties, text datablocks, read-only relations, rejected values), and digests of the replayed
+and target states. A snapshot that could not read everything (a failed read, a value it cannot
+represent, a traversal budget, a data root it does not read) is incomplete, and the plan then
+carries a `coverage` entry whose sections name each gap and where it is, up to 16. Text
+datablocks are compared by content only and never become typed changes. Every plan also lists
+in `not_observed` the data no snapshot reads by design (image pixels and previews, runtime-only
+images, linked data, derived values, unauthored runtime flags and storage layout, user interface
+layout, and read-only values other than packed file bytes), so a fully typed plan is not proof
+that nothing else changed. Vertex group weights and the bytes of packed files are compared as
+content. It
 replaces the session's open document and never writes a file (`mutating`).
 
 `apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the
 typed changes, and compares the result with the plan's `replay_state` before saving. A different
-base or a change that no longer applies is a `Conflict` and nothing is saved; a file larger than
-the snapshot budget is refused with `ResourceExhausted`, since its digest would cover only part of it; a digest mismatch returns `verified: false` without saving. After saving, the file is
-reopened and `persisted` reports whether the saved state still matches (`destructive`).
+base or a change that no longer applies is a `Conflict` and nothing is saved; a file the snapshot
+cannot read completely is refused with `ResourceExhausted`, naming the first gap, since its digest
+would cover only part of it; a digest mismatch returns `verified: false` without saving. After saving, the file is
+reopened and `persisted` reports whether the saved state still matches (`destructive`). When it
+does not, `changed_on_save` names the datablocks that read differently: Blender itself can change
+a file as it saves and loads it, for example by filling in settings an older file lacked.
 
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**
@@ -137,6 +149,48 @@ write = false
 
 The executable file may live inside the runtime directory. Driver Host treats the file-backed tool
 authority separately from generic directory-backed filesystem/artifact providers.
+
+## Windows
+
+On Windows the driver, the session runner and Blender run inside the Driver Host AppContainer and
+Job Object. The setup differs from Linux in these points:
+
+1. Unpack the official Blender ZIP release into a folder of its own. The `blender-runtime` mount
+   points to that folder and needs `"execute": true` as well as `"read_only": true`, because
+   Blender loads its DLLs and its Python from there.
+2. The `blender-executable` tool is `blender.exe` in that same folder. The runner refuses to start
+   when it is not byte for byte the file that was pinned.
+3. Only your account may have access to the Blender folder and to the two Semwright executables.
+   Driver Host refuses a tool that another account could change. In PowerShell:
+
+   ```powershell
+   icacls "D:\Apps\blender-5.3.1" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)(F)"
+   icacls "D:\Apps\semwright\semwright-blender-driver.exe" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(F)"
+   icacls "D:\Apps\semwright\semwright-blender-session-runner.exe" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(F)"
+   ```
+
+4. The `blender-session-runner` tool entry declares `"windows_lpac": ["registry_read"]`; see
+   [runtime tools](../../docs/runtime-tools.md). Blender works without `com_activation`, and it
+   opens files from other people, so do not declare it.
+5. The `scratch` and `font-config` mounts are ordinary folders of yours. `font-config` can be empty.
+
+The first command of a session waits up to 60 seconds for Blender to start, on top of the time the
+command itself has. Windows checks every file of the release the first time, so that start is the
+slowest. If Blender does not start, the reason is in `.semwright-native-failures` inside the
+workspace.
+
+`blender-windows-render.yml` runs this setup with Blender 4.5.17. Blender 5.3 inside the Windows
+sandbox has no run of its own yet.
+
+## How long Blender stays open
+
+Each client gets its own Blender, up to 16 at once. It stays open, with the changes that are not
+saved yet, until that client ends, asks to close it, or sends nothing for seven days. A client that
+stops without a word, such as after a crash, keeps it for 30 more minutes. A command that is
+cancelled or takes too long does not close it: Blender finishes that command first, and the next one
+waits. If Blender still does not answer after five minutes, it is closed.
+
+Commands that change something run one at a time, so a long render makes the other clients wait.
 
 ## Isolation
 

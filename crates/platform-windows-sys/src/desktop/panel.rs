@@ -3,8 +3,11 @@
 //! presses. Like the card, it accepts a press only when the low-level hook saw a person's click
 //! on it, so a program that posts or injects clicks cannot change what an agent may do.
 use super::*;
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_SIZE, WM_WINDOWPOSCHANGED,
+    GetClientRect, GetWindowRect, IsIconic, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOZORDER,
+    WM_CLOSE, WM_SIZE, WM_WINDOWPOSCHANGED,
 };
 
 const PANEL_WIDTH: i32 = 720;
@@ -50,10 +53,43 @@ pub(super) struct Panel {
     content_height: i32,
     scroll: i32,
     pressed: Option<(usize, usize)>,
+    /// When this content was first painted. `None` until then.
+    visible_since: Option<Instant>,
+    /// How long this content must have been visible before a press on it counts.
+    arming: Duration,
     fonts: Option<Fonts>,
     /// The window's rectangle as this thread's window procedure last saw it, in the
     /// per-monitor-aware coordinates the hook reports.
     pub(super) screen_rect: RECT,
+}
+
+impl Panel {
+    /// Whether a click made at `at` can be about this content. Every press redraws the panel,
+    /// so the second half of a double click would otherwise land on content nobody has read.
+    fn armed(&self, at: Instant) -> bool {
+        self.visible_since
+            .is_some_and(|since| at.saturating_duration_since(since) >= self.arming)
+    }
+
+    /// A press begins at `at`, on `point` of the client area.
+    fn press(&mut self, at: Instant, point: POINT) {
+        self.pressed = self
+            .armed(at)
+            .then(|| button_at_point(self, point))
+            .flatten();
+    }
+}
+
+/// How long new content waits for its first press: past the system's double-click time, and
+/// as long as the card when the page is new to the person.
+fn arming(same_page: bool) -> Duration {
+    // SAFETY: a plain query of a system setting, in milliseconds.
+    let double_click = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+    if same_page {
+        double_click
+    } else {
+        double_click.max(ARMING_DELAY)
+    }
 }
 
 pub(super) enum PanelCommand {
@@ -104,6 +140,8 @@ fn show(revision: u64, title: String, lines: Vec<PanelLine>, activate: bool) {
         return;
     };
     let wide_title = wide(&title);
+    // SAFETY: a plain query on the panel window this thread owns.
+    let on_screen = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
     let first = with_ui(|ui| {
         let keep = ui.panel.take();
         let same_page = keep.as_ref().is_some_and(|panel| panel.title == title);
@@ -130,6 +168,8 @@ fn show(revision: u64, title: String, lines: Vec<PanelLine>, activate: bool) {
             content_height: 0,
             scroll,
             pressed: None,
+            visible_since: None,
+            arming: arming(same_page && on_screen),
             fonts,
             screen_rect,
         });
@@ -159,6 +199,16 @@ fn show(revision: u64, title: String, lines: Vec<PanelLine>, activate: bool) {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             ShowWindow(window, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        } else if IsIconic(window) != 0 {
+            // A minimized window still counts as visible, and the foreground does not restore it.
+            ShowWindow(
+                window,
+                if activate {
+                    SW_RESTORE
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
         }
         if activate {
             // The owner chose to open the panel from the tray; Semwright's host window had
@@ -280,9 +330,20 @@ fn paint_panel(window: HWND) {
     // SAFETY: WM_PAINT for this window; EndPaint below.
     let dc = unsafe { BeginPaint(window, &mut paint) };
     with_ui(|ui| {
-        let Some(panel) = ui.panel.as_ref() else {
+        let Some(panel) = ui.panel.as_mut() else {
             return;
         };
+        let now = Instant::now();
+        let since = *panel.visible_since.get_or_insert(now);
+        let armed = panel.armed(now);
+        if !armed {
+            // Paint again once the buttons work. The margin covers the timer's resolution.
+            let left = panel
+                .arming
+                .saturating_sub(now.saturating_duration_since(since));
+            // SAFETY: a timer on this window, handled in its procedure.
+            unsafe { SetTimer(window, ARMING_TIMER, left.as_millis() as u32 + 20, None) };
+        }
         let Some(fonts) = panel.fonts.as_ref() else {
             return;
         };
@@ -345,7 +406,16 @@ fn paint_panel(window: HWND) {
                         corner,
                         corner,
                     );
-                    SetTextColor(dc, if button.selected { SELECTED_TEXT } else { TEXT });
+                    SetTextColor(
+                        dc,
+                        if button.selected {
+                            SELECTED_TEXT
+                        } else if armed {
+                            TEXT
+                        } else {
+                            MUTED
+                        },
+                    );
                     let mut text = rect;
                     DrawTextW(
                         dc,
@@ -381,6 +451,14 @@ fn button_at_point(panel: &Panel, point: POINT) -> Option<(usize, usize)> {
     })
 }
 
+/// Where a click is inside the panel. Called from its procedure, like `track_rect`.
+fn client_point(window: HWND, click: HookClick) -> Option<POINT> {
+    let mut point = click.point;
+    // SAFETY: `point` is a POINT the call converts in place.
+    let converted = unsafe { ScreenToClient(window, &mut point) } != 0;
+    converted.then_some(point)
+}
+
 fn track_rect(window: HWND) {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a RECT the call fills; called from this window's own procedure, where
@@ -406,27 +484,27 @@ pub(super) unsafe extern "system" fn panel_procedure(
             paint_panel(window);
             return 0;
         }
+        // As on the card, the button is the one under the click the hook saw.
         WM_LBUTTONDOWN => {
-            let point = point_from(lparam);
+            let down = person_click(window, Over::Panel, |ui| ui.last_down.take())
+                .and_then(|click| Some((click.at, client_point(window, click)?)));
             with_ui(|ui| {
-                let real = real_click(ui.last_down.take(), Over::Panel);
                 if let Some(panel) = ui.panel.as_mut() {
-                    panel.pressed = if real {
-                        button_at_point(panel, point)
-                    } else {
-                        None
-                    };
+                    panel.pressed = None;
+                    if let Some((at, point)) = down {
+                        panel.press(at, point);
+                    }
                 }
             });
             return 0;
         }
         WM_LBUTTONUP => {
-            let point = point_from(lparam);
+            let point = person_click(window, Over::Panel, |ui| ui.last_up.take())
+                .and_then(|click| client_point(window, click));
             let pressed = with_ui(|ui| {
-                let real = real_click(ui.last_up.take(), Over::Panel);
                 let panel = ui.panel.as_mut()?;
                 let pressed = panel.pressed.take()?;
-                (real && button_at_point(panel, point) == Some(pressed))
+                (button_at_point(panel, point?) == Some(pressed))
                     .then_some((panel.revision, pressed))
             })
             .flatten();
@@ -455,6 +533,14 @@ pub(super) unsafe extern "system" fn panel_procedure(
             if changed.is_some() {
                 // SAFETY: this window.
                 unsafe { InvalidateRect(window, std::ptr::null(), 1) };
+            }
+            return 0;
+        }
+        WM_TIMER if wparam == ARMING_TIMER => {
+            // SAFETY: the timer and the window belong to this thread.
+            unsafe {
+                KillTimer(window, ARMING_TIMER);
+                InvalidateRect(window, std::ptr::null(), 0);
             }
             return 0;
         }
@@ -512,9 +598,42 @@ mod tests {
             content_height: 1000,
             scroll,
             pressed: None,
+            visible_since: None,
+            arming: ARMING_DELAY,
             fonts: None,
             screen_rect: RECT::default(),
         }
+    }
+
+    #[test]
+    fn a_double_click_does_not_press_what_the_first_click_brought_up() {
+        let button = RECT {
+            left: 10,
+            top: 300,
+            right: 60,
+            bottom: 330,
+        };
+        let point = POINT { x: 20, y: 310 };
+        let shown = Instant::now();
+        let ready = shown + ARMING_DELAY;
+        for (since, at, pressed) in [
+            // Before the content was painted, right after it, and once it could be read.
+            (None, ready, None),
+            (Some(shown), shown - Duration::from_millis(50), None),
+            (Some(shown), shown + Duration::from_millis(200), None),
+            (Some(shown), ready - Duration::from_millis(1), None),
+            (Some(shown), ready, Some((0, 0))),
+        ] {
+            let mut panel = panel_with(vec![button], 0);
+            panel.visible_since = since;
+            panel.press(at, point);
+            assert_eq!(panel.pressed, pressed);
+        }
+        // SAFETY: a plain query of a system setting.
+        let double_click = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+        assert!(!double_click.is_zero());
+        assert!(arming(true) >= double_click && arming(false) >= double_click);
+        assert!(arming(false) >= ARMING_DELAY);
     }
 
     #[test]
