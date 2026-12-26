@@ -133,3 +133,8 @@ strip = "symbols"
 
 [profile.dev]
 debug = 1
+
+# Drivers and their tools are hashed several times before they start. Without this, a test build
+# spends about two seconds on each pass over a 120 MB runtime, and some runs miss their deadline.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -390,6 +390,7 @@ fn no_permissions_command_can_widen_a_policy() {
             "permissions.check",
             "permissions.explain",
             "permissions.list",
+            "permissions.part.use",
             "permissions.project.use",
             "permissions.revoke"
         ]

@@ -6,7 +6,8 @@ Run with: blender --background --factory-startup --disable-autoexec --python-exi
 
 Opening a file and saving it, twice, must leave everything where its owner had it: the workspaces,
 what each editor shows, the scene and view layer they were working in, and the datablocks that
-nothing but an editor uses.
+nothing but an editor uses. When Blender reports a problem with a file, the answer must be true: either
+the open scene is still there, or the file is open.
 """
 import shutil
 import sys
@@ -17,7 +18,7 @@ import bpy
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "adapters" / "blender"))
-from semwright_blender.commands import Commands  # noqa: E402
+from semwright_blender.commands import CommandError, Commands  # noqa: E402
 
 D = bpy.data
 
@@ -65,6 +66,35 @@ def contents(path):
     }
 
 
+def problems(folder):
+    """Blender raises the same error for a file it cannot open and for one it opened with a problem."""
+    bpy.ops.wm.read_factory_settings()
+    library, linked, damaged = (folder / f"{name}.blend" for name in ("library", "linked", "damaged"))
+    bpy.ops.wm.save_as_mainfile(filepath=str(library), copy=True, compress=False)
+    with D.libraries.load(str(library), link=True) as (source, wanted):
+        wanted.objects = ["Cube"]
+    bpy.context.scene.collection.objects.link(wanted.objects[0])
+    bpy.ops.wm.save_as_mainfile(filepath=str(linked), copy=True)
+    whole = library.read_bytes()
+    for path in (library, damaged):
+        path.write_bytes(whole[: len(whole) // 2])
+
+    bpy.ops.wm.read_factory_settings()
+    run = Commands(bpy, str(folder))
+    D.objects.new("Not saved", None).use_fake_user = True
+    try:
+        run("blender.file.open", {"path": "damaged.blend"})
+        raise AssertionError("a damaged file was opened")
+    except CommandError as error:
+        assert error.file_refusal == "not_readable", error
+    assert "Not saved" in D.objects
+    answer = run("blender.file.open", {"path": "linked.blend"})
+    assert "warning" in answer, answer
+    assert "Not saved" not in D.objects and Path(D.filepath) == linked, D.filepath
+    run("blender.file.save_current", {"path": "linked.blend"})
+    run.seen.close()
+
+
 folder = Path(tempfile.mkdtemp(prefix="semwright-files-")).resolve(strict=True)
 try:
     path = folder / "kitchen.blend"
@@ -81,6 +111,7 @@ try:
         run.seen.close()
         after = contents(path)
         assert after == before, (before, after)
+    problems(folder)
 finally:
     shutil.rmtree(folder)
 print("file commands oracle passed on Blender", bpy.app.version_string)
