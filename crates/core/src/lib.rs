@@ -2425,6 +2425,14 @@ impl Broker {
             let executor = self.session_executor(session);
             let output = match request.command.as_str() {
                 "governed.propose" => {
+                    governed.check_folders_exist(&request.args, |root| {
+                        self.policy
+                            .config()
+                            .filesystem
+                            .iter()
+                            .find(|grant| grant.name == root)
+                            .map(|grant| grant.path.clone())
+                    })?;
                     governed
                         .propose(&executor, session, &request.args, cancellation)
                         .await?

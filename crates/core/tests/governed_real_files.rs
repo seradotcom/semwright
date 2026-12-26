@@ -172,3 +172,78 @@ async fn a_plan_can_be_proposed_on_real_files_without_an_adapter() {
     )
     .await;
 }
+
+/// A shadow or frozen folder nobody made is named before anything is copied.
+#[tokio::test]
+async fn a_missing_governed_folder_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = std::fs::canonicalize(dir.path()).unwrap().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("notes.txt"), "contents").unwrap();
+    std::fs::create_dir(work.join("semwright-shadow")).unwrap();
+    let filesystem = vec![FilesystemGrant {
+        name: "work".into(),
+        path: work.clone(),
+        read: true,
+        write: true,
+    }];
+    let tool = Fixed::new(SourceKind::ExternalMcp, "studio", RUN, json!({}));
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [
+                tool.0.id.clone(),
+                "governed".into(),
+                "filesystem.read:work".into(),
+                "filesystem.write:work".into(),
+            ]
+            .into(),
+            filesystem: filesystem.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![Arc::new(ArtifactHandoff::new(&filesystem).unwrap())],
+        Audit::open(&dir.path().join("audit"), 65536, 2).unwrap(),
+        Arc::new(Agrees),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(tool).await.unwrap();
+    broker
+        .configure_governed(vec![
+            serde_json::from_value(json!({
+                "name":"studio","tool":RUN,"code_argument":"code","path_argument":"path",
+                "root":"work","upstream_shadow_directory":"/shadow","document_suffix":".txt"
+            }))
+            .unwrap(),
+        ])
+        .unwrap();
+    let proposed = broker
+        .clone()
+        .execute(
+            "session".into(),
+            unique_id(),
+            ExecuteRequest {
+                command: "governed.propose".into(),
+                args: json!({"profile":"studio","document":"notes.txt","code":"pass"}),
+                dry_run: false,
+                backend: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let error = proposed.error.unwrap();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert!(
+        error.message.contains("semwright-frozen"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        std::fs::read_dir(work.join("semwright-shadow"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
