@@ -22,6 +22,14 @@ use serde_json::{Map, Value};
 use std::{path::PathBuf, time::Duration};
 
 const MAX_NAME_CHARS: usize = 48;
+/// The most of a question about the task's part that stays in the visible text.
+const MAX_PART_CHARS: usize = 300;
+/// How the broker starts the question about a change outside the part of a document that the
+/// task was given. The names that follow are JSON strings.
+const PART_QUESTIONS: [&str; 2] = [
+    "This changes something outside \"",
+    "Semwright cannot tell whether this stays inside \"",
+];
 
 /// Everything the card shows except its buttons.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,25 +114,68 @@ fn driver_program(backend: &str) -> Option<String> {
     Some(first.to_uppercase().chain(letters).collect())
 }
 
-/// What the broker says first when the request would write over a file, and the rest of the
-/// summary. The broker writes these notices, and only the very start of the summary counts.
-fn replacement(summary: &str) -> (Vec<&'static str>, &str) {
+/// What the broker put before the request in the summary. Only the very start counts, so nothing
+/// in the request can pass for it.
+struct Opening<'a> {
+    part: Option<&'a str>,
+    notices: Vec<&'static str>,
+    request: &'a str,
+}
+
+fn opening(summary: &str) -> Opening<'_> {
+    let (part, mut request) = match part_question(summary) {
+        Some((part, rest)) => (Some(part), rest),
+        None => (None, summary),
+    };
     let mut notices = Vec::new();
-    let mut rest = summary;
     for notice in [REPLACE_NOTICE, UNSEEN_NOTICE, SAVE_OVER_NOTICE] {
-        if let Some(after) = rest.strip_prefix(notice) {
+        if let Some(rest) = request.strip_prefix(notice) {
             notices.push(notice);
-            rest = after.trim_start();
+            request = rest.trim_start();
         }
     }
-    (notices, rest)
+    Opening {
+        part,
+        notices,
+        request,
+    }
+}
+
+/// The question about the task's part, and what follows it. It ends at the first full stop
+/// outside a quoted name.
+fn part_question(summary: &str) -> Option<(&str, &str)> {
+    if !PART_QUESTIONS
+        .iter()
+        .any(|start| summary.starts_with(start))
+    {
+        return None;
+    }
+    let (mut quoted, mut escape) = (false, false);
+    for (index, character) in summary.char_indices() {
+        match character {
+            _ if escape => escape = false,
+            '\\' if quoted => escape = true,
+            '"' => quoted = !quoted,
+            '.' if !quoted => {
+                let (part, rest) = summary.split_at(index + 1);
+                return Some((part, rest.trim_start()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The question about the part, safe to draw. Its names keep their own quotes.
+fn part_text(part: &str) -> String {
+    shown(part).replace("\\\"", "\"")
 }
 
 /// The arguments the broker put in the summary: the command name, then a JSON object.
 fn arguments(approval: &Approval) -> Option<Map<String, Value>> {
     let command = serde_json::to_string(&approval.command).ok()?;
-    let (_, summary) = replacement(&approval.summary);
-    let text = summary.strip_prefix(&command).unwrap_or(summary);
+    let request = opening(&approval.summary).request;
+    let text = request.strip_prefix(&command).unwrap_or(request);
     match serde_json::from_str(text.trim()).ok()? {
         Value::Object(map) => Some(map),
         _ => None,
@@ -165,7 +216,7 @@ fn sentence(approval: &Approval, program: Option<&str>, control: Option<&str>) -
         lead: lead.to_string(),
         complete,
     };
-    let (notices, _) = replacement(&approval.summary);
+    let notices = opening(&approval.summary).notices;
     if !notices.is_empty() {
         let file = file_name(arguments.as_ref(), "destination_path")
             .or_else(|| file_name(arguments.as_ref(), "path"))
@@ -368,6 +419,9 @@ fn details(approval: &Approval) -> String {
     if let Some(file) = subject_file(approval) {
         lines.push_str(&format!("\nProgram file: {}", escaped(&file)));
     }
+    if let Some(part) = opening(&approval.summary).part {
+        lines.push_str(&format!("\nPart: {}", part_text(part)));
+    }
     match arguments(approval) {
         Some(map) => {
             for (key, value) in map {
@@ -447,7 +501,16 @@ pub fn approval_text(approval: &Approval, labels: &[&str]) -> CardText {
         .and_then(name)
         .or_else(|| driver_program(&approval.backend));
     let control = subject.control.as_deref().and_then(name);
-    let sentence = sentence(approval, program.as_deref(), control.as_deref());
+    let mut sentence = sentence(approval, program.as_deref(), control.as_deref());
+    if let Some(part) = opening(&approval.summary).part {
+        let mut part = part_text(part);
+        if let Some((cut, _)) = part.char_indices().nth(MAX_PART_CHARS) {
+            part.truncate(cut);
+            part.push_str("... The details have all of it.");
+        }
+        sentence.lead = format!("{part}\n\n{}", sentence.lead);
+        sentence.complete = false;
+    }
     if let Some(offer) = &approval.application {
         let place = program.as_deref().unwrap_or("this app");
         return CardText {
@@ -692,6 +755,88 @@ mod tests {
         assert_eq!(copy.heading, "Replace \"theirs.txt\"?");
         assert!(copy.lead.ends_with(UNSEEN_NOTICE));
         assert!(copy.details.contains("\nsource_path: \"mine.txt\""));
+    }
+
+    #[test]
+    fn a_change_outside_the_part_says_so_before_the_details() {
+        let question = |command: &str, before: &str, request: String| {
+            approval_text(
+                &Approval {
+                    subject: None,
+                    session: "s".into(),
+                    request_id: "r".into(),
+                    command: command.into(),
+                    summary: format!("{before} {request}"),
+                    backend: "driver:blender".into(),
+                    risk: Risk::Mutating,
+                    grant_offer: None,
+                    escalation: None,
+                    pairing: None,
+                    remember: None,
+                    application: None,
+                    shown: Default::default(),
+                },
+                &[APPROVE_ONCE, DECLINE],
+            )
+        };
+        let outside = r#"This changes something outside "Attic", the part this task was given: Object "a. \"b\"" in "Study"; and 7 more."#;
+        let unknown = r#"Semwright cannot tell whether this stays inside "Attic", the part this task was given."#;
+        for part in [outside, unknown] {
+            let moved = question(
+                "driver.blender.object.move",
+                part,
+                confirmation_summary("driver.blender.object.move", &json!({"name": "Lamp"})),
+            );
+            assert_eq!(moved.heading, "Allow driver.blender.object.move?");
+            assert!(
+                moved.lead.starts_with(&format!("{part}\n\n")),
+                "{}",
+                moved.lead
+            );
+            assert!(moved.details_open && moved.details.contains(&format!("\nPart: {part}")));
+            assert!(moved.details.contains("\nname: \"Lamp\""));
+
+            // A notice about a file still counts after it, from the broker or from the policy.
+            let args = json!({"path": "art/scene.blend", "replace": true});
+            let save = question(
+                "driver.blender.file.save",
+                part,
+                confirmation_summary("driver.blender.file.save", &args),
+            );
+            assert_eq!(save.heading, "Save over \"scene.blend\"?");
+            assert_eq!(save.lead, format!("{part}\n\n{SAVE_OVER_NOTICE}"));
+            let write = question(
+                "filesystem.write",
+                &format!("{part} {REPLACE_NOTICE} {UNSEEN_NOTICE}"),
+                confirmation_summary("filesystem.write", &json!({"path": "a/theirs.txt"})),
+            );
+            assert_eq!(write.heading, "Replace \"theirs.txt\"?");
+            assert_eq!(
+                write.lead,
+                format!("{part}\n\n{REPLACE_NOTICE} {UNSEEN_NOTICE}")
+            );
+            assert!(write.details.contains("\npath: \"a/theirs.txt\""));
+
+            // The summary of an adoption has no command name.
+            let adopt = question(
+                "governed.blender.adopt",
+                part,
+                json!({"replace": "art/scene.blend"}).to_string(),
+            );
+            assert_eq!(adopt.heading, "Replace \"scene.blend\"?");
+        }
+
+        // A long list is cut in sight and whole in the details; hidden characters are escaped.
+        let long = format!(
+            "This changes something outside \"Attic\", the part this task was given: Object \"{}\u{202e}\".",
+            "x".repeat(400)
+        );
+        let cut = question("driver.blender.object.move", &long, "{}".into());
+        assert!(!cut.lead.contains(&"x".repeat(400)) && cut.lead.contains("The details have all"));
+        assert!(
+            cut.details
+                .contains(&format!("{}\\u{{202e}}\".", "x".repeat(400)))
+        );
     }
 
     #[test]
