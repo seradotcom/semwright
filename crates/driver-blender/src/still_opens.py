@@ -31,10 +31,12 @@ class StillOpens:
         self.beyond = set()
         self.all_played = False
 
-    def ask(self, path):
+    def ask(self, path, replace=False):
         target = self.commands.workspace.path(path, ".blend")
         if not os.path.lexists(target):
             return {"still_opens": "yes"}
+        # Nobody has to wait, or answer a question, for a save that is refused anyway.
+        self.commands.check_replace(target, replace)
         self.target, self.scenes = target, None
         # The scenes that are as they were need no second look, once they were played or when the
         # file already holds them.

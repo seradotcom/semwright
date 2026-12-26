@@ -578,15 +578,16 @@ class Commands:
                 except FileNotFoundError:
                     pass
 
+    def check_replace(self, target, replace):
+        """Refuse a save over work that this session has not read, unless it may replace it."""
+        reason = None if replace else self.seen.refusal(target)
+        if reason:
+            raise FileRefusal(reason)
+
     def save(self, args, own_versions=True):
         target = self.workspace.path(args["path"], ".blend")
-
-        def check():
-            reason = None if args.get("replace", False) else self.seen.refusal(target)
-            if reason:
-                raise FileRefusal(reason)
-
-        check()
+        replace = args.get("replace", False)
+        self.check_replace(target, replace)
         filepaths = getattr(getattr(self.bpy.context, "preferences", None), "filepaths", None)
         backups = getattr(filepaths, "save_version", 0)
         if not own_versions:
@@ -596,7 +597,7 @@ class Commands:
             backups = 0 if self.seen.wrote(target) else max(1, backups)
         with self.written_copy(target) as temporary:
             # Writing a large scene takes a while; look again right before replacing the file.
-            check()
+            self.check_replace(target, replace)
             # Moving the file keeps this state. Reading it again afterwards could take a save that
             # someone else makes in that moment for ours.
             state = file_state(temporary)
