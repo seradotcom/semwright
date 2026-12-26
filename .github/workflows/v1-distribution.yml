@@ -30,7 +30,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: v1-distribution-${{ github.ref }}-${{ github.event_name }}
+  group: v1-distribution-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 
 env:

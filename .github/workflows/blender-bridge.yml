@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: blender-bridge-${{ github.ref }}
+  group: blender-bridge-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 
 env:

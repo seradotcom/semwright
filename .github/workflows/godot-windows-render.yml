@@ -19,7 +19,7 @@ defaults:
   run:
     shell: bash
 concurrency:
-  group: godot-windows-render-${{ github.head_ref || github.ref_name }}
+  group: godot-windows-render-${{ github.head_ref || github.ref_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0

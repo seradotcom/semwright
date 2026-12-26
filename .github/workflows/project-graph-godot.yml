@@ -33,7 +33,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: project-graph-godot-${{ github.ref }}
+  group: project-graph-godot-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0

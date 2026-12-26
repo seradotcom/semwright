@@ -5,6 +5,7 @@ pub mod filesystem;
 pub mod keys;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod launch;
+mod publish;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

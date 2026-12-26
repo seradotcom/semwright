@@ -122,7 +122,7 @@ pub fn first_run_question(intro: &ProjectIntro) -> (String, String) {
         shown(&intro.driver_apps.join(", "))
     };
     let body = format!(
-        "{root}\n\nCheck this folder before you choose: the rules below apply to everything inside it. The agent asked for it and named it \"{name}\".\nApplications with a driver: {apps}\n\n\"{START_WORKING}\" lets agents look at and edit those applications and create files inside this folder. Changing existing files, handing an image to the agent, and using the mouse or keyboard ask first. Deleting, leaving the folder, running code, publishing and installing are denied.\n\n\"{SET_UP}\" saves the same starting rules as a proposal: nothing applies until you review and confirm it, and until then every operation asks.\n\nYou can change either choice later. {INTEGRATED_NOTICE}",
+        "{root}\n\nCheck this folder before you choose: the rules below apply to everything inside it. The agent asked for it and named it \"{name}\".\nApplications with a driver: {apps}\n\n\"{START_WORKING}\" lets agents look at and edit those applications and create files inside this folder. Changing existing files, handing an image to the agent, and using the mouse or keyboard ask first. Deleting, leaving the folder, running code, publishing and installing are denied.\n\n\"{SET_UP}\" saves the same starting rules as a proposal and opens the permissions window: nothing applies until you review and confirm it there, and until then every operation asks.\n\nYou can change either choice later. {INTEGRATED_NOTICE}",
         root = shown_folder(&intro.root),
         name = shown(&intro.name),
     );

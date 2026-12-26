@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
-const HANDOFF: &str = "artifact.handoff";
+pub(crate) const HANDOFF: &str = "artifact.handoff";
 const EFFECT_PLAN: &str = "driver.blender.effect.plan";
 const EFFECT_APPLY: &str = "driver.blender.effect.apply";
 /// Plans live in broker memory only; a bound keeps an agent from accumulating them.
@@ -125,6 +125,13 @@ struct GovernedPlan {
     replay_state: String,
 }
 
+impl GovernedPlan {
+    /// The frozen copy that adoption puts in place of the real file.
+    fn target(&self) -> String {
+        format!("{}/target.blend", self.directory)
+    }
+}
+
 pub struct GovernedBlender {
     config: GovernedBlenderConfig,
     plans: Mutex<BTreeMap<String, GovernedPlan>>,
@@ -200,15 +207,13 @@ impl GovernedBlender {
         }
     }
 
-    async fn handoff(
+    fn handoff_args(
         &self,
-        executor: &dyn Executor,
         source: &str,
         destination: &str,
         overwrite: bool,
         expected_sha256: Option<&str>,
-        cancellation: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Value {
         let mut args = json!({
             "source_root": self.config.root,
             "source_path": source,
@@ -221,6 +226,19 @@ impl GovernedBlender {
         if let Some(expected) = expected_sha256 {
             args["expected_sha256"] = json!(expected);
         }
+        args
+    }
+
+    async fn handoff(
+        &self,
+        executor: &dyn Executor,
+        source: &str,
+        destination: &str,
+        overwrite: bool,
+        expected_sha256: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<String> {
+        let args = self.handoff_args(source, destination, overwrite, expected_sha256);
         let output = executor
             .execute(
                 ExecuteRequest {
@@ -498,6 +516,16 @@ impl GovernedBlender {
         }))
     }
 
+    /// The one copy that adopting a plan makes over the real file.
+    pub fn adoption_handoff(&self, session: &str, args: &Value) -> Result<Value> {
+        let plans = self.plans()?;
+        let plan = plans
+            .get(text(args, "plan_id")?)
+            .filter(|plan| plan.session == session)
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown governed plan"))?;
+        Ok(self.handoff_args(&plan.target(), &plan.blend, true, Some(&plan.target_sha256)))
+    }
+
     /// Summary shown to the operator before adoption replaces the real file.
     pub fn adoption_summary(&self, session: &str, args: &Value) -> Result<String> {
         let plans = self.plans()?;
@@ -544,7 +572,7 @@ impl GovernedBlender {
     ) -> Result<Value> {
         let plan = self.take(session, args)?;
         self.check_base(executor, &plan, &cancellation).await?;
-        let target = format!("{}/target.blend", plan.directory);
+        let target = plan.target();
         self.handoff(
             executor,
             &target,
@@ -1065,12 +1093,24 @@ mod tests {
             summary["typed"],
             json!({"objects/Cube": {"set": {"location": [5.0, 0.0, 0.0]}}})
         );
+        // The broker lets exactly this copy replace the real file once adoption is approved.
+        assert!(governed.adoption_handoff("s2", &args).is_err());
+        let approved = governed.adoption_handoff("s1", &args).unwrap();
         let adopted = governed
             .adopt(&fake, "s1", &args, CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(adopted["verified"], true);
         assert_eq!(fake.file("scene.blend").unwrap(), b"BLENDER-target");
+        let replacing: Vec<Value> = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(command, args)| command == HANDOFF && args["overwrite"] == true)
+            .map(|(_, args)| args.clone())
+            .collect();
+        assert_eq!(replacing, [approved]);
     }
 
     #[tokio::test]

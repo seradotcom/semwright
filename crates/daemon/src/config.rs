@@ -406,12 +406,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read["text"], "before");
+        let mut write = serde_json::json!({"root":"workspace","path":"note.txt","text":"after"});
+        let existing = backend
+            .existing_file(&context, "filesystem.write", &write)
+            .await
+            .unwrap()
+            .unwrap();
+        write["_replace"] = existing.fingerprint.into();
         backend
-            .execute(
-                &context,
-                "filesystem.write",
-                &serde_json::json!({"root":"workspace","path":"note.txt","text":"after"}),
-            )
+            .execute(&context, "filesystem.write", &write)
             .await
             .unwrap();
         assert_eq!(std::fs::read(workspace.join("note.txt")).unwrap(), b"after");

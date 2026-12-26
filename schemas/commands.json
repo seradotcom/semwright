@@ -453,8 +453,8 @@
   },
   {
     "name": "audit.tail",
-    "version": "1.0",
-    "description": "Return recent metadata-only audit records.",
+    "version": "1.1",
+    "description": "Return recent metadata-only audit records. With changes:true, only finished operations that may have changed something or that a person was asked about; other requests cannot push those out of view.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -462,6 +462,9 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 500
+        },
+        "changes": {
+          "type": "boolean"
         }
       },
       "required": [],
@@ -8386,7 +8389,7 @@
   {
     "name": "filesystem.write",
     "version": "1.0",
-    "description": "Descriptor-relative, no-symlink write under an explicitly configured root.",
+    "description": "Descriptor-relative, no-symlink write under an explicitly configured root. Replacing a file this session did not write asks the owner.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -8450,7 +8453,7 @@
   {
     "name": "artifact.handoff",
     "version": "1.1",
-    "description": "Copy a bounded binary artifact between explicitly granted roots. Explicit overwrite:false requires atomic no-replace support; omitted or true preserves replacement behavior.",
+    "description": "Copy a bounded binary artifact between explicitly granted roots. Explicit overwrite:false requires atomic no-replace support; otherwise replacing a file this session did not write asks the owner.",
     "input_schema": {
       "type": "object",
       "properties": {

@@ -1,5 +1,5 @@
 //! Compatibility exports. New host construction uses semwright-platform-host.
-pub use semwright_platform_common::{fake, filesystem};
+pub use semwright_platform_common::{artifact, fake, filesystem};
 #[cfg(target_os = "linux")]
 pub use semwright_platform_linux::{
     atspi, bridge, clipboard, environment, hyprland, portal, sway, system, x11,

@@ -160,6 +160,48 @@ pub struct Approval {
     /// Filled by the approver with the surfaces it showed the question on.
     pub shown: ApprovalShown,
 }
+/// Opens the question about a write that would replace a file the agent did not write.
+const REPLACE_NOTICE: &str =
+    "This replaces a file that already exists. Its current contents will be lost.";
+/// Follows [`REPLACE_NOTICE`] when nothing can tell whether the file changes meanwhile.
+const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
+/// Builtin commands that can only stop something or give up authority. They run also when the
+/// record of changes is full: refusing them would leave more going on, not less.
+const STOPPING_COMMANDS: [&str; 8] = [
+    "browser.page.stop",
+    "permissions.revoke",
+    "portal.restore.clear",
+    "portal.stop",
+    "providers.release_bound",
+    "run.stop",
+    "screen.stream.stop",
+    "workflow.record.stop",
+];
+/// Lets one exact file copy replace its destination while it is held.
+struct ApprovedHandoff<'a> {
+    broker: &'a Broker,
+    entry: (String, Value),
+}
+impl<'a> ApprovedHandoff<'a> {
+    fn new(broker: &'a Broker, session: &str, args: Value) -> Result<Self> {
+        let entry = (session.to_owned(), args);
+        broker
+            .approved_handoffs
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Approved handoff lock poisoned"))?
+            .push(entry.clone());
+        Ok(Self { broker, entry })
+    }
+}
+impl Drop for ApprovedHandoff<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut approved) = self.broker.approved_handoffs.lock()
+            && let Some(index) = approved.iter().position(|entry| *entry == self.entry)
+        {
+            approved.remove(index);
+        }
+    }
+}
 /// The name under which plugin pairing questions are asked and audited. It is not a command
 /// in any catalog, so no agent can invoke or answer it.
 pub const PAIRING_COMMAND: &str = "provider.pairing";
@@ -444,6 +486,8 @@ pub struct Broker {
     /// the owner about new projects.
     first_run_questions: StdMutex<BTreeMap<String, usize>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
+    /// The exact file copies the owner approved by adopting a governed plan, by session.
+    approved_handoffs: StdMutex<Vec<(String, Value)>>,
     unattended: StdMutex<unattended::Unattended>,
     /// Reports whether the interactive input desktop is locked; `None` where unknown.
     desktop_locked: StdRwLock<Option<DesktopProbe>>,
@@ -515,6 +559,7 @@ impl Broker {
             project_setup: StdRwLock::new(None),
             first_run_questions: StdMutex::new(BTreeMap::new()),
             governed_blender: StdRwLock::new(None),
+            approved_handoffs: StdMutex::default(),
             unattended: StdMutex::new(unattended::Unattended::default()),
             desktop_locked: StdRwLock::new(None),
             events: StdMutex::new(Events {
@@ -922,6 +967,24 @@ impl Broker {
             FirstRun::Declined => Ok(Bound::NeedsSetup),
         }
     }
+    /// Save `policy` for the owner, who decided on a Semwright surface that showed `seen`, as
+    /// [`project_policy::ProjectPolicies::confirm_seen`], then check it against the folder and
+    /// the programs present now. What does not hold any more stops at once, so the surface can
+    /// say so instead of reporting a rule or a policy as working again.
+    pub fn confirm_project_policy(
+        &self,
+        seen: &semwright_policy::Loaded,
+        policy: &semwright_policy::ProjectPolicy,
+    ) -> Result<bool> {
+        let projects = self
+            .projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?;
+        let saved = projects.confirm_seen(seen, policy)?;
+        if saved {
+            self.revalidate_project(&projects, &policy.id);
+        }
+        Ok(saved)
+    }
     /// The owner answered a first-run question, but by then the project had a policy or a
     /// proposal, and that one was kept.
     fn first_run_kept(&self, project: &str) {
@@ -952,11 +1015,24 @@ impl Broker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .request_ids
             .remove(session);
+        // What holds a session back outlives a stop: how often its owner was asked, or it could ask
+        // again at once, and its project with the limit it works under.
+        self.first_run_questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session);
+        if let Ok(mut declines) = self.declines.lock() {
+            declines.revoke_session(session);
+        }
+        if let Some(projects) = self.projects() {
+            projects.revoke_session(session);
+        }
         self.for_each_driver(|driver| driver.end_user_session(session));
     }
     /// The person stopped the work: cancel what the session runs and take back everything it was
-    /// allowed. Its client is still there, so its applications stay open with what is not saved
-    /// in them. One that is still running a command gets a few seconds to finish, then it closes.
+    /// allowed, never what holds it back. Its client is still there, so its applications stay open
+    /// with what is not saved in them. One that is still running a command gets a few seconds to
+    /// finish, then it closes.
     pub fn stop_session(&self, session: &str) {
         self.release_session(session);
         self.for_each_driver(|driver| driver.stop_user_session(session));
@@ -978,10 +1054,6 @@ impl Broker {
             .calls
             .remove(session)
             .unwrap_or_default();
-        self.first_run_questions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(session);
         for cancellation in pending.into_values() {
             cancellation.cancel();
         }
@@ -1000,9 +1072,6 @@ impl Broker {
         if let Ok(mut grants) = self.grants.lock() {
             grants.revoke_session(session);
         }
-        if let Ok(mut declines) = self.declines.lock() {
-            declines.revoke_session(session);
-        }
         if let Ok(mut workflows) = self.workflows.lock() {
             workflows.revoke_session(session);
         }
@@ -1012,7 +1081,7 @@ impl Broker {
             project_graphs.revoke_session(session);
         }
         if let Some(projects) = self.projects() {
-            projects.revoke_session(session);
+            projects.end_task(session);
         }
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
@@ -1660,6 +1729,36 @@ impl Broker {
         (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
             .then(|| (reference.backend.clone(), target))
     }
+    /// The file `request` would replace if it ran now. A backend that cannot answer in time
+    /// fails the request, because running it unasked could lose a file.
+    async fn existing_file(
+        &self,
+        provider: &ProviderLease,
+        context: &Context,
+        request: &ExecuteRequest,
+    ) -> Result<Option<semwright_backend_api::ExistingFile>> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.existing_file(context, &request.command, &request.args),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Timeout,
+                "Checking whether the file already exists timed out; nothing was written",
+            )
+        })?
+    }
+    /// Whether the owner already approved this exact copy over an existing file, by adopting the
+    /// plan it belongs to.
+    fn handoff_is_approved(&self, session: &str, request: &ExecuteRequest) -> bool {
+        request.command == governed::HANDOFF
+            && self.approved_handoffs.lock().is_ok_and(|approved| {
+                approved
+                    .iter()
+                    .any(|(owner, args)| owner == session && *args == request.args)
+            })
+    }
     fn application<'a>(
         &self,
         request: &'a ExecuteRequest,
@@ -1960,8 +2059,21 @@ impl Broker {
             .as_ref()
             .ok()
             .map(|invocation| invocation.capability.provenance());
+        // A dry run changes nothing, whatever its command could do.
+        let risk = descriptor.as_ref().ok().map(|invocation| {
+            if request.dry_run {
+                Risk::ReadOnly
+            } else {
+                invocation.capability.descriptor.risk
+            }
+        });
+        let only_stops = descriptor.as_ref().is_ok_and(|invocation| {
+            invocation.capability.metadata.source == SourceKind::Builtin
+                && STOPPING_COMMANDS.contains(&safe_name.as_str())
+        });
         let mut audit = match self.audit.begin_with_parent_provenance(
             &safe_name,
+            risk,
             &id,
             &session,
             provenance,
@@ -1987,18 +2099,26 @@ impl Broker {
                 .with_attribute("request_id", json!(id)),
         );
         let mut selected = "unselected".to_owned();
-        let result = self
-            .perform(
-                &session,
-                &id,
-                &request,
-                descriptor,
-                cancellation,
-                bound,
-                &mut selected,
-                &mut audit,
-            )
-            .await;
+        let room = match risk {
+            Some(risk) if !only_stops => self.audit.require_room(risk),
+            _ => Ok(()),
+        };
+        let result = match room {
+            Ok(()) => {
+                self.perform(
+                    &session,
+                    &id,
+                    &request,
+                    descriptor,
+                    cancellation,
+                    bound,
+                    &mut selected,
+                    &mut audit,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         if let Some(grant) = audit.grant_id()
             && let Ok(mut grants) = self.grants.lock()
             && let Some(reason) = grants.record_outcome(
@@ -2356,9 +2476,15 @@ impl Broker {
                             true,
                         )?;
                     }
-                    governed
+                    // The person just agreed to replace this file with these contents, so the
+                    // copy that does it is not asked about again.
+                    let handoff = governed.adoption_handoff(session, &request.args)?;
+                    let approved = ApprovedHandoff::new(self, session, handoff)?;
+                    let adopted = governed
                         .adopt(&executor, session, &request.args, cancellation)
-                        .await?
+                        .await;
+                    drop(approved);
+                    adopted?
                 }
                 "governed.blender.discard" => governed.discard(session, &request.args)?,
                 _ => {
@@ -2514,6 +2640,30 @@ impl Broker {
         let mut execution_guards = Some((read_guard, write_guard));
         if let Some(bound) = &bound {
             self.check_bound_provider(session, bound, selected_provider.as_ref())?;
+        }
+        // Creating a file and losing one are different decisions, and only the disk tells them
+        // apart. Looked up while the gate keeps every other operation of this broker out.
+        let existing = match &selected_provider {
+            Some(provider) if descriptor.risk.mutates() => {
+                let context = Context {
+                    session: session.into(),
+                    request_id: request_id.into(),
+                    cancellation: cancellation.child_token(),
+                };
+                self.existing_file(provider, &context, request).await?
+            }
+            _ => None,
+        };
+        let replaces = existing.as_ref().is_some_and(|file| !file.own);
+        let needs_confirmation =
+            needs_confirmation || (replaces && !self.handoff_is_approved(session, request));
+        let asked_risk = if replaces {
+            Risk::Destructive
+        } else {
+            descriptor.risk
+        };
+        if needs_confirmation {
+            audit.decision("require_confirmation");
         }
         if request.dry_run {
             if !descriptor.dry_run {
@@ -2677,12 +2827,28 @@ impl Broker {
                         unattended::START_NOTICE,
                         confirmation_summary(&request.command, &request.args)
                     )
-                } else if request.command == effect_summary::EFFECT_APPLY {
-                    // The owner reads the changes by datablock, not the operation list.
-                    effect_summary::apply_summary(&request.args)
-                        .unwrap_or_else(|| confirmation_summary(&request.command, &request.args))
                 } else {
-                    confirmation_summary(&request.command, &request.args)
+                    let changes = if request.command == effect_summary::EFFECT_APPLY {
+                        // The owner reads the changes by datablock, not the operation list.
+                        effect_summary::apply_summary(&request.args).unwrap_or_else(|| {
+                            confirmation_summary(&request.command, &request.args)
+                        })
+                    } else {
+                        confirmation_summary(&request.command, &request.args)
+                    };
+                    match existing.as_ref().filter(|file| !file.own) {
+                        // Replacing a file the session did not make is said first, whatever the
+                        // changes are.
+                        Some(file) => {
+                            let unseen = if file.unseen {
+                                format!(" {UNSEEN_NOTICE}")
+                            } else {
+                                String::new()
+                            };
+                            format!("{REPLACE_NOTICE}{unseen} {changes}")
+                        }
+                        None => changes,
+                    }
                 };
                 if displayed_summary_len(&summary) > MAX_APPROVAL_SUMMARY_CHARS {
                     audit.decision("deny");
@@ -2698,7 +2864,7 @@ impl Broker {
                         session,
                         request_id,
                         &request.command,
-                        descriptor.risk,
+                        asked_risk,
                         "approval_required",
                         &summary,
                         std::time::SystemTime::now(),
@@ -2723,6 +2889,12 @@ impl Broker {
                 let subject = self
                     .approval_subject(&capability.metadata, request, reference.as_ref())
                     .await;
+                // A rule kept now would not answer the next replacement, so none is offered.
+                let remember = if replaces {
+                    None
+                } else {
+                    decision.remember.clone()
+                };
                 let answer = self
                     .ask_owner(
                         Approval {
@@ -2731,11 +2903,11 @@ impl Broker {
                             command: request.command.clone(),
                             summary,
                             backend: selected.clone(),
-                            risk: descriptor.risk,
+                            risk: asked_risk,
                             grant_offer,
                             escalation,
                             pairing: None,
-                            remember: decision.remember.clone(),
+                            remember: remember.clone(),
                             application: app_offer.clone(),
                             subject,
                             shown: ApprovalShown::default(),
@@ -2756,8 +2928,7 @@ impl Broker {
                     ApprovalAnswer::Task | ApprovalAnswer::Remember => {
                         // The rule kept is the one the broker offered, never one that came
                         // back with the answer. Failing to keep it leaves this approval once.
-                        if let (Some(offer), Some(projects)) = (&decision.remember, self.projects())
-                        {
+                        if let (Some(offer), Some(projects)) = (&remember, self.projects()) {
                             let saved = answer == ApprovalAnswer::Remember;
                             let kept = if saved {
                                 projects.remember(&offer.project, offer.rule.clone())
@@ -2887,6 +3058,9 @@ impl Broker {
             .map(native_reads::NativeReadAdmission::closing)
             .unwrap_or_default();
         let mut args = request.args.clone();
+        if let Some(file) = &existing {
+            args["_replace"] = json!(file.fingerprint);
+        }
         let is_input =
             request.command.starts_with("input.") || request.command.starts_with("pointer.");
         if let Some(reference) = &reference {
@@ -3271,7 +3445,13 @@ impl Broker {
             }
             "commands.describe" => Ok(json!({"command":self.describe(arg_str(args,"name")?)?})),
             "audit.tail" => {
-                Ok(json!({"events":self.audit.tail(args["limit"].as_u64().unwrap_or(30)as usize)?}))
+                let limit = args["limit"].as_u64().unwrap_or(30) as usize;
+                let events = if args["changes"].as_bool() == Some(true) {
+                    self.audit.changes(limit)?
+                } else {
+                    self.audit.tail(limit)?
+                };
+                Ok(json!({"events":events}))
             }
             "workflow.record.start" => self.workflow_record_start(
                 session,
