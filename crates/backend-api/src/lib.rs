@@ -54,6 +54,19 @@ pub struct AppRun {
     pub runs_input: bool,
 }
 
+/// A file that is already where a command is about to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingFile {
+    /// The contents the backend saw, handed back as `_replace` when the broker lets the
+    /// command replace the file. A file that changed in the meantime is not replaced.
+    pub fingerprint: String,
+    /// The same session wrote these exact contents, so replacing them loses no one's work.
+    pub own: bool,
+    /// The backend cannot read the contents, so replacing the file also loses what someone
+    /// saves there before the owner answers.
+    pub unseen: bool,
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -122,6 +135,18 @@ pub trait Backend: Send + Sync {
     /// session permission can be pinned to that process. `None` (the default) keeps one
     /// approval per operation.
     async fn ui_action_target(&self, _target: &NativeTarget) -> Result<Option<UiActionTarget>> {
+        Ok(None)
+    }
+    /// The file `command` would replace if it ran now, or `None` when it would create a new
+    /// one or writes no named file. A backend that answers for a command must also refuse to
+    /// replace a file unless its `_replace` argument, which only the broker can set, carries
+    /// the fingerprint given here.
+    async fn existing_file(
+        &self,
+        _ctx: &Context,
+        _command: &str,
+        _args: &Value,
+    ) -> Result<Option<ExistingFile>> {
         Ok(None)
     }
     /// Conservative by default: input is forbidden unless a backend can prove focus.
