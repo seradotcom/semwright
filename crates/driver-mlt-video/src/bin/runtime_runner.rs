@@ -1033,8 +1033,15 @@ fn host_runtime(
         // then execute the sealed bytes. The read-only runtime alias can expose
         // an unmapped owner UID inside the namespace; it is not the executable
         // identity delivered by ToolPath. Do not broaden Tool's owner policy.
-        runtime_entry(runtime_root, sealed, name)?;
-        let path = sealed.to_path_buf();
+        let entry = runtime_entry(runtime_root, sealed, name)?;
+        // Windows MLT finds its modules and data only beside `melt.exe`, never
+        // beside a sealed copy: run the entry of the read-only runtime, whose
+        // bytes were just compared and are hashed again before every spawn.
+        let path = if cfg!(windows) && name == "melt" {
+            entry
+        } else {
+            sealed.to_path_buf()
+        };
         let (sha256, _) = reader_hash(
             std::fs::File::open(&path).map_err(|_| "AV dependency unreadable")?,
             64 * 1024 * 1024,
@@ -1217,7 +1224,7 @@ fn parse() -> Result<Value, String> {
                 Some(_) => return Err("runtime runner received unexpected arguments".into()),
             };
             let melt = if let Some(runtime) = &observation_runtime {
-                // Execute exactly the sealed ToolPath identity checked above.
+                // Execute exactly the tool identity checked above.
                 runtime.melt.path.clone()
             } else {
                 runtime_entry(&runtime_root, &sealed_melt, "melt")?

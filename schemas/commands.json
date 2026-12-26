@@ -10068,6 +10068,10 @@
         "use_scripts": {
           "type": "boolean",
           "const": false
+        },
+        "warning": {
+          "type": "string",
+          "maxLength": 512
         }
       },
       "required": [

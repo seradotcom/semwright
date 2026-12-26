@@ -18,6 +18,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/long_film.rs"]
+mod long_film;
+
 fn digest(path: &Path) -> String {
     hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
 }
@@ -323,11 +326,36 @@ async fn build(
     }
 }
 
+/// A failed video-only render keeps what each media tool said beside its
+/// output; the error itself never carries it. Print it for the CI log.
+fn print_retained_reports(output_root: &Path, output: &str) {
+    let mut paths = std::fs::read_dir(output_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let Some(role) = name.strip_prefix(&format!("{output}.native-video-")) else {
+            continue;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        if role.ends_with(".terminal.original.json") {
+            let terminal: Value = serde_json::from_slice(&bytes).unwrap();
+            println!("{role}: {:#}", terminal["same_spawn_observation"]);
+        } else if role.contains(".stderr.") || role.contains(".stdout.") {
+            let text = String::from_utf8_lossy(&bytes);
+            println!("{role}: {}", text.chars().take(4096).collect::<String>());
+        }
+    }
+}
+
 async fn render(
     provider: &DriverProvider,
     caps: &[ProvidedCapability],
     built: &Built,
     profile: &str,
+    output_root: &Path,
     output: &str,
 ) -> Value {
     let (project, revision, current) = (&built.project, &built.revision, &built.sequence);
@@ -362,6 +390,9 @@ async fn render(
         }
     };
     println!("{profile} terminal: {terminal:#}");
+    if terminal["state"] != "succeeded" {
+        print_retained_reports(output_root, output);
+    }
     assert_eq!(terminal["state"], "succeeded", "{profile}: {terminal:#}");
     must(
         provider,
@@ -424,6 +455,35 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         status.success(),
         "failed to create the 1080p H.264 input fixture"
     );
+    let status = std::process::Command::new(bin.join("ffmpeg.exe"))
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000",
+            "-map",
+            "0:v",
+            "-frames:v",
+            "500",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(media.path().join("long-source.mkv"))
+        .args(["-map", "1:a", "-t", "20", "-ac", "2"])
+        .arg(media.path().join("long-sine.wav"))
+        .status()
+        .expect("run bundle ffmpeg");
+    assert!(status.success(), "failed to create the long input fixture");
     let executable = binary.path().join("semwright-mlt-video-driver.exe");
     std::fs::copy(
         PathBuf::from(env!("CARGO_BIN_EXE_semwright-mlt-video-driver")),
@@ -502,13 +562,43 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         "Main",
     )
     .await;
-    let lossless = render(&provider, &caps, &small, "lossless", "windows-lossless.mkv").await;
+    let lossless = render(
+        &provider,
+        &caps,
+        &small,
+        "lossless",
+        output.path(),
+        "windows-lossless.mkv",
+    )
+    .await;
     assert_eq!(lossless["artifact"]["root"], "output");
     assert_eq!(lossless["media"]["video"], true);
     assert_eq!(lossless["media"]["audio"], true);
     assert_eq!(lossless["media"]["width"], 160);
     assert_eq!(lossless["media"]["height"], 90);
     assert!(output.path().join("windows-lossless.mkv").is_file());
+
+    let long = build(
+        &provider,
+        &caps,
+        (160, 90, 25),
+        ("long-source.mkv", "long-sine.wav"),
+        500,
+        "Long Main",
+    )
+    .await;
+    let long_film = render(
+        &provider,
+        &caps,
+        &long,
+        "lossless-video-only",
+        output.path(),
+        "windows-long.mkv",
+    )
+    .await;
+    assert_eq!(long_film["media"]["audio"], false);
+    assert_eq!(long_film["media"]["frames"], 500);
+    long_film::check(output.path(), "windows-long.mkv", 500);
 
     let full_hd = build(
         &provider,
@@ -524,6 +614,7 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         &caps,
         &full_hd,
         "h264-1080p",
+        output.path(),
         "windows-delivery.mp4",
     )
     .await;
@@ -537,7 +628,8 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         std::fs::write(
             evidence.join("windows-results.json"),
             serde_json::to_vec_pretty(
-                &json!({"doctor":doctor,"lossless":lossless,"delivery":delivery}),
+                &json!({"doctor":doctor,"lossless":lossless,"long_film":long_film,
+                    "delivery":delivery}),
             )
             .unwrap(),
         )
