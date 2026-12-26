@@ -99,7 +99,7 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
           PY
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - name: Install Linux media development libraries
@@ -164,7 +164,7 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
           PY
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - name: Run exact Windows scoped-path contract
@@ -208,7 +208,7 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
           PY
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - name: Observe runner temporary-directory ancestry
@@ -250,7 +250,7 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
           PY
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - name: Run owner-config ACL contract
@@ -298,7 +298,7 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
           PY
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - name: Run Windows data-root contracts
@@ -351,7 +351,7 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - name: Install Linux media development libraries
@@ -397,7 +397,7 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", expected) or actual != expected:
               raise SystemExit("Expected source SHA does not match checkout")
           PY
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - name: Probe share access and broker identity
@@ -479,7 +479,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
           components: rustfmt, clippy
@@ -627,7 +627,7 @@ jobs:
           else
             echo "Native UIA physical-point hit-test fixture executed without hosted occlusion." >>"$CLASS"
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: windows-${{ matrix.arch }}-evidence

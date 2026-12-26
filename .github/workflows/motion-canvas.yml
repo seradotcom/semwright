@@ -140,11 +140,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: motion-canvas-domain
       - name: Compile complete driver
@@ -165,7 +165,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           git diff --check
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: motion-canvas-domain-evidence
@@ -189,10 +189,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: motion-canvas-portable-${{ matrix.os }}
       - name: Compile portable domain and driver protocol adapter
@@ -212,13 +212,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: motion-canvas-render-host
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22.22.0'
           cache: npm
@@ -426,7 +426,7 @@ jobs:
           cat verification/firefox-4g-address-space.log
           test "$rc" -eq 0
           node --input-type=module -e "import fs from 'node:fs'; const v=JSON.parse(fs.readFileSync('evidence/versions.json','utf8')); if(v.browserFamily!=='firefox'||v.canvas!==true||v.browser_probe_error) process.exit(1)"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: motion-canvas-real-render-evidence
@@ -448,10 +448,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: nightly-2026-09-18
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: motion-canvas-fuzz
           workspaces: fuzz
@@ -464,7 +464,7 @@ jobs:
           for target in motion_project motion_reference motion_animation motion_path motion_svg motion_codegen motion_semantic; do
             cargo +nightly-2026-09-18 fuzz run "$target" -- -max_total_time=5 -timeout=3 -rss_limit_mb=1024 -max_len=131072 2>&1 | tee "verification/motion-canvas-fuzz/$target.log"
           done
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: motion-canvas-fuzz-evidence
@@ -514,11 +514,11 @@ jobs:
           case='overflow-and-inactive' if selected=='text-pixels-overflow-and-inactive' else ('other-eight' if selected=='text-pixels-other-eight' else ('all' if selected in {'geometry-all','text-pixels-all'} else (selected.removeprefix('pixels-') if pixel else selected)))
           with open(os.environ['GITHUB_ENV'],'a') as stream:stream.write('FOCAL_SCRIPT='+script+'\nFOCAL_CASE='+case+'\n')
           PY
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         if: ${{ inputs.layout_case == 'text-pixels-all' }}
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: ${{ inputs.layout_case == 'text-pixels-all' }}
         with:
           key: motion-canvas-domain
@@ -546,7 +546,7 @@ jobs:
           sudo systemctl show "$UNIT" --property=Result,ExecMainStatus,MemoryMax,MemoryHigh,MemorySwapMax,TasksMax,MemoryPeak,ActiveState,SubState | tee "$RUNNER_TEMP/native-text-pixels-host-controller.original.txt" > /dev/null
           cat "$RUNNER_TEMP/native-text-pixels-host-controller.original.txt"
           test "$rc" -eq 0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22.22.0'
           cache: npm
@@ -579,7 +579,7 @@ jobs:
           sudo systemctl show "$UNIT" --property=Result,ExecMainStatus,MemoryMax,MemorySwapMax,TasksMax,MemoryPeak,ActiveState,SubState | tee "$RUNNER_TEMP/native-layout-dom-controller.original.txt" > /dev/null
           cat "$RUNNER_TEMP/native-layout-dom-controller.original.txt"
           test "$rc" -eq 0
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: native-layout-dom-focal-${{ github.run_id }}-${{ github.run_attempt }}
