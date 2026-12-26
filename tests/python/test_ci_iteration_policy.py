@@ -9,6 +9,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 NOT_DRAFT = "github.event.pull_request.draft != true"
+DRAFT_GROUP = "-${{ github.event.pull_request.draft && 'draft' || 'full' }}"
 # Short checks that also run on drafts.
 DRAFT_WORKFLOWS = {"effect-governance.yml", "r16-closeout.yml", "repository-secret-scan.yml"}
 DRAFT_JOBS = {"scope", "source-contracts", "static-lints", "draft-check"}
@@ -67,6 +68,15 @@ class CiIterationPolicyTests(unittest.TestCase):
                 continue  # Its Node build is reused by later runs and must finish.
             cancel = str(workflow.get("concurrency", {}).get("cancel-in-progress"))
             self.assertIn(cancel, {"True", "${{ github.event_name == 'pull_request' }}"}, name)
+
+    def test_a_draft_run_cannot_cancel_a_full_one(self):
+        # A push and the "ready" event can arrive in either order.
+        for name, _, workflow in self.pull_request_workflows():
+            if name == "effect-conformance.yml":
+                continue  # Changing it needs a review of its pinned sources; add the suffix then.
+            if "concurrency" not in workflow:
+                continue
+            self.assertTrue(workflow["concurrency"]["group"].endswith(DRAFT_GROUP), name)
 
 
 class PullRequestReadyTests(unittest.TestCase):
@@ -151,6 +161,17 @@ class PullRequestReadyTests(unittest.TestCase):
             self.run_of("godot.yml", "skipped", 2, "[draft] Fix a thing"),
         ]
         self.assertEqual(self.evaluate(runs), ([], []))
+
+    def test_draft_run_that_started_last_does_not_hide_the_full_one(self):
+        drafts = [
+            self.run_of("ci.yml", number=5, title="[draft] Fix a thing"),
+            self.run_of("godot.yml", "skipped", 6, "[draft] Fix a thing"),
+        ]
+        passed = [self.run_of("ci.yml", number=3), self.run_of("godot.yml", number=4)]
+        self.assertEqual(self.evaluate(drafts + passed), ([], []))
+        problems, _ = self.evaluate([*drafts, passed[0], self.run_of("godot.yml", "cancelled", 4)])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("godot.yml: cancelled", problems[0])
 
     def test_stacked_pull_request_is_not_ready(self):
         runs = [self.run_of("ci.yml"), self.run_of("godot.yml")]

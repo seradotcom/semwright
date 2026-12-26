@@ -56,7 +56,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-sdk-${{ github.ref }}
+  group: native-sdk-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:

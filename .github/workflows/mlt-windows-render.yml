@@ -16,7 +16,7 @@ defaults:
   run:
     shell: bash
 concurrency:
-  group: mlt-windows-render-${{ github.head_ref || github.ref_name }}
+  group: mlt-windows-render-${{ github.head_ref || github.ref_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   # Pinned media runtime: the MLT, FFmpeg and FFprobe builds shipped by Shotcut.
