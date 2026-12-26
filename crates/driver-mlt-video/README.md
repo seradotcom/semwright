@@ -1,6 +1,6 @@
 # Semwright MLT video driver
 
-This Linux-only persistent Driver SDK provider exposes 71 bounded capabilities for offline
+This Linux-only persistent Driver SDK provider exposes 76 bounded capabilities for offline
 video-project inspection, semantic timeline editing, safe save-as publication, render planning
 and owned render jobs. It uses the normal `driver:mlt-video` policy scope and never accepts an
 executable, shell command, environment or raw XML operation from capability arguments.
@@ -105,6 +105,33 @@ renders still execute their native MLT graphs. Downstream owner-native
 acceptance on original distinct-channel media is separate from Host CI.
 
 
+
+## Long films in parts
+
+A single render has a deadline, so a long film is made in parts. Render, review and `av.mux` each
+part, then join them:
+
+1. `av.join.start` takes 2 to 240 parts in order, one 48 kHz stereo WAV for the whole film and the
+   output path. It returns a job at once.
+2. `av.join.status` reads the job. `av.join.cancel` stops it and removes its temporary files.
+
+The joined film can last one hour, with at most 216,000 frames (60 per second), and can take 16 GiB.
+The parts must have the same size, frame rate and encoder settings, which is true for masters that
+`av.mux` made with the same request values and program version. The WAV must end inside the last
+frame, the same rule as `av.mux`.
+
+The video is not encoded again, so the time to join does not depend on how detailed the pictures
+are, only on their bytes. The audio of the parts is left out and the WAV is encoded once, so there is
+no audio seam between parts. Before the film is published, the driver compares the digest, order and
+time of every video packet with its part and decodes all of the audio. If anything differs, nothing
+is published. `<output>.join-report.json` lists the parts, where each one starts and what was checked.
+The report does not repeat the review of the pictures: that belongs to each part.
+
+A join works in the background for up to one hour, one at a time. It copies its sources beside the
+output first, so the output folder needs free space for the sources and twice the film; the request
+fails before copying when there is less. The example manifest gives `mlt-runner` a larger file size
+and more CPU time for this. With the smaller limits of an older manifest, joins still work up to
+1 GiB for the film and for its audio.
 
 ## Explicit video-only lossless FFV1 for downstream native A/V mux
 

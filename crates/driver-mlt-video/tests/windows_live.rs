@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "support/long_film.rs"]
 mod long_film;
+#[path = "support/video_join.rs"]
+mod video_join;
 
 fn digest(path: &Path) -> String {
     hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
@@ -622,6 +624,19 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
     assert_eq!(delivery["media"]["audio"], true);
     let mp4 = output.path().join("windows-delivery.mp4");
     assert!(std::fs::metadata(&mp4).unwrap().len() > 1000);
+    video_join::check(
+        &provider,
+        &caps,
+        &tools.ffmpeg,
+        (media.path(), output.path()),
+        &video_join::Film {
+            width: 160,
+            height: 90,
+            frames: 45,
+            repeat: 2,
+        },
+    )
+    .await;
     if let Some(evidence) = std::env::var_os("SEMWRIGHT_TEST_MLT_EVIDENCE").map(PathBuf::from) {
         std::fs::create_dir_all(&evidence).unwrap();
         std::fs::copy(&mp4, evidence.join("windows-delivery.mp4")).unwrap();

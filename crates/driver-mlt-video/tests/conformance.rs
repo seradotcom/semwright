@@ -73,6 +73,9 @@ fn capability_namespace_unique_and_bounded() {
     for required in [
         "driver.mlt-video.av.mux",
         "driver.mlt-video.av.caption_pixels.verify",
+        "driver.mlt-video.av.join.cancel",
+        "driver.mlt-video.av.join.start",
+        "driver.mlt-video.av.join.status",
         "driver.mlt-video.frames.encode",
         "driver.mlt-video.sync.probe",
     ] {

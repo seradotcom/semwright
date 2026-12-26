@@ -1,5 +1,5 @@
 {
-  "catalog_sha256": "4f635afaadb22cadc550950dba0f33be67536f44c43d01bd9c8427919dc6c433",
+  "catalog_sha256": "b0423b46e7a4d2754c72a1bfa7475105b065ae799a0e0c5089ad33ca5adfc984",
   "descriptor_sha256": {
     "driver.mlt-video.asset.import": "4de33c901da0526cc8fc503defa3e303e05ff12634a1acb2861fffecd8f01f8e",
     "driver.mlt-video.asset.inspect": "3e5a56169385238784bfcc2e8a761715ce40bce487c867a4f3fb058c2856cd98",
@@ -12,6 +12,9 @@
     "driver.mlt-video.audio.volume.get": "fe6d591186d8dc3279b1529afcb904d656d49f6d1a71d83e3bd0ba988112d88b",
     "driver.mlt-video.audio.volume.set": "3759795d25fd368c0008fb288332f8f83fbe987fc68a5bb508994f070b2d3bb6",
     "driver.mlt-video.av.caption_pixels.verify": "553fb45f6cb079d87fdbf84105188a0963cd24eda3a08d74d339429f6260e41d",
+    "driver.mlt-video.av.join.cancel": "3635db18ccee8f1c6e9bd4673af5949621182484e43f4ea4a4aa729b9114097a",
+    "driver.mlt-video.av.join.start": "579d9b075238f4eb191eecd5df0687bd6e82417c624a083fd411ef7d0baef426",
+    "driver.mlt-video.av.join.status": "0d04a91d03dd1c022485c4db347d79713fecd33547a16af146524b7b29f7088e",
     "driver.mlt-video.av.mux": "f5f8d4179cbd399f0fae754d73d0851491effaa6dd39d47d82ee9bb6482264cd",
     "driver.mlt-video.clip.duplicate": "914a419656566c2b94f7681df0acb14e77216bff2dcf147d6b74c75a20d56f05",
     "driver.mlt-video.clip.insert": "1c0b8a267af6ce98e8f10b2c6e6c74c9c67132aafa41b58e6dd5aef13611e619",
