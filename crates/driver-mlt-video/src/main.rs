@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use semwright_driver_sdk::{
     Capability, Driver, DriverExecutionContext, DriverInterfaces, RuntimeToolArg, RuntimeToolJob,
-    RuntimeToolJobStatus, artifact_input_tag, artifact_output_tag, serve, workspace_mount,
+    RuntimeToolJobStatus, ToolExecutionOutput, artifact_input_tag, artifact_output_tag, serve,
+    workspace_mount,
 };
 use semwright_mlt_video::{
     app::{App, RenderRequest},
@@ -12,6 +13,7 @@ use semwright_mlt_video::{
         self, JobSnapshot, MAX_ACTIVE_JOBS, MAX_ARTIFACT_BYTES, MAX_JOB_INPUT_BYTES,
         MAX_MEDIA_BYTES, MAX_RETAINED_JOBS, RenderedOutput, State,
     },
+    join::{self, JoinRequest, JoinResult, JoinSnapshot},
     model::Profile,
     originals::{VideoOriginalKind, VideoOriginals},
     runtime::{
@@ -25,7 +27,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{Read, Write},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct HostRenderJob {
@@ -231,10 +233,19 @@ impl HostRenderJobs {
     }
 }
 
+/// One join in the background. The runner owns FFmpeg and publication; this keeps its state.
+struct HostJoinJob {
+    started: Instant,
+    snapshot: JoinSnapshot,
+    host_job: RuntimeToolJob,
+    custody: AvHostCustody,
+}
+
 struct MltVideoDriver {
     app: App,
     host_catalog_verified: bool,
     host_render_jobs: HostRenderJobs,
+    host_join_jobs: VecDeque<HostJoinJob>,
 }
 
 // Original results from this Driver's existing Host calls. Raw data remains in
@@ -416,6 +427,7 @@ enum AvHostScope {
     Ffv1,
     AudioDerivative,
     NativeMux,
+    Join,
 }
 
 impl AvHostCustody {
@@ -424,6 +436,7 @@ impl AvHostCustody {
             AvHostScope::Ffv1 => "ffv1",
             AvHostScope::AudioDerivative => "audio-derive",
             AvHostScope::NativeMux => "mux",
+            AvHostScope::Join => "join",
         }
     }
 
@@ -432,6 +445,7 @@ impl AvHostCustody {
             AvHostScope::Ffv1 => "FFV1",
             AvHostScope::AudioDerivative => "Audio derivative",
             AvHostScope::NativeMux => "Native AV mux",
+            AvHostScope::Join => "Video join",
         }
     }
 
@@ -440,12 +454,13 @@ impl AvHostCustody {
             AvHostScope::Ffv1 => "semwright.ffv1-host-original/1",
             AvHostScope::AudioDerivative => "semwright.audio-derivative-host-original/1",
             AvHostScope::NativeMux => "semwright.native-mux-host-original/1",
+            AvHostScope::Join => "semwright.video-join-host-original/1",
         }
     }
 
     fn stdin_limit(&self) -> usize {
         match self.scope {
-            AvHostScope::Ffv1 | AvHostScope::NativeMux => {
+            AvHostScope::Ffv1 | AvHostScope::NativeMux | AvHostScope::Join => {
                 semwright_mlt_video::runtime::FFV1_CUSTODY_STDIN
             }
             AvHostScope::AudioDerivative => {
@@ -456,7 +471,7 @@ impl AvHostCustody {
 
     fn stream_limit(&self) -> usize {
         match self.scope {
-            AvHostScope::Ffv1 | AvHostScope::NativeMux => {
+            AvHostScope::Ffv1 | AvHostScope::NativeMux | AvHostScope::Join => {
                 semwright_mlt_video::runtime::FFV1_CUSTODY_HOST_STREAM
             }
             AvHostScope::AudioDerivative => {
@@ -467,7 +482,7 @@ impl AvHostCustody {
 
     fn metadata_limit(&self) -> usize {
         match self.scope {
-            AvHostScope::Ffv1 | AvHostScope::NativeMux => {
+            AvHostScope::Ffv1 | AvHostScope::NativeMux | AvHostScope::Join => {
                 semwright_mlt_video::runtime::FFV1_CUSTODY_METADATA
             }
             AvHostScope::AudioDerivative => {
@@ -483,7 +498,7 @@ impl AvHostCustody {
         maximum: usize,
     ) -> semwright_mlt_video::Result<Artifact> {
         match self.scope {
-            AvHostScope::Ffv1 | AvHostScope::NativeMux => {
+            AvHostScope::Ffv1 | AvHostScope::NativeMux | AvHostScope::Join => {
                 semwright_mlt_video::runtime::retain_ffv1_original(
                     &self.output,
                     path,
@@ -541,9 +556,16 @@ impl AvHostCustody {
 
     fn new_mux(app: &App, command: &str, descriptor: &str, args: &Value) -> Result<Self> {
         use semwright_mlt_video::runtime as rt;
-        if command != "driver.mlt-video.av.mux" {
-            return Err(Error::invalid("Native mux custody is closed to av.mux"));
-        }
+        let scope = match command {
+            "driver.mlt-video.av.mux" => AvHostScope::NativeMux,
+            join::START => AvHostScope::Join,
+            _ => return Err(Error::invalid("Native mux custody is closed to av.mux")),
+        };
+        let namespace = if matches!(scope, AvHostScope::Join) {
+            "join"
+        } else {
+            "mux"
+        };
         let output_path = args
             .get("output_path")
             .and_then(Value::as_str)
@@ -554,6 +576,9 @@ impl AvHostCustody {
             app.roots.get("output").cloned().ok_or_else(|| {
                 Error::new(ErrorCode::Unavailable, "Original output grant is absent")
             })?;
+        if matches!(scope, AvHostScope::Join) {
+            join::require_vacant_workspaces(&output, &output_path).map_err(map_error)?;
+        }
         for family in ["host", "catalog"] {
             for tail in [
                 "stdin.original.bin",
@@ -562,7 +587,7 @@ impl AvHostCustody {
                 "terminal.original.json",
             ] {
                 if output
-                    .exists(&format!("{output_path}.mux-{family}.{tail}"))
+                    .exists(&format!("{output_path}.{namespace}-{family}.{tail}"))
                     .map_err(map_error)?
                 {
                     return Err(Error::new(
@@ -593,11 +618,14 @@ impl AvHostCustody {
             output,
             output_path,
             request,
-            scope: AvHostScope::NativeMux,
+            scope,
         };
         custody
             .retain(
-                &format!("{}.mux-host.stdin.original.bin", custody.output_path),
+                &format!(
+                    "{}.{namespace}-host.stdin.original.bin",
+                    custody.output_path
+                ),
                 &custody.request,
                 custody.stdin_limit(),
             )
@@ -1134,6 +1162,43 @@ fn host_av_operation_failure(bytes: &[u8]) -> Error {
     error
 }
 
+/// Read what the runner answered about a join. Its errors carry their code before the message.
+/// Whether the Host may still run a join that started this long ago. It ends every join after
+/// `JOB_TIMEOUT`; the margin is for stopping the processes.
+fn join_may_still_run(age: Duration) -> bool {
+    age <= join::JOB_TIMEOUT + Duration::from_secs(60)
+}
+
+fn join_result(app: &App, output: &ToolExecutionOutput) -> Result<JoinResult> {
+    if output.exit_code != 0 {
+        let message = host_runner_failure(&output.stdout).unwrap_or_else(|| "Join failed".into());
+        let (code, detail) = match message.split_once(": ") {
+            Some(("StaleReference", detail)) => ("StaleReference", detail),
+            Some(("Conflict", detail)) => ("Conflict", detail),
+            Some(("InvalidArgument", detail)) => ("InvalidArgument", detail),
+            Some(("NotFound", detail)) => ("NotFound", detail),
+            Some(("PermissionDenied", detail)) => ("PermissionDenied", detail),
+            Some(("ResourceExhausted", detail)) => ("ResourceExhausted", detail),
+            Some(("Timeout", detail)) => ("Timeout", detail),
+            Some(("Unsupported", detail)) => ("Unsupported", detail),
+            Some(("BackendFailed", detail)) => ("BackendFailed", detail),
+            _ => ("BackendFailed", message.as_str()),
+        };
+        return Err(map_error(internal_job_error(code, detail)));
+    }
+    let value: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::PluginProtocolError,
+            "Host AV tool returned malformed JSON",
+        )
+        .uncertain()
+    })?;
+    let value = to_internal(&value)?;
+    app.validate_output(join::START, &value)
+        .and_then(|()| JoinResult::from_document(&value))
+        .map_err(|error| map_error(error).uncertain())
+}
+
 fn host_media_info(bytes: &[u8]) -> Result<MediaInfo> {
     let value: Value = serde_json::from_slice(bytes).map_err(|_| {
         Error::new(
@@ -1270,14 +1335,13 @@ fn host_catalog(bytes: &[u8]) -> Result<ServiceCatalog> {
 }
 
 impl MltVideoDriver {
-    async fn host_av_operation(
+    /// Start the runner on one AV request. The request names files only inside the delegated roots.
+    async fn start_av_job(
         &self,
-        command: &str,
-        descriptor: &str,
-        args: &Value,
+        request: Vec<u8>,
+        timeout: Duration,
         context: &DriverExecutionContext,
-        custody: Option<&AvHostCustody>,
-    ) -> Result<Value> {
+    ) -> Result<RuntimeToolJob> {
         let literal = |value: &str| RuntimeToolArg::Literal {
             value: value.to_owned(),
         };
@@ -1288,13 +1352,7 @@ impl MltVideoDriver {
         let tool = |name: &str| RuntimeToolArg::ToolPath {
             tool: name.to_owned(),
         };
-        let request = match custody {
-            Some(custody) => custody.request.clone(),
-            None => serde_json::to_vec(&serde_json::json!({
-                "command":command,"descriptor_sha256":descriptor,"args":args
-            }))?,
-        };
-        let started = context
+        context
             .start_runtime_tool_job_args(
                 "mlt-runner",
                 vec![
@@ -1315,9 +1373,28 @@ impl MltVideoDriver {
                     mount("output"),
                 ],
                 request,
-                Duration::from_secs(300),
+                timeout,
                 None,
             )
+            .await
+    }
+
+    async fn host_av_operation(
+        &self,
+        command: &str,
+        descriptor: &str,
+        args: &Value,
+        context: &DriverExecutionContext,
+        custody: Option<&AvHostCustody>,
+    ) -> Result<Value> {
+        let request = match custody {
+            Some(custody) => custody.request.clone(),
+            None => serde_json::to_vec(&serde_json::json!({
+                "command":command,"descriptor_sha256":descriptor,"args":args
+            }))?,
+        };
+        let started = self
+            .start_av_job(request, Duration::from_secs(300), context)
             .await;
         let job = match started {
             Ok(job) => job,
@@ -1377,6 +1454,160 @@ impl MltVideoDriver {
             Ok(value)
         })();
         finish_ffv1_host_original(original, retained)
+    }
+
+    async fn start_host_join(
+        &mut self,
+        request: &JoinRequest,
+        custody: AvHostCustody,
+        context: &DriverExecutionContext,
+    ) -> Result<JoinSnapshot> {
+        let id = format!("join:{}", random_id().map_err(map_error)?);
+        let started = self
+            .start_av_job(custody.request.clone(), join::JOB_TIMEOUT, context)
+            .await;
+        let host_job = match started {
+            Ok(job) => job,
+            Err(original) => {
+                let retained =
+                    custody.record("host", None, "start-returned-error", None, Some(&original));
+                return finish_ffv1_host_original(Err(original), retained);
+            }
+        };
+        let snapshot = JoinSnapshot {
+            job: id,
+            output: request.output_path.clone(),
+            parts: request.parts(),
+            frames: request.frames(),
+            state: State::Running,
+            created_at: now_ms(),
+            completed_at: None,
+            result: None,
+            error: None,
+            cancellation_requested: false,
+        };
+        if self.host_join_jobs.len() >= MAX_RETAINED_JOBS {
+            self.host_join_jobs.pop_front();
+        }
+        self.host_join_jobs.push_back(HostJoinJob {
+            started: Instant::now(),
+            snapshot: snapshot.clone(),
+            host_job,
+            custody,
+        });
+        Ok(snapshot)
+    }
+
+    /// One join at a time. Only the session that started a job can read it, so a job whose session
+    /// is gone stops counting once the Host must have ended it.
+    async fn require_no_running_join(&mut self, context: &DriverExecutionContext) -> Result<()> {
+        let open = self
+            .host_join_jobs
+            .iter()
+            .filter(|job| !job.snapshot.state.terminal())
+            .map(|job| (job.snapshot.job.clone(), job.started))
+            .collect::<Vec<_>>();
+        for (id, started) in open {
+            let ended = match self.update_host_join(&id, false, context).await {
+                Ok(snapshot) => snapshot.state.terminal(),
+                // The Host already gave the result of this job away.
+                Err(error) => error.code == ErrorCode::NotFound,
+            };
+            if !ended && join_may_still_run(started.elapsed()) {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    format!(
+                        "Only one join may run at a time and {id} has not ended; the session that \
+                         started it can read it with av.join.status or stop it with av.join.cancel"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn update_host_join(
+        &mut self,
+        id: &str,
+        cancel: bool,
+        context: &DriverExecutionContext,
+    ) -> Result<JoinSnapshot> {
+        let app = &self.app;
+        let job = self
+            .host_join_jobs
+            .iter_mut()
+            .find(|job| job.snapshot.job == id)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleReference,
+                    "Join job belongs to another driver lifetime or was evicted",
+                )
+            })?;
+        if job.snapshot.state.terminal() {
+            return Ok(job.snapshot.clone());
+        }
+        let status = if cancel {
+            job.snapshot.cancellation_requested = true;
+            context.cancel_runtime_tool_job(&job.host_job).await?
+        } else {
+            context.runtime_tool_job_status(&job.host_job).await?
+        };
+        let (label, output, result) = match status {
+            RuntimeToolJobStatus::Running => return Ok(job.snapshot.clone()),
+            RuntimeToolJobStatus::Cancelling => {
+                job.snapshot.cancellation_requested = true;
+                return Ok(job.snapshot.clone());
+            }
+            RuntimeToolJobStatus::Cancelled => (
+                "cancelled",
+                None,
+                Err(Error::new(ErrorCode::Cancelled, "Join cancelled")),
+            ),
+            RuntimeToolJobStatus::Failed { error } => ("wait-returned-error", None, Err(error)),
+            RuntimeToolJobStatus::Succeeded { output } => {
+                let result = join_result(app, &output);
+                ("completed", Some(output), result)
+            }
+        };
+        let retained = job.custody.record(
+            "host",
+            Some(&job.host_job),
+            label,
+            output
+                .as_ref()
+                .map(|output| (output.exit_code, &output.stdout[..], &output.stderr[..])),
+            result.as_ref().err().filter(|_| output.is_none()),
+        );
+        match finish_ffv1_host_original(result, retained) {
+            Ok(result) => {
+                job.snapshot.state = State::Succeeded;
+                job.snapshot.result = Some(result);
+            }
+            Err(error) => {
+                // The film may already be in place when the last step fails or is stopped.
+                let published = error.code != ErrorCode::Conflict
+                    && job
+                        .custody
+                        .output
+                        .exists(&job.snapshot.output)
+                        .unwrap_or(true);
+                let error = if published { error.uncertain() } else { error };
+                job.snapshot.state = match error.code {
+                    _ if !error.outcome_known => State::Unknown,
+                    ErrorCode::Cancelled => State::Cancelled,
+                    _ => State::Failed,
+                };
+                job.snapshot.error = Some(to_internal_error(error));
+                // A runner that finished has cleaned up. One that was stopped has not, and nothing
+                // writes there now. A directory that cannot be removed only takes space, and the
+                // error above says more than that would.
+                if output.is_none() {
+                    let _ = join::discard_workspaces(&job.custody.output, &job.snapshot.output);
+                }
+            }
+        }
+        job.snapshot.completed_at = Some(now_ms());
+        Ok(job.snapshot.clone())
     }
 
     async fn host_probe_staged(
@@ -2963,6 +3194,28 @@ impl Driver for MltVideoDriver {
         self.app
             .validate_call(command, descriptor_sha256, &internal)
             .map_err(map_error)?;
+        if matches!(command, join::STATUS | join::CANCEL) {
+            let id = args
+                .get("job")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "Join job is required"))?;
+            let value = self
+                .update_host_join(id, command == join::CANCEL, &context)
+                .await?
+                .json();
+            self.app
+                .validate_output(command, &value)
+                .map_err(map_error)?;
+            return from_internal(value);
+        }
+        // Refuse a request that can never work before anything is written beside its output.
+        let join_request = if command == join::START {
+            let request = JoinRequest::parse(&internal).map_err(map_error)?;
+            self.require_no_running_join(&context).await?;
+            Some(request)
+        } else {
+            None
+        };
         let custody = if command == "driver.mlt-video.frames.encode" {
             Some(AvHostCustody::new(
                 &self.app,
@@ -2977,7 +3230,7 @@ impl Driver for MltVideoDriver {
                 descriptor_sha256,
                 &args,
             )?)
-        } else if command == "driver.mlt-video.av.mux" {
+        } else if matches!(command, "driver.mlt-video.av.mux" | join::START) {
             Some(AvHostCustody::new_mux(
                 &self.app,
                 command,
@@ -2988,6 +3241,19 @@ impl Driver for MltVideoDriver {
             None
         };
         self.ensure_host_catalog(&context, custody.as_ref()).await?;
+        let custody = match (join_request, custody) {
+            (Some(request), Some(custody)) => {
+                let value = self
+                    .start_host_join(&request, custody, &context)
+                    .await?
+                    .json();
+                self.app
+                    .validate_output(command, &value)
+                    .map_err(map_error)?;
+                return from_internal(value);
+            }
+            (_, custody) => custody,
+        };
         if matches!(
             command,
             "driver.mlt-video.frames.encode"
@@ -3063,6 +3329,7 @@ async fn main() {
             app,
             host_catalog_verified: false,
             host_render_jobs: HostRenderJobs::default(),
+            host_join_jobs: VecDeque::new(),
         })
         .map_err(map_error);
     let result = match result {
@@ -3078,6 +3345,15 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abandoned_join_stops_counting_after_its_deadline() {
+        assert!(join_may_still_run(Duration::ZERO));
+        assert!(join_may_still_run(join::JOB_TIMEOUT));
+        assert!(!join_may_still_run(
+            join::JOB_TIMEOUT + Duration::from_secs(61)
+        ));
+    }
 
     #[test]
     fn host_runner_failure_is_strict_and_bounded() {

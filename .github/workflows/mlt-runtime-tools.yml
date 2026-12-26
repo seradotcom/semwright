@@ -329,6 +329,18 @@ jobs:
             "${live_pipeline[0]}" "${live_pipeline[1]}" > verification/mlt-runtime-tools/live-exit.json
           test "${live_pipeline[0]}" -eq 0
           test "${live_pipeline[1]}" -eq 0
+      - name: Real joins of film parts
+        env:
+          SEMWRIGHT_TEST_MELT: /usr/bin/melt
+          SEMWRIGHT_TEST_FFPROBE: /usr/bin/ffprobe
+          SEMWRIGHT_TEST_FFMPEG: /usr/bin/ffmpeg
+          SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
+        run: |
+          set -euo pipefail
+          cargo test --locked -p semwright-mlt-video-driver --all-features --lib join::tests::real_ffmpeg -- --ignored \
+            2>&1 | tee verification/mlt-runtime-tools/join.log
+          cargo test --locked -p semwright-mlt-video-driver --all-features --test live_join -- --ignored --nocapture \
+            2>&1 | tee -a verification/mlt-runtime-tools/join.log
       - name: Preserve complete synthetic live originals
         if: always()
         env:

@@ -237,7 +237,7 @@ That path is exercised locally and by the Native application integration workflo
 
 The workspace includes several larger integration surfaces in addition to the existing examples:
 
-- `crates/driver-mlt-video` provides 68 bounded offline timeline, metadata, render-plan and
+- `crates/driver-mlt-video` provides 76 bounded offline timeline, metadata, render-plan and
   job capabilities. Deep mutation is limited to the driver's normalized MLT form; arbitrary
   Kdenlive and Shotcut projects remain conservative/read-mostly inputs. Its fixtures and
   semantic tests do not by themselves certify a real editor round trip.

@@ -2030,6 +2030,995 @@
   },
   {
     "descriptor": {
+      "name": "driver.mlt-video.av.join.cancel",
+      "version": "0.1.0",
+      "description": "Stop a running join and remove its temporary files. The parts and the audio stay as they are.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "required": [
+          "job"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "output": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "part_count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 240
+          },
+          "frame_count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 216000
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "unknown"
+            ]
+          },
+          "created_at_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "completed_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "artifact": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "root": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 17179869184
+              }
+            },
+            "required": [
+              "root",
+              "path",
+              "sha256",
+              "bytes"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "root": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              }
+            },
+            "required": [
+              "root",
+              "path",
+              "sha256",
+              "bytes"
+            ],
+            "additionalProperties": false
+          },
+          "media": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "width": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "height": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "frames": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "duration_num": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "duration_den": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "audio": {
+                "type": "boolean"
+              },
+              "video": {
+                "type": "boolean"
+              },
+              "codecs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "maxItems": 16
+              }
+            },
+            "required": [
+              "width",
+              "height",
+              "frames",
+              "duration_num",
+              "duration_den",
+              "audio",
+              "video",
+              "codecs"
+            ],
+            "additionalProperties": false
+          },
+          "audio_sample_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 172800000
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "Unsupported",
+                  "Unavailable",
+                  "PermissionDenied",
+                  "ConsentRequired",
+                  "PolicyDenied",
+                  "NotFound",
+                  "AmbiguousTarget",
+                  "StaleReference",
+                  "BackendFailed",
+                  "Timeout",
+                  "InvalidArgument",
+                  "PluginProtocolError",
+                  "SandboxDenied",
+                  "Conflict",
+                  "Cancelled",
+                  "Internal",
+                  "ProtocolMismatch",
+                  "ResourceExhausted"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 2048
+              },
+              "outcome_known": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "outcome_known"
+            ],
+            "additionalProperties": false
+          },
+          "cancellation_requested": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "job",
+          "output",
+          "part_count",
+          "frame_count",
+          "state",
+          "created_at_ms",
+          "completed_at_ms",
+          "artifact",
+          "report",
+          "media",
+          "audio_sample_frames",
+          "error",
+          "cancellation_requested"
+        ]
+      },
+      "requires": [
+        "driver:mlt-video"
+      ],
+      "risk": "mutating",
+      "idempotency": "non_idempotent",
+      "timeout_ms": 10000,
+      "dry_run": false,
+      "interactive_consent": false,
+      "backends": [
+        "driver:mlt-video"
+      ]
+    },
+    "aliases": [],
+    "tags": [
+      "video",
+      "audio",
+      "av",
+      "offline",
+      "mlt"
+    ],
+    "object_types": [
+      "video-artifact"
+    ]
+  },
+  {
+    "descriptor": {
+      "name": "driver.mlt-video.av.join.start",
+      "version": "0.1.0",
+      "description": "Start joining 2 to 240 finished H.264 parts into one film of up to one hour, in order. Parts are masters made by av.mux with the same size, frame rate and settings. Their video packets are copied without encoding again, their own audio is left out, and one 48 kHz stereo WAV becomes the audio of the whole film. The film is published only after every packet was compared with its part. Returns a job at once; read it with av.join.status.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "parts": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 240,
+            "items": {
+              "type": "object",
+              "properties": {
+                "root": {
+                  "type": "string",
+                  "enum": [
+                    "project",
+                    "media",
+                    "output"
+                  ]
+                },
+                "path": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "sha256": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "frame_count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 36000
+                }
+              },
+              "required": [
+                "root",
+                "path",
+                "sha256",
+                "frame_count"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "audio": {
+            "type": "object",
+            "properties": {
+              "root": {
+                "type": "string",
+                "enum": [
+                  "project",
+                  "media",
+                  "output"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "root",
+              "path",
+              "sha256"
+            ],
+            "additionalProperties": false
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 4096
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 4096
+          },
+          "fps_num": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 240000
+          },
+          "fps_den": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "h264-aac-mp4"
+            ]
+          },
+          "output_path": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 17179869184
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "parts",
+          "audio",
+          "width",
+          "height",
+          "fps_num",
+          "fps_den",
+          "profile",
+          "output_path",
+          "max_bytes"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "output": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "part_count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 240
+          },
+          "frame_count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 216000
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "unknown"
+            ]
+          },
+          "created_at_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "completed_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "artifact": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "root": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 17179869184
+              }
+            },
+            "required": [
+              "root",
+              "path",
+              "sha256",
+              "bytes"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "root": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              }
+            },
+            "required": [
+              "root",
+              "path",
+              "sha256",
+              "bytes"
+            ],
+            "additionalProperties": false
+          },
+          "media": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "width": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "height": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "frames": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "duration_num": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "duration_den": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "audio": {
+                "type": "boolean"
+              },
+              "video": {
+                "type": "boolean"
+              },
+              "codecs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "maxItems": 16
+              }
+            },
+            "required": [
+              "width",
+              "height",
+              "frames",
+              "duration_num",
+              "duration_den",
+              "audio",
+              "video",
+              "codecs"
+            ],
+            "additionalProperties": false
+          },
+          "audio_sample_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 172800000
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "Unsupported",
+                  "Unavailable",
+                  "PermissionDenied",
+                  "ConsentRequired",
+                  "PolicyDenied",
+                  "NotFound",
+                  "AmbiguousTarget",
+                  "StaleReference",
+                  "BackendFailed",
+                  "Timeout",
+                  "InvalidArgument",
+                  "PluginProtocolError",
+                  "SandboxDenied",
+                  "Conflict",
+                  "Cancelled",
+                  "Internal",
+                  "ProtocolMismatch",
+                  "ResourceExhausted"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 2048
+              },
+              "outcome_known": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "outcome_known"
+            ],
+            "additionalProperties": false
+          },
+          "cancellation_requested": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "job",
+          "output",
+          "part_count",
+          "frame_count",
+          "state",
+          "created_at_ms",
+          "completed_at_ms",
+          "artifact",
+          "report",
+          "media",
+          "audio_sample_frames",
+          "error",
+          "cancellation_requested"
+        ]
+      },
+      "requires": [
+        "driver:mlt-video"
+      ],
+      "risk": "mutating",
+      "idempotency": "non_idempotent",
+      "timeout_ms": 120000,
+      "dry_run": false,
+      "interactive_consent": false,
+      "backends": [
+        "driver:mlt-video"
+      ]
+    },
+    "aliases": [],
+    "tags": [
+      "video",
+      "audio",
+      "av",
+      "offline",
+      "mlt",
+      "artifact-in:video/master",
+      "artifact-in:audio/final-mix",
+      "artifact-out:video/master"
+    ],
+    "object_types": [
+      "video-artifact"
+    ]
+  },
+  {
+    "descriptor": {
+      "name": "driver.mlt-video.av.join.status",
+      "version": "0.1.0",
+      "description": "Read the state of a join. When it has succeeded, the answer has the film, its report and what was measured in it.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "required": [
+          "job"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "output": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "part_count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 240
+          },
+          "frame_count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 216000
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "unknown"
+            ]
+          },
+          "created_at_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "completed_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "artifact": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "root": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 17179869184
+              }
+            },
+            "required": [
+              "root",
+              "path",
+              "sha256",
+              "bytes"
+            ],
+            "additionalProperties": false
+          },
+          "report": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "root": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              }
+            },
+            "required": [
+              "root",
+              "path",
+              "sha256",
+              "bytes"
+            ],
+            "additionalProperties": false
+          },
+          "media": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "width": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "height": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "frames": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "duration_num": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "duration_den": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "audio": {
+                "type": "boolean"
+              },
+              "video": {
+                "type": "boolean"
+              },
+              "codecs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "maxItems": 16
+              }
+            },
+            "required": [
+              "width",
+              "height",
+              "frames",
+              "duration_num",
+              "duration_den",
+              "audio",
+              "video",
+              "codecs"
+            ],
+            "additionalProperties": false
+          },
+          "audio_sample_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 172800000
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "Unsupported",
+                  "Unavailable",
+                  "PermissionDenied",
+                  "ConsentRequired",
+                  "PolicyDenied",
+                  "NotFound",
+                  "AmbiguousTarget",
+                  "StaleReference",
+                  "BackendFailed",
+                  "Timeout",
+                  "InvalidArgument",
+                  "PluginProtocolError",
+                  "SandboxDenied",
+                  "Conflict",
+                  "Cancelled",
+                  "Internal",
+                  "ProtocolMismatch",
+                  "ResourceExhausted"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 2048
+              },
+              "outcome_known": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "outcome_known"
+            ],
+            "additionalProperties": false
+          },
+          "cancellation_requested": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "job",
+          "output",
+          "part_count",
+          "frame_count",
+          "state",
+          "created_at_ms",
+          "completed_at_ms",
+          "artifact",
+          "report",
+          "media",
+          "audio_sample_frames",
+          "error",
+          "cancellation_requested"
+        ]
+      },
+      "requires": [
+        "driver:mlt-video"
+      ],
+      "risk": "read_only",
+      "idempotency": "read_only",
+      "timeout_ms": 10000,
+      "dry_run": true,
+      "interactive_consent": false,
+      "backends": [
+        "driver:mlt-video"
+      ]
+    },
+    "aliases": [],
+    "tags": [
+      "video",
+      "audio",
+      "av",
+      "offline",
+      "mlt"
+    ],
+    "object_types": [
+      "video-artifact"
+    ]
+  },
+  {
+    "descriptor": {
       "name": "driver.mlt-video.av.mux",
       "version": "0.2.0",
       "description": "Mux digest-pinned native FFV1 video and 48 kHz stereo WAV directly through pinned confined FFmpeg; retain both original source identities, the audited but unexecuted project.mlt plan, actual FFmpeg argv/stdout/stderr/exit, all decoded RGBA frames with observed color/PTS and the original post-master PCM audio observation. Unknown color/presentation fails without retagging, retiming or fallback.",
