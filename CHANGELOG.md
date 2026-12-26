@@ -46,6 +46,36 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   desktop-control requests (`input`, `pointer`, `window`, `ui` changes) wait until three seconds
   after the last input, also when they were just approved. See
   the approval card (`docs/permissions.md`).
+- On Linux, approval questions appear as the same card as on Windows instead of a `zenity` window. It
+  never takes the keyboard focus. On X11 only real clicks answer it; Wayland does not say where a
+  click came from. A status icon shows whether the agent is working, waiting or paused, and its menu
+  pauses and stops; resuming asks on a card first, because any program can use that menu.
+  **Ctrl+Alt+Shift+S** stops on X11, and on Wayland desktops that offer global shortcuts to programs
+  they know (xdg-desktop-portal 1.20 or later). Desktop control waits while the person uses the
+  computer, where the desktop reports it. A `pointer.click` that would need a question is refused
+  without asking. `zenity` is still used when the card cannot start. See the approval card
+  (`docs/permissions.md`).
+- Governed code tools work for any application. The `governed_blender` setting becomes a list of
+  `[[governed]]` profiles, and the commands become `governed.propose`, `governed.apply`,
+  `governed.adopt` and `governed.discard`, which take a `profile` and a `document` and require the
+  `governed` capability. A profile names its code tool, document suffix, shadow and frozen
+  directories and, optionally, a `driver.` adapter that plans typed changes. Without an adapter a
+  changed document is offered as one whole-document adoption with its digest and size before and
+  after. Profiles cannot share a folder on disk, a document inside a governed folder is refused,
+  and a plan with no changes cannot be adopted. `governed.propose` passes on the adapter's
+  `not_observed` list, and `governed.apply` passes on `changed_on_save` when the saved file reads
+  differently. See "Governed code tools" in `docs/mcp-federation.md`.
+- Motion Canvas: asking for the status or result of a long render no longer times out while its
+  finished frames are being checked. The job reads as `rendering` until the check ends, and the
+  outcome is kept for the next question.
+- When a provider can no longer take a command, the error says why: the connection ended, it was
+  replaced or removed, its capabilities changed, or it does not offer that command any more.
+- Launching the isolated browser now waits until it can load pages. Before, the first page could time
+  out on a busy Windows computer, because it had to wait for the rest of the browser to start.
+- MLT: the read-only check that a finished MP4 kept its captions accepts up to 96 captions, before 8,
+  and also looks at the middle of each one.
+- Windows: the one-command installer stops with an error when `semwright setup` fails, instead of
+  saying that Semwright is ready.
 - Blender: an effect plan no longer looks complete when it could not see a change. Custom
   properties, nested ones included, and text datablocks are now read (texts by content only, so a
   change to one is never typed). Every read that fails, value that cannot be represented, budget
