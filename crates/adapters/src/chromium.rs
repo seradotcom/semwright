@@ -140,6 +140,7 @@ pub struct BrowserConfig {
     pub max_downloads: u32,
 }
 const BROWSER_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const CDP_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const BROWSER_UPLOAD_MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 const BROWSER_UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const BROWSER_UPLOAD_MAX_FILES_PER_ACTION: usize = 8;
@@ -767,6 +768,16 @@ impl Cdp {
         Ok(this)
     }
     async fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
+        self.call_within(method, params, session, CDP_RESPONSE_TIMEOUT)
+            .await
+    }
+    async fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        limit: std::time::Duration,
+    ) -> Result<Value> {
         if !self.alive.load(Ordering::SeqCst) {
             return Err(Error::unavailable("Browser CDP is disconnected"));
         }
@@ -799,7 +810,7 @@ impl Cdp {
             .send(Message::Text(request.to_string().into()))
             .await
             .map_err(|_| Error::unavailable("Browser CDP write failed").uncertain())?;
-        tokio::time::timeout(std::time::Duration::from_secs(15), receiver)
+        tokio::time::timeout(limit, receiver)
             .await
             .map_err(|_| {
                 Error::new(
@@ -1454,7 +1465,7 @@ impl Chromium {
                 let _ = std::fs::remove_dir_all(&profile);
                 return Err(Error::new(
                     ErrorCode::Timeout,
-                    "Isolated browser startup timed out",
+                    "Isolated browser startup timed out before its control channel opened",
                 ));
             }
             if let Ok(text) = tokio::fs::read_to_string(&active).await
@@ -1478,6 +1489,29 @@ impl Chromium {
             downloads.clone(),
         )
         .await?;
+        // Chromium opens its control channel before its network part has started, and the first page
+        // load waits for that part: about a second on Windows, much longer on a busy machine.
+        // Reading the cookies of the new, empty profile waits for the same part, so the wait counts
+        // as startup and not against the first page load.
+        let left = BROWSER_STARTUP_TIMEOUT.saturating_sub(started.elapsed());
+        if let Err(error) = cdp
+            .call_within("Storage.getCookies", json!({}), None, left)
+            .await
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            #[cfg(windows)]
+            let _ = job.terminate(1);
+            let _ = std::fs::remove_dir_all(&profile);
+            return Err(if error.code == ErrorCode::Timeout {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "Isolated browser startup timed out before it could load pages",
+                )
+            } else {
+                error
+            });
+        }
         cdp.call("Browser.setDownloadBehavior",json!({"behavior":if self.config.allow_downloads{"allowAndName"}else{"deny"},"downloadPath":downloads,"eventsEnabled":true}),None).await?;
         *state = Some(Instance {
             child,
