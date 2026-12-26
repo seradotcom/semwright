@@ -704,9 +704,50 @@ mod tests {
             matches!(Audit::open(&dir, 65536, 2), Err(error) if error.code == ErrorCode::Conflict)
         );
         drop(first);
-        assert!(Audit::open(&dir, 65536, 2).is_ok());
+        reopen(&dir);
     }
 
+    /// Open a journal again after this test closed it. The tests share one process, and a child
+    /// that another test is starting holds a copy of every open file, this lock among them, from
+    /// its fork until it runs its program. A broker opens its journal once per process, so it does
+    /// not meet this.
+    fn reopen(directory: &Path) -> Arc<Audit> {
+        reopen_with(|| Audit::open(directory, 65536, 2))
+    }
+    fn reopen_with(open: impl Fn() -> Result<Arc<Audit>>) -> Arc<Audit> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match open() {
+                Err(error)
+                    if error.message.starts_with("Another Semwright broker")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                opened => return opened.unwrap(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_is_starting_only_delays_opening_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let directory = d.path().join("audit");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            });
+            for _ in 0..100 {
+                drop(reopen(&directory));
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+    }
     #[test]
     fn completed_mlts_bind_arguments_and_result_across_audit_reopen() {
         const COMMAND: &str = "driver.mlt-video.av.mux";
@@ -780,7 +821,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let audit = Audit::open(&directory, 65536, 2).unwrap();
+        let audit = reopen(&directory);
         let rows = audit.tail(16).unwrap();
         let bound = rows
             .iter()
@@ -886,7 +927,7 @@ mod tests {
             let mut s = a.begin("doctor", &unique_id(), "s").unwrap();
             s.finish(&Ok(serde_json::json!({}))).unwrap();
         }
-        let a = Audit::open(&d.path().join("audit"), 65536, 2).unwrap();
+        let a = reopen(&d.path().join("audit"));
         assert_eq!(a.tail(1).unwrap()[0].sequence, 2);
     }
     #[test]
@@ -948,7 +989,7 @@ mod tests {
             scope.finish(&Ok(serde_json::json!({}))).unwrap();
         }
         {
-            let a = Audit::open(&directory, 65536, 2).unwrap();
+            let a = reopen(&directory);
             let rows = a.tail(8).unwrap();
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[1].previous, rows[0].hash);
@@ -1099,7 +1140,7 @@ mod tests {
         appended.finish(&Ok(serde_json::json!({}))).unwrap();
         drop(appended);
         drop(reopened);
-        let reopened = Audit::open(&restored, 65536, 2).unwrap();
+        let reopened = reopen(&restored);
         let rows = reopened.tail(2).unwrap();
         assert_eq!(rows[0].sequence, previous.sequence + 1);
         assert_eq!(rows[0].previous, previous.hash);
@@ -1176,7 +1217,7 @@ mod tests {
 
     /// A journal small enough to rotate every few hundred requests.
     fn small(directory: &Path, keep_bytes: u64, keep_for: Duration) -> Arc<Audit> {
-        Audit::open_keeping(directory, 65536, 2, keep_bytes, keep_for).unwrap()
+        reopen_with(|| Audit::open_keeping(directory, 65536, 2, keep_bytes, keep_for))
     }
     fn request(audit: &Arc<Audit>, risk: Risk, result: Result<serde_json::Value>) -> String {
         let id = unique_id();

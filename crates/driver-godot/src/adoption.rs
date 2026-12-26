@@ -1401,6 +1401,10 @@ struct AddonSummary {
 /// Scan a project root. Never writes; reads at most `MAX_FILES` files and parses text files up
 /// to 2 MiB each.
 pub fn scan(project: &str, root: &Path, offset: usize, max_entries: usize) -> Result<Value> {
+    // The Windows Host already supplies canonical roots, and its sandbox denies `canonicalize`.
+    #[cfg(windows)]
+    let root = root.to_path_buf();
+    #[cfg(not(windows))]
     let root = root.canonicalize()?;
     let project_file = root.join("project.godot");
     if !fs::symlink_metadata(&project_file)

@@ -72,7 +72,7 @@ async fn main() {
     .await;
     if let Err(error) = result {
         write_startup_diagnostic(&error);
-        eprintln!("godot driver stopped: {:?}", error.code);
+        eprintln!("godot driver stopped: {:?}: {}", error.code, error.message);
         std::process::exit(1);
     }
 }

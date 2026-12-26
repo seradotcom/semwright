@@ -27,7 +27,7 @@ jobs:
           nix --version | tee verification/supply-chain/nix-version.log
           result=$(nix-build packaging/nix/ci.nix --no-out-link)
           printf '%s\n' "$result" | tee verification/supply-chain/nix-output-path.log
-          for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox; do
+          for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver; do
             test -x "$result/bin/$binary"
           done
           nix-store --query --requisites "$result" | LC_ALL=C sort             > verification/supply-chain/nix-closure.txt
@@ -72,7 +72,7 @@ jobs:
           cargo install --locked cargo-cyclonedx --version 0.5.9
       - name: Build release executables
         run: |
-          cargo build --locked --release             -p semwright-cli --bin semwright             -p semwright-daemon --bin semwrightd             -p semwright-mcp --bin semwright-mcp             -p semwright-tui --bin semwright-inspect             -p semwright-plugin-host --bin semwright-sandbox
+          cargo build --locked --release             -p semwright-cli --bin semwright             -p semwright-daemon --bin semwrightd             -p semwright-mcp --bin semwright-mcp             -p semwright-tui --bin semwright-inspect             -p semwright-plugin-host --bin semwright-sandbox             -p semwright-driver-godot --bin semwright-godot-driver
       - name: Generate reproducible CycloneDX SBOMs
         run: |
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
@@ -86,7 +86,7 @@ jobs:
           rm -rf "dist/packages/${{ matrix.arch }}" "supply-chain/${{ matrix.arch }}"
           python3 scripts/release/build-certification-packages.py             --bin-dir target/release             --arch "${{ matrix.arch }}"             --output "dist/packages/${{ matrix.arch }}"             --report "verification/supply-chain/package-${{ matrix.arch }}.json"
           mkdir -p "supply-chain/${{ matrix.arch }}/binaries"                    "supply-chain/${{ matrix.arch }}/packages"                    "supply-chain/${{ matrix.arch }}/sbom"
-          for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox; do
+          for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver; do
             cp "target/release/$binary" "supply-chain/${{ matrix.arch }}/binaries/$binary"
           done
           cp dist/sbom/*.json dist/sbom/SHA256SUMS             "supply-chain/${{ matrix.arch }}/sbom/"
@@ -156,6 +156,11 @@ jobs:
         with:
           subject-path: evidence/x86_64/binaries/semwright-sandbox
           sbom-path: evidence/x86_64/sbom/semwright-sandbox.cdx.json
+      - name: Attest x86_64 Godot driver SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: evidence/x86_64/binaries/semwright-godot-driver
+          sbom-path: evidence/x86_64/sbom/semwright-godot-driver.cdx.json
 
       - name: Attest aarch64 semwright SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
@@ -182,3 +187,8 @@ jobs:
         with:
           subject-path: evidence/aarch64/binaries/semwright-sandbox
           sbom-path: evidence/aarch64/sbom/semwright-sandbox.cdx.json
+      - name: Attest aarch64 Godot driver SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: evidence/aarch64/binaries/semwright-godot-driver
+          sbom-path: evidence/aarch64/sbom/semwright-godot-driver.cdx.json
