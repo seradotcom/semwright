@@ -2924,6 +2924,15 @@ impl Broker {
                 audit.decision("allow_under_grant");
                 covered_by = Some(grant.clone());
             } else {
+                // On the card the person answers with the mouse, so the pointer would end on the
+                // button and the host would refuse the click. Nobody is asked for nothing.
+                if hold.is_some() && request.command == "pointer.click" {
+                    audit.decision("deny");
+                    return Err(Error::new(
+                        ErrorCode::StaleReference,
+                        "Answering a question about this click would move the pointer, so it was not asked; use pointer.click_at, which carries its position",
+                    ));
+                }
                 let escalation = match &authorization {
                     Authorization::Escalated {
                         grant,
