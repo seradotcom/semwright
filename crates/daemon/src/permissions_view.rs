@@ -590,8 +590,8 @@ impl Editor {
             }
             (Action::SetNever(never, on), Loaded::Confirmed(confirmed)) => {
                 let mut draft = match self.draft.take() {
-                    Some((base, draft)) if base == *confirmed => draft,
-                    _ => (*confirmed).clone(),
+                    Some((_, draft)) => draft,
+                    None => (*confirmed).clone(),
                 };
                 if *on {
                     draft.never.insert(never.clone());
@@ -710,8 +710,8 @@ pub fn never_text(never: &Never) -> String {
         Never::RunCode => "Never run code".into(),
         Never::Install => "Never install extensions".into(),
         Never::Clipboard => "Never use the clipboard".into(),
-        Never::App(app) => format!("Never use {app}"),
-        Never::Command(command) => format!("Never run {command}"),
+        Never::App(app) => format!("Never use {}", shown(app)),
+        Never::Command(command) => format!("Never run {}", shown(command)),
     }
 }
 
