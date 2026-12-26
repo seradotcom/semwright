@@ -1501,9 +1501,7 @@ impl Broker {
                 ));
             }
             if !provider.active() || !provider.supports(&descriptor.name) {
-                return Err(Error::unavailable(
-                    "Provider capability generation is inactive",
-                ));
+                return Err(provider.inactive_error());
             }
             let features = self.probe().await;
             let key = provider
