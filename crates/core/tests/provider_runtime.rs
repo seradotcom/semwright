@@ -843,6 +843,12 @@ async fn recovery_requires_closed_same_identity_and_never_replays_requests() {
         ErrorCode::Unavailable
     );
     wait_inactive(&fixture.broker).await;
+    let refused = fixture.call("count", json!({})).await.error.unwrap();
+    assert_eq!(refused.code, ErrorCode::Unavailable);
+    assert_eq!(
+        refused.message,
+        "Provider capability generation is inactive: the connection to it ended"
+    );
     assert!(fixture.broker.provider_recovery_eligible(&previous));
     let published = fixture
         .broker

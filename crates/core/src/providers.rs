@@ -57,6 +57,28 @@ impl ProviderLease {
                 .is_none_or(|closed| !closed.is_cancelled())
             && self.provider.identity() == &self.identity
     }
+    /// Why `active` or `supports` refuses a command, in fixed words. It names no process, path or
+    /// session, and what an earlier command did stays unknown.
+    pub fn inactive_error(&self) -> Error {
+        let reason = if self
+            .provider
+            .closed()
+            .is_some_and(|closed| closed.is_cancelled())
+        {
+            "the connection to it ended"
+        } else if self.lifetime.is_cancelled() {
+            "it was disconnected, removed or replaced"
+        } else if self.epoch.is_cancelled() {
+            "its capabilities were refreshed or withdrawn"
+        } else if self.provider.identity() != &self.identity {
+            "its identity changed"
+        } else {
+            "it no longer offers this command"
+        };
+        Error::unavailable(format!(
+            "Provider capability generation is inactive: {reason}"
+        ))
+    }
 }
 pub(super) struct Invocation {
     pub capability: CapabilitySnapshot,
