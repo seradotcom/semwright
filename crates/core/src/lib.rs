@@ -1,6 +1,7 @@
 //! The single authorization and execution authority used by every frontend.
 pub mod audit;
 mod catalog;
+mod declines;
 pub mod governed;
 mod jobs;
 mod project_graph;
@@ -423,6 +424,8 @@ pub struct Broker {
     audit: Arc<audit::Audit>,
     approver: Arc<dyn Approver>,
     grants: StdMutex<GrantStore>,
+    /// How often the owner has just said no to each session.
+    declines: StdMutex<declines::Declines>,
     plugins: Option<Arc<Host>>,
     execution_gate: RwLock<()>,
     pairing_questions: Arc<tokio::sync::Semaphore>,
@@ -487,6 +490,7 @@ impl Broker {
             registry: StdRwLock::new(catalog),
             policy,
             grants,
+            declines: StdMutex::default(),
             references: StdMutex::new(RefStore::new(Duration::from_secs(60), 65536)),
             active_calls: StdMutex::new(ActiveCallRegistry::default()),
             #[cfg(all(test, target_os = "linux"))]
@@ -1013,6 +1017,9 @@ impl Broker {
         if let Ok(mut grants) = self.grants.lock() {
             grants.revoke_session(session);
         }
+        if let Ok(mut declines) = self.declines.lock() {
+            declines.revoke_session(session);
+        }
         if let Ok(mut workflows) = self.workflows.lock() {
             workflows.revoke_session(session);
         }
@@ -1027,6 +1034,43 @@ impl Broker {
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
         }
+    }
+    /// Put one question to the owner, unless they have just said no to this session several
+    /// times in a row. Call it while holding the execution gate, so that requests waiting
+    /// behind an open question see its answer.
+    async fn ask_owner(
+        &self,
+        approval: Approval,
+        cancellation: &CancellationToken,
+        audit: &mut audit::Scope,
+    ) -> Result<ApprovalAnswer> {
+        let declines = || {
+            self.declines
+                .lock()
+                .map_err(|_| Error::new(ErrorCode::Internal, "Decline lock poisoned"))
+        };
+        let session = approval.session.clone();
+        if let Err(error) = declines()?.may_ask(&session, Instant::now()) {
+            audit.decision("deny");
+            return Err(error);
+        }
+        let shown = approval.shown.clone();
+        let answer = self.approver.approve(approval, cancellation.clone()).await;
+        audit.approval(shown.trace(&answer));
+        match answer {
+            Ok(ApprovalAnswer::Declined) => {
+                if let Some(rest) = declines()?.declined(&session, Instant::now()) {
+                    self.event(
+                        self.core_event("approval_questions_rest")
+                            .with_attribute("seconds", json!(rest.as_secs())),
+                    );
+                }
+            }
+            Ok(_) => declines()?.approved(&session),
+            // Nobody answered, so nobody said no.
+            Err(_) => {}
+        }
+        answer
     }
     /// Remember approved plugins in `path`, so each is approved once rather than after every
     /// restart. Trusted host initialization; never reachable from a command.
@@ -2291,10 +2335,8 @@ impl Broker {
                         }
                         // Same rule as every prompt: broker I/O waits while the operator decides.
                         let prompt_gate = tokio::select! {biased; _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")), guard=self.execution_gate.write()=>guard};
-                        let shown = ApprovalShown::default();
                         let approved = self
-                            .approver
-                            .approve(
+                            .ask_owner(
                                 Approval {
                                     session: session.to_owned(),
                                     request_id: request_id.to_owned(),
@@ -2310,13 +2352,13 @@ impl Broker {
                                     remember: None,
                                     application: None,
                                     subject: None,
-                                    shown: shown.clone(),
+                                    shown: ApprovalShown::default(),
                                 },
-                                cancellation.clone(),
+                                &cancellation,
+                                audit,
                             )
                             .await;
                         drop(prompt_gate);
-                        audit.approval(shown.trace(&approved));
                         // Adoption replaces the user's file, so only the operator may approve it.
                         if approved? == ApprovalAnswer::Declined {
                             return Err(Error::new(
@@ -2694,10 +2736,8 @@ impl Broker {
                 let subject = self
                     .approval_subject(&capability.metadata, request, reference.as_ref())
                     .await;
-                let shown = ApprovalShown::default();
                 let answer = self
-                    .approver
-                    .approve(
+                    .ask_owner(
                         Approval {
                             session: session.to_owned(),
                             request_id: request_id.to_owned(),
@@ -2711,13 +2751,12 @@ impl Broker {
                             remember: decision.remember.clone(),
                             application: app_offer.clone(),
                             subject,
-                            shown: shown.clone(),
+                            shown: ApprovalShown::default(),
                         },
-                        cancellation.clone(),
+                        &cancellation,
+                        audit,
                     )
-                    .await;
-                audit.approval(shown.trace(&answer));
-                let answer = answer?;
+                    .await?;
                 if answer != ApprovalAnswer::Declined {
                     // Before anything lasting is kept from the answer.
                     still_allowed(
