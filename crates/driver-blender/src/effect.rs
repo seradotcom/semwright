@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const STATE_SCHEMA: &str = "blender-semantic-state/v1";
+pub const STATE_SCHEMA: &str = "blender-semantic-state/v2";
 /// Datablocks the driver can expand per `semantic.state` call.
 pub const DETAIL_BATCH: usize = 8;
 
@@ -140,7 +140,15 @@ pub struct StateSnapshot {
     pub complete: bool,
     pub ids: Vec<StateEntry>,
     pub details: Vec<StateDetail>,
+    /// What the reading could not see: a failed read, an unrepresentable value or the budget it
+    /// reached, with where. Empty on a complete snapshot.
+    #[serde(default)]
+    pub gaps: Vec<String>,
 }
+
+/// Gaps a snapshot may name; a reading with more is still incomplete, only less specific.
+pub const MAX_STATE_GAPS: usize = 16;
+const MAX_GAP_CHARS: usize = 256;
 
 impl StateSnapshot {
     pub fn parse(value: Value) -> Result<Self> {
@@ -154,6 +162,17 @@ impl StateSnapshot {
             return Err(Error::new(
                 ErrorCode::ProtocolMismatch,
                 "Blender state snapshot schema is not supported",
+            ));
+        }
+        if snapshot.gaps.len() > MAX_STATE_GAPS
+            || snapshot
+                .gaps
+                .iter()
+                .any(|gap| gap.is_empty() || gap.chars().count() > MAX_GAP_CHARS)
+        {
+            return Err(Error::new(
+                ErrorCode::PluginProtocolError,
+                "Blender state snapshot names its gaps outside their bounds",
             ));
         }
         let mut seen = BTreeSet::new();
@@ -197,6 +216,8 @@ pub struct StateDelta {
     pub changed: Vec<ChangedDatablock>,
     /// False when either snapshot hit a traversal budget: an empty delta then proves nothing.
     pub complete: bool,
+    /// What the two readings could not see, as the snapshots named it.
+    pub gaps: Vec<String>,
 }
 
 impl StateDelta {
@@ -235,6 +256,15 @@ pub fn compare(current: &StateSnapshot, target: &StateSnapshot) -> Result<StateD
             && target.complete
             && current.ids.iter().all(|entry| entry.complete)
             && target.ids.iter().all(|entry| entry.complete),
+        gaps: current
+            .gaps
+            .iter()
+            .chain(&target.gaps)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_STATE_GAPS)
+            .collect(),
         ..StateDelta::default()
     };
     for (id, entry) in &after {
@@ -591,10 +621,11 @@ pub fn residual(
     let target = details_by_id(target);
     let mut out = Vec::new();
     if !delta.complete {
+        // The sections name what was not read, so the owner sees why the plan is not complete.
         out.push(OpaqueChange {
             id: None,
             kind: OpaqueKind::Coverage,
-            sections: vec![],
+            sections: delta.gaps.clone(),
         });
     }
     for id in &delta.added {
@@ -675,7 +706,22 @@ pub struct EffectPlanReport {
     pub target_state: String,
     /// True only when the replay converged on the target with complete snapshots.
     pub fully_typed: bool,
+    /// Data no snapshot reads, by design: a change there is invisible to every plan, complete or
+    /// not, so a fully typed plan is never proof that nothing else changed.
+    pub not_observed: Vec<String>,
 }
+
+/// Kept in step with what `semantic.py` leaves out on purpose: skipped properties and structs,
+/// derived values, runtime-only flags and images, linked data and the unread roots.
+pub const NOT_OBSERVED: &[&str] = &[
+    "image pixel buffers (Image.pixels) and preview thumbnails",
+    "runtime-only images (render results, compositor viewers)",
+    "data linked from other files",
+    "values derived from other state (object and pose bone matrices, object dimensions)",
+    "runtime flags and storage layout that are not authored (tag, is_runtime_data, storage_type)",
+    "user interface layout (screens, workspaces, windows)",
+    "read-only values, which no operation can set (packed file bytes are the exception: they are read)",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EffectApplyReport {
@@ -684,6 +730,58 @@ pub struct EffectApplyReport {
     pub verified: bool,
     pub persisted: bool,
     pub observed_state: String,
+    /// When `persisted` is false after a save: the datablocks that read differently once the
+    /// file was reopened, with the aspects that changed. Blender itself can change data as it
+    /// saves or loads a file (filling in settings an older file lacked), and this names where.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_on_save: Vec<String>,
+}
+
+/// Datablocks named in `changed_on_save`; the count of the rest is given in one more line.
+const MAX_CHANGED_ON_SAVE: usize = 16;
+
+/// What reads differently after a save and reopen, as `root/name: aspect,...` lines.
+fn changed_on_save(before: &StateSnapshot, after: &StateSnapshot) -> Vec<String> {
+    let Ok(delta) = compare(before, after) else {
+        return vec!["the reopened file could not be compared".into()];
+    };
+    let mut lines: Vec<String> = delta
+        .added
+        .iter()
+        .map(|id| format!("{}/{}: added", id.root, id.name))
+        .chain(
+            delta
+                .removed
+                .iter()
+                .map(|id| format!("{}/{}: removed", id.root, id.name)),
+        )
+        .chain(delta.changed.iter().map(|change| {
+            let aspects: Vec<&str> = change
+                .aspects
+                .iter()
+                .map(|aspect| match aspect {
+                    Aspect::Values => "values",
+                    Aspect::Relations => "relations",
+                    Aspect::Content => "content",
+                })
+                .collect();
+            format!(
+                "{}/{}: {}",
+                change.id.root,
+                change.id.name,
+                aspects.join(",")
+            )
+        }))
+        .collect();
+    if !delta.complete {
+        lines.push("the reopened file could not be read completely".into());
+    }
+    if lines.len() > MAX_CHANGED_ON_SAVE {
+        let rest = lines.len() - MAX_CHANGED_ON_SAVE;
+        lines.truncate(MAX_CHANGED_ON_SAVE);
+        lines.push(format!("and {rest} more"));
+    }
+    lines
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -866,6 +964,7 @@ pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result
         fully_typed: opaque.is_empty(),
         typed,
         opaque,
+        not_observed: NOT_OBSERVED.iter().map(|item| (*item).to_owned()).collect(),
     })
 }
 
@@ -884,9 +983,16 @@ pub async fn apply(
     open(bridge, path).await?;
     let base = read_state(bridge, &[]).await?;
     if !fully_read(&base) {
+        let gap = base
+            .gaps
+            .first()
+            .map(|gap| format!(" ({gap})"))
+            .unwrap_or_default();
         return Err(Error::new(
             ErrorCode::ResourceExhausted,
-            "The file exceeds the snapshot budget, so the result could not be verified; nothing was changed or saved",
+            format!(
+                "The file could not be read completely{gap}, so the result could not be verified; nothing was changed or saved"
+            ),
         ));
     }
     if state_digest(&base)? != expected_base {
@@ -920,6 +1026,7 @@ pub async fn apply(
             verified: false,
             persisted: false,
             observed_state: observed,
+            changed_on_save: vec![],
         });
     }
     bridge
@@ -928,12 +1035,18 @@ pub async fn apply(
     open(bridge, path).await?;
     let saved = read_state(bridge, &[]).await?;
     let reopened = state_digest(&saved)?;
+    let persisted = fully_read(&saved) && reopened == expected_state;
     Ok(EffectApplyReport {
         path: path.into(),
         applied: typed.len(),
         verified: true,
-        persisted: fully_read(&saved) && reopened == expected_state,
+        persisted,
         observed_state: reopened,
+        changed_on_save: if persisted {
+            vec![]
+        } else {
+            changed_on_save(&result, &saved)
+        },
     })
 }
 
@@ -976,6 +1089,7 @@ mod tests {
             complete: true,
             ids,
             details: vec![],
+            gaps: vec![],
         }
     }
 
@@ -988,6 +1102,26 @@ mod tests {
             collections: BTreeMap::new(),
             content: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_save_that_changes_the_file_names_what_changed() {
+        let before = snapshot(vec![
+            entry("scenes", "Scene", 'a', 'b', 'c'),
+            entry("texts", "notes.py", 'a', 'b', 'c'),
+        ]);
+        // Blender filled in a setting the older file lacked and dropped an unused text.
+        let after = snapshot(vec![entry("scenes", "Scene", 'a', 'b', 'd')]);
+        assert_eq!(
+            changed_on_save(&before, &after),
+            vec!["texts/notes.py: removed", "scenes/Scene: content"]
+        );
+        let many: Vec<StateEntry> = (0..20)
+            .map(|index| entry("objects", &format!("O{index:02}"), 'a', 'b', 'c'))
+            .collect();
+        let lines = changed_on_save(&snapshot(vec![]), &snapshot(many));
+        assert_eq!(lines.len(), MAX_CHANGED_ON_SAVE + 1);
+        assert_eq!(lines.last().unwrap(), "and 4 more");
     }
 
     #[test]
@@ -1247,9 +1381,13 @@ mod tests {
         let state = snapshot(vec![entry("objects", "Cube", 'a', 'b', 'c')]);
         let mut partial = state.clone();
         partial.complete = false;
+        partial.gaps = vec!["unread_root at cache_files (1)".into()];
         let delta = compare(&state, &partial).unwrap();
         assert!(delta.is_empty());
-        assert_eq!(residual(&delta, &[], &[])[0].kind, OpaqueKind::Coverage);
+        let coverage = &residual(&delta, &[], &[])[0];
+        assert_eq!(coverage.kind, OpaqueKind::Coverage);
+        // The owner is told what was not read, not only that something was not.
+        assert_eq!(coverage.sections, vec!["unread_root at cache_files (1)"]);
 
         let mut other = state.clone();
         other.blender_version = [5, 2, 1];
@@ -1264,7 +1402,13 @@ mod tests {
         let mut value =
             serde_json::to_value(snapshot(vec![entry("objects", "Cube", 'a', 'b', 'c')])).unwrap();
         assert!(StateSnapshot::parse(value.clone()).is_ok());
-        value["schema"] = json!("blender-semantic-state/v0");
+        let mut gaps = value.clone();
+        gaps["gaps"] = json!(vec!["depth at scenes/Scene.x (8)"; MAX_STATE_GAPS + 1]);
+        assert_eq!(
+            StateSnapshot::parse(gaps).unwrap_err().code,
+            ErrorCode::PluginProtocolError
+        );
+        value["schema"] = json!("blender-semantic-state/v1");
         assert_eq!(
             StateSnapshot::parse(value).unwrap_err().code,
             ErrorCode::ProtocolMismatch
@@ -1431,6 +1575,11 @@ mod replay_tests {
                 complete: !truncated,
                 ids,
                 details,
+                gaps: if truncated {
+                    vec!["collection_items at objects/Cube.modifiers (5000)".into()]
+                } else {
+                    vec![]
+                },
             })
             .unwrap()
         }
@@ -1594,6 +1743,8 @@ mod replay_tests {
             .await
             .unwrap();
         assert!(report.fully_typed, "{:?}", report.opaque);
+        // Even a fully typed plan says what no snapshot looks at.
+        assert_eq!(report.not_observed.len(), NOT_OBSERVED.len());
         assert_eq!(report.replay_state, report.target_state);
         assert!(report.rounds >= 2, "new datablocks need a second round");
         assert!(report.typed.contains(&TypedChange::RemoveDatablock {

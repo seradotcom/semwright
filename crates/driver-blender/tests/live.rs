@@ -292,7 +292,7 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     )
     .await
     .unwrap();
-    assert_eq!(state["schema"], "blender-semantic-state/v1");
+    assert_eq!(state["schema"], "blender-semantic-state/v2");
     let entries = state["ids"].as_array().unwrap();
     assert!(!entries.is_empty());
     assert!(entries.iter().all(|entry| entry.get("ref").is_none()));
@@ -3358,6 +3358,10 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     eprintln!("effect plan: {plan}");
     assert_eq!(plan["fully_typed"], true, "{plan}");
     assert_eq!(plan["replay_state"], plan["target_state"]);
+    assert!(
+        !plan["not_observed"].as_array().unwrap().is_empty(),
+        "a plan names the data no snapshot reads"
+    );
     let typed = plan["typed"].as_array().unwrap();
     assert!(typed.iter().any(|change| change["op"] == "set_property"
         && change["id"]["name"] == "SemwrightCube"
