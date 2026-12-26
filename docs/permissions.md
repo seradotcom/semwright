@@ -540,9 +540,17 @@ These rules apply to commands whose effect Semwright knows. Clicks and typing in
 follow the rows above instead: pressing **Delete** inside a program, or sending a form on a web
 page, is not a delete or a publish for these rules. "Never use" an application that has a driver
 covers the commands of that driver; clicks in its window follow the rows for other applications.
+"Never use" a program without a driver covers looking, clicks and typing in its windows.
 "Never delete" refuses every command classed as destructive, which includes some that do not
 delete a file: `driver.blender.file.open`, for example, replaces what is open in Blender. Like
 every limit here, a negative rule covers only what goes through Semwright.
+
+**Programs without a driver** have their own section. A program that operations in a project
+reached through its windows or UI elements since Semwright started is listed under the rows for
+other applications, with **Add rows**; its rows start at Ask. Looking at it can be allowed, asked
+about or denied. Changing something in it is free-form input, so that row offers only Ask and
+Deny. These rows carry the visual interaction label, and **Remove rows** puts the program back
+under the rows for other applications.
 
 Like the approval card, the window takes only real mouse clicks: a click another program sends or
 injects does nothing. Buttons wait a moment after the content changes, so a double click cannot
