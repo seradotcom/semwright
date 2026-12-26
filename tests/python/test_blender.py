@@ -528,8 +528,39 @@ class Items:
         self.values[value.name] = value
 
 
+def object_data(users=1, library=None):
+    return types.SimpleNamespace(materials=[], users=users, use_fake_user=False, library=library)
+
+
+class Slot:
+    """A material slot: the material lives in the Object data, or in the Object itself."""
+    def __init__(self, obj, index):
+        self.obj, self.index, self.link, self.held = obj, index, "DATA", None
+
+    @property
+    def material(self):
+        return self.held if self.link == "OBJECT" else self.obj.data.materials[self.index]
+
+    @material.setter
+    def material(self, value):
+        if self.link == "OBJECT":
+            self.held = value
+        elif self.obj.data.library is not None:
+            raise AttributeError("Attribute is read-only")
+        else:
+            self.obj.data.materials[self.index] = value
+
+
+class MockObject(types.SimpleNamespace):
+    @property
+    def material_slots(self):
+        while len(self.slots) < len(self.data.materials):
+            self.slots.append(Slot(self, len(self.slots)))
+        return self.slots
+
+
 def object_factory(name):
-    return types.SimpleNamespace(name=name, type="EMPTY", location=[0, 0, 0], rotation_euler=[0, 0, 0], scale=[1, 1, 1], users_collection=[], material_slots=[], data=types.SimpleNamespace(materials=[]), select_set=lambda value: None)
+    return MockObject(name=name, type="EMPTY", location=[0, 0, 0], rotation_euler=[0, 0, 0], scale=[1, 1, 1], users_collection=[], slots=[], data=object_data(), library=None, select_set=lambda value: None)
 
 
 def rna(**properties):
@@ -716,6 +747,43 @@ class DispatcherTests(unittest.TestCase):
         self.commands("blender.material.create", {"name": "m", "color": [1, 0, 0, 1], "roughness": 0.4})
         self.commands("blender.material.assign", {"object": "a", "material": "m"})
         self.assertEqual(self.bpy.data.objects.get("a").data.materials[0].name, "m")
+
+    def test_material_assignment_changes_one_object_only(self):
+        self.commands("blender.material.create", {"name": "wood"})
+        self.commands("blender.material.create", {"name": "red"})
+        wood, red = (self.bpy.data.materials.get(name) for name in ("wood", "red"))
+        for materials, library in (([wood], None), ([], None), ([wood], "library.blend")):
+            with self.subTest(materials=len(materials), library=library):
+                first, second = object_factory("first"), object_factory("second")
+                first.data = second.data = object_data(users=2, library=library)
+                first.data.materials.extend(materials)
+                self.bpy.data.objects.values.update(first=first, second=second)
+                self.commands("blender.material.assign", {"object": "first", "material": "red"})
+                self.assertIs(first.material_slots[0].material, red)
+                self.assertIs(second.material_slots[0].material, wood if materials else None)
+                self.assertEqual(first.data.materials, materials or [None])
+
+    def test_material_assignment_reaches_a_slot_the_object_holds(self):
+        obj = self.bpy.data.objects.new("a")
+        self.commands("blender.material.create", {"name": "wood"})
+        self.commands("blender.material.create", {"name": "red"})
+        obj.data.materials.append(self.bpy.data.materials.get("wood"))
+        obj.material_slots[0].link = "OBJECT"
+        self.commands("blender.material.assign", {"object": "a", "material": "red"})
+        self.assertEqual(obj.material_slots[0].material.name, "red")
+        self.assertEqual(obj.data.materials[0].name, "wood")
+
+    def test_material_assignment_never_changes_linked_data(self):
+        self.commands("blender.material.create", {"name": "red"})
+        linked_object, linked_data = object_factory("object"), object_factory("data")
+        linked_object.library = "library.blend"
+        linked_data.data = object_data(library="library.blend")
+        self.bpy.data.objects.values.update(object=linked_object, data=linked_data)
+        for name in ("object", "data"):
+            with self.subTest(name), self.assertRaises(CommandError) as caught:
+                self.commands("blender.material.assign", {"object": name, "material": "red"})
+            self.assertEqual(caught.exception.code, "PolicyDenied")
+            self.assertEqual(self.bpy.data.objects.get(name).data.materials, [])
 
     def test_material_creation_enables_nodes_on_blender4(self):
         self.commands("blender.material.create", {"name": "m"})
@@ -1047,8 +1115,7 @@ class DispatcherTests(unittest.TestCase):
 
     def test_object_reports_material_slots(self):
         obj = self.bpy.data.objects.new("a")
-        obj.material_slots = [types.SimpleNamespace(material=types.SimpleNamespace(name="m")),
-                              types.SimpleNamespace(material=None)]
+        obj.data.materials = [types.SimpleNamespace(name="m"), None]
         self.assertEqual(self.commands("blender.object.get", {"name": "a"})["object"]["materials"], ["m"])
 
     def test_render_restores_settings(self):
