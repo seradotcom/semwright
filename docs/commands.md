@@ -1413,7 +1413,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `pointer.click`
 
-Click the current pointer position; requires an explicit live window reference.
+Click the current pointer position; requires an explicit live window reference. On Windows the pointer must still be where an earlier pointer.move, pointer.click_at or pointer.drag of the same session left it.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 

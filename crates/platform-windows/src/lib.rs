@@ -3,6 +3,7 @@
 #![cfg(target_os = "windows")]
 pub mod events;
 pub mod pixels;
+mod pointer;
 mod protection;
 pub mod roles;
 pub mod uia;
@@ -74,6 +75,7 @@ pub struct Windows {
     next_revision: Arc<Mutex<u64>>,
     signals: broadcast::Sender<ProviderSignal>,
     captures: pixels::CaptureStore,
+    pointer: pointer::PointerPlace,
     recognitions: semwright_screen_text::cache::RecognitionCache,
 }
 
@@ -257,6 +259,7 @@ impl Windows {
             next_revision: Arc::new(Mutex::new(0)),
             signals,
             captures: pixels::CaptureStore::default(),
+            pointer: Default::default(),
             recognitions: Default::default(),
         })
     }
@@ -700,17 +703,18 @@ impl Backend for Windows {
                 self.ensure_synthetic_target_focused(&t)?;
                 let dx = delta_arg(args, "dx", 10_000.0)?;
                 let dy = delta_arg(args, "dy", 10_000.0)?;
-                input::mouse_move_relative(dx, dy)?;
+                self.pointer.move_by(&ctx.session, dx, dy).await?;
                 Ok(json!({"sent":true}))
             }
             "pointer.click" => {
                 let t = target(args)?;
+                let button = args
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::invalid("button required"))?;
                 self.ensure_synthetic_target_focused(&t)?;
-                input::click(
-                    args.get("button")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| Error::invalid("button required"))?,
-                )?;
+                self.pointer.check(&ctx.session, pointer::position()?)?;
+                input::click(button)?;
                 Ok(json!({"sent":true}))
             }
             "pointer.scroll" => {
@@ -730,11 +734,24 @@ impl Backend for Windows {
                 }
                 self.ensure_synthetic_target_focused(&t)?;
                 let raw = self.resolve_window(&t)?.0 as isize;
-                if command == "pointer.click_at" {
-                    pixels::click_at(&self.captures, ctx, &t, raw, args).await
+                self.pointer.set(&ctx.session, None)?;
+                let (done, end) = if command == "pointer.click_at" {
+                    let done = pixels::click_at(&self.captures, ctx, &t, raw, args).await?;
+                    (done, "screen")
                 } else {
-                    pixels::drag(&self.captures, ctx, &t, raw, args).await
+                    let done = pixels::drag(&self.captures, ctx, &t, raw, args).await?;
+                    (done, "screen_to")
+                };
+                // Unless the person got their pointer back, it is where this action ended.
+                if done["cursor_restored"] != json!(true) {
+                    let at = |axis: &str| {
+                        done[end][axis]
+                            .as_i64()
+                            .and_then(|value| i32::try_from(value).ok())
+                    };
+                    self.pointer.set(&ctx.session, at("x").zip(at("y")))?;
                 }
+                Ok(done)
             }
             "screen.capture_window" => {
                 let t = target(args)?;

@@ -955,6 +955,30 @@ class DispatcherTests(unittest.TestCase):
             self.commands("blender.file.open", {"path": "scene.blend"})
         self.assertEqual(caught.exception.code, "BackendFailed")
 
+    def test_an_almost_full_disk_takes_saves_but_no_new_files(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        module = sys.modules[Commands.__module__]
+        left = types.SimpleNamespace(free=module.KEPT_FREE_BYTES - 1)
+        with mock.patch.object(module.shutil, "disk_usage", return_value=left):
+            for command, args in (("blender.file.save_new", {"path": "copy.blend"}),
+                                  ("blender.file.save", {"path": "copy.blend"}),
+                                  ("blender.render", {"path": "copy.png"}),
+                                  ("blender.export.glb", {"path": "copy.glb", "collection": "Scene"})):
+                with self.subTest(command=command), self.assertRaises(CommandError) as caught:
+                    self.commands(command, args)
+                self.assertEqual(getattr(caught.exception, "file_refusal", None), "disk_almost_full")
+            self.assertEqual([p.name for p in self.root.iterdir()], ["scene.blend"])
+            self.commands("blender.file.save", {"path": "scene.blend"})
+            self.assertTrue(scene.read_bytes().startswith(b"ours"))
+            # Unsaved work at the end of a session is what that space is for.
+            self.assertTrue((self.root / self.commands.keep_unsaved("scene.blend")).exists())
+        # A drive that does not say how much is left does not stop the work.
+        with mock.patch.object(module.shutil, "disk_usage", side_effect=PermissionError):
+            self.commands("blender.file.save_new", {"path": "copy.blend"})
+
     def test_render_replaces_only_its_own_pictures(self):
         render, during = self.bpy.context.scene.render, []
 
@@ -1185,6 +1209,49 @@ class DispatcherTests(unittest.TestCase):
         self.commands("blender.file.save", {"path": "scene.blend"})
         self.commands.seen.close()
         self.assertEqual((hooks.load_pre, hooks.load_post, hooks.load_post_fail, hooks.save_post), ([], [], [], []))
+
+    def test_unsaved_work_is_copied_and_no_file_is_replaced_or_removed(self):
+        scene, folder = self.root / "scene.blend", self.root / "semwright-recovery"
+        scene.write_bytes(b"original")
+        self.writer()
+        first = self.commands.keep_unsaved("scene.blend")
+        self.assertRegex(first, r"^semwright-recovery/scene-\d{8}-\d{6}Z-[0-9a-f]{4}\.blend$")
+        self.assertEqual((self.root / first).read_bytes(), b"ours 0")
+        os.utime(self.root / first, (1, 1))
+        # A copy of a copy keeps the name of the scene, and a scene without a file gets one.
+        second = self.commands.keep_unsaved(first)
+        untitled = self.commands.keep_unsaved(None)
+        self.assertRegex(second, r"/scene-\d{8}-\d{6}Z-[0-9a-f]{4}\.blend$")
+        self.assertIn("/untitled-", untitled)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         sorted([".gdignore", ".gitignore", *(Path(p).name for p in (first, second, untitled))]))
+        self.assertEqual(scene.read_bytes(), b"original")
+        # Only a copy that is newer than the file has something the file may lack.
+        os.utime(scene, (2, 2))
+        self.assertEqual(self.commands.recovery_copies("scene.blend"), [second])
+        self.assertEqual(self.commands.recovery_copies()[-1], first)
+        module = sys.modules[Commands.__module__]
+        self.assertFalse(self.commands.recovery_full())
+        with mock.patch.object(module, "RECOVERY_BYTES", 1), self.assertRaises(CommandError) as full:
+            self.assertTrue(self.commands.recovery_full())
+            self.commands.keep_unsaved("scene.blend")
+        self.assertEqual(full.exception.code, "ResourceExhausted")
+        self.assertEqual(len(self.commands.recovery_copies()), 3)
+        # A long name is cut in its copy, and the file still finds it.
+        (self.root / f"{'á' * 100}.blend").touch()
+        os.utime(self.root / f"{'á' * 100}.blend", (2, 2))
+        long = self.commands.keep_unsaved(f"{'á' * 100}.blend")
+        self.assertEqual(self.commands.recovery_copies(f"{'á' * 100}.blend"), [long])
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_unsaved_work_does_not_follow_a_link(self):
+        with tempfile.TemporaryDirectory() as outside:
+            os.symlink(outside, self.root / "semwright-recovery")
+            self.writer()
+            with self.assertRaises(CommandError) as caught:
+                self.commands.keep_unsaved("scene.blend")
+            self.assertEqual(caught.exception.code, "PolicyDenied")
+            self.assertEqual(os.listdir(outside), [])
 
     def test_the_file_open_at_startup_counts_as_seen(self):
         scene = self.root / "scene.blend"

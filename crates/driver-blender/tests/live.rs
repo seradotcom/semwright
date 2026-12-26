@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -45,6 +46,48 @@ async fn call(
         &args,
     )
     .await
+}
+
+/// Makes its calls the way the broker does for a task with a part: it asks what each one reaches.
+struct Asked<'a>(
+    &'a DriverProvider,
+    &'a [semwright_backend_api::ProvidedCapability],
+);
+
+impl Asked<'_> {
+    async fn call(&self, command: &str, args: Value) -> Value {
+        if find(self.1, command).descriptor.risk != semwright_types::Risk::ReadOnly {
+            let request = json!({"command":command,"args":args,"collections":["Collection"]});
+            call(self.0, self.1, "driver.blender.semantic.outside", request)
+                .await
+                .unwrap();
+        }
+        call(self.0, self.1, command, args)
+            .await
+            .unwrap_or_else(|error| panic!("{command}: {error}"))
+    }
+
+    async fn find(&self, root: &str, name: &str) -> Value {
+        let query = json!({"root":root,"query":name});
+        let found = self.call("driver.blender.semantic.objects", query).await;
+        found["items"][0]["ref"].clone()
+    }
+
+    async fn related(&self, reference: &Value, property: &str) -> Value {
+        let query = json!({"ref":reference,"property":property});
+        let found = self.call("driver.blender.semantic.relations", query).await;
+        found["items"][0]["ref"].clone()
+    }
+
+    async fn make_heavy(&self, object: &str) {
+        for name in ["First", "Second"] {
+            let modifier = json!({"object_ref":self.find("objects", object).await,"name":name,"type":"SUBSURF"});
+            let modifier = self.call("driver.blender.modifier.add", modifier).await;
+            let levels = json!({"ref":modifier["ref"],"property":"levels","value":11});
+            self.call("driver.blender.semantic.property.set", levels)
+                .await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -3301,6 +3344,93 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     // Blender 5 compresses saved files with Zstandard by default; 4.x writes them raw.
     assert!(blend.starts_with(b"BLENDER") || blend.starts_with(b"\x28\xb5\x2f\xfd"));
 
+    // Such an object saves in no time, and no Blender has the memory to open the file again.
+    let still_opens = "driver.blender.file.still_opens";
+    let project = json!({"path":"scene.blend"});
+    let before = std::fs::read(workspace_path.join("scene.blend")).unwrap();
+    let blender = Asked(provider.as_ref(), &capabilities);
+    let opens = blender.call(still_opens, project.clone()).await;
+    assert_eq!(opens["still_opens"], "yes");
+    // Somebody else saves the file: this one is refused at once, unless it may replace theirs.
+    std::fs::write(workspace_path.join("scene.blend"), &before).unwrap();
+    let refused = call(
+        provider.as_ref(),
+        &capabilities,
+        still_opens,
+        project.clone(),
+    );
+    let refused = refused.await.unwrap_err();
+    assert!(refused.message.contains("changed on disk"), "{refused:?}");
+    let replace = json!({"path":"scene.blend","replace":true});
+    let opens = blender.call(still_opens, replace.clone()).await;
+    assert_eq!(opens["still_opens"], "yes");
+    blender.call("driver.blender.file.save", replace).await;
+    let before = std::fs::read(workspace_path.join("scene.blend")).unwrap();
+    let cube = json!({"name":"SemwrightHeavy","primitive":"cube"});
+    blender
+        .call("driver.blender.object.create", cube.clone())
+        .await;
+    blender.make_heavy("SemwrightHeavy").await;
+    let opens = blender.call(still_opens, project.clone()).await;
+    assert_eq!(opens["still_opens"], "no");
+    // Trying it wrote nothing, and this Blender goes on without the heavy part.
+    assert_eq!(
+        std::fs::read(workspace_path.join("scene.blend")).unwrap(),
+        before
+    );
+    let heavy = json!({"name":"SemwrightHeavy"});
+    blender
+        .call("driver.blender.object.delete", heavy.clone())
+        .await;
+    let opens = blender.call(still_opens, project.clone()).await;
+    assert_eq!(opens["still_opens"], "yes");
+
+    // A project can come with a scene that is too heavy. The other scenes are still looked after.
+    for root in ["scenes", "collections"] {
+        let other = json!({"root":root,"name":"SemwrightOther"});
+        blender
+            .call("driver.blender.semantic.datablock.create", other)
+            .await;
+    }
+    let scene = blender.find("scenes", "SemwrightOther").await;
+    let into_scene = json!({"ref":blender.related(&scene, "collection").await,"property":"children",
+        "target_ref":blender.find("collections", "SemwrightOther").await});
+    blender
+        .call("driver.blender.semantic.relation.link", into_scene)
+        .await;
+    let far = json!({"name":"SemwrightFar","data_ref":blender.find("meshes", "").await,
+        "collection_ref":blender.find("collections", "SemwrightOther").await});
+    blender
+        .call("driver.blender.semantic.object.create", far)
+        .await;
+    blender.make_heavy("SemwrightFar").await;
+    // The owner allowed that change outside the part. The save is still tried first.
+    let opens = blender.call(still_opens, project.clone()).await;
+    assert_eq!(opens["still_opens"], "no");
+    for command in ["driver.blender.file.save", "driver.blender.file.open"] {
+        blender.call(command, project.clone()).await;
+    }
+    blender.call("driver.blender.object.create", cube).await;
+    let opens = blender.call(still_opens, project.clone()).await;
+    assert_eq!(opens["still_opens"], "yes");
+    blender.make_heavy("SemwrightHeavy").await;
+    let opens = blender.call(still_opens, project.clone()).await;
+    assert_eq!(opens["still_opens"], "no");
+    blender.call("driver.blender.object.delete", heavy).await;
+    blender
+        .call(
+            "driver.blender.object.delete",
+            json!({"name":"SemwrightFar"}),
+        )
+        .await;
+    for root in ["scenes", "collections"] {
+        let other = json!({"ref":blender.find(root, "SemwrightOther").await});
+        blender
+            .call("driver.blender.semantic.datablock.remove", other)
+            .await;
+    }
+    blender.call("driver.blender.file.save", project).await;
+
     // Effect replay: a target produced outside the plan is reproduced on a third file through
     // typed changes only, verified before saving and confirmed after reopening.
     for path in ["effect-base.blend", "effect-real.blend"] {
@@ -3506,6 +3636,50 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         real_after,
         "a plan that no longer applies saves nothing"
     );
+
+    // A session that ends keeps a copy of its unsaved work, and none of what a plan replayed. A
+    // plan that could not open its file leaves the work as it was.
+    let cube = json!({"name":"SemwrightUnsaved","primitive":"cube"});
+    for (session, change, base) in [
+        ("plans", None, "effect-base.blend"),
+        ("draws", Some(cube), "mistyped.blend"),
+    ] {
+        let run = async |command: &str, args: Value| {
+            let context = Context {
+                session: session.into(),
+                request_id: semwright_types::unique_id(),
+                cancellation: CancellationToken::new(),
+            };
+            let descriptor = &find(&capabilities, command).descriptor;
+            Provider::execute(provider.as_ref(), &context, descriptor, &args).await
+        };
+        let changed = change.is_some();
+        if let Some(cube) = change {
+            run("driver.blender.object.create", cube).await.unwrap();
+        }
+        let plan = json!({"base":base,"target":"effect-target.blend"});
+        let plan = run("driver.blender.effect.plan", plan).await;
+        assert_eq!(plan.is_err(), changed, "{plan:?}");
+        provider.end_user_session(session);
+    }
+    let copies = || {
+        let folder = std::fs::read_dir(workspace_path.join("semwright-recovery"));
+        let names = folder.into_iter().flatten().map(|entry| entry.unwrap());
+        let names = names.map(|entry| entry.file_name().into_string().unwrap());
+        names
+            .filter(|name| name.ends_with(".blend"))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..600 {
+        if !copies().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let copies = copies();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(copies[0].starts_with("untitled-"), "{copies:?}");
 
     Provider::shutdown(provider.as_ref()).await.unwrap();
 }

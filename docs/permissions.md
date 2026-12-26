@@ -87,11 +87,21 @@ screen. Drag it by any part that is not a button to move it; the next cards appe
 left it, until the broker restarts. The card never takes keyboard focus, so typing in another
 app is never interrupted and a keystroke can never answer it.
 
+- **A plain sentence first.** The card looks like a Windows dialog, in light, dark or
+  high-contrast mode. It names the program, shows its icon and says what the agent wants to do,
+  such as `Press "Save" in Notepad?`. **Details** holds the rest: the exact command and arguments,
+  and what each longer-lasting choice keeps. It starts open whenever the sentence does not say
+  everything the request carries, or when a name had to be shortened or cleaned, and then it lists
+  the original name; a question about a whole application starts closed, and its
+  details name the first step. Actions that delete, run code, show private information or change
+  permissions carry a warning, and no button is highlighted. Program and control names come from
+  the programs themselves, so they are shortened and stripped of characters that could restyle or
+  reorder the text.
 - **One card at a time.** Questions wait in arrival order; the card shows how many more are
-  waiting. A shown card waits five minutes for an answer, then declines. Time in the queue does
-  not count toward those five minutes, but the broker ends every request ten and a half minutes
-  after it starts. A queued question whose request is cancelled leaves the queue
-  without a card. Only a visible card is recorded in `approval.shown`.
+  waiting, and the time left on its Decline button. A shown card waits five minutes for an
+  answer, then declines. Time in the queue does not count toward those five minutes, but the broker ends every
+  request ten and a half minutes after it starts. A queued question whose request is cancelled
+  leaves the queue without a card. Only a visible card is recorded in `approval.shown`.
 - **Only real clicks answer.** A button counts only when Windows reports a real mouse press and
   release over it, with no other window covering it. The button is taken from where that click
   happened, never from a window message. Synthetic input from any program (`SendInput`, Semwright's own included),
@@ -106,7 +116,8 @@ app is never interrupted and a keystroke can never answer it.
   session permissions. It also ends an active [unattended run](unattended.md): changes stay
   refused until the owner closes it. Open applications stay open, such as the agent's Blender,
   until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
-  its unsaved changes are lost; its next command says so. A stop does not undo what was already
+  its unsaved changes are lost; its next command says so. The same goes for one whose chat ended
+  while it was working. A stop does not undo what was already
   written. The chat can go on, but it has to ask for every session permission again. It stays in
   its project, with the rules remembered there and any limit it works under. A pause set from the
   menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,
@@ -121,6 +132,12 @@ app is never interrupted and a keystroke can never answer it.
   permission you took back meanwhile is refused. A recipe step that waits longer than its own
   timeout ends without acting. Only real input counts; the broker records that
   input happened, never which key or where you typed.
+- **Your mouse stays yours.** On Windows, `pointer.click` presses wherever the pointer is, so it
+  runs only while the pointer is exactly where the same session left it. If you moved it, even
+  without pressing anything, the click is refused. A `pointer.click` that would need a question on
+  the card is refused without asking, because answering would move the pointer.
+  `pointer.click_at` carries its position and can ask. `pointer.scroll` still scrolls wherever the
+  pointer is.
 
 The card cannot be answered from the keyboard or with assistive technology, because it accepts
 only real clicks. Use the console mode when that matters.
@@ -717,6 +734,15 @@ agent may set one for itself; it can only drop places from it afterwards, also a
 work. If the server cannot set the part, it runs nothing. `permissions.check` reports these changes
 as `unknown`, because what they reach is only known when they run.
 `driver.blender.semantic.outside` answers it for Blender without making the change.
+
+In Blender, a change can stay inside the part and still take the project from everybody: a scene
+that saves in a second can be too heavy for any Blender to open. So before a task with a part saves
+over a file, a second Blender with the same limits opens a copy and plays the scenes that the task
+can have changed, which takes about a second for an ordinary scene. If it cannot in 25 seconds, you
+are asked before the file is replaced; in an unattended run nothing is saved. A scene that was
+already too much for that Blender without the change cannot be compared, so each save of it asks.
+The check looks at some frames of a scene, not at every one, so it cannot catch
+every case. `driver.blender.file.still_opens` answers it without saving.
 
 A part holds the session that has it and nothing else. Another client, a session without a part,
 or a program that the agent can run outside Semwright is not limited by it, so give every task that

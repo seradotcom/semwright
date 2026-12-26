@@ -31,20 +31,54 @@ from semwright_blender_runtime import semantic as semantic_module  # noqa: E402
 from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa: E402
 from semwright_blender_runtime.operations import ProfessionalOperations  # noqa: E402
 from semwright_blender_runtime.parts import Parts  # noqa: E402
+from semwright_blender_runtime.still_opens import StillOpens  # noqa: E402
 
 commands = Commands(bpy, workspace)
 semantic = SemanticStore(bpy, commands.workspace.root)
 authoring = AuthoringRuntime(bpy, commands, semantic)
 operations = ProfessionalOperations(bpy, semantic)
 parts = Parts(bpy, semantic)
+still_opens = StillOpens(bpy, commands, parts, runtime)
 
 
 @bpy.app.handlers.persistent
 def _document_opened(*_):
     parts.document_opened()
+    still_opens.document_opened()
 
 
 bpy.app.handlers.load_post.append(_document_opened)
+
+
+class Unsaved:
+    """Whether the scene changed after it was last opened or saved. Blender keeps no such mark while
+    it runs in the background, and saves nothing when it ends there."""
+
+    def __init__(self):
+        self.path = None
+        self.settled = semantic.generation
+        self.composed = None
+
+    def settle(self, path):
+        self.path = path
+        self.settled = semantic.generation
+
+    def authored(self, step, before):
+        """A managed composition goes to its own file, and the open scene stays as it is. It counts as
+        saved then, unless something else had changed too."""
+        if before in (self.settled, self.composed):
+            self.composed = semantic.generation
+            if step in {"persist", "reopen"}:
+                self.settled = self.composed
+
+    def keep(self):
+        """Copy the unsaved scene to the recovery folder. Nothing is written when all is saved."""
+        if self.settled == semantic.generation:
+            return None
+        return commands.keep_unsaved(self.path)
+
+
+unsaved = Unsaved()
 
 # Fixed professional operations: command -> (method, required args, optional args).
 OPERATION_COMMANDS = {
@@ -426,6 +460,8 @@ def summary():
         "available_addons": len(modules),
         "enabled_addons": len(enabled),
         "features": features(),
+        "recovery_copies": commands.recovery_copies()[:5],
+        "recovery_full": commands.recovery_full(),
         "arbitrary_python": False,
         "generic_operator_invoke": False,
     }
@@ -468,7 +504,18 @@ def dispatch(command, args):
     if not isinstance(command, str) or not isinstance(args, dict):
         raise CommandError("InvalidArgument", "Blender driver request is malformed")
     if command.startswith("driver.blender._authoring."):
-        return authoring.dispatch(command[len("driver.blender._authoring."):], args)
+        step, before = command[len("driver.blender._authoring."):], semantic.generation
+        data = authoring.dispatch(step, args)
+        unsaved.authored(step, before)
+        return data
+    if command == "driver.blender._session.keep":
+        return {"kept": unsaved.keep()}
+    if command == "driver.blender._session.opened":
+        return still_opens.tried(args["result"])
+    if command == "driver.blender.file.still_opens":
+        if not {"path"} <= set(args) <= {"path", "replace"}:
+            raise CommandError("InvalidArgument", "Still-opens check takes only path and replace")
+        return still_opens.ask(args["path"], args.get("replace", False))
     if command in OPERATION_COMMANDS:
         return run_operation(command, args)
     if command == "driver.blender.semantic.summary":
@@ -1005,6 +1052,15 @@ def dispatch(command, args):
             "driver.blender.file.open",
         }:
             semantic.changed()
+        if command in {
+            "driver.blender.file.open", "driver.blender.file.save",
+            "driver.blender.file.save_current", "driver.blender.file.save_new",
+        }:
+            unsaved.settle(args["path"])
+        if command == "driver.blender.file.open":
+            newer = commands.recovery_copies(args["path"])
+            if newer:
+                data["recovery_copy"] = newer[0]
         return data
     raise CommandError("Unsupported", "Command is outside the Blender driver namespace")
 
@@ -1098,17 +1154,31 @@ else:
     os.chmod(socket_path, 0o600)
     listener.listen(4)
 
+
+def run(request):
+    if (
+        not isinstance(request, dict)
+        or set(request) != {"command", "args"}
+    ):
+        raise CommandError("InvalidArgument", "Malformed Blender driver frame")
+    if request["command"] == "driver.blender._effect.call":
+        # Driver-internal: what a plan replays is nobody's unsaved work, also when it is cut short.
+        # What was unsaved before it, and is still open because the plan's file did not open, is.
+        settled = unsaved.settled == semantic.generation
+        try:
+            return run(request["args"])
+        finally:
+            if settled:
+                unsaved.settled = semantic.generation
+    with parts.running(request["command"], request["args"]):
+        return dispatch(request["command"], request["args"])
+
+
 while True:
     connection, _ = listener.accept()
     with connection:
         try:
-            request = read_frame(connection)
-            if (
-                not isinstance(request, dict)
-                or set(request) != {"command", "args"}
-            ):
-                raise CommandError("InvalidArgument", "Malformed Blender driver frame")
-            data = dispatch(request["command"], request["args"])
+            data = run(read_frame(connection))
             write_frame(connection, {"ok": True, "data": data})
         except (CommandError, SemanticError) as error:
             failure = {"code": error.code}
