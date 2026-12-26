@@ -131,6 +131,12 @@ app is never interrupted and a keystroke can never answer it.
   permission you took back meanwhile is refused. A recipe step that waits longer than its own
   timeout ends without acting. Only real input counts; the broker records that
   input happened, never which key or where you typed.
+- **Your mouse stays yours.** On Windows, `pointer.click` presses wherever the pointer is, so it
+  runs only while the pointer is exactly where the same session left it. If you moved it, even
+  without pressing anything, the click is refused. A `pointer.click` that would need a question on
+  the card is refused without asking, because answering would move the pointer.
+  `pointer.click_at` carries its position and can ask. `pointer.scroll` still scrolls wherever the
+  pointer is.
 
 The card cannot be answered from the keyboard or with assistive technology, because it accepts
 only real clicks. Use the console mode when that matters.
