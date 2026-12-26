@@ -288,11 +288,7 @@ impl Ui {
         self.started
     }
 
-    pub fn emit(&self, event: DesktopEvent) {
-        (self.events)(event);
-    }
-
-    pub fn run(&mut self, mut inbox: Inbox) -> Outcome<()> {
+    pub fn run(&mut self, inbox: &mut Inbox) -> Outcome<()> {
         loop {
             while let Some(event) = self.connection.poll_for_event()? {
                 self.handle(event)?;

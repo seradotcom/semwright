@@ -13,6 +13,8 @@ use semwright_types::{Error, Result};
 use std::{
     io::{Read, Write},
     os::{fd::BorrowedFd, unix::net::UnixStream},
+    panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -73,7 +75,8 @@ impl Line {
     }
 }
 
-pub(crate) type Events = Box<dyn Fn(DesktopEvent) + Send>;
+/// Called on the UI thread only.
+pub(crate) type Events = Rc<dyn Fn(DesktopEvent)>;
 
 /// Why a window layer could not start or go on. The text is safe to show.
 pub(crate) struct Failure(pub &'static str);
@@ -107,6 +110,8 @@ pub(crate) struct Started {
 pub struct Desktop {
     line: Line,
     thread: Option<JoinHandle<()>>,
+    /// The display is gone. The thread goes on, for the controls that do not need one.
+    lost: Arc<AtomicBool>,
     started: Started,
     /// Whether a person's use of the computer is being noticed.
     activity: Arc<AtomicBool>,
@@ -129,6 +134,21 @@ impl Inbox {
             Ok(command) => Ok(Some(command)),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(()),
+        }
+    }
+
+    /// Pass on what the status icon and the desktop's stop shortcut say, which come over the
+    /// session bus and outlive the display, until the surface ends. A stop control that is still
+    /// shown has to stop.
+    fn serve_without_display(&self, events: &Events) {
+        while let Ok(command) = self.commands.recv() {
+            match command {
+                Command::Stop => events(DesktopEvent::Stop),
+                Command::Pause => events(DesktopEvent::Pause),
+                Command::Resume => events(DesktopEvent::Resume),
+                Command::End => return,
+                _ => {}
+            }
         }
     }
 
@@ -203,19 +223,28 @@ impl Layer {
         }
     }
 
-    fn run(&mut self, inbox: Inbox) -> Outcome<()> {
+    fn run(&mut self, inbox: &mut Inbox) -> Outcome<()> {
         match self {
             Self::X11(ui) => ui.run(inbox),
             Self::Wayland(ui) => ui.run(inbox),
         }
     }
+}
 
-    fn emit(&self, event: DesktopEvent) {
-        match self {
-            Self::X11(ui) => ui.emit(event),
-            Self::Wayland(ui) => ui.emit(event),
-        }
+/// Run the surface until it ends. If its display is lost, or it panics, say so once and keep
+/// serving what does not need a display.
+fn supervise(
+    mut inbox: Inbox,
+    events: &Events,
+    lost: &AtomicBool,
+    run: impl FnOnce(&mut Inbox) -> Outcome<()>,
+) {
+    if let Ok(Ok(())) = catch_unwind(AssertUnwindSafe(|| run(&mut inbox))) {
+        return;
     }
+    lost.store(true, Ordering::Release);
+    events(DesktopEvent::Closed);
+    inbox.serve_without_display(events);
 }
 
 impl Desktop {
@@ -242,17 +271,20 @@ impl Desktop {
         let mut services = matches!(display, Display::Session)
             .then(Services::connect)
             .flatten();
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_there = lost.clone();
         let thread = std::thread::Builder::new()
             .name("semwright-desktop".into())
-            .spawn(move || match Layer::connect(&display, Box::new(events)) {
-                Ok(mut layer) => {
-                    let _ = ready.send(Ok(layer.started()));
-                    if layer.run(inbox).is_err() {
-                        layer.emit(DesktopEvent::Closed);
+            .spawn(move || {
+                let events: Events = Rc::new(events);
+                match Layer::connect(&display, events.clone()) {
+                    Ok(mut layer) => {
+                        let _ = ready.send(Ok(layer.started()));
+                        supervise(inbox, &events, &lost_there, move |inbox| layer.run(inbox));
                     }
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
                 }
             })
             .map_err(|_| Error::unavailable("The desktop approval thread could not start"))?;
@@ -280,6 +312,7 @@ impl Desktop {
                 Ok(Self {
                     line,
                     thread: Some(thread),
+                    lost,
                     started,
                     activity,
                     shortcut,
@@ -296,6 +329,10 @@ impl Desktop {
     /// How the person presses the stop shortcut, or `None` while there is none. Another program
     /// may own it. On Wayland the desktop decides; see [`Self::request_shortcut`].
     pub fn shortcut(&self) -> Option<String> {
+        // The display's own shortcut went with it; the one a Wayland desktop gives did not.
+        if self.started.shortcut && !self.alive() {
+            return None;
+        }
         self.shortcut
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -345,14 +382,14 @@ impl Desktop {
     /// Whether a person's use of the computer is being noticed now. On GNOME this can change:
     /// while its service does not answer, nobody is noticed.
     pub fn reports_person_input(&self) -> bool {
-        self.activity.load(Ordering::Relaxed)
+        self.alive() && self.activity.load(Ordering::Relaxed)
     }
 
-    /// Whether the surface still works. Once false, no card can be shown or answered.
+    /// Whether the surface still has its display. Once false, no card can be shown or answered,
+    /// and nobody's use of the computer is noticed. The status icon and the stop shortcut a
+    /// Wayland desktop gives still work.
     pub fn alive(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
+        !self.lost.load(Ordering::Acquire)
     }
 
     fn send(&self, command: Command) {
@@ -401,6 +438,49 @@ impl Drop for Desktop {
         self.send(Command::End);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn stop_and_pause_outlive_the_display_however_it_ends() {
+        let ends: [fn(&mut Inbox) -> Outcome<()>; 2] = [
+            |_| Err(Failure("lost")),
+            |_| panic!("a fault in the surface"),
+        ];
+        for run in ends {
+            let (_wake, woken) = UnixStream::pair().unwrap();
+            let (line, commands) = mpsc::channel();
+            for command in [
+                Command::Pause,
+                Command::OwnInput(true),
+                Command::Resume,
+                Command::Stop,
+                Command::End,
+                Command::Stop,
+            ] {
+                line.send(command).unwrap();
+            }
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let heard = seen.clone();
+            let events: Events = Rc::new(move |event| heard.borrow_mut().push(event));
+            let lost = AtomicBool::new(false);
+            supervise(Inbox { commands, woken }, &events, &lost, run);
+            assert!(lost.load(Ordering::Acquire));
+            assert_eq!(
+                *seen.borrow(),
+                [
+                    DesktopEvent::Closed,
+                    DesktopEvent::Pause,
+                    DesktopEvent::Resume,
+                    DesktopEvent::Stop
+                ]
+            );
         }
     }
 }
