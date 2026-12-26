@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 const MOVE: &str = "driver.blender.object.transform";
 const OUTSIDE: &str = "driver.blender.semantic.outside";
+const SAVE: &str = "driver.blender.file.save_current";
+const STILL_OPENS: &str = "driver.blender.file.still_opens";
 
 fn descriptor(identity: &ProviderIdentity, name: &str, risk: Risk) -> CommandDescriptor {
     CommandDescriptor {
@@ -417,6 +419,18 @@ async fn only_a_change_outside_the_part_asks() {
             .await
             .ok
     );
+    {
+        // The Blender driver tells a change it was asked about by its arguments.
+        let calls = studio.driver.calls.lock().unwrap();
+        let [.., (outside, question), (ran, args)] = calls.as_slice() else {
+            panic!("{calls:?}")
+        };
+        assert_eq!((outside.as_str(), ran.as_str()), (OUTSIDE, MOVE));
+        assert_eq!(
+            (&question["command"], &question["args"]),
+            (&json!(MOVE), args)
+        );
+    }
     // Looking at everything stays free.
     assert!(
         studio
@@ -566,6 +580,63 @@ async fn a_change_nobody_can_place_asks_or_does_not_run() {
     }
     assert_eq!(studio.asked(), 1);
     assert!(studio.driver.ran().is_empty());
+    studio.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_save_that_nobody_could_open_afterwards_asks() {
+    let inside = json!({"known":true,"outside":[],"count":0});
+    let answers = |still_opens: &str| {
+        vec![
+            (OUTSIDE, inside.clone()),
+            (STILL_OPENS, json!({"still_opens":still_opens})),
+        ]
+    };
+    let driver = Fixed::new("blender", &[SAVE, MOVE], answers("yes"));
+    let studio = Studio::new(false, driver).await;
+    let save = json!({"path":"hall.blend"});
+    studio.part("attic", &["Attic"]).await;
+    assert!(studio.call("attic", SAVE, save.clone()).await.ok);
+    assert_eq!(studio.asked(), 0);
+
+    for (still_opens, question) in [
+        (
+            "no",
+            r#"The scene got too heavy: a second Blender could not open and play it in 25 seconds. If it is saved, "hall.blend" may not open any more."#,
+        ),
+        (
+            "unknown",
+            r#"Semwright could not try whether "hall.blend" would still open after this save."#,
+        ),
+    ] {
+        *studio.driver.answers.lock().unwrap() = answers(still_opens);
+        let asked = studio.asked();
+        // Only the save asks, and only the one of a task that was given a part.
+        assert!(studio.call("attic", MOVE, json!({"name":"x"})).await.ok);
+        assert!(studio.call("free", SAVE, save.clone()).await.ok);
+        assert_eq!(studio.asked(), asked);
+        let refused = studio.call("attic", SAVE, save.clone()).await;
+        assert_eq!(refused.error.unwrap().code, ErrorCode::PolicyDenied);
+        let summary = studio.owner.asked.lock().unwrap()[asked].0.clone();
+        assert!(summary.starts_with(question), "{summary}");
+    }
+    assert_eq!(studio.driver.ran.lock().unwrap().len(), 5);
+    // The owner may still want the heavy scene.
+    let yes = ApprovalAnswer::Once;
+    studio.owner.answers.lock().unwrap().push(yes);
+    assert!(studio.call("attic", SAVE, save.clone()).await.ok);
+    studio.broker.shutdown().await;
+
+    // An older driver cannot try it.
+    let driver = Fixed::new("blender", &[SAVE], vec![(OUTSIDE, inside)]);
+    let studio = Studio::new(false, driver).await;
+    studio.part("attic", &["Attic"]).await;
+    assert!(!studio.call("attic", SAVE, save).await.ok);
+    let summary = studio.owner.asked.lock().unwrap()[0].0.clone();
+    assert!(
+        summary.starts_with("Semwright could not try whether"),
+        "{summary}"
+    );
     studio.broker.shutdown().await;
 }
 

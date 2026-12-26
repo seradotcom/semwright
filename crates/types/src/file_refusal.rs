@@ -1,7 +1,7 @@
 //! A change a driver or add-on refused before making it, because somebody else got there first (the
-//! file or the open scene is not as its session last saw it) or because the file itself does not
-//! allow it. The reason is one of the words below and the message is written here, so nothing from
-//! the file or the application crosses with it.
+//! file or the open scene is not as its session last saw it) or because the file itself or the disk
+//! does not allow it. The reason is one of the words below and the message is written here, so
+//! nothing from the file or the application crosses with it.
 use crate::{Error, ErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ pub enum FileRefusal {
     NotWritten,
     /// The application could not read the file.
     NotReadable,
+    /// The disk has so little space left that the rest is kept for saves.
+    DiskAlmostFull,
 }
 
 impl FileRefusal {
@@ -54,6 +56,9 @@ impl FileRefusal {
             Self::NotReadable => {
                 "Nothing was opened: Blender could not read the file. It may be damaged, or not a .blend at all. The document that was open is still open. Tell the user"
             }
+            Self::DiskAlmostFull => {
+                "Nothing was written: the disk has less than 2 GB left, and that space is kept so that open work can still be saved. Tell the user. Saving over the file that is open still works"
+            }
         }
     }
 
@@ -80,6 +85,7 @@ mod tests {
             ("exists", FileRefusal::Exists),
             ("not_written", FileRefusal::NotWritten),
             ("not_readable", FileRefusal::NotReadable),
+            ("disk_almost_full", FileRefusal::DiskAlmostFull),
         ] {
             assert_eq!(
                 serde_json::from_value::<FileRefusal>(word.into()).unwrap(),
