@@ -624,7 +624,19 @@ async fn a_save_that_nobody_could_open_afterwards_asks() {
     // The owner may still want the heavy scene.
     let yes = ApprovalAnswer::Once;
     studio.owner.answers.lock().unwrap().push(yes);
-    assert!(studio.call("attic", SAVE, save).await.ok);
+    assert!(studio.call("attic", SAVE, save.clone()).await.ok);
+    studio.broker.shutdown().await;
+
+    // An older driver cannot try it.
+    let driver = Fixed::new("blender", &[SAVE], vec![(OUTSIDE, inside)]);
+    let studio = Studio::new(false, driver).await;
+    studio.part("attic", &["Attic"]).await;
+    assert!(!studio.call("attic", SAVE, save).await.ok);
+    let summary = studio.owner.asked.lock().unwrap()[0].0.clone();
+    assert!(
+        summary.starts_with("Semwright could not try whether"),
+        "{summary}"
+    );
     studio.broker.shutdown().await;
 }
 

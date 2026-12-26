@@ -500,9 +500,9 @@ def dispatch(command, args):
     if command == "driver.blender._session.opened":
         return still_opens.tried(args["result"])
     if command == "driver.blender.file.still_opens":
-        if set(args) != {"path"}:
-            raise CommandError("InvalidArgument", "Still-opens check requires only path")
-        return still_opens.ask(args["path"])
+        if not {"path"} <= set(args) <= {"path", "replace"}:
+            raise CommandError("InvalidArgument", "Still-opens check takes only path and replace")
+        return still_opens.ask(args["path"], args.get("replace", False))
     if command in OPERATION_COMMANDS:
         return run_operation(command, args)
     if command == "driver.blender.semantic.summary":
