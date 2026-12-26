@@ -3638,10 +3638,10 @@ mod host_native_observation_tests {
     }
     #[test]
     fn host_custody_of_a_long_film_describes_its_sampled_frames() {
-        // 480 frames is the longest small film that keeps every decoded frame.
+        // 16 frames is the longest film that keeps every decoded frame.
         for (frames, count, descriptors) in [
-            (480, 480, "original_observation.frames"),
-            (481, 16, "original_observation.sampled_frames"),
+            (16, 16, "original_observation.frames"),
+            (17, 16, "original_observation.sampled_frames"),
         ] {
             let (_work_directory, work, request) = original_request_fixture_with_frames(frames);
             let (report, descriptor) = complete_report_fixture(&work, &request);
