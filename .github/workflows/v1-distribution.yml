@@ -168,7 +168,8 @@ jobs:
         if: matrix.arch == 'x86_64'
         run: |
           set -euo pipefail
-          zip=$(cygpath -w "$(ls dist/semwright-*-windows-x86_64.zip | head -n 1)")
+          zips=(dist/semwright-*-windows-x86_64.zip)
+          zip=$(cygpath -w "${zips[0]}")
           script="$RUNNER_TEMP/install-package.ps1"
           cat > "$script" <<'PS1'
           param([string]$Zip, [string]$Work, [string]$Prefix)
