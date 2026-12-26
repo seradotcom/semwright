@@ -1,5 +1,7 @@
 - On Windows, approval questions appear as a card in the center of the screen, movable with the
-  mouse, that never takes focus. Questions wait in a queue (the card shows how many) instead of
+  mouse, that never takes focus. The card says in a plain sentence what the agent wants to do and
+  in which program, keeps the exact request under **Details**, warns about risky actions and
+  follows the light, dark or high-contrast setting. Questions wait in a queue (the card shows how many) instead of
   opening several windows, and only a real mouse click can answer: synthetic input, posted messages
   and accessibility Invoke cannot. A notification area icon shows whether the agent is working,
   waiting or paused, with **Pause agent** and **Stop all agent work**; **Ctrl+Alt+Shift+S** also

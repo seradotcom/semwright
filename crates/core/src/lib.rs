@@ -9,6 +9,7 @@ mod jobs;
 mod project_graph;
 pub mod project_policy;
 pub use desktop_hold::{DesktopHold, waits_for_person};
+pub use parts::{PART_OUTSIDE, PART_UNKNOWN};
 pub use project_graph::RebuildCatalogSnapshot;
 mod native_reads;
 mod operation_permits;
@@ -164,10 +165,10 @@ pub struct Approval {
     pub shown: ApprovalShown,
 }
 /// Opens the question about a write that would replace a file the agent did not write.
-const REPLACE_NOTICE: &str =
+pub const REPLACE_NOTICE: &str =
     "This replaces a file that already exists. Its current contents will be lost.";
 /// Follows [`REPLACE_NOTICE`] when nothing can tell whether the file changes meanwhile.
-const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
+pub const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
 /// Builtin commands that can only stop something or give up authority. They run also when the
 /// record of changes is full: refusing them would leave more going on, not less.
 const STOPPING_COMMANDS: [&str; 8] = [
@@ -2923,6 +2924,15 @@ impl Broker {
                 audit.decision("allow_under_grant");
                 covered_by = Some(grant.clone());
             } else {
+                // On the card the person answers with the mouse, so the pointer would end on the
+                // button and the host would refuse the click. Nobody is asked for nothing.
+                if hold.is_some() && request.command == "pointer.click" {
+                    audit.decision("deny");
+                    return Err(Error::new(
+                        ErrorCode::StaleReference,
+                        "Answering a question about this click would move the pointer, so it was not asked; use pointer.click_at, which carries its position",
+                    ));
+                }
                 let escalation = match &authorization {
                     Authorization::Escalated {
                         grant,
