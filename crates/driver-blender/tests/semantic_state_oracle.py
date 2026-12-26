@@ -29,7 +29,9 @@ def snapshot(detail=None):
     elapsed = time.monotonic() - started
     encoded = json.dumps(state, separators=(",", ":"))
     assert len(encoded.encode("utf-8")) < 1_048_576, "snapshot exceeds the driver frame budget"
-    print(f"snapshot ids={len(state['ids'])} bytes={len(encoded)} seconds={elapsed:.3f} complete={state['complete']}")
+    print(f"snapshot ids={len(state['ids'])} bytes={len(encoded)} seconds={elapsed:.3f} complete={state['complete']} gaps={state['gaps']}")
+    # A snapshot is incomplete exactly when it names what it could not read.
+    assert state["complete"] == (not state["gaps"] and all(entry["complete"] for entry in state["ids"])), state["gaps"]
     return state
 
 
@@ -73,8 +75,8 @@ if material.node_tree is None:  # Blender 4.x; Blender 5 materials always have n
 body.data.materials.append(material)
 
 base = snapshot()
-assert base["schema"] == "blender-semantic-state/v1"
-assert base["complete"], "baseline scene must be fully covered"
+assert base["schema"] == "blender-semantic-state/v2"
+assert base["complete"], f"baseline scene must be fully covered: {base['gaps']}"
 assert all("ref" not in entry for entry in base["ids"]), "snapshot entries must not carry refs"
 assert changed(base, snapshot()) == {}, "two reads of the same state must be identical"
 
@@ -132,6 +134,124 @@ assert changed(base, step) == {("materials", "Extra"): {"added"}}, changed(base,
 bpy.data.materials.remove(bpy.data.materials["Extra"])
 assert changed(base, snapshot()) == {}
 
+
+# 6b. Custom (ID) properties are not RNA properties, but a change to one is a content change.
+base = snapshot()
+body["delivery_status"] = "staging"
+step = snapshot()
+assert changed(base, step) == {("objects", "Body"): {"content"}}, changed(base, step)
+detail = snapshot([{"root": "objects", "name": "Body"}])["details"][0]
+assert "custom_properties" in detail["content"], sorted(detail["content"])
+base = step
+body["delivery_status"] = "final"
+assert changed(base, snapshot()) == {("objects", "Body"): {"content"}}
+base = snapshot()
+scene["pipeline"] = {"stage": 1, "weights": [0.5, 0.25]}
+step = snapshot()
+assert changed(base, step) == {("scenes", scene.name): {"content"}}, changed(base, step)
+base = step
+scene["pipeline"]["weights"] = [0.5, 0.75]
+assert changed(base, snapshot()) == {("scenes", scene.name): {"content"}}, "nested custom values are read"
+
+# 6c. Text datablocks are read by content only: an added text and an edited body are both seen.
+base = snapshot()
+notes = bpy.data.texts.new("DeliveryNotes")
+notes.write("Draft 2")
+notes.use_fake_user = True
+step = snapshot()
+assert changed(base, step) == {("texts", "DeliveryNotes"): {"added"}}, changed(base, step)
+base = step
+notes.write(" and 3")
+assert changed(base, snapshot()) == {("texts", "DeliveryNotes"): {"content"}}, "a text body edit is a content change"
+detail = snapshot([{"root": "texts", "name": "DeliveryNotes"}])["details"][0]
+assert detail["properties"] == {} and detail["pointers"] == {}, "texts never yield typed values or relations"
+assert "body" in detail["content"]
+
+# 6d. A matrix value has no typed form, but changing it is still seen.
+base = snapshot()
+body.matrix_parent_inverse = ((1, 0, 0, 0.5), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
+step = snapshot()
+assert ("objects", "Body") in changed(base, step), "matrix_parent_inverse changes must be visible"
+
+# 6e. A budget that runs out makes the snapshot incomplete and names the limit and the place.
+long_curve = bpy.data.curves.new("LongPath", "CURVE")
+long_curve.splines.new("POLY").points.add(semantic.STATE_MAX_COLLECTION_ITEMS)
+over = snapshot()
+assert not over["complete"], "an oversized collection cannot be fully read"
+expected = f"collection_items at curves/LongPath.splines[0].points ({semantic.STATE_MAX_COLLECTION_ITEMS + 1})"
+assert expected in over["gaps"], over["gaps"]
+bpy.data.curves.remove(long_curve)
+assert snapshot()["complete"]
+
+# 6f. A custom property named like one of Blender's own is a separate value, and is read.
+base = snapshot()
+body["location"] = "warehouse"
+step = snapshot()
+assert changed(base, step) == {("objects", "Body"): {"content"}}, changed(base, step)
+base = step
+body["location"] = "dock"
+assert changed(base, snapshot()) == {("objects", "Body"): {"content"}}, "obj['location'] is not obj.location"
+del body["location"]
+
+# 6f2. Since Blender 5.0, properties registered from Python (Cycles' scene.cycles) are stored apart
+# from custom ones, so a custom key of the same name is a separate value and must be read.
+assert hasattr(scene, "cycles"), "the bundled Cycles add-on registers scene.cycles"
+if bpy.app.version >= (5, 0, 0):
+    samples = scene.cycles.samples
+    base = snapshot()
+    scene["cycles"] = "render farm A"
+    print(f"scene['cycles']={scene['cycles']!r} scene.cycles.samples={scene.cycles.samples} (was {samples})")
+    assert scene.cycles.samples == samples, "the custom key is not the add-on's settings"
+    step = snapshot()
+    assert changed(base, step) == {("scenes", scene.name): {"content"}}, changed(base, step)
+    base = step
+    scene["cycles"] = "render farm B"
+    assert changed(base, snapshot()) == {("scenes", scene.name): {"content"}}, "scene['cycles'] is read"
+    del scene["cycles"]
+else:
+    print(f"scene.keys() include cycles: {'cycles' in scene.keys()}")
+
+# 6g. Vertex group weights are neither attributes nor RNA values; repainting them is still seen.
+weighted = bpy.data.meshes.new("Weighted")
+weighted.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
+holder = bpy.data.objects.new("WeightHolder", weighted)
+scene.collection.objects.link(holder)
+spine = holder.vertex_groups.new(name="Spine")
+spine.add([0, 1, 2], 0.5, "REPLACE")
+base = snapshot()
+spine.add([1], 0.9, "REPLACE")
+step = snapshot()
+assert changed(base, step) == {("meshes", "Weighted"): {"content"}}, changed(base, step)
+base = step
+spine.remove([2])
+assert changed(base, snapshot()) == {("meshes", "Weighted"): {"content"}}, "removing a vertex from a group is seen"
+bpy.data.objects.remove(holder)
+bpy.data.meshes.remove(weighted)
+
+# 6h. The bytes of a file packed into the .blend are read: replacing them is a content change.
+def write_wav(path, sample):
+    import struct
+
+    frames = struct.pack("<8h", *([sample] * 8))
+    header = b"RIFF" + struct.pack("<I", 36 + len(frames)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
+    path.write_bytes(header + b"data" + struct.pack("<I", len(frames)) + frames)
+
+
+write_wav(workspace / "cue-a.wav", 100)
+write_wav(workspace / "cue-b.wav", -100)
+cue = bpy.data.sounds.load(str(workspace / "cue-a.wav"))
+cue.use_fake_user = True
+cue.pack()
+base = snapshot()
+cue.unpack(method="REMOVE")
+cue.filepath = str(workspace / "cue-b.wav")
+cue.pack()
+cue.filepath = str(workspace / "cue-a.wav")
+step = snapshot()
+assert changed(base, step) == {("sounds", cue.name): {"content"}}, changed(base, step)
+assert step["complete"], step["gaps"]
+bpy.data.sounds.remove(cue)
+
 # 7. A saved file reloads to the same snapshot: digests are portable across files and sessions.
 before_save = snapshot()
 every = [{"root": entry["root"], "name": entry["name"]} for entry in before_save["ids"]]
@@ -163,7 +283,7 @@ if delta:
     raise AssertionError(f"reload changed the snapshot: {delta} {report}")
 
 # 8. Detail requests are validated.
-for invalid in ([{"root": "texts", "name": "x"}], [{"root": "objects"}], [{"root": "objects", "name": "Body"}] * 2, [{"root": "objects", "name": f"o{i}"} for i in range(9)]):
+for invalid in ([{"root": "screens", "name": "x"}], [{"root": "objects"}], [{"root": "objects", "name": "Body"}] * 2, [{"root": "objects", "name": f"o{i}"} for i in range(9)]):
     try:
         store.state(invalid)
     except semantic.SemanticError as error:
@@ -205,5 +325,25 @@ for end in (20, 5):
     else:
         raise AssertionError(f"effect end {end} at or before its start accepted")
 assert "SpanBad20" not in strips and "SpanBad5" not in strips
+
+# What a save keeps, through the save path effect.apply uses: a copy written next to the file,
+# then reopened. Blender drops a datablock with no users, whether it was created that way or lost
+# its last user; apply then names it in changed_on_save.
+created_unused = bpy.data.materials.new("CreatedUnused")
+last_user_taken = bpy.data.materials.new("LastUserTaken")
+holder = bpy.data.meshes.new("Holder")
+holder.use_fake_user = True
+holder.materials.append(last_user_taken)
+holder.materials.pop()
+before_save = {
+    name: (int(bpy.data.materials[name].users), bool(bpy.data.materials[name].use_fake_user))
+    for name in ("CreatedUnused", "LastUserTaken")
+}
+kept_path = workspace / "kept.blend"
+bpy.ops.wm.save_as_mainfile(filepath=str(kept_path), check_existing=False, copy=True)
+bpy.ops.wm.open_mainfile(filepath=str(kept_path), load_ui=False, use_scripts=False)
+for name, (users, fake) in before_save.items():
+    print(f"SAVE_KEEPS {name}: users={users} use_fake_user={fake} kept={name in bpy.data.materials}")
+    assert (users, fake) == (0, False) and name not in bpy.data.materials, name
 
 print("semantic state oracle passed")
