@@ -1,6 +1,7 @@
 //! Broker-mediated binary artifact handoff between explicitly granted filesystem roots.
+use crate::publish::{Destination, Publisher};
 use async_trait::async_trait;
-use semwright_backend_api::{Backend, Context, feature};
+use semwright_backend_api::{Backend, Context, ExistingFile, feature};
 use semwright_platform_api::filesystem::{MAX_SCOPED_BINARY_BYTES, ScopedFilesystem, ScopedRoot};
 use semwright_policy::FilesystemGrant;
 use semwright_types::{Error, ErrorCode, Feature, Result};
@@ -11,6 +12,7 @@ use std::{collections::BTreeMap, path::Path};
 pub struct ArtifactHandoff {
     roots: BTreeMap<String, Box<dyn ScopedRoot>>,
     available: bool,
+    publisher: Publisher,
 }
 
 impl ArtifactHandoff {
@@ -35,6 +37,7 @@ impl ArtifactHandoff {
             roots,
             available: grants.iter().any(|grant| grant.read)
                 && grants.iter().any(|grant| grant.write),
+            publisher: Publisher::new(grants),
         })
     }
 
@@ -43,6 +46,25 @@ impl ArtifactHandoff {
             .get(name)
             .map(Box::as_ref)
             .ok_or_else(|| Error::new(ErrorCode::PolicyDenied, "Unknown artifact filesystem root"))
+    }
+
+    fn destination<'a>(&'a self, ctx: &'a Context, args: &'a Value) -> Result<Destination<'a>> {
+        let root_name = arg(args, "destination_root")?;
+        Ok(Destination {
+            session: &ctx.session,
+            root_name,
+            root: self.root(root_name)?,
+            path: arg(args, "destination_path")?,
+        })
+    }
+}
+
+/// Whether the caller lets the handoff replace a file at all.
+fn may_overwrite(args: &Value) -> Result<bool> {
+    match args.get("overwrite") {
+        None => Ok(true),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(Error::invalid("overwrite must be a Boolean")),
     }
 }
 
@@ -71,6 +93,18 @@ impl Backend for ArtifactHandoff {
         )]
     }
 
+    async fn existing_file(
+        &self,
+        ctx: &Context,
+        command: &str,
+        args: &Value,
+    ) -> Result<Option<ExistingFile>> {
+        if command != "artifact.handoff" || !may_overwrite(args)? {
+            return Ok(None);
+        }
+        self.publisher.existing(&self.destination(ctx, args)?)
+    }
+
     async fn execute(&self, ctx: &Context, command: &str, args: &Value) -> Result<Value> {
         ctx.check_cancelled()?;
         if command != "artifact.handoff" {
@@ -79,11 +113,7 @@ impl Backend for ArtifactHandoff {
                 "Unknown artifact handoff command",
             ));
         }
-        let overwrite = match args.get("overwrite") {
-            None => true,
-            Some(Value::Bool(value)) => *value,
-            Some(_) => return Err(Error::invalid("overwrite must be a Boolean")),
-        };
+        let overwrite = may_overwrite(args)?;
         let source_root = arg(args, "source_root")?;
         let source_path = arg(args, "source_path")?;
         let destination_root = arg(args, "destination_root")?;
@@ -117,11 +147,11 @@ impl Backend for ArtifactHandoff {
         }
 
         if overwrite {
-            self.root(destination_root)?
-                .write_atomic(Path::new(destination_path), &bytes)?;
+            self.publisher
+                .publish(&self.destination(ctx, args)?, &bytes, args)?;
         } else {
-            self.root(destination_root)?
-                .write_new_atomic(Path::new(destination_path), &bytes)?;
+            self.publisher
+                .publish_new(&self.destination(ctx, args)?, &bytes)?;
         }
         Ok(json!({
             "copied": true,
@@ -296,6 +326,7 @@ mod tests {
             ArtifactHandoff {
                 roots,
                 available: true,
+                publisher: Publisher::new(&[]),
             },
             calls,
         )
@@ -305,32 +336,41 @@ mod tests {
             "destination_root":"destination","destination_path":"output.bin"})
     }
     #[tokio::test]
-    async fn no_replace_selects_new_primitive_and_preserves_legacy_default() {
+    async fn a_file_is_replaced_only_with_the_fingerprint_of_its_contents() {
         let (backend, calls) = synthetic_handoff(0);
-        for flag in [None, Some(true), Some(false)] {
+        let seen = hex::encode(Sha256::digest(b"owned"));
+        for (flag, fingerprint, expected) in [
+            (None, None, Some(vec!["read", "new"])),
+            (Some(true), None, Some(vec!["read", "new"])),
+            (Some(false), None, Some(vec!["read", "new"])),
+            // A caller that asked for no replacement never gets one.
+            (Some(false), Some(seen.as_str()), Some(vec!["read", "new"])),
+            (
+                None,
+                Some(seen.as_str()),
+                Some(vec!["read", "read", "replace"]),
+            ),
+            (None, Some("another file"), None),
+        ] {
             calls.lock().unwrap().clear();
             let mut args = copy_arguments();
             if let Some(flag) = flag {
                 args["overwrite"] = json!(flag);
             }
-            let result = backend
-                .execute(&context(), "artifact.handoff", &args)
-                .await
-                .unwrap();
+            if let Some(fingerprint) = fingerprint {
+                args["_replace"] = json!(fingerprint);
+            }
+            let result = backend.execute(&context(), "artifact.handoff", &args).await;
+            let Some(expected) = expected else {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+                assert_eq!(*calls.lock().unwrap(), vec!["read", "read"]);
+                continue;
+            };
+            let result = result.unwrap();
             assert_eq!(result["copied"], true);
             assert_eq!(result["atomic"], true);
-            assert_eq!(result["sha256"], hex::encode(Sha256::digest(b"owned")));
-            assert_eq!(
-                *calls.lock().unwrap(),
-                vec![
-                    "read",
-                    if flag == Some(false) {
-                        "new"
-                    } else {
-                        "replace"
-                    }
-                ]
-            );
+            assert_eq!(result["sha256"], seen);
+            assert_eq!(*calls.lock().unwrap(), expected);
         }
     }
     #[tokio::test]
@@ -444,6 +484,19 @@ mod tests {
         assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
         args["destination_path"] = json!("output.bin");
         args.as_object_mut().unwrap().remove("overwrite");
+        let refused = backend.execute(&context(), "artifact.handoff", &args).await;
+        assert_eq!(refused.unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(
+            std::fs::read(destination.path().join("output.bin")).unwrap(),
+            b"preserved"
+        );
+        let existing = backend
+            .existing_file(&context(), "artifact.handoff", &args)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!existing.own);
+        args["_replace"] = json!(existing.fingerprint);
         backend
             .execute(&context(), "artifact.handoff", &args)
             .await
@@ -456,7 +509,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[tokio::test]
-    async fn no_replace_owned_handoff_preserves_winner_and_legacy_replacement() {
+    async fn owned_handoff_preserves_the_winner_and_replaces_only_with_permission() {
         let source = tempdir().unwrap();
         let destination = tempdir().unwrap();
         std::fs::write(source.path().join("input.bin"), b"first").unwrap();
@@ -497,6 +550,16 @@ mod tests {
             b"first"
         );
         args.as_object_mut().unwrap().remove("overwrite");
+        // Without the broker's permission the existing file stays, whatever the caller asked.
+        let refused = backend.execute(&context(), "artifact.handoff", &args).await;
+        assert_eq!(refused.unwrap_err().code, ErrorCode::Conflict);
+        let existing = backend
+            .existing_file(&context(), "artifact.handoff", &args)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(existing.own);
+        args["_replace"] = json!(existing.fingerprint);
         backend
             .execute(&context(), "artifact.handoff", &args)
             .await

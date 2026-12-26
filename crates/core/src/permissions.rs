@@ -141,12 +141,51 @@ impl Broker {
             .resolved
             .as_ref()
             .map(|resolved| resolved.guarantee);
+        let combined = if decision.combined == Decision::Allow
+            && self
+                .would_ask_to_replace(session, &capability, &request)
+                .await
+        {
+            Decision::RequireConfirmation
+        } else {
+            decision.combined
+        };
         step.decision = Some(StepDecision {
             global: decision.global,
             project: decision.project,
-            combined: decision.combined,
+            combined,
         });
         step
+    }
+
+    /// Whether running `request` now would ask because a file is already where it writes. A
+    /// check that fails counts as a question, never as permission.
+    async fn would_ask_to_replace(
+        &self,
+        session: &str,
+        capability: &semwright_registry::CapabilitySnapshot,
+        request: &ExecuteRequest,
+    ) -> bool {
+        let descriptor = &capability.descriptor;
+        if !descriptor.risk.mutates() || capability.metadata.source != SourceKind::Builtin {
+            return false;
+        }
+        let Some(provider) = descriptor
+            .backends
+            .iter()
+            .find_map(|backend| self.provider(backend))
+        else {
+            return false;
+        };
+        let context = Context {
+            session: session.into(),
+            request_id: unique_id(),
+            cancellation: CancellationToken::new(),
+        };
+        match self.existing_file(&provider, &context, request).await {
+            Ok(existing) => existing.is_some_and(|file| !file.own),
+            Err(_) => true,
+        }
     }
 
     /// The steps a `permissions.check` names: either the caller's list, or a route plan whose
