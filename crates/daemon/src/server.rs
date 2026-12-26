@@ -1,7 +1,7 @@
 //! Peer-authenticated local IPC, resumable bounded sessions and request cancellation.
 use crate::approval_dialog::APPROVAL_TIMEOUT;
 use crate::client_questions::ClientQuestions;
-use crate::safety::{Safety, waits_for_person};
+use crate::safety::Safety;
 use semwright_core::Broker;
 use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
 #[cfg(unix)]
@@ -563,29 +563,11 @@ where
                 let broker = broker.clone();
                 let session = session.clone();
                 let tx = tx.clone();
-                // Desktop-control requests wait while the person is using the computer or
-                // has paused agent work from the tray.
-                let hold = safety
-                    .as_ref()
-                    .filter(|_| !request.dry_run)
-                    .filter(|_| {
-                        broker.describe(&request.command).is_ok_and(|descriptor| {
-                            waits_for_person(&request.command, descriptor.risk)
-                        })
-                    })
-                    .cloned();
                 let counted = safety.as_ref().map(|safety| safety.running());
                 jobs.spawn(async move{let _permit=permit;let _running=running;let _route=route;let _counted=counted;
                     let deadline=token.clone();
                     let envelope=tokio::select!{
-                        result=async {
-                            if let Some(safety) = &hold
-                                && let Err(error) = safety.wait_until_clear(&token).await
-                            {
-                                return Envelope::finish(request_id.clone(), request.command.clone(), "core".into(), Duration::ZERO, request.dry_run, Err(error));
-                            }
-                            broker.execute(session,request_id.clone(),request.clone(),token).await
-                        }=>result,
+                        result=broker.execute(session,request_id.clone(),request.clone(),token)=>result,
                         _=tokio::time::sleep(REQUEST_LIFETIME)=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),REQUEST_LIFETIME,request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request exceeded its longest lifetime").uncertain()))},
                     };
                     let _=tokio::time::timeout(Duration::from_secs(5),tx.send(ServerMessage::Result{envelope:Box::new(envelope)})).await;

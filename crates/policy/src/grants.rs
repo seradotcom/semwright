@@ -671,6 +671,13 @@ impl GrantStore {
         }
         reason
     }
+    /// Whether grant `id` still stands: not revoked, ended or expired.
+    pub fn is_live(&self, id: &str, now: Instant) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| grant.id == id && grant.live(now, self.idle_held))
+            || self.apps.is_live(id, now)
+    }
     /// End every grant issued for `provider`, returning their identifiers.
     pub fn revoke_provider(&mut self, provider: &str) -> Vec<String> {
         let (ended, kept) = std::mem::take(&mut self.grants)
