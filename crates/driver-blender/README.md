@@ -81,6 +81,11 @@ origin, transform apply, convert to mesh, UV unwrap/pack and texture bake) are e
 typed operations. Each one is reviewed individually in `src/operations.py`; the agent never picks
 the operator, its context or an output path. See `docs/blender/CAPABILITIES.md`.
 
+`driver.blender.semantic.outside` says what a change would reach outside some collections without
+making it. The broker uses it for tasks that were given a part of the file; see "Giving a task part
+of a document" in `docs/permissions.md`. It lives in `src/parts.py`. A new command that changes
+something without taking a reference has to be added there, or the owner is asked every time.
+
 ## Typed GLB handoff
 
 `driver.blender.export.glb` is the supported game-asset handoff primitive. It exports exactly one

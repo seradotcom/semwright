@@ -1,6 +1,9 @@
 use clap::Parser;
 use rmcp::ServiceExt;
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 #[derive(Parser)]
 #[command(
     version,
@@ -15,6 +18,20 @@ struct Args {
     /// Creates only the observe-only config through `semwright setup` when none exists.
     #[arg(long, env = "SEMWRIGHT_MCP_START_BROKER")]
     start_broker: bool,
+    /// Keep this server to a part of a document: `blender=Attic` for a collection,
+    /// `libreoffice=budget.ods#A1:B8` for some cells, `godot=res://main.tscn#Shelf` for a node
+    /// and what is below it. Repeat it for more. A change that reaches anything else of that
+    /// application asks you first.
+    #[arg(long = "part", value_name = "APP=PLACE", value_parser = part)]
+    parts: Vec<(String, String)>,
+}
+fn part(value: &str) -> Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((app, place)) if !app.is_empty() && !place.is_empty() => {
+            Ok((app.into(), place.into()))
+        }
+        _ => Err("write it as APP=PLACE, for example blender=Attic".into()),
+    }
 }
 #[tokio::main]
 async fn main() {
@@ -29,7 +46,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .socket
         .map(Ok)
         .unwrap_or_else(semwright_protocol::default_socket)?;
-    let mut handler = semwright_mcp::Server::new(socket, args.session_file)?;
+    let mut parts = BTreeMap::<String, BTreeSet<String>>::new();
+    for (app, place) in args.parts {
+        parts.entry(app).or_default().insert(place);
+    }
+    let mut handler = semwright_mcp::Server::new(socket, args.session_file)?.with_parts(parts);
     if args.start_broker {
         handler = handler.with_autostart(semwright_mcp::autostart::Autostart::from_current_exe()?);
     }

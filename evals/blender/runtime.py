@@ -30,6 +30,7 @@ RUNTIME_FILES = {
     "export_scope.py": ADAPTER_SRC / "export_scope.py",
     "semantic.py": DRIVER_SRC / "semantic.py",
     "operations.py": DRIVER_SRC / "operations.py",
+    "parts.py": DRIVER_SRC / "parts.py",
     "authoring_native.py": DRIVER_SRC / "authoring_native.py",
 }
 MAX_FRAME = 1_048_576
