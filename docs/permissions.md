@@ -667,6 +667,69 @@ lost too. For the same reason, a session that rewrites its own file there is ask
 Files that an application driver writes, such as a Blender render, follow the rules of that
 driver's own commands.
 
+## Giving a task part of a document
+
+Several tasks can work on one document, each on its own part. Start the MCP server of a task with
+the places it was given, and repeat `--part` for more:
+
+```sh
+semwright-mcp --part blender=Attic --part "blender=Attic Props"
+semwright-mcp --part "libreoffice=budget.ods#A1:B8"
+semwright-mcp --part "godot=res://main.tscn#Shelf"
+```
+
+| Application | A place is |
+| --- | --- |
+| `blender` | a collection of the open file, with the collections below it |
+| `libreoffice` | a spreadsheet of the driver workspace, or some of its cells after `#` |
+| `godot` | a scene, or a node of it after `#`, with every node below it |
+
+Before a change of that application runs, the broker looks at what it reaches:
+
+- A change that stays in those places runs as the policy says.
+- A change that reaches anything else asks you first, and the question names it. No policy, project
+  rule or session permission answers that question, and it cannot be remembered.
+- When the broker cannot tell, you are asked too. That is always the case for a change that does
+  not go through the driver of that application:
+  - the built-in `blender.*` commands, which work in the Blender you have open, and the
+    `governed.blender.*` ones;
+  - the application's window, and typing, clicking or closing a window when Semwright cannot name
+    the program behind it, which on Linux and macOS is always the case;
+  - an imported MCP tool or a plugin, whatever it is for, because nothing says which application
+    it is connected to. A tool that you reviewed as read-only does not ask.
+
+In Blender the driver answers, because it knows what else uses a material, a mesh or a parent, and
+the settings of the scene count as outside. What follows an object of the part, such as another
+object that hangs from it, counts only when the change can reach it: moving a table asks about the
+lamp that hangs from it, painting the table does not. When the driver cannot tell, it counts. What
+the task made since it opened the file is its own.
+An object that is also in a collection outside the part counts as outside, and a few commands, such
+as `driver.blender.effect.apply`, cannot be placed. A change that names something that does not
+exist fails without a question.
+
+In LibreOffice and Godot the broker reads the request. In LibreOffice it places setting a cell, and
+the commands that only make a new file. In Godot it places creating, moving, changing and
+removing nodes, setting up a light, a sound, a body or a text, the cells of a map, and saving the
+open scene without its external resources, when the task has a place in that scene. Every other
+change asks, such as an animation or a material, because it can be kept in a file that other scenes
+use. A Godot node is looked for in the scene that is open in the editor, and only while one project
+is connected.
+
+`permissions.part.use` does the same for the current session. A part never allows anything, so an
+agent may set one for itself; it can only drop places from it afterwards, also after you stop its
+work. If the server cannot set the part, it runs nothing. `permissions.check` reports these changes
+as `unknown`, because what they reach is only known when they run.
+`driver.blender.semantic.outside` answers it for Blender without making the change.
+
+A part holds the session that has it and nothing else. Another client, a session without a part,
+or a program that the agent can run outside Semwright is not limited by it, so give every task that
+shares a document its own part.
+
+A part is about what a change reaches in the document. It does not limit which files the task reads
+or writes; the filesystem roots and the driver workspaces do that, and
+[replacing a file](#replacing-a-file-that-already-exists) has its own question. Reading the whole
+document stays allowed.
+
 ## Cross-root artifact transfer
 
 `artifact.handoff` never accepts host absolute paths. It requires two parameterized filesystem

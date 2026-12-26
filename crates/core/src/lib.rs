@@ -12,6 +12,7 @@ mod native_reads;
 mod operation_permits;
 #[cfg(all(test, target_os = "linux"))]
 mod owner_operation_process_tests;
+mod parts;
 mod permissions;
 mod provider_mounts;
 mod providers;
@@ -485,6 +486,8 @@ pub struct Broker {
     /// How many first-run questions each session has caused, so a client cannot keep asking
     /// the owner about new projects.
     first_run_questions: StdMutex<BTreeMap<String, usize>>,
+    /// The part of an application's document each session was given.
+    parts: StdMutex<parts::Parts>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
     /// The exact file copies the owner approved by adopting a governed plan, by session.
     approved_handoffs: StdMutex<Vec<(String, Value)>>,
@@ -558,6 +561,7 @@ impl Broker {
             project_policies: StdRwLock::new(None),
             project_setup: StdRwLock::new(None),
             first_run_questions: StdMutex::new(BTreeMap::new()),
+            parts: StdMutex::new(parts::Parts::default()),
             governed_blender: StdRwLock::new(None),
             approved_handoffs: StdMutex::default(),
             unattended: StdMutex::new(unattended::Unattended::default()),
@@ -1016,7 +1020,7 @@ impl Broker {
             .request_ids
             .remove(session);
         // What holds a session back outlives a stop: how often its owner was asked, or it could ask
-        // again at once, and its project with the limit it works under.
+        // again at once, its project with the limit it works under, and its part of a document.
         self.first_run_questions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1027,6 +1031,10 @@ impl Broker {
         if let Some(projects) = self.projects() {
             projects.revoke_session(session);
         }
+        self.parts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .revoke_session(session);
         self.for_each_driver(|driver| driver.end_user_session(session));
     }
     /// The person stopped the work: cancel what the session runs and take back everything it was
@@ -2422,8 +2430,31 @@ impl Broker {
                         .await?
                 }
                 "governed.blender.adopt" => {
-                    if needs_confirmation {
+                    // The copies it makes are of files, so a part is asked about here. The tool
+                    // that proposes and the command that applies are asked about on their own.
+                    let part_question = self
+                        .part_question(
+                            &Context {
+                                session: session.into(),
+                                request_id: request_id.into(),
+                                cancellation: cancellation.child_token(),
+                            },
+                            descriptor,
+                            &request.args,
+                            &capability.metadata,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    if part_question.is_some() {
+                        audit.decision("require_confirmation");
+                    }
+                    if needs_confirmation || part_question.is_some() {
                         let summary = governed.adoption_summary(session, &request.args)?;
+                        let summary = match &part_question {
+                            Some(question) => format!("{question} {summary}"),
+                            None => summary,
+                        };
                         if let unattended::Question::Deferred(error) = self.runs()?.question(
                             session,
                             request_id,
@@ -2530,6 +2561,16 @@ impl Broker {
                     ));
                 }
             };
+            capability.validate_output(&output)?;
+            return Ok(output);
+        }
+        // A session takes its part before its first command, and that only narrows what the session
+        // itself may do. It must not wait behind another session's work or open question.
+        if request.command == "permissions.part.use" && !request.dry_run {
+            *selected = "core".into();
+            audit.backend(selected);
+            audit.executed_provider("semwright-core", None);
+            let output = self.permissions_part_use(session, &request.args)?;
             capability.validate_output(&output)?;
             return Ok(output);
         }
@@ -2676,6 +2717,26 @@ impl Broker {
                 json!({"dry_run":true,"command":descriptor.name,"backend":selected,"requires_confirmation":needs_confirmation,"capabilities":descriptor.requires,"side_effects":false,"target_live_validation":"not executed"}),
             );
         }
+        // A session that was given a part of a document asks before it changes anything else in
+        // it, whatever else would let the change through.
+        let part_question = self
+            .part_question(
+                &Context {
+                    session: session.into(),
+                    request_id: request_id.into(),
+                    cancellation: cancellation.child_token(),
+                },
+                descriptor,
+                &request.args,
+                &capability.metadata,
+                reference.as_ref(),
+                selected_provider.as_deref(),
+            )
+            .await?;
+        if part_question.is_some() {
+            audit.decision("require_confirmation");
+        }
+        let needs_confirmation = needs_confirmation || part_question.is_some();
         if request.command == "plugin.install" {
             let manifest: Manifest = serde_json::from_value(request.args["manifest"].clone())?;
             self.plugins
@@ -2721,6 +2782,7 @@ impl Broker {
                 .as_deref()
                 .or(ui_action_target.as_deref());
             let grant_eligible = !project_question
+                && part_question.is_none()
                 && (capability.metadata.source == SourceKind::Driver || pinned_target.is_some());
             let grant_request = grant_eligible.then(|| GrantRequest {
                 session,
@@ -2750,8 +2812,10 @@ impl Broker {
                     .map_err(|_| Error::new(ErrorCode::Internal, "Grant lock poisoned"))
             };
             // One answer for the application comes before the narrower permissions. It never
-            // reaches an effect the project asks about, whatever row the question came from.
+            // reaches an effect the project asks about, whatever row the question came from, nor a
+            // change outside the part of the document that this session was given.
             let plain = !project_question
+                && part_question.is_none()
                 && decision
                     .resolved
                     .as_ref()
@@ -2850,6 +2914,10 @@ impl Broker {
                         None => changes,
                     }
                 };
+                let summary = match &part_question {
+                    Some(question) => format!("{question} {summary}"),
+                    None => summary,
+                };
                 if displayed_summary_len(&summary) > MAX_APPROVAL_SUMMARY_CHARS {
                     audit.decision("deny");
                     return Err(Error::new(
@@ -2889,8 +2957,9 @@ impl Broker {
                 let subject = self
                     .approval_subject(&capability.metadata, request, reference.as_ref())
                     .await;
-                // A rule kept now would not answer the next replacement, so none is offered.
-                let remember = if replaces {
+                // A rule kept now would not answer the next replacement, nor the next question about
+                // the part, which is about what that change reaches, so none is offered.
+                let remember = if replaces || part_question.is_some() {
                     None
                 } else {
                     decision.remember.clone()
@@ -3430,6 +3499,7 @@ impl Broker {
                 self.permissions_project_use(session, args, context.cancellation.clone())
                     .await
             }
+            "permissions.part.use" => self.permissions_part_use(session, args),
             "permissions.revoke" => self.permissions_revoke(session, args),
             "run.start" | "run.status" | "run.report" | "run.stop" | "run.close" => {
                 self.run_command(command, args)
