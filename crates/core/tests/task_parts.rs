@@ -3,11 +3,13 @@
 //! `crates/driver-blender/src/parts.py`, which has its own test on real Blender. The other drivers
 //! are stand-ins with fixed answers: the broker itself places what their requests change.
 use async_trait::async_trait;
-use semwright_backend_api::{Context, ProvidedCapability, Provider, ProviderInterfaces, feature};
+use semwright_backend_api::{
+    Backend, Context, ProvidedCapability, Provider, ProviderInterfaces, feature,
+};
 use semwright_core::{
     Approval, ApprovalAnswer, Approver, Broker, GrantOffer, GrantScope, audit::Audit,
 };
-use semwright_policy::{Policy, PolicyConfig};
+use semwright_policy::{FilesystemGrant, Policy, PolicyConfig};
 use semwright_types::*;
 use serde_json::{Value, json};
 use std::{
@@ -130,6 +132,64 @@ impl Provider for Blender {
     }
 }
 
+/// The backend of the built-in `blender.*` commands, which work in the owner's own open Blender.
+#[derive(Default)]
+struct OpenBlender(Mutex<Vec<String>>);
+#[async_trait]
+impl Backend for OpenBlender {
+    fn name(&self) -> &'static str {
+        "blender"
+    }
+    fn supports(&self, command: &str) -> bool {
+        command.starts_with("blender.")
+    }
+    fn operation_feature(&self, command: &str) -> Option<String> {
+        self.supports(command).then(|| "blender.session".into())
+    }
+    async fn probe(&self) -> Vec<Feature> {
+        vec![feature("blender", "blender.session", true, "stand-in", "")]
+    }
+    async fn execute(&self, _: &Context, command: &str, _: &Value) -> Result<Value> {
+        self.0.lock().unwrap().push(command.to_owned());
+        Ok(match command {
+            "blender.object.list" => json!({"objects":[],"truncated":false}),
+            _ => json!({"changed":true}),
+        })
+    }
+}
+
+/// Copies nothing, and says that every copy had the same contents.
+struct Copies;
+#[async_trait]
+impl Backend for Copies {
+    fn name(&self) -> &'static str {
+        "artifacts"
+    }
+    fn supports(&self, command: &str) -> bool {
+        command == "artifact.handoff"
+    }
+    fn operation_feature(&self, command: &str) -> Option<String> {
+        self.supports(command).then(|| command.into())
+    }
+    async fn probe(&self) -> Vec<Feature> {
+        vec![feature(
+            "artifacts",
+            "artifact.handoff",
+            true,
+            "stand-in",
+            "",
+        )]
+    }
+    async fn execute(&self, _: &Context, _: &str, args: &Value) -> Result<Value> {
+        Ok(json!({
+            "copied":true,"atomic":true,"bytes":7,"sha256":"0".repeat(64),
+            "source":{"root":args["source_root"],"path":args["source_path"]},
+            "destination":{"root":args["destination_root"],"path":args["destination_path"]},
+            "semantic_type":args["semantic_type"],"media_type":args["media_type"]
+        }))
+    }
+}
+
 /// A driver whose commands always give the same answer. The ones with an answer are read-only.
 struct Fixed {
     identity: ProviderIdentity,
@@ -139,7 +199,15 @@ struct Fixed {
 }
 impl Fixed {
     fn new(app: &str, changes: &[&str], answers: Vec<(&'static str, Value)>) -> Arc<Self> {
-        let identity = ProviderIdentity::external(SourceKind::Driver, app, "1").unwrap();
+        Self::from(SourceKind::Driver, app, changes, answers)
+    }
+    fn from(
+        kind: SourceKind,
+        id: &str,
+        changes: &[&str],
+        answers: Vec<(&'static str, Value)>,
+    ) -> Arc<Self> {
+        let identity = ProviderIdentity::external(kind, id, "1").unwrap();
         let reads = answers
             .iter()
             .map(|(name, _)| descriptor(&identity, name, Risk::ReadOnly));
@@ -233,17 +301,36 @@ struct Studio<P> {
 }
 impl<P: Provider + 'static> Studio<P> {
     async fn new(confirm_mutations: bool, driver: Arc<P>) -> Self {
+        Self::with(confirm_mutations, driver, vec![], vec![]).await
+    }
+    async fn with(
+        confirm_mutations: bool,
+        driver: Arc<P>,
+        backends: Vec<Arc<dyn Backend>>,
+        filesystem: Vec<FilesystemGrant>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
         let owner = Arc::new(Owner::default());
         let broker = Broker::new(
             Policy::new(PolicyConfig {
-                allow: [driver.identity().id.clone(), "desktop.observe".into()].into(),
+                allow: [
+                    driver.identity().id.clone(),
+                    "desktop.observe".into(),
+                    "blender.observe".into(),
+                    "blender.modify".into(),
+                    "governed.blender".into(),
+                    "driver:blender".into(),
+                    "filesystem.read:work".into(),
+                    "filesystem.write:work".into(),
+                ]
+                .into(),
+                filesystem,
                 confirm_mutations,
                 ..Default::default()
             })
             .unwrap(),
-            vec![],
+            backends,
             audit.clone(),
             owner.clone(),
             None,
@@ -567,4 +654,149 @@ async fn a_godot_task_keeps_to_its_node_of_the_open_scene() {
     for ((question, _), start) in asked.iter().zip(starts) {
         assert!(question.starts_with(start), "{question}");
     }
+}
+
+#[tokio::test]
+async fn the_owners_open_blender_is_not_a_way_around_the_part() {
+    let open = Arc::new(OpenBlender::default());
+    let studio = Studio::with(false, Blender::new(true), vec![open.clone()], vec![]).await;
+    assert!(studio.part("attic", &["Attic"]).await.ok);
+    let changes = [
+        ("blender.object.transform", json!({"name":"Study Table"})),
+        (
+            "blender.material.assign",
+            json!({"object":"Study Table","material":"Wood"}),
+        ),
+        (
+            "blender.object.create",
+            json!({"name":"Lamp","primitive":"cube"}),
+        ),
+    ];
+    for (command, args) in &changes {
+        let refused = studio.call("attic", command, args.clone()).await;
+        assert_eq!(
+            refused.error.unwrap().code,
+            ErrorCode::PolicyDenied,
+            "{command}"
+        );
+    }
+    assert_eq!(studio.asked(), changes.len());
+    assert!(
+        studio
+            .owner
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(question, offer)| question
+                .starts_with(r#"Semwright cannot tell whether this stays inside "Attic""#)
+                && offer.is_none())
+    );
+    assert!(open.0.lock().unwrap().is_empty(), "nothing was changed");
+    // Looking is free, and a session without a part changes it as before.
+    let looked = studio.call("attic", "blender.object.list", json!({})).await;
+    assert!(looked.ok, "{looked:?}");
+    let (command, args) = &changes[1];
+    let free = studio.call("free", command, args.clone()).await;
+    assert!(free.ok, "{free:?}");
+    assert_eq!(studio.asked(), changes.len());
+    studio.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_imported_tool_that_changes_something_asks_when_there_is_a_part() {
+    const CHANGE: &str = "external.studio.move_object";
+    const READ: &str = "external.studio.list_objects";
+    let driver = Fixed::from(
+        SourceKind::ExternalMcp,
+        "studio",
+        &[CHANGE],
+        vec![(READ, json!({}))],
+    );
+    let studio = Studio::new(false, driver).await;
+    for (app, place) in [("blender", "Attic"), ("godot", "res://main.tscn#Shelf")] {
+        let part = json!({"app":app,"inside":[place]});
+        let taken = studio.call(app, "permissions.part.use", part).await;
+        assert!(taken.ok);
+        assert!(!studio.call(app, CHANGE, json!({})).await.ok);
+        assert!(studio.call(app, READ, json!({})).await.ok);
+        let question = studio.owner.asked.lock().unwrap().pop().unwrap().0;
+        assert!(
+            question.starts_with("Semwright cannot tell whether this stays inside"),
+            "{question}"
+        );
+    }
+    assert!(studio.driver.ran.lock().unwrap().is_empty());
+    assert!(studio.call("free", CHANGE, json!({})).await.ok);
+    assert_eq!(studio.asked(), 0);
+    studio.broker.shutdown().await;
+}
+
+/// The governed route works on a copy of the .blend and then puts the copy in its place.
+#[tokio::test]
+async fn a_governed_plan_asks_when_there_is_a_part() {
+    const RUN: &str = "external.studio.run_code";
+    let dir = tempfile::tempdir().unwrap();
+    let grants = vec![FilesystemGrant {
+        name: "work".into(),
+        path: dir.path().to_owned(),
+        read: true,
+        write: true,
+    }];
+    let tool = Fixed::from(SourceKind::ExternalMcp, "studio", &[RUN], vec![]);
+    let studio = Studio::with(false, tool, vec![Arc::new(Copies)], grants).await;
+    let plan = json!({
+        "typed":[],"opaque":[],"base_state":"b","replay_state":"r","fully_typed":true,"rounds":0
+    });
+    studio
+        .broker
+        .mount_provider(Fixed::new(
+            "blender",
+            &[],
+            vec![("driver.blender.effect.plan", plan)],
+        ))
+        .await
+        .unwrap();
+    studio
+        .broker
+        .configure_governed_blender(
+            serde_json::from_value(json!({
+                "tool":RUN,"code_argument":"code","path_argument":"path","root":"work",
+                "upstream_shadow_directory":"/shadow"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(studio.part("attic", &["Attic"]).await.ok);
+    let starts = r#"Semwright cannot tell whether this stays inside "Attic""#;
+    let script = json!({"blend":"house.blend","code":"pass"});
+    // The script can do anything to the copy, so running it asks, and so does adopting the copy.
+    let declined = studio
+        .call("attic", "governed.blender.propose", script.clone())
+        .await;
+    assert!(!declined.ok);
+    assert!(studio.driver.ran.lock().unwrap().is_empty());
+    studio
+        .owner
+        .answers
+        .lock()
+        .unwrap()
+        .push(ApprovalAnswer::Once);
+    let proposed = studio
+        .call("attic", "governed.blender.propose", script)
+        .await;
+    assert!(proposed.ok, "{proposed:?}");
+    let plan = proposed.data.unwrap();
+    let adopt = json!({"plan_id":plan["plan_id"],"plan_digest":plan["plan_digest"]});
+    let declined = studio.call("attic", "governed.blender.adopt", adopt).await;
+    assert_eq!(declined.error.unwrap().code, ErrorCode::PolicyDenied);
+    let asked = studio.owner.asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    assert!(
+        asked
+            .iter()
+            .all(|(question, _)| question.starts_with(starts)),
+        "{asked:?}"
+    );
+    assert!(asked[2].0.contains("house.blend"));
 }

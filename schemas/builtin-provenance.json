@@ -841,7 +841,8 @@
       "policy"
     ],
     "untrusted_metadata": false
-  },  "permissions.project.use": {
+  },
+  "permissions.project.use": {
     "aliases": [],
     "app": null,
     "object_types": [],

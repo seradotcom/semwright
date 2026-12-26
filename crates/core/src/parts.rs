@@ -10,6 +10,7 @@
 //!
 //! A part never allows anything, so a client may set it. It can only be made smaller.
 use super::*;
+use semwright_registry::Metadata;
 
 mod places;
 
@@ -20,20 +21,77 @@ const BLENDER_OUTSIDE: &str = "driver.blender.semantic.outside";
 const GODOT_SESSIONS: &str = "driver.godot.session.list";
 const GODOT_PROJECT: &str = "driver.godot.project.inspect";
 
-/// Whether a command changes a document through the program's own window. Moving a window or
-/// bringing it to the front changes nothing in it.
+/// Whether a command changes a document through the program's own window, or ends the program.
+/// Moving a window or bringing it to the front changes nothing in it.
 fn works_a_window(command: &str) -> bool {
     ["ui.", "input.", "pointer."]
         .iter()
         .any(|family| command.starts_with(family))
-        || matches!(command, "app.close" | "window.close")
+        || matches!(command, "app.close" | "window.close" | "process.signal")
 }
 
-/// Whether a program is the application, by the name of its executable: `blender`, `blender-4.5`,
-/// `Godot_v4.7.2-stable_win64`, `soffice.bin`.
-fn is_program(app: &str, program: &str) -> bool {
-    let program = program.to_lowercase();
-    program.starts_with(app) || (app == "libreoffice" && program.starts_with("soffice"))
+/// Whether a name is the application's: an executable such as `blender-4.5`,
+/// `Godot_v4.7.2-stable_win64` or `soffice.bin`, an application ID such as `org.blender.Blender`,
+/// or a driver's own name. A name that only resembles it counts, because that only asks more.
+fn names_app(app: &str, name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains(app) || (app == "libreoffice" && name.contains("soffice"))
+}
+
+/// Where a command makes its changes.
+#[derive(Debug, PartialEq, Eq)]
+enum Works {
+    /// It changes nothing, or nothing in a document of an application.
+    Elsewhere,
+    /// In whatever program is behind the window or control it names.
+    InWindow,
+    /// In the application these names stand for.
+    In(Vec<String>),
+    /// Nothing the broker knows says where.
+    Unknown,
+}
+
+/// Where `descriptor` works, by who provides it. `processes` are the program names in the
+/// manifest of its driver.
+fn works(descriptor: &CommandDescriptor, metadata: &Metadata, processes: &[String]) -> Works {
+    let name = descriptor.name.as_str();
+    match metadata.source {
+        // An imported tool or a plugin runs a program of its own, which can be connected to
+        // anything. What it says about itself is not something the broker found.
+        SourceKind::ExternalMcp | SourceKind::Plugin => {
+            if descriptor.risk == Risk::ReadOnly {
+                Works::Elsewhere
+            } else {
+                Works::Unknown
+            }
+        }
+        _ if !descriptor.risk.mutates() => Works::Elsewhere,
+        SourceKind::Driver => Works::In(
+            name.split('.')
+                .nth(1)
+                .into_iter()
+                .chain(metadata.app.as_deref())
+                .chain(processes.iter().map(String::as_str))
+                .map(str::to_owned)
+                .collect(),
+        ),
+        SourceKind::Builtin if works_a_window(name) => Works::InWindow,
+        // These change the .blend itself, by a copy over it or through other commands.
+        SourceKind::Builtin
+            if matches!(
+                name,
+                "governed.blender.adopt" | "governed.blender.apply" | "governed.blender.propose"
+            ) =>
+        {
+            Works::In(vec!["blender".into()])
+        }
+        SourceKind::Builtin => metadata
+            .app
+            .clone()
+            .map_or(Works::Elsewhere, |app| Works::In(vec![app])),
+        // Each step of a recipe comes back to the broker and is looked at then.
+        SourceKind::Recipe => Works::Elsewhere,
+    }
 }
 
 /// The places each session was given, by application.
@@ -163,19 +221,17 @@ impl Broker {
     }
 
     /// The part `session` was given of the application a change is about. A driver's command
-    /// belongs to its application and an imported tool to the one it was connected for. A change
-    /// made through a window belongs to the program behind it, and when nothing can name that
-    /// program it may be any of them.
+    /// belongs to the application its manifest names, and a change made through a window to the
+    /// program behind it. When nothing can say which application that is, as with an imported
+    /// tool, it may be any of them.
     pub(super) async fn part_of(
         &self,
         session: &str,
         descriptor: &CommandDescriptor,
-        app: Option<&str>,
+        metadata: &Metadata,
         reference: Option<&Reference>,
+        provider: Option<&ProviderLease>,
     ) -> Result<Option<(&'static str, BTreeSet<String>)>> {
-        if !descriptor.risk.mutates() {
-            return Ok(None);
-        }
         let parts = {
             let parts = self
                 .parts
@@ -186,28 +242,24 @@ impl Broker {
             };
             parts.clone()
         };
-        let program = if works_a_window(&descriptor.name) {
-            let Some(program) = self.window_program(reference).await else {
-                return Ok(APPS
-                    .iter()
-                    .find_map(|app| Some((*app, parts.get(*app)?.clone()))));
-            };
-            program
-        } else {
-            app.unwrap_or_default().to_owned()
-        };
-        let belongs = |app: &str| {
-            is_program(app, &program)
-                || descriptor
-                    .name
-                    .strip_prefix("driver.")
-                    .and_then(|name| name.strip_prefix(app))
-                    .is_some_and(|rest| rest.starts_with('.'))
+        let processes = provider
+            .and_then(|provider| provider.host_driver.as_ref())
+            .map(|driver| driver.manifest().application.process_names.as_slice())
+            .unwrap_or_default();
+        let names = match works(descriptor, metadata, processes) {
+            Works::Elsewhere => return Ok(None),
+            Works::Unknown => None,
+            Works::In(names) => Some(names),
+            Works::InWindow => self.window_program(reference).await.map(|name| vec![name]),
         };
         Ok(APPS
-            .iter()
-            .find(|app| belongs(app))
-            .and_then(|app| Some((*app, parts.get(*app)?.clone()))))
+            .into_iter()
+            .filter(|app| {
+                names
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|name| names_app(app, name)))
+            })
+            .find_map(|app| Some((app, parts.get(app)?.clone()))))
     }
 
     /// The name of the program behind a control or a window, or `None` when nothing can tell.
@@ -306,12 +358,12 @@ impl Broker {
         context: &Context,
         descriptor: &CommandDescriptor,
         args: &Value,
-        application: Option<&str>,
+        metadata: &Metadata,
         reference: Option<&Reference>,
         provider: Option<&ProviderLease>,
     ) -> Result<Option<String>> {
         let Some((app, part)) = self
-            .part_of(&context.session, descriptor, application, reference)
+            .part_of(&context.session, descriptor, metadata, reference, provider)
             .await?
         else {
             return Ok(None);
@@ -350,18 +402,115 @@ mod tests {
 
     #[test]
     fn a_program_is_known_by_its_executable() {
-        for (app, program) in [
+        for (app, name) in [
             ("blender", "blender-4.5"),
             ("blender", "Blender"),
+            ("blender", "org.blender.Blender"),
             ("godot", "Godot_v4.7.2-stable_win64"),
+            ("godot", "org.godotengine.Godot"),
             ("libreoffice", "soffice.bin"),
+            ("libreoffice", "org.libreoffice.LibreOffice"),
         ] {
-            assert!(is_program(app, program), "{program}");
+            assert!(names_app(app, name), "{name}");
         }
-        assert!(!is_program("blender", "gedit"));
-        assert!(!is_program("godot", "soffice.bin"));
-        assert!(works_a_window("ui.set_text") && works_a_window("app.close"));
-        assert!(!works_a_window("window.move") && !works_a_window("driver.blender.object.create"));
+        assert!(!names_app("blender", "gedit"));
+        assert!(!names_app("godot", "soffice.bin"));
+    }
+
+    /// Every built-in command that changes something is either placed in an application or
+    /// listed here, so that a new one cannot reach a document without the question.
+    #[test]
+    fn every_builtin_change_is_placed() {
+        // They start or stop work, or change something that is no document of an application.
+        // The commands inside a recipe, a workflow, a job or a binding are looked at when they
+        // run. Files have their own question, see "Replacing a file" in docs/permissions.md.
+        const ELSEWHERE: &[&str] = &[
+            "app.launch",
+            "artifact.handoff",
+            "clipboard.write",
+            "filesystem.write",
+            "governed.blender.discard",
+            "notifications.send",
+            "permissions.revoke",
+            "plugin.install",
+            "plugin.remove",
+            "portal.restore.clear",
+            "portal.start",
+            "portal.stop",
+            "providers.execute_bound",
+            "providers.release_bound",
+            "recipe.run",
+            "run.close",
+            "run.start",
+            "run.stop",
+            "screen.stream.stop",
+            "window.focus",
+            "window.move",
+            "window.resize",
+        ];
+        let registry = Registry::builtin().unwrap();
+        let mut blender = 0;
+        for command in registry.all().filter(|command| command.risk.mutates()) {
+            let name = command.name.as_str();
+            let metadata = registry.metadata(name).unwrap();
+            match works(command, metadata, &[]) {
+                Works::In(names) => {
+                    let placed = names.iter().any(|name| names_app("blender", name));
+                    assert_eq!(placed, name.contains("blender."), "{name}");
+                    blender += usize::from(placed);
+                }
+                Works::InWindow => assert!(
+                    ["ui.", "input.", "pointer.", "app.close", "window.close"]
+                        .iter()
+                        .any(|family| name.starts_with(family))
+                        || name == "process.signal",
+                    "{name}"
+                ),
+                Works::Elsewhere => assert!(
+                    ELSEWHERE.contains(&name)
+                        || name.starts_with("workflow.")
+                        || name.starts_with("project."),
+                    "{name} changes something and a part does not look at it"
+                ),
+                Works::Unknown => panic!("{name}"),
+            }
+        }
+        assert!(blender > 10, "{blender}");
+        let list = registry.describe("blender.object.list").unwrap();
+        let metadata = registry.metadata(&list.name).unwrap();
+        assert_eq!(works(list, metadata, &[]), Works::Elsewhere);
+    }
+
+    #[test]
+    fn who_provides_a_command_says_where_it_works() {
+        let mut command = Registry::builtin()
+            .unwrap()
+            .describe("clipboard.write")
+            .unwrap()
+            .clone();
+        let provided = |kind| {
+            Metadata::for_provider(&ProviderIdentity::external(kind, "studio", "1").unwrap())
+        };
+        // A driver works in the application of its manifest, also when only a program is named.
+        command.name = "driver.studio.object.move".into();
+        let driver = provided(SourceKind::Driver);
+        let Works::In(names) = works(&command, &driver, &["blender".into()]) else {
+            panic!("a driver has an application");
+        };
+        assert!(names.iter().any(|name| names_app("blender", name)));
+        let Works::In(names) = works(&command, &driver, &[]) else {
+            panic!("a driver has an application");
+        };
+        assert!(!names.iter().any(|name| names_app("blender", name)));
+        // An imported tool or a plugin can be connected to anything.
+        for kind in [SourceKind::ExternalMcp, SourceKind::Plugin] {
+            for risk in [Risk::MutatingReversible, Risk::SecretAccess] {
+                command.risk = risk;
+                assert_eq!(works(&command, &provided(kind), &[]), Works::Unknown);
+            }
+            command.risk = Risk::ReadOnly;
+            assert_eq!(works(&command, &provided(kind), &[]), Works::Elsewhere);
+        }
     }
 
     #[test]

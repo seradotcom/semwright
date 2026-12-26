@@ -156,8 +156,9 @@ impl Broker {
                 .part_of(
                     session,
                     &capability.descriptor,
-                    capability.metadata.app.as_deref(),
+                    &capability.metadata,
                     reference.as_ref(),
+                    dynamic_provider.as_deref(),
                 )
                 .await
         {
