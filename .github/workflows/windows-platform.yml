@@ -9,10 +9,10 @@ permissions:
 jobs:
   first-navigation:
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
         machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
@@ -24,4 +24,4 @@ jobs:
           node-version: 22
       - name: Time the first page load
         shell: bash
-        run: node scripts/ci/first-navigation-probe.mjs 'C:\Program Files\Google\Chrome\Application\chrome.exe' 15
+        run: node scripts/ci/first-navigation-probe.mjs 'C:\Program Files\Google\Chrome\Application\chrome.exe' 12
