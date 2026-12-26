@@ -996,11 +996,24 @@ impl Broker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .request_ids
             .remove(session);
+        // What holds a session back outlives a stop: how often its owner was asked, or it could ask
+        // again at once, and its project with the limit it works under.
+        self.first_run_questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session);
+        if let Ok(mut declines) = self.declines.lock() {
+            declines.revoke_session(session);
+        }
+        if let Some(projects) = self.projects() {
+            projects.revoke_session(session);
+        }
         self.for_each_driver(|driver| driver.end_user_session(session));
     }
     /// The person stopped the work: cancel what the session runs and take back everything it was
-    /// allowed. Its client is still there, so its applications stay open with what is not saved
-    /// in them. One that is still running a command gets a few seconds to finish, then it closes.
+    /// allowed, never what holds it back. Its client is still there, so its applications stay open
+    /// with what is not saved in them. One that is still running a command gets a few seconds to
+    /// finish, then it closes.
     pub fn stop_session(&self, session: &str) {
         self.release_session(session);
         self.for_each_driver(|driver| driver.stop_user_session(session));
@@ -1022,10 +1035,6 @@ impl Broker {
             .calls
             .remove(session)
             .unwrap_or_default();
-        self.first_run_questions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(session);
         for cancellation in pending.into_values() {
             cancellation.cancel();
         }
@@ -1044,9 +1053,6 @@ impl Broker {
         if let Ok(mut grants) = self.grants.lock() {
             grants.revoke_session(session);
         }
-        if let Ok(mut declines) = self.declines.lock() {
-            declines.revoke_session(session);
-        }
         if let Ok(mut workflows) = self.workflows.lock() {
             workflows.revoke_session(session);
         }
@@ -1056,7 +1062,7 @@ impl Broker {
             project_graphs.revoke_session(session);
         }
         if let Some(projects) = self.projects() {
-            projects.revoke_session(session);
+            projects.end_task(session);
         }
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
