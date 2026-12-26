@@ -11,6 +11,7 @@
 
 mod coverage;
 mod engine;
+pub mod governed;
 mod op;
 mod plan;
 pub mod reference;
