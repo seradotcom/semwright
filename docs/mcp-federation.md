@@ -370,6 +370,14 @@ The tools listed in `denied_tools` are refused with no fallback. The governed `t
 callable under ordinary policy: granting it without confirmation lets a session run code in the
 shadow mount outside a proposal, so keep it on confirmation or leave it ungranted.
 
+The audit record of a proposal whose plan has opaque changes carries `opaque`. It groups those
+changes by kind of node, with what differed about them and how many there were, for example
+`{"node_type": "objects", "aspects": ["modifiers", "values"], "count": 2}`. Node names and values
+are left out, like every argument. A node type that is not a short identifier is recorded as
+`unknown`, and an aspect that is not one is dropped. Up to 32 groups are kept, the most frequent first.
+Over time, `audit.tail` shows which parts of an application's model most often fall outside the
+typed changes.
+
 ## Current limits
 
 Federation intentionally does not claim:

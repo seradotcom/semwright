@@ -2501,9 +2501,13 @@ impl Broker {
                             .find(|grant| grant.name == root)
                             .map(|grant| grant.path.clone())
                     })?;
-                    governed
+                    let output = governed
                         .propose(&executor, session, &request.args, cancellation)
-                        .await?
+                        .await?;
+                    // What the plan could not type, by kind, so the journal shows over time what
+                    // an adapter should type next.
+                    audit.opaque(crate::governed::opaque_traces(&output["opaque"]));
+                    output
                 }
                 "governed.apply" => {
                     governed

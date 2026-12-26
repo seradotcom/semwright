@@ -74,6 +74,20 @@ fn mux_digest(value: &serde_json::Value) -> Option<String> {
         .map(|digest| digest.as_str().to_owned())
 }
 
+/// Changes of one kind that a governed plan could not type: the kind of node, what about it
+/// differed, and how many such changes the plan held. Node names and values stay out of the
+/// journal like every argument; aggregated over time, these entries rank what an adapter should
+/// type next.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpaqueTrace {
+    pub node_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aspects: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
+    pub count: u32,
+}
 /// One approval question as it actually happened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,6 +132,9 @@ pub struct Record {
     /// what it said and which remembered rule applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<crate::project_policy::ProjectTrace>,
+    /// Present on a governed proposal whose plan has changes it could not type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opaque: Option<Vec<OpaqueTrace>>,
     pub ok: Option<bool>,
     pub error_code: Option<ErrorCode>,
     pub outcome_known: bool,
@@ -483,6 +500,7 @@ impl Audit {
             grant: None,
             approval: None,
             project: None,
+            opaque: None,
             ok: None,
             error_code: None,
             outcome_known: true,
@@ -573,6 +591,10 @@ impl Scope {
     }
     pub fn grant(&mut self, grant: &str) {
         self.record.grant = Some(grant.into());
+    }
+    /// What the plan of a governed proposal could not type; nothing when it typed everything.
+    pub fn opaque(&mut self, traces: Vec<OpaqueTrace>) {
+        self.record.opaque = (!traces.is_empty()).then_some(traces);
     }
     pub fn grant_id(&self) -> Option<String> {
         self.record.grant.clone()
