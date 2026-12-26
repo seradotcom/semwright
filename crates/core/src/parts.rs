@@ -254,10 +254,12 @@ impl Broker {
             Works::Unknown => None,
             Works::In(names) => Some(names),
             Works::InWindow => self.window_program(reference).await.map(|name| vec![name]),
-            // A profile without an adapter names no application, so every part is asked about.
+            // A profile without an adapter, or with one that names no application that has parts,
+            // cannot be placed, so every part is asked about.
             Works::Governed => self
                 .governed()
                 .and_then(|governed| governed.application(args))
+                .filter(|app| APPS.iter().any(|known| names_app(known, app)))
                 .map(|app| vec![app]),
         };
         Ok(APPS

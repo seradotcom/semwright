@@ -317,7 +317,8 @@ The upstream must mount `<root>/<shadow_directory>` writable at `upstream_shadow
 have no other view of the workspace; in particular it must not see `<root>/<frozen_directory>`.
 The shadow directory holds only each plan's working copy. The pristine base, the frozen result,
 digest checks and read-backs live in the frozen directory, so a script cannot rewrite what its
-effect is compared with. Both directories must exist before the first proposal: a plan's files are
+effect is compared with. Both directories must exist before the first proposal, and a proposal names the one that is
+missing: a plan's files are
 named after its plan id (`<plan_id>-base<suffix>`, `<plan_id>-work<suffix>`) inside them, because a
 file handoff creates no folder. Profiles must not share a tool or govern a tool another profile denies.
 No two shadow or frozen directories may be the same folder or lie one inside the other: names are

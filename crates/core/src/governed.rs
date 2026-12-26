@@ -357,6 +357,33 @@ impl GovernedController {
         Ok(())
     }
 
+    /// Fails with `NotFound`, naming the folder, when the shadow or frozen folder of the profile
+    /// `args` names does not exist under its root. A file handoff creates no folder, so without
+    /// this the first copy of a proposal would fail with a bare `NotFound`. A root the broker does
+    /// not know the path of is left to the handoff.
+    pub fn check_folders_exist(
+        &self,
+        args: &Value,
+        root_path: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Result<()> {
+        let profile = self.profile(args)?;
+        let Some(root) = root_path(&profile.root) else {
+            return Ok(());
+        };
+        for folder in [&profile.shadow_directory, &profile.frozen_directory] {
+            if !root.join(folder).is_dir() {
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "Governed profile {} needs the folder {folder} in its root {}; create it, then propose again",
+                        profile.name, profile.root
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// A plan's own copies are never documents to edit, in any profile that shares the root.
     fn governed_folder(&self, profile: &GovernedProfileConfig, document: &str) -> bool {
         let first = document.split('/').next().unwrap_or(document);
