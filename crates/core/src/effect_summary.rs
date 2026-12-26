@@ -100,17 +100,34 @@ pub(crate) fn typed_changes(typed: &Value) -> Option<Map<String, Value>> {
                 )?;
             }
             "link" | "unlink" => {
+                // Linking and unlinking the same member read the same in either order, but the
+                // file ends with the member in one order and without it in the other.
+                let opposite = if kind == "link" { "unlink" } else { "link" };
+                let property = operation.get("property")?.as_str()?;
+                let member = json!(datablock(operation.get("member")?)?);
+                let reversed = entry
+                    .get(opposite)
+                    .and_then(|section| section.get(property))
+                    .and_then(Value::as_array)
+                    .is_some_and(|members| members.contains(&member));
+                if reversed {
+                    return None;
+                }
                 let members = section(entry, kind)?
-                    .entry(operation.get("property")?.as_str()?)
+                    .entry(property)
                     .or_insert_with(|| json!([]))
                     .as_array_mut()?;
-                let member = json!(datablock(operation.get("member")?)?);
                 if members.contains(&member) {
                     return None;
                 }
                 members.push(member);
             }
             _ => once(entry, "remove", json!(true))?,
+        }
+        // Creating and removing one datablock read the same in either order, but leave the file
+        // with it in one order and without it in the other.
+        if entry.contains_key("create") && entry.contains_key("remove") {
+            return None;
         }
     }
     Some(out)
@@ -201,7 +218,24 @@ mod tests {
         // A repeat would show only the last value.
         assert!(apply_summary(&apply(json!([set("x"), set("x")]))).is_none());
         let link = json!({"op": "link", "id": id("collections", "C"), "property": "objects", "member": id("objects", "A")});
-        assert!(apply_summary(&apply(json!([link.clone(), link]))).is_none());
+        assert!(apply_summary(&apply(json!([link.clone(), link.clone()]))).is_none());
+        // Opposite changes to the same thing would hide their order, which decides the result.
+        let mut unlink = link.clone();
+        unlink["op"] = json!("unlink");
+        assert!(apply_summary(&apply(json!([link.clone(), unlink.clone()]))).is_none());
+        assert!(apply_summary(&apply(json!([unlink, link]))).is_none());
+        let create =
+            json!({"op": "create_datablock", "id": id("materials", "M"), "kind": "Material"});
+        let remove = json!({"op": "remove_datablock", "id": id("materials", "M")});
+        assert!(apply_summary(&apply(json!([create.clone(), remove.clone()]))).is_none());
+        assert!(apply_summary(&apply(json!([remove, create]))).is_none());
+        let object = json!({"op": "create_object", "name": "Lamp", "data": null});
+        let removed = json!({"op": "remove_datablock", "id": id("objects", "Lamp")});
+        assert!(apply_summary(&apply(json!([object, removed]))).is_none());
+        // Unlinking one member and linking another is not reversed: it is still listed.
+        let other = json!({"op": "unlink", "id": id("collections", "C"), "property": "objects", "member": id("objects", "B")});
+        let link_a = json!({"op": "link", "id": id("collections", "C"), "property": "objects", "member": id("objects", "A")});
+        assert!(apply_summary(&apply(json!([link_a, other]))).is_some());
         // An operation or field the summary does not know is never dropped.
         assert!(
             apply_summary(&apply(
