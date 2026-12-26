@@ -80,7 +80,7 @@ static func save_scene_only(ctx, root: Node, dry_run: bool) -> Dictionary:
     var packed := PackedScene.new()
     if packed.pack(root) != OK: return ctx._error("backend_failed", "scene-only pack failed; no file save attempted")
     var state := packed.get_state()
-    if state.get_base_scene_state() != null or state.get_node_count() != nodes.size():
+    if PersistenceOps.base_state(state) != null or state.get_node_count() != nodes.size():
         return ctx._error("unsupported", "scene-only save does not support inheritance or omitted ownership")
     for i in range(state.get_node_count()):
         if state.get_node_instance(i) != null or state.is_node_instance_placeholder(i):

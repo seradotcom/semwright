@@ -32,6 +32,11 @@ No platform is inferred from a successful build on another OS.
 The certified engine versions are Godot 4.7.2 and 4.8. New Godot releases must pass the real editor
 acceptance suite before the supported-version list is widened.
 
+`semwright godot connect` accepts Godot 4.4 and newer 4.x releases, and says when one is not
+certified. The EditorPlugin loads and pairs in 4.4.1, 4.5.1 and 4.6.1. Two differences are known
+there: blend points of an AnimationTree have numbers instead of names, and a scene that was changed
+and then saved can still be reported as unsaved.
+
 Unknown APIs may be described through bounded read-only introspection, but discovered methods are
 never dynamically invoked.
 

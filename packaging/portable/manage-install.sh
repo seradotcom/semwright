@@ -90,7 +90,7 @@ if [[ "$MODE" == install ]]; then
   [[ ! -e "$PREFIX" && ! -L "$PREFIX" ]] || fail 'Refusing to replace an existing install directory; review/uninstall first.'
   load_receipt "$HERE/SHA256SUMS"
   verify_files "$HERE"
-  for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox; do
+  for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver; do
     [[ -f "$HERE/bin/$binary" ]] || fail "Incomplete bundle: $binary"
     found=false
     for relative in "${FILES[@]}"; do [[ "$relative" != "bin/$binary" ]] || found=true; done

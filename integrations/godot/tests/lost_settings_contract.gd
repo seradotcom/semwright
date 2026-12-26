@@ -83,11 +83,17 @@ func run() -> void:
     check(found(room).size() == 3, "a renamed instance still loses its settings: %s" % [found(room)])
     room.free()
 
-    # Godot follows renamed nodes by their id, so nothing is lost.
+    # Godot follows renamed nodes by their id since 4.6, so nothing is lost. Older versions erase them.
+    var follows: bool = Engine.get_version_info().hex >= 0x040600
     model(lamp("Lamp", "OmniLight3D", 20) + lamp("B", "OmniLight3D", 30) + lamp("C", "OmniLight3D", 40))
     for file in ["inherits.tscn", "holds.tscn", "house.tscn"]:
         var scene := open(file)
-        check(found(scene).is_empty(), "a renamed node keeps its settings: %s %s" % [file, found(scene)])
+        check(found(scene).is_empty() == follows, "a renamed node keeps its settings since Godot 4.6: %s %s" % [file, found(scene)])
+        var packed := PackedScene.new()
+        packed.pack(scene)
+        ResourceSaver.save(packed, FOLDER.path_join("renamed_" + file))
+        var kept := FileAccess.get_file_as_string(FOLDER.path_join("renamed_" + file)).count("light_energy")
+        check(kept == (3 if follows else 2), "Godot does the same with a renamed node: %s %d" % [file, kept])
         scene.free()
 
     if failures.is_empty():

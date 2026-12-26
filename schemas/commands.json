@@ -10068,6 +10068,10 @@
         "use_scripts": {
           "type": "boolean",
           "const": false
+        },
+        "warning": {
+          "type": "string",
+          "maxLength": 512
         }
       },
       "required": [
@@ -12662,6 +12666,75 @@
     ],
     "risk": "read_only",
     "idempotency": "read_only",
+    "timeout_ms": 10000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
+    "name": "permissions.part.use",
+    "version": "1.0",
+    "description": "Keep this session to its part of an application's document for the rest of the session. A part is one or more places: collections of the open Blender file (Attic), cells of a spreadsheet (budget.ods#A1:B8) or a node of a Godot scene with everything below it (res://main.tscn#Shelf). A change that stays inside them runs as before; a change that reaches anything else asks the owner first, whatever the policy or an earlier permission would allow. In Blender, what this session made itself counts as inside. It never allows anything, and calling it again can only drop places.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "app",
+        "inside"
+      ],
+      "properties": {
+        "app": {
+          "type": "string",
+          "enum": [
+            "blender",
+            "godot",
+            "libreoffice"
+          ]
+        },
+        "inside": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "app",
+        "inside"
+      ],
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "inside": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
+      }
+    },
+    "requires": [
+      "desktop.observe"
+    ],
+    "risk": "read_only",
+    "idempotency": "idempotent",
     "timeout_ms": 10000,
     "dry_run": false,
     "interactive_consent": false,
