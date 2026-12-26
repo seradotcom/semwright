@@ -96,6 +96,28 @@ def object_info(obj):
                           if slot.material is not None]}
 
 
+def assign_material(obj, material):
+    """Put a material in the first slot of one Object, without repainting any other Object.
+
+    A slot normally stores its material in the Object data. When other Objects use that data, or it
+    is linked from another .blend file, the Object itself holds the material instead.
+    """
+    data = obj.data
+    linked = data.library is not None
+    shared = data.users - int(bool(data.use_fake_user)) > 1
+    if obj.library is not None or (linked and not len(data.materials)):
+        raise CommandError("PolicyDenied", "Semwright does not change data linked from another .blend file")
+    if not len(data.materials):
+        # Slots are counted in the Object data, so its other users get an empty slot and look the same.
+        data.materials.append(None)
+    slot = obj.material_slots[0]
+    if linked or shared:
+        slot.link = "OBJECT"
+    slot.material = material
+    if slot.material != material:
+        raise CommandError("BackendFailed", "Blender did not keep the assigned material")
+
+
 def file_digest(path):
     digest = hashlib.sha256()
     size = 0
@@ -439,10 +461,7 @@ class Commands:
             material = require_named(data.materials, args["material"])
             if not hasattr(obj.data, "materials"):
                 raise CommandError("Unsupported", "Object has no material slots")
-            if len(obj.data.materials):
-                obj.data.materials[0] = material
-            else:
-                obj.data.materials.append(material)
+            assign_material(obj, material)
             return {"changed": True}
         if command == "blender.render.settings":
             target_engine = render_engine_identifier(scene, args.get("engine", scene.render.engine))
