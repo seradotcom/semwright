@@ -59,7 +59,8 @@ pub enum DesktopEvent {
     /// Real keyboard or mouse button input outside Semwright's own windows. Reported at most
     /// every 250 ms.
     PersonInput,
-    /// The display was lost. No card can be shown or answered any more.
+    /// The display was lost, or the surface failed. No card can be shown or answered any more,
+    /// and nobody's use of the computer is noticed. Stop, pause and resume still arrive.
     Closed,
 }
 

@@ -16,7 +16,11 @@ pub const TITLE: &str = "Semwright approval";
 pub const APPROVE_ONCE: &str = "Approve once";
 pub const APPROVE_SESSION: &str = "Approve for this session";
 pub const CONNECT: &str = "Connect";
+/// Button that ends a pause.
+pub const RESUME: &str = "Resume";
 pub const DECLINE: &str = "Decline";
+/// Heading of the question that ends a pause.
+pub const RESUME_HEADING: &str = "Resume the agent?";
 /// Answers to a question about a whole application.
 pub const WORK_IN_APP: &str = "For this task";
 pub const ONLY_LOOK: &str = "Only look";
@@ -60,7 +64,7 @@ pub fn buttons(approval: &Approval) -> Vec<&'static str> {
 
 pub fn choice_for_label(label: &str) -> Choice {
     match label {
-        APPROVE_ONCE | CONNECT => Choice::Once,
+        APPROVE_ONCE | CONNECT | RESUME => Choice::Once,
         APPROVE_SESSION => Choice::Session,
         APPROVE_TASK => Choice::Task,
         REMEMBER => Choice::Remember,
@@ -274,6 +278,14 @@ impl DesktopDialog {
     /// Refuse to start when this host cannot show the window, instead of failing every approval.
     pub fn validate() -> Result<()> {
         platform::validate()
+    }
+
+    /// Ask whether to end the person's pause, where the card cannot.
+    pub async fn ask_to_resume(cancellation: &CancellationToken) -> Result<bool> {
+        let body = "It can use your windows, mouse and keyboard again, within its permissions. Closing this window keeps it paused.";
+        let labels = [RESUME, DECLINE];
+        let choice = platform::ask(RESUME_HEADING, body, &labels, cancellation).await?;
+        Ok(choice == Choice::Once && !cancellation.is_cancelled())
     }
 }
 

@@ -173,7 +173,11 @@ says what each one can guarantee.
 - **Not on Linux yet:** the card that asks how a new project starts, the permissions window, and the
   program's icon on the card, which shows its initial instead.
 
-If the display is lost, the open question ends without an answer and later ones use `zenity`.
+If the display is lost, for example because the desktop's compositor restarted, the open question
+ends without an answer and later ones use `zenity`, the one that ends a pause too. The status icon,
+and a stop shortcut given by a Wayland desktop, still pause and stop. What is gone until the broker
+is restarted: the card, the X11 shortcut, and waiting while you use the computer, so an agent with
+permission can type or click while you do. The broker logs a warning when this happens.
 
 ## Last-resort pixel route (Windows)
 

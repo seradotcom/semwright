@@ -402,6 +402,13 @@ fn a_person_answers_pauses_and_stops_from_the_card_and_its_icon() {
     drop(inner_server);
     assert!(!done(asked).ok);
     assert!(!done(desk.move_window()).ok);
+
+    // The icon is on the session bus and is still there, so its menu still pauses and stops.
+    desk.choose("Pause agent");
+    let held = desk.move_window();
+    waits(&held);
+    desk.choose("Stop all agent work");
+    assert!(!done(held).ok);
     assert!(broker.process.0.try_wait().unwrap().is_none());
 }
 

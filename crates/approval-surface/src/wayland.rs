@@ -269,11 +269,7 @@ impl Ui {
         }
     }
 
-    pub fn emit(&self, event: DesktopEvent) {
-        (self.state.events)(event);
-    }
-
-    pub fn run(&mut self, mut inbox: Inbox) -> Outcome<()> {
+    pub fn run(&mut self, inbox: &mut Inbox) -> Outcome<()> {
         loop {
             loop {
                 match inbox.next() {

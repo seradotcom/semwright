@@ -7,7 +7,7 @@
 use crate::card_text::{CardText, approval_text, first_run_text};
 use crate::project_card::{FIRST_RUN_BUTTONS, first_run_choice};
 use crate::{
-    approval_dialog::{answer, buttons, choice_for_label},
+    approval_dialog::{RESUME, RESUME_HEADING, answer, buttons, choice_for_label},
     safety::Safety,
 };
 use async_trait::async_trait;
@@ -250,8 +250,6 @@ impl CardApprover {
     }
 }
 
-/// Button that ends a pause.
-pub const RESUME: &str = "Resume";
 /// Button that keeps a pause.
 pub const STAY_PAUSED: &str = "Stay paused";
 
@@ -263,7 +261,7 @@ impl CardApprover {
             return Ok(());
         }
         let text = CardText {
-            heading: "Resume the agent?".into(),
+            heading: RESUME_HEADING.into(),
             lead: "It can use your windows, mouse and keyboard again, within its permissions."
                 .into(),
             usual: true,
@@ -414,6 +412,18 @@ pub mod linux {
         }
     }
 
+    /// End the person's pause from the system's own window, once the card is gone.
+    async fn resume_without_card(safety: &Safety) -> Result<()> {
+        if !safety.status().paused_by_person {
+            return Ok(());
+        }
+        DesktopDialog::validate()?;
+        if DesktopDialog::ask_to_resume(&safety.stop_token()).await? {
+            safety.set_paused(false);
+        }
+        Ok(())
+    }
+
     /// How often to check that the person still has a way to stop.
     const CONTROLS_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -451,8 +461,14 @@ pub mod linux {
                             && !asking.swap(true, Ordering::AcqRel)
                         {
                             let asking = asking.clone();
+                            let (presses, safety) = (presses.clone(), safety.clone());
                             tokio::spawn(async move {
-                                if let Err(error) = card.ask_to_resume().await {
+                                let asked = if presses.is_closed() {
+                                    resume_without_card(&safety).await
+                                } else {
+                                    card.ask_to_resume().await
+                                };
+                                if let Err(error) = asked {
                                     tracing::info!(%error, "the agent stays paused");
                                 }
                                 asking.store(false, Ordering::Release);
@@ -461,7 +477,9 @@ pub mod linux {
                     }
                     DesktopEvent::PersonInput => safety.person_input(),
                     DesktopEvent::Closed => {
-                        tracing::warn!("the display was lost; the approval card is gone");
+                        tracing::warn!(
+                            "the display was lost: approvals use the simple window, and agents no longer wait while a person uses the computer; restart the broker to have the card again"
+                        );
                         presses.close();
                     }
                 }
@@ -515,18 +533,21 @@ pub mod linux {
         let mut had_shortcut = true;
         // The first look comes before the desktop has had time to answer.
         let mut looks = 0u32;
-        while let Some(surface) = surface.upgrade().filter(|surface| surface.0.alive()) {
+        let mut warned = false;
+        while let Some(surface) = surface.upgrade() {
             let has_shortcut = surface.0.shortcut_registered();
             if had_shortcut && !has_shortcut {
                 surface.0.request_shortcut();
             }
             had_shortcut = has_shortcut;
             looks = looks.saturating_add(1);
-            if looks == 2 && !has_shortcut && !surface.0.status_icon_placed() {
+            let none = !has_shortcut && !surface.0.status_icon_placed();
+            if looks >= 2 && none && !warned {
                 tracing::warn!(
                     "this desktop gives Semwright neither a stop shortcut nor a status icon; see docs/approval-surface.md"
                 );
             }
+            warned = none && looks >= 2;
             drop(surface);
             tokio::time::sleep(CONTROLS_INTERVAL).await;
         }
