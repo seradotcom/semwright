@@ -1465,7 +1465,7 @@ impl Chromium {
                 let _ = std::fs::remove_dir_all(&profile);
                 return Err(Error::new(
                     ErrorCode::Timeout,
-                    "Isolated browser startup timed out",
+                    "Isolated browser startup timed out before its control channel opened",
                 ));
             }
             if let Ok(text) = tokio::fs::read_to_string(&active).await
@@ -1504,7 +1504,10 @@ impl Chromium {
             let _ = job.terminate(1);
             let _ = std::fs::remove_dir_all(&profile);
             return Err(if error.code == ErrorCode::Timeout {
-                Error::new(ErrorCode::Timeout, "Isolated browser startup timed out")
+                Error::new(
+                    ErrorCode::Timeout,
+                    "Isolated browser startup timed out before it could load pages",
+                )
             } else {
                 error
             });

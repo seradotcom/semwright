@@ -577,11 +577,18 @@ jobs:
           -p semwright-daemon
       - name: Real Chromium adapter, owned profile, loopback fixture
         if: matrix.arch == 'x64'
+        # The browser waits for its disk while it starts. Keep its profile on the runner's local
+        # disk, and let the build finish writing there first.
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
           CHROME='C:\Program Files\Google\Chrome\Application\chrome.exe'
           test -f "$CHROME"
           pwsh -NoProfile -NonInteractive -Command "(Get-Item '$CHROME').VersionInfo.ProductVersion" | tee verification/platform-ci/windows-browser-version.log
+          cargo test --locked -p semwright-adapters --test chromium_live --no-run
+          pwsh -NoProfile -NonInteractive -Command 'Write-VolumeCache (Get-Item $env:RUNNER_TEMP).PSDrive.Name'
           SEMWRIGHT_TEST_CHROMIUM="$CHROME" cargo test --locked -p semwright-adapters --test chromium_live real_chromium_ -- --ignored --nocapture --test-threads=1 2>&1 | tee verification/platform-ci/windows-chromium.log
       - name: Foreground Windows approval with private console fixtures
         run: |
