@@ -2,7 +2,9 @@
 //! revokes everything, and a pause that holds back desktop control while the person is using
 //! the computer. Both are driven only by broker-owned desktop surfaces (tray, hotkey, real
 //! keyboard and mouse input); nothing here is reachable over IPC or MCP.
-use semwright_types::{Error, ErrorCode, Result, Risk};
+use async_trait::async_trait;
+use semwright_core::DesktopHold;
+use semwright_types::{Error, ErrorCode, Result};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -12,18 +14,6 @@ use tokio_util::sync::CancellationToken;
 
 /// How long after the person's last real keyboard or mouse input desktop control stays held.
 pub const USER_QUIET_PERIOD: Duration = Duration::from_secs(3);
-
-/// Commands that act through the shared keyboard, pointer or window manager, and so would
-/// fight the person for the desktop. Driver and file operations keep running while paused.
-const DESKTOP_COMMAND_FAMILIES: [&str; 4] = ["input.", "pointer.", "window.", "ui."];
-
-/// Whether a request must wait while the person is using the computer or work is paused.
-pub fn waits_for_person(command: &str, risk: Risk) -> bool {
-    risk.mutates()
-        && DESKTOP_COMMAND_FAMILIES
-            .iter()
-            .any(|family| command.starts_with(family))
-}
 
 /// What the desktop indicator shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -288,24 +278,22 @@ impl Safety {
     }
 }
 
+/// The broker asks here before every operation that controls the desktop.
+#[async_trait]
+impl DesktopHold for Safety {
+    fn clear(&self) -> bool {
+        let status = self.status();
+        !status.paused_by_person && !status.person_active
+    }
+    async fn wait_until_clear(&self, cancellation: &CancellationToken) -> Result<()> {
+        Safety::wait_until_clear(self, cancellation).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn only_mutating_desktop_commands_wait() {
-        assert!(waits_for_person("input.type", Risk::MutatingReversible));
-        assert!(waits_for_person("pointer.click", Risk::Mutating));
-        assert!(waits_for_person("ui.invoke", Risk::Mutating));
-        assert!(!waits_for_person("ui.snapshot", Risk::ReadOnly));
-        assert!(!waits_for_person("window.list", Risk::ReadOnly));
-        assert!(!waits_for_person(
-            "driver.blender.object.move",
-            Risk::MutatingReversible
-        ));
-        assert!(!waits_for_person("inputs.type", Risk::Mutating));
-    }
 
     #[tokio::test]
     async fn person_input_holds_desktop_control_for_the_quiet_period() {

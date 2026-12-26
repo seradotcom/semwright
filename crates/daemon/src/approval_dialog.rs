@@ -3,7 +3,9 @@
 //! or agent can answer on the person's behalf.
 use crate::project_card::{APPROVE_TASK, REMEMBER, offer_note};
 use async_trait::async_trait;
-use semwright_core::{Approval, ApprovalAnswer, Approver, GrantOffer, GrantScope};
+use semwright_core::{
+    ApplicationOffer, Approval, ApprovalAnswer, ApprovedAccess, Approver, GrantOffer, GrantScope,
+};
 use semwright_types::{Error, ErrorCode, PairingPrompt, Result};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -15,6 +17,9 @@ pub const APPROVE_ONCE: &str = "Approve once";
 pub const APPROVE_SESSION: &str = "Approve for this session";
 pub const CONNECT: &str = "Connect";
 pub const DECLINE: &str = "Decline";
+/// Answers to a question about a whole application.
+pub const WORK_IN_APP: &str = "For this task";
+pub const ONLY_LOOK: &str = "Only look";
 const MAX_FIELD_CHARS: usize = 4096;
 
 /// The person's choice, before policy decides what it may grant.
@@ -24,16 +29,21 @@ pub enum Choice {
     Session,
     Task,
     Remember,
+    WorkInApp,
+    OnlyLook,
     Decline,
 }
 
 /// Buttons in display order. Each extra choice appears only when the broker offered it: "Approve
 /// for this task" and "Remember for this project" with a project rule, "Approve for this session"
 /// with a session grant when no task choice replaces it. A pairing question offers only
-/// "Connect" and "Decline".
+/// "Connect" and "Decline", and a question about a whole application only how far it may go.
 pub fn buttons(approval: &Approval) -> Vec<&'static str> {
     if approval.pairing.is_some() {
         return vec![CONNECT, DECLINE];
+    }
+    if approval.application.is_some() {
+        return vec![WORK_IN_APP, ONLY_LOOK, DECLINE];
     }
     let mut labels = vec![APPROVE_ONCE];
     match &approval.remember {
@@ -54,6 +64,8 @@ pub fn choice_for_label(label: &str) -> Choice {
         APPROVE_SESSION => Choice::Session,
         APPROVE_TASK => Choice::Task,
         REMEMBER => Choice::Remember,
+        WORK_IN_APP => Choice::WorkInApp,
+        ONLY_LOOK => Choice::OnlyLook,
         _ => Choice::Decline,
     }
 }
@@ -66,6 +78,14 @@ pub fn answer(choice: Choice, approval: &Approval) -> ApprovalAnswer {
         .remember
         .as_ref()
         .is_some_and(|offer| offer.task_available);
+    if approval.application.is_some() {
+        // Only the answers this question showed: never a wider or narrower one by mistake.
+        return match choice {
+            Choice::WorkInApp => ApprovalAnswer::Application(ApprovedAccess::Work),
+            Choice::OnlyLook => ApprovalAnswer::Application(ApprovedAccess::Look),
+            _ => ApprovalAnswer::Declined,
+        };
+    }
     match choice {
         Choice::Once => ApprovalAnswer::Once,
         Choice::Session if approval.grant_offer.is_some() => {
@@ -73,15 +93,26 @@ pub fn answer(choice: Choice, approval: &Approval) -> ApprovalAnswer {
         }
         Choice::Task if task => ApprovalAnswer::Task,
         Choice::Remember if approval.remember.is_some() => ApprovalAnswer::Remember,
-        Choice::Session | Choice::Task | Choice::Remember | Choice::Decline => {
-            ApprovalAnswer::Declined
-        }
+        Choice::Session
+        | Choice::Task
+        | Choice::Remember
+        | Choice::WorkInApp
+        | Choice::OnlyLook
+        | Choice::Decline => ApprovalAnswer::Declined,
     }
 }
 
 /// The notes below the description: what each offered choice covers.
 pub fn offer_notes(approval: &Approval, labels: &[&str]) -> String {
     let mut notes = String::new();
+    if let Some(offer) = &approval.application {
+        return format!(
+            "\n\n\"{WORK_IN_APP}\": {} {APPLICATION_TRUST} {}\n\n{} {APPLICATION_LIMITS}",
+            application_scope(offer),
+            application_caution(offer),
+            only_look_note(offer),
+        );
+    }
     if let Some(offer) = &approval.grant_offer
         && labels.contains(&APPROVE_SESSION)
     {
@@ -93,6 +124,39 @@ pub fn offer_notes(approval: &Approval, labels: &[&str]) -> String {
         notes.push_str(&offer_note(offer, labels));
     }
     notes
+}
+
+/// Limits of an application permission beyond the application closing or the session ending.
+pub const APPLICATION_LIMITS: &str = "The permission lasts 8 hours at most. Too many changes in a minute ask again, and repeated failures end it.";
+
+/// What the person should weigh before "For this task".
+pub const APPLICATION_TRUST: &str = "Only say yes if you trust the agent inside this app.";
+
+/// What "For this task" allows.
+pub fn application_scope(offer: &ApplicationOffer) -> &'static str {
+    if offer.typing_asks {
+        "It can read this app and move around in it until the app closes or this session ends."
+    } else {
+        "It can read this app, press its buttons and type in it until the app closes or this session ends."
+    }
+}
+
+/// What still asks after "For this task".
+pub fn application_caution(offer: &ApplicationOffer) -> &'static str {
+    if offer.typing_asks {
+        "Pressing a button or typing here can run something, so it still asks each time."
+    } else {
+        "It still asks before anything named like delete, send, pay or run."
+    }
+}
+
+/// What "Only look" does, including to the operation that raised the question.
+pub fn only_look_note(offer: &ApplicationOffer) -> String {
+    let refused = match offer.needs {
+        ApprovedAccess::Look => "every change",
+        ApprovedAccess::Work => "every change, this one too",
+    };
+    format!("\"{ONLY_LOOK}\" lets it read this app and refuses {refused}, without asking again.")
 }
 
 /// Requester-controlled text is shown verbatim only for printable ASCII. Everything else,
@@ -413,15 +477,17 @@ mod platform {
         }
         let output = run(command, cancellation).await?;
         zenity_choice(
+            labels.first().copied().unwrap_or(DECLINE),
             output.status.code(),
             &String::from_utf8_lossy(&output.stdout),
         )
     }
 
     /// zenity prints an extra button's label and exits 1; Cancel also exits 1 with no output.
-    pub fn zenity_choice(code: Option<i32>, stdout: &str) -> Result<Choice> {
+    /// OK carries the first offered label.
+    pub fn zenity_choice(first: &str, code: Option<i32>, stdout: &str) -> Result<Choice> {
         match code {
-            Some(0) => Ok(Choice::Once),
+            Some(0) => Ok(choice_for_label(first)),
             Some(ZENITY_TIMEOUT) => Err(expired()),
             Some(1) if !stdout.trim().is_empty() => Ok(choice_for_label(stdout.trim())),
             _ => Ok(Choice::Decline),
@@ -485,6 +551,7 @@ mod tests {
 
     fn approval(offer: Option<GrantOffer>) -> Approval {
         Approval {
+            subject: None,
             session: String::new(),
             request_id: String::new(),
             command: "driver.figma.frame.delete".into(),
@@ -496,13 +563,13 @@ mod tests {
             pairing: None,
             remember: None,
             application: None,
-            subject: None,
             shown: Default::default(),
         }
     }
 
     fn pairing() -> Approval {
         Approval {
+            subject: None,
             command: semwright_core::PAIRING_COMMAND.into(),
             risk: Risk::PrivilegeSensitive,
             pairing: Some(PairingPrompt {
@@ -556,6 +623,7 @@ mod tests {
 
     fn remembering(task_available: bool) -> Approval {
         Approval {
+            subject: None,
             command: "driver.blender.export.gltf".into(),
             risk: Risk::MutatingReversible,
             remember: Some(remember_offer(task_available)),
@@ -687,15 +755,28 @@ mod tests {
     #[test]
     fn zenity_exit_codes_map_to_choices() {
         use platform::zenity_choice;
-        assert_eq!(zenity_choice(Some(0), "").unwrap(), Choice::Once);
         assert_eq!(
-            zenity_choice(Some(1), &format!("{APPROVE_SESSION}\n")).unwrap(),
+            zenity_choice(WORK_IN_APP, Some(0), "").unwrap(),
+            Choice::WorkInApp
+        );
+        assert_eq!(
+            zenity_choice(APPROVE_ONCE, Some(0), "").unwrap(),
+            Choice::Once
+        );
+        assert_eq!(
+            zenity_choice(APPROVE_ONCE, Some(1), &format!("{APPROVE_SESSION}\n")).unwrap(),
             Choice::Session
         );
-        assert_eq!(zenity_choice(Some(1), "").unwrap(), Choice::Decline);
-        assert_eq!(zenity_choice(None, "").unwrap(), Choice::Decline);
         assert_eq!(
-            zenity_choice(Some(5), "").unwrap_err().code,
+            zenity_choice(APPROVE_ONCE, Some(1), "").unwrap(),
+            Choice::Decline
+        );
+        assert_eq!(
+            zenity_choice(APPROVE_ONCE, None, "").unwrap(),
+            Choice::Decline
+        );
+        assert_eq!(
+            zenity_choice(APPROVE_ONCE, Some(5), "").unwrap_err().code,
             ErrorCode::ConsentRequired
         );
     }
@@ -709,5 +790,41 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn an_application_question_takes_only_its_own_answers() {
+        let mut question = approval(Some(offer()));
+        question.application = Some(ApplicationOffer {
+            needs: ApprovedAccess::Work,
+            typing_asks: false,
+        });
+        let labels = buttons(&question);
+        assert_eq!(labels, [WORK_IN_APP, ONLY_LOOK, DECLINE]);
+        let answers: Vec<_> = labels
+            .iter()
+            .map(|label| answer(choice_for_label(label), &question))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                ApprovalAnswer::Application(ApprovedAccess::Work),
+                ApprovalAnswer::Application(ApprovedAccess::Look),
+                ApprovalAnswer::Declined,
+            ]
+        );
+        for choice in [
+            Choice::Once,
+            Choice::Session,
+            Choice::Task,
+            Choice::Remember,
+        ] {
+            assert_eq!(answer(choice, &question), ApprovalAnswer::Declined);
+        }
+        let plain = approval(None);
+        for choice in [Choice::WorkInApp, Choice::OnlyLook] {
+            assert_eq!(answer(choice, &plain), ApprovalAnswer::Declined);
+        }
+        assert!(offer_notes(&question, &labels).contains("this one too"));
     }
 }

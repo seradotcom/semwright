@@ -191,6 +191,11 @@ impl AppPermissions {
         }
         reason
     }
+    pub(crate) fn is_live(&self, id: &str, now: Instant) -> bool {
+        self.held
+            .iter()
+            .any(|held| held.id == id && held.expires > now)
+    }
     pub(crate) fn revoke_session(&mut self, session: &str) -> usize {
         let before = self.held.len();
         self.held.retain(|held| held.session != session);
@@ -264,6 +269,17 @@ mod tests {
         held.issue(&request(ApprovedAccess::Work), ApprovedAccess::Work, now);
         assert_eq!(held.revoke_session("a"), 1);
         assert!(!covered(&mut held, &request(ApprovedAccess::Look), now));
+    }
+
+    #[test]
+    fn an_answer_is_live_until_it_ends() {
+        let mut held = AppPermissions::default();
+        let now = Instant::now();
+        let id = held.issue(&request(ApprovedAccess::Work), ApprovedAccess::Work, now);
+        assert!(held.is_live(&id, now));
+        assert!(!held.is_live(&id, now + Duration::from_secs(APP_PERMISSION_SECONDS)));
+        held.revoke_session("a");
+        assert!(!held.is_live(&id, now));
     }
 
     #[test]
