@@ -9,6 +9,7 @@ mod jobs;
 mod project_graph;
 pub mod project_policy;
 pub use desktop_hold::{DesktopHold, waits_for_person};
+pub use parts::{PART_OUTSIDE, PART_UNKNOWN};
 pub use project_graph::RebuildCatalogSnapshot;
 mod native_reads;
 mod operation_permits;

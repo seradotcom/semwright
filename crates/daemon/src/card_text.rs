@@ -14,7 +14,8 @@ use crate::project_card::{
     REMEMBER, SET_UP, START_WORKING, blank, offer_note, reorders, shown, shown_folder,
 };
 use semwright_core::{
-    Approval, ApprovedAccess, REPLACE_NOTICE, UNSEEN_NOTICE, project_policy::ProjectIntro,
+    Approval, ApprovedAccess, PART_OUTSIDE, PART_UNKNOWN, REPLACE_NOTICE, UNSEEN_NOTICE,
+    project_policy::ProjectIntro,
 };
 use semwright_policy::{INTEGRATED_NOTICE, SAVE_OVER_NOTICE};
 use semwright_types::Risk;
@@ -24,12 +25,6 @@ use std::{path::PathBuf, time::Duration};
 const MAX_NAME_CHARS: usize = 48;
 /// The most of a question about the task's part that stays in the visible text.
 const MAX_PART_CHARS: usize = 300;
-/// How the broker starts the question about a change outside the part of a document that the
-/// task was given. The names that follow are JSON strings.
-const PART_QUESTIONS: [&str; 2] = [
-    "This changes something outside \"",
-    "Semwright cannot tell whether this stays inside \"",
-];
 
 /// Everything the card shows except its buttons.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -144,12 +139,10 @@ fn opening(summary: &str) -> Opening<'_> {
 /// The question about the task's part, and what follows it. It ends at the first full stop
 /// outside a quoted name.
 fn part_question(summary: &str) -> Option<(&str, &str)> {
-    if !PART_QUESTIONS
+    [PART_OUTSIDE, PART_UNKNOWN]
         .iter()
-        .any(|start| summary.starts_with(start))
-    {
-        return None;
-    }
+        .find_map(|start| summary.strip_prefix(start))
+        .filter(|names| names.starts_with('"'))?;
     let (mut quoted, mut escape) = (false, false);
     for (index, character) in summary.char_indices() {
         match character {
@@ -779,9 +772,11 @@ mod tests {
                 &[APPROVE_ONCE, DECLINE],
             )
         };
-        let outside = r#"This changes something outside "Attic", the part this task was given: Object "a. \"b\"" in "Study"; and 7 more."#;
-        let unknown = r#"Semwright cannot tell whether this stays inside "Attic", the part this task was given."#;
-        for part in [outside, unknown] {
+        let outside = format!(
+            r#"{PART_OUTSIDE}"Attic", the part this task was given: Object "a. \"b\"" in "Study"; and 7 more."#
+        );
+        let unknown = format!(r#"{PART_UNKNOWN}"Attic", the part this task was given."#);
+        for part in [outside.as_str(), unknown.as_str()] {
             let moved = question(
                 "driver.blender.object.move",
                 part,
