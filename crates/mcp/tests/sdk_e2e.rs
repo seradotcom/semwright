@@ -257,3 +257,96 @@ async fn legacy_initialization_preserves_read_only_policy() {
         .await
         .unwrap();
 }
+
+/// Every session of a server started with `--part` has its part before its first command, and a
+/// server that cannot take one runs nothing.
+async fn exercise_part(part: &str) -> (Value, Value) {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = directory.path().join("runtime");
+    semwright_protocol::private_directory(&runtime).unwrap();
+    let socket = runtime.join("broker.sock");
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            profile: Profile::Desktop,
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![Arc::new(FakeDesktop::new())],
+        Audit::open(&directory.path().join("audit"), 65536, 2).unwrap(),
+        Arc::new(NoApprover),
+        None,
+        json!({"test":"task-part"}),
+        true,
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let cancel_on_drop = stop.clone().drop_guard();
+    let daemon = tokio::spawn({
+        let socket = socket.clone();
+        let stop = stop.clone();
+        async move { semwright_daemon::server::serve(&socket, broker, stop).await }
+    });
+    while !socket.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_semwright-mcp"))
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--part", part])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let transport = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+    let client = ClientConfig::default().serve(transport).await.unwrap();
+    let mut answers = Vec::new();
+    for (command, args) in [
+        ("app.list", json!({})),
+        (
+            "permissions.part.use",
+            json!({"app":"blender","inside":["Attic","Study"]}),
+        ),
+    ] {
+        let request = json!({"command":command,"args":args});
+        answers.push(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("semwright_execute")
+                        .with_arguments(request.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap(),
+        );
+    }
+    client.cancel().await.unwrap();
+    let _ = child.kill().await;
+    stop.cancel();
+    daemon.await.unwrap().unwrap();
+    drop(cancel_on_drop);
+    (answers.remove(0), answers.remove(0))
+}
+
+#[tokio::test]
+async fn a_server_with_a_part_cannot_widen_it() {
+    let (list, wider) =
+        tokio::time::timeout(Duration::from_secs(30), exercise_part("blender=Attic"))
+            .await
+            .unwrap();
+    assert_eq!(list["ok"], true, "{list}");
+    assert_eq!(wider["error"]["code"], "PolicyDenied", "{wider}");
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_take_its_part_runs_nothing() {
+    let (list, _) = tokio::time::timeout(Duration::from_secs(30), exercise_part("word=Chapter 1"))
+        .await
+        .unwrap();
+    assert_eq!(list["ok"], false, "{list}");
+    let message = list["error"]["message"].as_str().unwrap();
+    assert!(message.contains("limited to a part of word"), "{message}");
+}

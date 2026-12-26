@@ -65,7 +65,8 @@ asks the sibling `semwright setup` for the exact broker command, accepts only th
 `--config <absolute path>`, and starts it detached so it is shared by later sessions. Your existing
 `daemon.toml` is used unchanged; no approval console is attached, so sensitive actions still fail
 with `ConsentRequired` until you run an interactive broker. Broker output goes to
-`broker-autostart.log` in the private runtime directory. A socket left by a crashed broker is removed
+`broker-autostart.log` in the private runtime directory. When the broker does not start, the client
+gets its reason and the full path of that file. A socket left by a crashed broker is removed
 only when it is owned by you, sits in your private (0700) runtime directory and refuses connections;
 anything else is reported, not replaced. Without the flag, `semwright-mcp` behaves as before.
 
@@ -104,9 +105,10 @@ Claude Desktop bundles, built from the packages above:
 [Windows ARM64](https://github.com/seradotcom/semwright/releases/download/v1.1.0/semwright-1.1.0-windows-arm64.mcpb).
 
 Each portable bundle contains all five commands (`semwright`, `semwrightd`, `semwright-mcp`,
-`semwright-inspect`, `semwright-sandbox`), required packaged macOS native libraries where applicable,
+`semwright-inspect`, `semwright-sandbox`), the Godot driver that
+[`semwright godot connect`](godot.md) uses, required packaged macOS native libraries where applicable,
 licenses, install/support/security notes, an observe-only example, complete internal checksums and
-install/uninstall helpers. Third-party applications, optional application drivers, models and user
+install/uninstall helpers. Third-party applications, other application drivers, models and user
 data are not bundled or automatically installed. Native system dependencies still apply; a portable
 archive is not a fully static operating-system image.
 
@@ -328,7 +330,7 @@ the lock to make bootstrap pass.
 
 ## Optional full source build and legacy Linux user install
 
-The quickstart builds two binaries. The source installer expects all five, so build in a suitable
+The quickstart builds two binaries. The source installer expects all six, so build in a suitable
 environment with enough storage:
 
 ```sh
@@ -337,7 +339,8 @@ cargo build --locked --release \
   -p semwright-daemon --bin semwrightd \
   -p semwright-mcp --bin semwright-mcp \
   -p semwright-tui --bin semwright-inspect \
-  -p semwright-plugin-host --bin semwright-sandbox
+  -p semwright-plugin-host --bin semwright-sandbox \
+  -p semwright-driver-godot --bin semwright-godot-driver
 python3 packaging/install/install.py --bin-dir target/release
 ```
 

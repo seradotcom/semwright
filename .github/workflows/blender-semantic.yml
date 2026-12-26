@@ -137,7 +137,7 @@ jobs:
           PY
       - name: Bounded semantic security and adversarial refs
         run: |
-          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py crates/driver-blender/tests/file_commands_oracle.py crates/driver-blender/tests/authoring_hostile.py crates/driver-blender/tests/public_file_probe.py
+          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py crates/driver-blender/tests/file_commands_oracle.py crates/driver-blender/tests/authoring_hostile.py crates/driver-blender/tests/public_file_probe.py crates/driver-blender/src/parts.py crates/driver-blender/tests/parts_oracle.py
           python3 crates/driver-blender/tests/semantic_security.py
       - name: Effect snapshot oracle with real Blender
         run: |
@@ -201,6 +201,13 @@ jobs:
             --python crates/driver-blender/tests/file_commands_oracle.py \
             2>&1 | tee verification/blender-semantic/file-commands-oracle.log
           grep -q "file commands oracle passed" verification/blender-semantic/file-commands-oracle.log
+      - name: Task part oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/parts_oracle.py \
+            2>&1 | tee verification/blender-semantic/parts-oracle.log
+          grep -q "parts oracle passed on Blender" verification/blender-semantic/parts-oracle.log
       - name: Hostile GLB export fixtures with real Blender
         run: |
           set -o pipefail

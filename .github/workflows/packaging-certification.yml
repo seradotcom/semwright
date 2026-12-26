@@ -47,7 +47,8 @@ jobs:
             -p semwright-daemon --bin semwrightd \
             -p semwright-mcp --bin semwright-mcp \
             -p semwright-tui --bin semwright-inspect \
-            -p semwright-plugin-host --bin semwright-sandbox
+            -p semwright-plugin-host --bin semwright-sandbox \
+            -p semwright-driver-godot --bin semwright-godot-driver
       - name: Certify deterministic packages and user install lifecycle
         run: |
           python3 scripts/release/certify-packaging.py \

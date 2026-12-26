@@ -14,7 +14,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -205,12 +205,60 @@ pub fn state_directory(fake: bool, runtime: &Path) -> Result<PathBuf> {
     private_directory(&directory)?;
     Ok(directory)
 }
-/// Grants exposed to generic filesystem consumers must be directory-backed.
+/// Set aside `driver_only` grants whose path no longer exists, for example after the owner moved
+/// or deleted a connected project, and return their names. Only the drivers that need them stay
+/// off; every other missing grant still stops the broker.
+pub fn set_aside_missing_driver_grants(config: &mut Config) -> BTreeSet<String> {
+    let reserved = &config.policy.driver_only;
+    let missing: BTreeSet<String> = config
+        .policy
+        .filesystem
+        .iter()
+        .filter(|grant| reserved.contains(&grant.name))
+        .filter(|grant| {
+            std::fs::symlink_metadata(&grant.path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(|grant| grant.name.clone())
+        .collect();
+    config
+        .policy
+        .filesystem
+        .retain(|grant| !missing.contains(&grant.name));
+    config
+        .policy
+        .driver_only
+        .retain(|name| !missing.contains(name));
+    missing
+}
+
+/// The first grant in `missing` that `manifest` needs.
+pub fn missing_driver_grant<'a>(
+    manifest: &DriverManifest,
+    missing: &'a BTreeSet<String>,
+) -> Option<&'a str> {
+    let needed = manifest
+        .mounts
+        .iter()
+        .map(|mount| &mount.root)
+        .chain(manifest.secrets.iter().map(|secret| &secret.root))
+        .chain(manifest.tools.iter().map(|tool| &tool.root));
+    needed
+        .filter_map(|root| missing.get(root))
+        .map(String::as_str)
+        .next()
+}
+
+/// Grants exposed to generic filesystem consumers must be directory-backed and not reserved for
+/// application drivers.
 pub fn directory_filesystem_grants(
     config: &Config,
 ) -> Result<Vec<semwright_policy::FilesystemGrant>> {
     let mut grants = Vec::new();
     for grant in &config.policy.filesystem {
+        if config.policy.driver_only.contains(&grant.name) {
+            continue;
+        }
         if std::fs::metadata(&grant.path)?.is_dir() {
             grants.push(grant.clone());
         }
@@ -269,56 +317,43 @@ pub fn confine_grants(config: &Config, protected: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
-/// Locations where a write grant would hand an agent credentials, login-time code
-/// execution or a binary on the user's PATH. Relative to the user's home directory.
-const SENSITIVE_HOME_LOCATIONS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".azure",
-    ".kube",
-    ".docker",
-    ".password-store",
-    ".netrc",
-    ".git-credentials",
-    ".config/autostart",
-    ".config/systemd",
-    ".config/environment.d",
-    ".config/gcloud",
-    ".config/gh",
-    ".local/bin",
-    ".local/share/applications",
-    ".bashrc",
-    ".bash_profile",
-    ".profile",
-    ".zshrc",
-    ".zprofile",
-    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
-];
+
+/// Refuse a grant that reaches a folder `driver_only` reserves. Names alone do not reserve one:
+/// generic commands could reach it through another grant. Leaving out only the driver would not
+/// do, because those commands would still reach it. `file` is the configuration to correct.
+pub fn confine_driver_folders(config: &Config, file: Option<&Path>) -> Result<()> {
+    if let Some((open, reserved)) = config.policy.opened_driver_grant(canonical_root)? {
+        let folder = reserved.path.file_name().unwrap_or_default();
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "Filesystem grant {:?} reaches {:?}, which `driver_only` reserves for application drivers as {:?}. To start again, narrow or remove {:?} in {}",
+                open.name,
+                folder.to_string_lossy(),
+                reserved.name,
+                open.name,
+                file.map_or_else(
+                    || "the broker configuration".into(),
+                    |file| file.display().to_string()
+                )
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Refuse grants that would expose credential, autostart or PATH locations under `home`.
-/// Write grants may neither sit inside nor contain such a location. Read grants may not
-/// cover a whole sensitive location or an ancestor of one; a read-only grant of a single
-/// file inside one (for example a driver key file) stays possible.
 pub fn confine_sensitive_grants(config: &Config, home: &Path) -> Result<()> {
     let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     for grant in &config.policy.filesystem {
-        let root = grant.path.as_path();
-        for location in SENSITIVE_HOME_LOCATIONS {
-            let sensitive = home.join(location);
-            // `contains` includes the location itself as well as every ancestor of it.
-            let contains = sensitive.starts_with(root);
-            let inside = root.starts_with(&sensitive);
-            let directory_inside = inside && !root.is_file();
-            if contains || directory_inside || (grant.write && inside) {
-                return Err(Error::new(
-                    ErrorCode::PolicyDenied,
-                    format!(
-                        "Filesystem grant {:?} covers the sensitive location ~/{location}; grant a separate project directory instead",
-                        grant.name
-                    ),
-                ));
-            }
+        if let Some(location) = grant.sensitive_location(&home) {
+            return Err(Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "Filesystem grant {:?} covers the sensitive location ~/{location}; grant a separate project directory instead",
+                    grant.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -327,6 +362,110 @@ pub fn confine_sensitive_grants(config: &Config, home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_driver_folder_is_set_aside_and_any_other_grant_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let grant = |name: &str, path: PathBuf| semwright_policy::FilesystemGrant {
+            name: name.into(),
+            path,
+            read: true,
+            write: false,
+        };
+        let mut config = Config::default();
+        config.policy.filesystem = vec![
+            grant("game", temp.path().join("moved")),
+            grant("other-game", temp.path().to_path_buf()),
+            grant("notes", temp.path().join("gone")),
+        ];
+        config.policy.driver_only = ["game".into(), "other-game".into()].into();
+        let missing = set_aside_missing_driver_grants(&mut config);
+        assert_eq!(missing, ["game".to_owned()].into());
+        let left: Vec<_> = config.policy.filesystem.iter().map(|g| &g.name).collect();
+        assert_eq!(left, ["other-game", "notes"]);
+        semwright_policy::Policy::new(config.policy.clone()).unwrap();
+        // The other missing folder still stops the broker.
+        assert!(directory_filesystem_grants(&config).is_err());
+
+        let manifest = include_str!("../../driver-godot/driver.manifest.example.json")
+            .replace("godot-project", "game");
+        let manifest: DriverManifest = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(missing_driver_grant(&manifest, &missing), Some("game"));
+        assert_eq!(missing_driver_grant(&manifest, &BTreeSet::new()), None);
+    }
+
+    #[test]
+    fn generic_file_commands_do_not_see_driver_only_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        for name in ["game", "notes"] {
+            let path = temp.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            config
+                .policy
+                .filesystem
+                .push(semwright_policy::FilesystemGrant {
+                    name: name.into(),
+                    path,
+                    read: true,
+                    write: true,
+                });
+        }
+        config.policy.driver_only = ["game".into()].into();
+        let generic = directory_filesystem_grants(&config).unwrap();
+        assert_eq!(generic.len(), 1);
+        assert_eq!(generic[0].name, "notes");
+    }
+
+    #[test]
+    fn no_other_grant_may_open_a_driver_only_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = canonical_root(temp.path()).unwrap();
+        let (private, game) = (base.join("private"), base.join("games").join("game"));
+        std::fs::create_dir(&private).unwrap();
+        std::fs::create_dir_all(game.join("levels")).unwrap();
+        std::fs::create_dir(base.join("games").join("game-notes")).unwrap();
+        let refused = |other: &str, reserved: &[&str]| {
+            let mut config = Config::default();
+            for (name, path) in [
+                ("game", game.clone()),
+                (
+                    "other",
+                    other
+                        .split('/')
+                        .fold(base.clone(), |path, name| path.join(name)),
+                ),
+            ] {
+                config
+                    .policy
+                    .filesystem
+                    .push(semwright_policy::FilesystemGrant {
+                        name: name.into(),
+                        path,
+                        read: true,
+                        write: false,
+                    });
+            }
+            config.policy.driver_only = reserved.iter().map(|name| (*name).into()).collect();
+            confine_grants(&config, std::slice::from_ref(&private)).unwrap();
+            confine_driver_folders(&config, Some(Path::new("owner/daemon.toml")))
+                .err()
+                .map(|error| {
+                    assert_eq!(error.code, ErrorCode::PolicyDenied);
+                    error.message
+                })
+        };
+        for overlapping in ["games", "games/game", "games/game/levels"] {
+            let message = refused(overlapping, &["game"]).expect(overlapping);
+            assert!(message.contains("as \"game\""), "{message}");
+            assert!(message.ends_with("remove \"other\" in owner/daemon.toml"));
+            // Both reserved, or neither.
+            assert_eq!(refused(overlapping, &["game", "other"]), None);
+            assert_eq!(refused(overlapping, &[]), None);
+        }
+        // A name that only starts the same is another folder.
+        assert_eq!(refused("games/game-notes", &["game"]), None);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -149,6 +149,8 @@ class SeenFiles:
         self.bpy = bpy
         self.states = {}
         self.written = {}
+        # Whether the last file Blender was asked to open is the open one now; None: it did not say.
+        self.loaded = None
         self.started = False
         self.handlers = getattr(bpy.app, "handlers", None)
         self.registered = []
@@ -165,14 +167,19 @@ class SeenFiles:
                 pending[self.key(path)] = file_state(path)
 
         def after_load(path, *_):
+            self.loaded = True
             self.states = dict(pending)
             pending.clear()
+
+        def load_failed(path, *_):
+            self.loaded = False
 
         def after_save(path, *_):
             if path:
                 self.note(path)
 
-        for name, handler in (("load_pre", before_load), ("load_post", after_load), ("save_post", after_save)):
+        for name, handler in (("load_pre", before_load), ("load_post", after_load),
+                              ("load_post_fail", load_failed), ("save_post", after_save)):
             handler = self.handlers.persistent(handler)
             getattr(self.handlers, name).append(handler)
             self.registered.append((name, handler))
@@ -225,14 +232,22 @@ class SeenFiles:
         self.registered.clear()
 
 
+OPENED_WITH_PROBLEMS = (
+    "The file is open, but Blender reported problems reading it. Something in it, or in a file it "
+    "links to, may be missing or damaged. Look at what is there before saving over it, and tell the user"
+)
+
+
 class FileRefusal(CommandError):
-    """A file left as it was; `reason` is one of three fixed words."""
+    """Nothing was changed; `reason` is one of a few fixed words."""
 
     def __init__(self, reason):
         super().__init__("Conflict", {
             "changed_on_disk": "The file changed on disk after this session read it",
             "not_opened": "The file exists and is not the one open in this session",
             "exists": "The file exists and this command does not replace files it did not make",
+            "not_written": "The file could not be written",
+            "not_readable": "The file could not be read",
         }[reason])
         self.file_refusal = reason
 
@@ -520,11 +535,21 @@ class Commands:
             # and at the next save every text, image or mask that only one of its editors was using.
             filepaths = getattr(getattr(bpy.context, "preferences", None), "filepaths", None)
             windows = getattr(filepaths, "use_load_ui", True)
-            result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=windows, use_scripts=False)
-            if "FINISHED" not in result:
+            answer = {"changed": True, "path": args["path"], "use_scripts": False}
+            self.seen.loaded = None
+            try:
+                result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=windows, use_scripts=False)
+                opened = "FINISHED" in result
+            except RuntimeError as error:
+                # Blender raises this for any problem it reports, also when it did open the file.
+                if self.seen.loaded is False:
+                    raise FileRefusal("not_readable") from error
+                opened = self.seen.loaded
+                answer["warning"] = OPENED_WITH_PROBLEMS
+            if not opened:
                 raise CommandError("BackendFailed", "Open did not finish")
             self.seen.opened(target, state)
-            return {"changed": True, "path": args["path"], "use_scripts": False}
+            return answer
         raise CommandError("Unsupported", "Unimplemented host command")
 
     @contextlib.contextmanager
@@ -532,7 +557,10 @@ class Commands:
         """The scene saved under a temporary name next to `target`, removed if it is still there."""
         temporary = os.path.join(os.path.dirname(target), f".semwright-save-{secrets.token_hex(8)}.blend")
         try:
-            result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
+            try:
+                result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
+            except RuntimeError as error:
+                raise FileRefusal("not_written") from error
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Save did not finish")
             os.chmod(temporary, 0o600)

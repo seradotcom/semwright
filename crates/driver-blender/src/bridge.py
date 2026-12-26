@@ -30,11 +30,21 @@ from semwright_blender_runtime.semantic import SemanticError, SemanticStore  # n
 from semwright_blender_runtime import semantic as semantic_module  # noqa: E402
 from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa: E402
 from semwright_blender_runtime.operations import ProfessionalOperations  # noqa: E402
+from semwright_blender_runtime.parts import Parts  # noqa: E402
 
 commands = Commands(bpy, workspace)
 semantic = SemanticStore(bpy, commands.workspace.root)
 authoring = AuthoringRuntime(bpy, commands, semantic)
 operations = ProfessionalOperations(bpy, semantic)
+parts = Parts(bpy, semantic)
+
+
+@bpy.app.handlers.persistent
+def _document_opened(*_):
+    parts.document_opened()
+
+
+bpy.app.handlers.load_post.append(_document_opened)
 
 # Fixed professional operations: command -> (method, required args, optional args).
 OPERATION_COMMANDS = {
@@ -488,6 +498,10 @@ def dispatch(command, args):
         if not set(args).issubset({"detail"}):
             raise CommandError("InvalidArgument", "Semantic state accepts only detail")
         return semantic.state(args.get("detail"))
+    if command == "driver.blender.semantic.outside":
+        if set(args) != {"command", "args", "collections"}:
+            raise CommandError("InvalidArgument", "Outside check requires command, args and collections")
+        return parts.outside(args["command"], args["args"], args["collections"])
     if command == "driver.blender.semantic.objects":
         if not set(args).issubset({"root", "query", "limit", "offset"}) or "root" not in args:
             raise CommandError("InvalidArgument", "Semantic object listing requires root")
