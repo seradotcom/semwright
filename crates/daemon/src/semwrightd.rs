@@ -10,10 +10,12 @@ mod private_custody;
 mod recovery;
 mod remote_mcp;
 use clap::Parser;
+use semwright_core::project_policy::ProjectSetup;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
 use semwright_daemon::approval_dialog::DesktopDialog;
 use semwright_daemon::client_questions::{ClientQuestions, RoutedApprover};
 use semwright_daemon::console::Console;
+use semwright_daemon::safety::Safety;
 use semwright_daemon::{config, server};
 use semwright_driver_host::DriverProvider;
 use semwright_federation::{
@@ -316,11 +318,17 @@ async fn run(args: Args) -> Result<()> {
             )?))
         };
         let mut questions = None;
+        let mut safety = None;
+        let mut project_setup = None;
         let approver: Arc<dyn Approver> = if args.approval_console {
             Arc::new(Console)
         } else if args.approval_dialog {
-            let window: Arc<dyn Approver> = match DesktopDialog::validate() {
-                Ok(()) => Arc::new(DesktopDialog),
+            let window: Arc<dyn Approver> = match desktop_approver() {
+                Ok(desktop) => {
+                    safety = desktop.safety;
+                    project_setup = desktop.project_setup;
+                    desktop.approver
+                }
                 Err(error) => {
                     tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
                     Arc::new(NoApprover)
@@ -356,6 +364,9 @@ async fn run(args: Args) -> Result<()> {
             semwright_platform_services::current_user_principal()?,
         )?;
         broker.configure_project_policies(&state.join("permissions"))?;
+        if let Some(setup) = project_setup {
+            broker.configure_project_setup(setup);
+        }
         if let Some(governed) = &config.governed_blender {
             broker.configure_governed_blender(governed.clone())?;
         }
@@ -543,18 +554,25 @@ async fn run(args: Args) -> Result<()> {
             "broker ready; authorization defaults deny side effects"
         );
         #[cfg(target_os = "windows")]
-        let result = server::serve_reserved_windows_endpoint(
+        let result = server::serve_reserved_windows_endpoint_with_safety(
             endpoint,
             broker,
             questions,
+            safety,
             stop.clone(),
             max_sessions,
         )
         .await;
         #[cfg(not(target_os = "windows"))]
-        let result =
-            server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions)
-                .await;
+        let result = server::serve_with_safety(
+            &socket,
+            broker,
+            questions,
+            safety,
+            stop.clone(),
+            max_sessions,
+        )
+        .await;
         stop.cancel();
         for task in recovery_tasks {
             task.abort();
@@ -649,6 +667,43 @@ mod data_root_grant_tests {
             vec![runtime, state]
         );
     }
+}
+
+/// The broker's own approval surface. On Windows, a card that never takes focus, with a tray
+/// indicator, pause and a stop shortcut; it falls back to the modal window if the card cannot
+/// start. Elsewhere, the modal approval window.
+struct DesktopApprover {
+    approver: Arc<dyn Approver>,
+    safety: Option<Arc<Safety>>,
+    /// The surface that asks how a new project starts. Only the Windows card has one; elsewhere
+    /// a project without a policy keeps asking about each operation.
+    project_setup: Option<Arc<dyn ProjectSetup>>,
+}
+
+fn desktop_approver() -> Result<DesktopApprover> {
+    #[cfg(target_os = "windows")]
+    {
+        let safety = Arc::new(Safety::default());
+        match semwright_daemon::approval_card::windows::start(safety.clone()) {
+            Ok(card) => {
+                let card = Arc::new(card);
+                return Ok(DesktopApprover {
+                    approver: card.clone(),
+                    safety: Some(safety),
+                    project_setup: Some(card),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "approval card unavailable; using the approval window");
+            }
+        }
+    }
+    DesktopDialog::validate()?;
+    Ok(DesktopApprover {
+        approver: Arc::new(DesktopDialog),
+        safety: None,
+        project_setup: None,
+    })
 }
 
 #[cfg(test)]

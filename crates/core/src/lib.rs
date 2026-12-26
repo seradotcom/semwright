@@ -1,6 +1,7 @@
 //! The single authorization and execution authority used by every frontend.
 pub mod audit;
 mod catalog;
+mod declines;
 pub mod governed;
 mod jobs;
 mod project_graph;
@@ -423,6 +424,8 @@ pub struct Broker {
     audit: Arc<audit::Audit>,
     approver: Arc<dyn Approver>,
     grants: StdMutex<GrantStore>,
+    /// How often the owner has just said no to each session.
+    declines: StdMutex<declines::Declines>,
     plugins: Option<Arc<Host>>,
     execution_gate: RwLock<()>,
     pairing_questions: Arc<tokio::sync::Semaphore>,
@@ -487,6 +490,7 @@ impl Broker {
             registry: StdRwLock::new(catalog),
             policy,
             grants,
+            declines: StdMutex::default(),
             references: StdMutex::new(RefStore::new(Duration::from_secs(60), 65536)),
             active_calls: StdMutex::new(ActiveCallRegistry::default()),
             #[cfg(all(test, target_os = "linux"))]
@@ -901,15 +905,29 @@ impl Broker {
         );
         match choice {
             FirstRun::StartWorking => {
-                projects.confirm(&policy)?;
+                if !projects.start(&policy, true)? {
+                    self.first_run_kept(project);
+                }
+                // The session works under the policy the project has, whichever answer saved
+                // it. A proposal still waits for the owner, and binding reports it as such.
                 projects.bind(session, project, task_limit)
             }
             FirstRun::SetUp => {
-                projects.propose(&policy)?;
+                if !projects.start(&policy, false)? {
+                    self.first_run_kept(project);
+                }
                 Ok(Bound::NeedsSetup)
             }
             FirstRun::Declined => Ok(Bound::NeedsSetup),
         }
+    }
+    /// The owner answered a first-run question, but by then the project had a policy or a
+    /// proposal, and that one was kept.
+    fn first_run_kept(&self, project: &str) {
+        self.event(
+            self.core_event("project_first_run_kept_existing")
+                .with_attribute("project", json!(project)),
+        );
     }
     /// Remove a remembered rule of a project for good.
     pub fn revoke_project_rule(&self, project: &str, rule: &str) -> Result<()> {
@@ -924,16 +942,41 @@ impl Broker {
             .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?
             .suspend_rule(project, rule, reason)
     }
+    /// The session is over: undo everything it holds and close the applications only it used.
     pub fn revoke_session(&self, session: &str) {
-        let pending = {
-            let mut active = self
-                .active_calls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A revoked session cannot submit again, so its request IDs need no fence.
-            active.request_ids.remove(session);
-            active.calls.remove(session).unwrap_or_default()
-        };
+        self.release_session(session);
+        // A session that is over cannot submit again, so its request IDs need no fence.
+        self.active_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .request_ids
+            .remove(session);
+        self.for_each_driver(|driver| driver.end_user_session(session));
+    }
+    /// The person stopped the work: cancel what the session runs and take back everything it was
+    /// allowed. Its client is still there, so its applications stay open with what is not saved
+    /// in them. One that is still running a command gets a few seconds to finish, then it closes.
+    pub fn stop_session(&self, session: &str) {
+        self.release_session(session);
+        self.for_each_driver(|driver| driver.stop_user_session(session));
+    }
+    fn for_each_driver(&self, act: impl Fn(&semwright_driver_host::DriverProvider)) {
+        if let Ok(catalog) = self.registry.read() {
+            for lease in catalog.providers.values() {
+                lease.host_driver.iter().for_each(|driver| act(driver));
+            }
+        }
+    }
+    /// Cancel what the session runs and take back what it holds. This leaves its applications to
+    /// the caller, who tells the drivers after this, when all its commands are cancelled.
+    fn release_session(&self, session: &str) {
+        let pending = self
+            .active_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .calls
+            .remove(session)
+            .unwrap_or_default();
         self.first_run_questions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -948,9 +991,6 @@ impl Broker {
         if let Ok(catalog) = self.registry.read() {
             for lease in catalog.providers.values() {
                 lease.operation_gate.revoke_session(session);
-                if let Some(driver) = &lease.host_driver {
-                    driver.end_user_session(session);
-                }
             }
         }
         if let Ok(mut jobs) = self.jobs.lock() {
@@ -958,6 +998,9 @@ impl Broker {
         }
         if let Ok(mut grants) = self.grants.lock() {
             grants.revoke_session(session);
+        }
+        if let Ok(mut declines) = self.declines.lock() {
+            declines.revoke_session(session);
         }
         if let Ok(mut workflows) = self.workflows.lock() {
             workflows.revoke_session(session);
@@ -973,6 +1016,43 @@ impl Broker {
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
         }
+    }
+    /// Put one question to the owner, unless they have just said no to this session several
+    /// times in a row. Call it while holding the execution gate, so that requests waiting
+    /// behind an open question see its answer.
+    async fn ask_owner(
+        &self,
+        approval: Approval,
+        cancellation: &CancellationToken,
+        audit: &mut audit::Scope,
+    ) -> Result<ApprovalAnswer> {
+        let declines = || {
+            self.declines
+                .lock()
+                .map_err(|_| Error::new(ErrorCode::Internal, "Decline lock poisoned"))
+        };
+        let session = approval.session.clone();
+        if let Err(error) = declines()?.may_ask(&session, Instant::now()) {
+            audit.decision("deny");
+            return Err(error);
+        }
+        let shown = approval.shown.clone();
+        let answer = self.approver.approve(approval, cancellation.clone()).await;
+        audit.approval(shown.trace(&answer));
+        match answer {
+            Ok(ApprovalAnswer::Declined) => {
+                if let Some(rest) = declines()?.declined(&session, Instant::now()) {
+                    self.event(
+                        self.core_event("approval_questions_rest")
+                            .with_attribute("seconds", json!(rest.as_secs())),
+                    );
+                }
+            }
+            Ok(_) => declines()?.approved(&session),
+            // Nobody answered, so nobody said no.
+            Err(_) => {}
+        }
+        answer
     }
     /// Remember approved plugins in `path`, so each is approved once rather than after every
     /// restart. Trusted host initialization; never reachable from a command.
@@ -1049,6 +1129,15 @@ impl Broker {
             );
         }
         Ok(output)
+    }
+    /// End the active unattended run, if there is one, because the person at the computer
+    /// stopped all work. Changes then stay refused until the owner closes the run, and its
+    /// report is kept.
+    pub fn end_unattended_run(&self) -> Result<()> {
+        if self.runs()?.active() {
+            self.run_command("run.stop", &json!({}))?;
+        }
+        Ok(())
     }
     pub fn configure_governed_blender(
         &self,
@@ -2228,10 +2317,8 @@ impl Broker {
                         }
                         // Same rule as every prompt: broker I/O waits while the operator decides.
                         let prompt_gate = tokio::select! {biased; _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")), guard=self.execution_gate.write()=>guard};
-                        let shown = ApprovalShown::default();
                         let approved = self
-                            .approver
-                            .approve(
+                            .ask_owner(
                                 Approval {
                                     session: session.to_owned(),
                                     request_id: request_id.to_owned(),
@@ -2247,13 +2334,13 @@ impl Broker {
                                     remember: None,
                                     application: None,
                                     subject: None,
-                                    shown: shown.clone(),
+                                    shown: ApprovalShown::default(),
                                 },
-                                cancellation.clone(),
+                                &cancellation,
+                                audit,
                             )
                             .await;
                         drop(prompt_gate);
-                        audit.approval(shown.trace(&approved));
                         // Adoption replaces the user's file, so only the operator may approve it.
                         if approved? == ApprovalAnswer::Declined {
                             return Err(Error::new(
@@ -2631,10 +2718,8 @@ impl Broker {
                 let subject = self
                     .approval_subject(&capability.metadata, request, reference.as_ref())
                     .await;
-                let shown = ApprovalShown::default();
                 let answer = self
-                    .approver
-                    .approve(
+                    .ask_owner(
                         Approval {
                             session: session.to_owned(),
                             request_id: request_id.to_owned(),
@@ -2648,13 +2733,12 @@ impl Broker {
                             remember: decision.remember.clone(),
                             application: app_offer.clone(),
                             subject,
-                            shown: shown.clone(),
+                            shown: ApprovalShown::default(),
                         },
-                        cancellation.clone(),
+                        &cancellation,
+                        audit,
                     )
-                    .await;
-                audit.approval(shown.trace(&answer));
-                let answer = answer?;
+                    .await?;
                 if answer != ApprovalAnswer::Declined {
                     // Before anything lasting is kept from the answer.
                     still_allowed(
