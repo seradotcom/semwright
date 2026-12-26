@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The policy in force for one session.
 #[derive(Debug, Clone)]
@@ -269,6 +269,9 @@ pub fn app_label(app: &str) -> String {
 #[derive(Debug)]
 pub struct ProjectPolicies {
     store: ProjectStore,
+    /// Held from reading a policy to writing it, so a change never replaces one it did not
+    /// see. Taken before `state`, never while holding it.
+    writing: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -280,8 +283,16 @@ impl ProjectPolicies {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             store: ProjectStore::new(directory),
+            writing: Mutex::new(()),
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// The lock guards no data, so a panic while it was held leaves nothing to distrust.
+    fn writing(&self) -> MutexGuard<'_, ()> {
+        self.writing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Read access to the store, for listing and explaining. Write through this type.
@@ -427,9 +438,21 @@ impl ProjectPolicies {
         apps.into_iter().collect()
     }
 
-    /// Write a first policy as a proposal for the owner to review.
-    pub fn propose(&self, policy: &ProjectPolicy) -> Result<()> {
-        self.store.propose(policy)
+    /// Save the first policy of a project after the owner chose how it starts: confirmed, or
+    /// as a proposal to review. The project may have received a policy or a proposal while the
+    /// question waited, for example from another session that asked about it. That one stays
+    /// as it is and nothing is written. Returns whether `policy` was saved.
+    pub fn start(&self, policy: &ProjectPolicy, confirmed: bool) -> Result<bool> {
+        let _writing = self.writing();
+        if !matches!(self.store.load(&policy.id)?, Loaded::Missing) {
+            return Ok(false);
+        }
+        if confirmed {
+            self.confirm_locked(policy)?;
+        } else {
+            self.store.propose(policy)?;
+        }
+        Ok(true)
     }
 
     /// The policy `session` works under. A poisoned lock reports none, which leaves every
@@ -604,12 +627,18 @@ impl ProjectPolicies {
     /// Record `policy` as confirmed by the owner. Call only after the owner approved the
     /// listed changes on a Semwright surface; a request from a client never qualifies.
     pub fn confirm(&self, policy: &ProjectPolicy) -> Result<()> {
+        let _writing = self.writing();
+        self.confirm_locked(policy)
+    }
+
+    fn confirm_locked(&self, policy: &ProjectPolicy) -> Result<()> {
         self.store.confirm(policy)?;
         self.reload(&policy.id).map(|_| ())
     }
 
     /// Save a rule the owner chose to remember on a Semwright surface.
     pub fn remember(&self, project: &str, rule: Rule) -> Result<()> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         let running = rule
             .app
@@ -619,11 +648,12 @@ impl ProjectPolicies {
         if let Some((app, program)) = running {
             policy.tie_to_program(&app, program);
         }
-        self.confirm(&policy)
+        self.confirm_locked(&policy)
     }
 
     /// Remove a rule. The caller ends the session permissions issued under it.
     pub fn revoke_rule(&self, project: &str, rule: &str) -> Result<Rule> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         let removed = policy.revoke(rule)?;
         self.store.save_narrowing(&policy)?;
@@ -634,6 +664,7 @@ impl ProjectPolicies {
     /// Stop a rule without removing it. The caller ends the session permissions issued
     /// under it.
     pub fn suspend_rule(&self, project: &str, rule: &str, reason: &str) -> Result<()> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         policy.suspend(rule, reason)?;
         self.store.save_narrowing(&policy)?;
@@ -643,6 +674,7 @@ impl ProjectPolicies {
     /// Check the policy against the present folder, programs and integration versions, and
     /// save whatever stopped applying.
     pub fn revalidate(&self, project: &str, now: &Conditions) -> Result<Vec<Stopped>> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         let before = policy.clone();
         let stopped = policy.revalidate(now);
@@ -679,6 +711,7 @@ impl ProjectPolicies {
     /// Write the rule uses counted for `project` since its file was last written. Called when
     /// the interval has passed and when the broker stops.
     pub fn save_uses(&self, project: &str) {
+        let _writing = self.writing();
         let policy = {
             let Ok(mut state) = self.state.lock() else {
                 return;
