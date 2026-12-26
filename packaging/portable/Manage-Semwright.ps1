@@ -73,7 +73,7 @@ if ($Mode -eq 'Install') {
     $Checksums = Join-Path $Here 'SHA256SUMS'
     $Records = @(Read-Records $Checksums)
     Assert-Files $Here $Records
-    foreach ($Name in @('semwright','semwrightd','semwright-mcp','semwright-inspect','semwright-sandbox')) {
+    foreach ($Name in @('semwright','semwrightd','semwright-mcp','semwright-inspect','semwright-sandbox','semwright-godot-driver')) {
         if (@($Records | Where-Object { $_.Path -ceq "bin/$Name.exe" }).Count -ne 1) {
             throw "Missing checksummed executable: $Name"
         }

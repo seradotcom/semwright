@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
-BINS=('semwright','semwrightd','semwright-mcp','semwright-inspect','semwright-sandbox')
+BINS=('semwright','semwrightd','semwright-mcp','semwright-inspect','semwright-sandbox','semwright-godot-driver')
 def private(path):
     path.mkdir(parents=True,exist_ok=True,mode=0o700)
     m=path.lstat()
@@ -42,6 +42,6 @@ def main():
             dest=Path(name)
             if dest.is_file() and not dest.is_symlink() and hashlib.sha256(dest.read_bytes()).hexdigest()==digest:dest.unlink()
         raise
-    print('Installed five binaries in ~/.local/bin. No service, plugin, portal permission, or configuration was enabled.')
+    print(f'Installed {len(BINS)} binaries in ~/.local/bin. No service, plugin, portal permission, or configuration was enabled.')
     print('Read docs/installation.md before starting semwrightd. Existing configuration and state were untouched.')
 if __name__=='__main__':main()

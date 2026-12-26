@@ -129,13 +129,23 @@ static func inherited_from(root: Node, node: Node) -> String:
     if not (packed is PackedScene):
         return ""
     var wanted := str(root.get_path_to(node))
-    var state: SceneState = packed.get_state().get_base_scene_state()
-    while state != null:
+    var base := base_scene(packed.get_state())
+    while base != null:
+        var state := base.get_state()
         for index in range(state.get_node_count()):
             if str(state.get_node_path(index)).trim_prefix("./") == wanted:
-                return state.get_path()
-        state = state.get_base_scene_state()
+                return base.resource_path
+        base = base_scene(state)
     return ""
+
+# The scene this one inherits from, or null. The root of an inheriting scene carries it as an
+# instance in every Godot version; SceneState.get_base_scene_state() and get_path() are new in 4.5.
+static func base_scene(state: SceneState) -> PackedScene:
+    return state.get_node_instance(0) if state.get_node_count() > 0 else null
+
+static func base_state(state: SceneState) -> SceneState:
+    var base := base_scene(state)
+    return null if base == null else base.get_state()
 
 static func _held_resources(op: String, node: Node, args: Dictionary) -> Array[Resource]:
     var held: Array[Resource] = []
