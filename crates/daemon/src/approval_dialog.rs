@@ -1,6 +1,7 @@
 //! Human approval in a broker-owned desktop window. The question and the answer stay between
 //! this process and the person at the desktop: nothing is offered over IPC or MCP, so no client
 //! or agent can answer on the person's behalf.
+use crate::project_card::{APPROVE_TASK, REMEMBER, offer_note};
 use async_trait::async_trait;
 use semwright_core::{Approval, ApprovalAnswer, Approver, GrantOffer, GrantScope};
 use semwright_types::{Error, ErrorCode, PairingPrompt, Result};
@@ -8,7 +9,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// How long a question stays open before it counts as declined.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(semwright_types::APPROVAL_WAIT_SECONDS);
 pub const TITLE: &str = "Semwright approval";
 pub const APPROVE_ONCE: &str = "Approve once";
 pub const APPROVE_SESSION: &str = "Approve for this session";
@@ -21,37 +22,77 @@ const MAX_FIELD_CHARS: usize = 4096;
 pub enum Choice {
     Once,
     Session,
+    Task,
+    Remember,
     Decline,
 }
 
-/// Buttons in display order. "Approve for this session" appears only when policy offered a grant;
-/// a pairing question offers only "Connect" and "Decline".
+/// Buttons in display order. Each extra choice appears only when the broker offered it: "Approve
+/// for this task" and "Remember for this project" with a project rule, "Approve for this session"
+/// with a session grant when no task choice replaces it. A pairing question offers only
+/// "Connect" and "Decline".
 pub fn buttons(approval: &Approval) -> Vec<&'static str> {
     if approval.pairing.is_some() {
-        vec![CONNECT, DECLINE]
-    } else if approval.grant_offer.is_some() {
-        vec![APPROVE_ONCE, APPROVE_SESSION, DECLINE]
-    } else {
-        vec![APPROVE_ONCE, DECLINE]
+        return vec![CONNECT, DECLINE];
     }
+    let mut labels = vec![APPROVE_ONCE];
+    match &approval.remember {
+        Some(offer) if offer.task_available => labels.push(APPROVE_TASK),
+        _ if approval.grant_offer.is_some() => labels.push(APPROVE_SESSION),
+        _ => {}
+    }
+    if approval.remember.is_some() {
+        labels.push(REMEMBER);
+    }
+    labels.push(DECLINE);
+    labels
 }
 
 pub fn choice_for_label(label: &str) -> Choice {
     match label {
         APPROVE_ONCE | CONNECT => Choice::Once,
         APPROVE_SESSION => Choice::Session,
+        APPROVE_TASK => Choice::Task,
+        REMEMBER => Choice::Remember,
         _ => Choice::Decline,
     }
 }
 
-/// A session choice is honored only when the broker offered one, and only at command scope:
-/// the narrowest grant. Provider-wide grants remain available on the approval console.
-pub fn answer(choice: Choice, offered: bool) -> ApprovalAnswer {
+/// A choice is honored only when the broker offered it; anything else declines. A session grant
+/// is issued at command scope, the narrowest. Provider-wide grants remain available on the
+/// approval console. The broker saves or keeps only the rule it offered.
+pub fn answer(choice: Choice, approval: &Approval) -> ApprovalAnswer {
+    let task = approval
+        .remember
+        .as_ref()
+        .is_some_and(|offer| offer.task_available);
     match choice {
         Choice::Once => ApprovalAnswer::Once,
-        Choice::Session if offered => ApprovalAnswer::Session(GrantScope::Command),
-        Choice::Session | Choice::Decline => ApprovalAnswer::Declined,
+        Choice::Session if approval.grant_offer.is_some() => {
+            ApprovalAnswer::Session(GrantScope::Command)
+        }
+        Choice::Task if task => ApprovalAnswer::Task,
+        Choice::Remember if approval.remember.is_some() => ApprovalAnswer::Remember,
+        Choice::Session | Choice::Task | Choice::Remember | Choice::Decline => {
+            ApprovalAnswer::Declined
+        }
     }
+}
+
+/// The notes below the description: what each offered choice covers.
+pub fn offer_notes(approval: &Approval, labels: &[&str]) -> String {
+    let mut notes = String::new();
+    if let Some(offer) = &approval.grant_offer
+        && labels.contains(&APPROVE_SESSION)
+    {
+        notes.push_str("\n\n");
+        notes.push_str(&session_note(offer));
+    }
+    if let Some(offer) = &approval.remember {
+        notes.push_str("\n\n");
+        notes.push_str(&offer_note(offer, labels));
+    }
+    notes
 }
 
 /// Requester-controlled text is shown verbatim only for printable ASCII. Everything else,
@@ -111,10 +152,7 @@ fn describe_pairing(pairing: &PairingPrompt, backend: &str) -> (String, String) 
 /// The heading and body shown in the window.
 pub fn question(approval: &Approval) -> (String, String) {
     let (heading, mut body) = describe(approval);
-    if let Some(offer) = &approval.grant_offer {
-        body.push_str("\n\n");
-        body.push_str(&session_note(offer));
-    }
+    body.push_str(&offer_notes(approval, &platform::fit(buttons(approval))));
     body.push_str(&format!(
         "\n\nSemwright pauses its own desktop control while this window is open. Closing it, or no answer within {} minutes, declines.",
         APPROVAL_TIMEOUT.as_secs() / 60
@@ -122,7 +160,8 @@ pub fn question(approval: &Approval) -> (String, String) {
     (heading, body)
 }
 
-fn session_note(offer: &GrantOffer) -> String {
+/// What \"Approve for this session\" covers, shared by the window and the card.
+pub fn session_note(offer: &GrantOffer) -> String {
     if offer.window_capture {
         return format!(
             "\"{APPROVE_SESSION}\" lets Semwright {} without asking, for up to {} uses, {} minutes or {} minutes without use in this session. Other windows and every other action still ask.",
@@ -184,20 +223,25 @@ impl Approver for DesktopDialog {
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        let offered = approval.grant_offer.is_some();
         let (heading, body) = question(&approval);
         approval.shown.mark("window");
-        let choice = platform::ask(&heading, &body, &buttons(&approval), &cancellation).await?;
+        let labels = platform::fit(buttons(&approval));
+        let choice = platform::ask(&heading, &body, &labels, &cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        Ok(answer(choice, offered))
+        Ok(answer(choice, &approval))
     }
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
+
+    /// The task dialog shows every offered button.
+    pub fn fit(labels: Vec<&'static str>) -> Vec<&'static str> {
+        labels
+    }
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -248,12 +292,24 @@ mod platform {
 mod platform {
     use super::*;
 
+    /// `display dialog` shows at most three buttons. With a project rule offered, the task or
+    /// session choice gives way to "Remember for this project".
+    pub fn fit(labels: Vec<&'static str>) -> Vec<&'static str> {
+        if labels.len() <= 3 {
+            return labels;
+        }
+        labels
+            .into_iter()
+            .filter(|label| *label != APPROVE_TASK && *label != APPROVE_SESSION)
+            .collect()
+    }
+
     const OSASCRIPT: &str = "/usr/bin/osascript";
     /// The question arrives as arguments, never as script text, so no requester-controlled
     /// value is parsed as AppleScript. Cancel (Escape) and the timeout raise or report decline.
     const SCRIPT: [&str; 6] = [
         "on run argv",
-        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 4 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after 120",
+        "set answer to display dialog (item 3 of argv) with title (item 1 of argv) buttons (items 4 thru -1 of argv) default button \"Decline\" cancel button \"Decline\" with icon caution giving up after 300",
         "if gave up of answer then return \"\"",
         "return button returned of answer",
         "end run",
@@ -301,6 +357,11 @@ mod platform {
 mod platform {
     use super::*;
 
+    /// zenity shows every offered button: the first as OK, the others as extra buttons.
+    pub fn fit(labels: Vec<&'static str>) -> Vec<&'static str> {
+        labels
+    }
+
     /// Fixed system locations only: a program earlier on PATH must not be able to answer.
     const ZENITY: [&str; 2] = ["/usr/bin/zenity", "/bin/zenity"];
     /// zenity exits with 5 when its own timeout elapses.
@@ -347,8 +408,8 @@ mod platform {
             ))
             .arg(format!("--cancel-label={DECLINE}"))
             .arg(format!("--timeout={}", APPROVAL_TIMEOUT.as_secs()));
-        if labels.contains(&APPROVE_SESSION) {
-            command.arg(format!("--extra-button={APPROVE_SESSION}"));
+        for label in labels.iter().skip(1).filter(|label| **label != DECLINE) {
+            command.arg(format!("--extra-button={label}"));
         }
         let output = run(command, cancellation).await?;
         zenity_choice(
@@ -362,7 +423,7 @@ mod platform {
         match code {
             Some(0) => Ok(Choice::Once),
             Some(ZENITY_TIMEOUT) => Err(expired()),
-            Some(1) if stdout.trim() == APPROVE_SESSION => Ok(Choice::Session),
+            Some(1) if !stdout.trim().is_empty() => Ok(choice_for_label(stdout.trim())),
             _ => Ok(Choice::Decline),
         }
     }
@@ -371,6 +432,10 @@ mod platform {
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::*;
+
+    pub fn fit(labels: Vec<&'static str>) -> Vec<&'static str> {
+        labels
+    }
 
     pub fn validate() -> Result<()> {
         Err(Error::unavailable(
@@ -430,6 +495,8 @@ mod tests {
             escalation: None,
             pairing: None,
             remember: None,
+            application: None,
+            subject: None,
             shown: Default::default(),
         }
     }
@@ -465,15 +532,106 @@ mod tests {
         }
     }
 
+    fn remember_offer(task_available: bool) -> semwright_core::project_policy::RememberOffer {
+        use semwright_policy::{Effect, Guarantee, ProjectRequest, Rule};
+        let effects = std::collections::BTreeSet::from([Effect::CreateFile, Effect::Export]);
+        let request = ProjectRequest {
+            command: "driver.blender.export.gltf",
+            risk: Risk::MutatingReversible,
+            app: Some("blender"),
+            provider: "driver:blender",
+            provider_version: Some("1.1.0"),
+            typed: true,
+            path: Some("outputs/robot.glb"),
+            effects: &effects,
+        };
+        semwright_core::project_policy::RememberOffer {
+            project: "robot-game".into(),
+            project_name: "RobotGame".into(),
+            rule: Rule::from_request(&request, "r1", "approval card", 1).unwrap(),
+            guarantee: Guarantee::TypedOperation,
+            task_available,
+        }
+    }
+
+    fn remembering(task_available: bool) -> Approval {
+        Approval {
+            command: "driver.blender.export.gltf".into(),
+            risk: Risk::MutatingReversible,
+            remember: Some(remember_offer(task_available)),
+            ..approval(Some(offer()))
+        }
+    }
+
     #[test]
-    fn session_is_only_granted_when_offered_and_only_for_the_command() {
-        assert_eq!(answer(Choice::Once, false), ApprovalAnswer::Once);
-        assert_eq!(answer(Choice::Decline, true), ApprovalAnswer::Declined);
-        assert_eq!(answer(Choice::Session, false), ApprovalAnswer::Declined);
+    fn each_choice_is_honored_only_when_offered() {
+        let plain = approval(None);
+        let session = approval(Some(offer()));
+        assert_eq!(answer(Choice::Once, &plain), ApprovalAnswer::Once);
+        assert_eq!(answer(Choice::Decline, &session), ApprovalAnswer::Declined);
+        assert_eq!(answer(Choice::Session, &plain), ApprovalAnswer::Declined);
         assert_eq!(
-            answer(Choice::Session, true),
+            answer(Choice::Session, &session),
             ApprovalAnswer::Session(GrantScope::Command)
         );
+        assert_eq!(answer(Choice::Task, &session), ApprovalAnswer::Declined);
+        assert_eq!(answer(Choice::Remember, &session), ApprovalAnswer::Declined);
+        assert_eq!(
+            answer(Choice::Task, &remembering(false)),
+            ApprovalAnswer::Declined
+        );
+        assert_eq!(
+            answer(Choice::Task, &remembering(true)),
+            ApprovalAnswer::Task
+        );
+        assert_eq!(
+            answer(Choice::Remember, &remembering(false)),
+            ApprovalAnswer::Remember
+        );
+    }
+
+    #[test]
+    fn a_rule_offer_adds_remember_and_the_task_choice_replaces_the_session_one() {
+        assert_eq!(
+            buttons(&remembering(false)),
+            vec![APPROVE_ONCE, APPROVE_SESSION, REMEMBER, DECLINE]
+        );
+        assert_eq!(
+            buttons(&remembering(true)),
+            vec![APPROVE_ONCE, APPROVE_TASK, REMEMBER, DECLINE]
+        );
+        let labels = buttons(&remembering(true));
+        let (decline, others) = labels.split_last().unwrap();
+        assert_eq!(*decline, DECLINE);
+        for label in others {
+            assert_ne!(choice_for_label(label), Choice::Decline, "{label}");
+        }
+    }
+
+    #[test]
+    fn the_question_shows_the_exact_rule_that_remember_saves() {
+        let question = remembering(true);
+        let offer = question.remember.clone().unwrap();
+        let (_, body) = question_text(&question);
+        assert!(body.contains(&offer.rule.describe()));
+        assert!(body.contains("Typed operation"));
+        assert!(body.contains(APPROVE_TASK));
+        // The task choice replaced the session one, so its note is not shown.
+        assert!(!body.contains(APPROVE_SESSION));
+    }
+
+    #[test]
+    fn the_question_explains_only_the_choices_it_shows() {
+        // The macOS dialog has room for three buttons and leaves the task choice out.
+        let notes = offer_notes(&remembering(true), &[APPROVE_ONCE, REMEMBER, DECLINE]);
+        assert!(notes.contains(REMEMBER));
+        assert!(!notes.contains(APPROVE_TASK));
+    }
+
+    fn question_text(approval: &Approval) -> (String, String) {
+        let (heading, mut body) = describe(approval);
+        body.push_str(&offer_notes(approval, &buttons(approval)));
+        (heading, body)
     }
 
     #[test]

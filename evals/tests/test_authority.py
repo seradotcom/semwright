@@ -81,6 +81,12 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(measures["unneeded_authority"]["requests_under_inherited_grants"], 2)
         self.assertEqual(measures["human_interventions"]["count"], 1)
 
+    def test_selects_by_request_id_and_sequence(self):
+        chosen = authority.select(task_records(), request_ids={"r5", "r6", "r9"})
+        self.assertEqual([record["sequence"] for record in chosen], [5, 6, 9])
+        chosen = authority.select(task_records(), [TAG], since_sequence=5, until_sequence=6)
+        self.assertEqual(authority.measure(chosen)["unneeded_authority"]["session_grants_unused"], ["g-idle"])
+
     def test_rejects_bad_tags_and_unknown_answers(self):
         with self.assertRaises(ValueError):
             authority.select(task_records(), ["session-a"])

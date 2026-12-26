@@ -91,6 +91,10 @@ pub trait Provider: Send + Sync {
     fn closed(&self) -> Option<CancellationToken> {
         None
     }
+    /// The broker ended this connection's use, for example because it refused a new
+    /// capability list. A provider whose owner can connect again closes itself here;
+    /// otherwise it would stay mounted but unusable. Must not block.
+    fn invalidated(&self) {}
     /// Optional backend-owned reduction for `ui.find`. The broker remains authoritative:
     /// it materializes references and reapplies the portable selector to every candidate.
     async fn find_ui_candidates(
@@ -137,11 +141,28 @@ pub trait Provider: Send + Sync {
     ) -> Result<Option<semwright_types::AppIdentity>> {
         Ok(None)
     }
+    /// See [`Backend::app_named`].
+    async fn app_named(&self, _app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        Ok(None)
+    }
+    /// See [`Backend::app_run`].
+    async fn app_run(&self, _app: &str) -> Result<Option<crate::AppRun>> {
+        Ok(None)
+    }
     /// See [`Backend::ui_action_target`].
     async fn ui_action_target(
         &self,
         _target: &NativeTarget,
     ) -> Result<Option<crate::UiActionTarget>> {
+        Ok(None)
+    }
+    /// See [`Backend::existing_file`].
+    async fn existing_file(
+        &self,
+        _ctx: &Context,
+        _command: &str,
+        _args: &Value,
+    ) -> Result<Option<crate::ExistingFile>> {
         Ok(None)
     }
     async fn is_focused(&self, _target: &NativeTarget) -> Result<bool> {
@@ -244,11 +265,25 @@ impl Provider for NativeProvider {
     ) -> Result<Option<semwright_types::AppIdentity>> {
         self.backend.app_identity(target).await
     }
+    async fn app_named(&self, app: &str) -> Result<Option<semwright_types::AppIdentity>> {
+        self.backend.app_named(app).await
+    }
+    async fn app_run(&self, app: &str) -> Result<Option<crate::AppRun>> {
+        self.backend.app_run(app).await
+    }
     async fn ui_action_target(
         &self,
         target: &NativeTarget,
     ) -> Result<Option<crate::UiActionTarget>> {
         self.backend.ui_action_target(target).await
+    }
+    async fn existing_file(
+        &self,
+        ctx: &Context,
+        command: &str,
+        args: &Value,
+    ) -> Result<Option<crate::ExistingFile>> {
+        self.backend.existing_file(ctx, command, args).await
     }
     async fn is_focused(&self, target: &NativeTarget) -> Result<bool> {
         self.backend.is_focused(target).await

@@ -1,4 +1,5 @@
 name: Godot driver integration
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -9,6 +10,8 @@ on:
     paths:
       - "crates/driver-godot/**"
       - "integrations/godot/**"
+      - "crates/cli/src/godot.rs"
+      - "crates/cli/src/godot/**"
       - "crates/driver-sdk/**"
       - "crates/driver-host/**"
       - "crates/plugin-host/**"
@@ -17,9 +20,12 @@ on:
       - "scripts/dev/ci-driver-bwrap-profile.sh"
       - ".github/workflows/godot-integration.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/driver-godot/**"
       - "integrations/godot/**"
+      - "crates/cli/src/godot.rs"
+      - "crates/cli/src/godot/**"
       - "crates/driver-sdk/**"
       - "crates/driver-host/**"
       - "crates/plugin-host/**"
@@ -31,7 +37,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: godot-${{ github.ref }}-${{ github.event_name }}
+  group: godot-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0
@@ -40,7 +46,7 @@ env:
 
 jobs:
   conformance:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -80,9 +86,9 @@ jobs:
           retention-days: 14
 
   real-godot:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
@@ -91,19 +97,24 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           key: godot-real
-      - name: Install pinned Godot 4.7.2
+      - name: Install pinned Godot 4.7.2 and 4.8
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/godot" verification/godot-real-ci
-          curl -fL --retry 4 --retry-delay 2 \
-            "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip" \
-            -o "$RUNNER_TEMP/godot.zip"
-          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
-          GODOT="$RUNNER_TEMP/godot/Godot_v4.7.2-stable_linux.x86_64"
-          echo "8d106cbe6144c2dc7e881d61d2429c1a8a76e6b22ef48bd5e48dcf934953f71e  $GODOT" | sha256sum -c -
-          "$GODOT" --version | tee verification/godot-real-ci/godot-version.log
-          echo "GODOT_BIN=$GODOT" >> "$GITHUB_ENV"
-      - name: Native readback and scene-only save contracts
+          install_godot() {
+            local version=$1 sha256=$2 name="Godot_v$1-stable_linux.x86_64"
+            curl -fL --retry 4 --retry-delay 2 \
+              "https://github.com/godotengine/godot-builds/releases/download/${version}-stable/${name}.zip" \
+              -o "$RUNNER_TEMP/godot.zip"
+            unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+            echo "$sha256  $RUNNER_TEMP/godot/$name" | sha256sum -c -
+            "$RUNNER_TEMP/godot/$name" --version | tee -a verification/godot-real-ci/godot-version.log
+          }
+          install_godot 4.7.2 8d106cbe6144c2dc7e881d61d2429c1a8a76e6b22ef48bd5e48dcf934953f71e
+          install_godot 4.8 282e94c68452b889e85f8ce42bc08ddc3bab8fce0633c567ddd4856c02e1942a
+          echo "GODOT_BIN=$RUNNER_TEMP/godot/Godot_v4.7.2-stable_linux.x86_64" >> "$GITHUB_ENV"
+          echo "GODOT_4_8_BIN=$RUNNER_TEMP/godot/Godot_v4.8-stable_linux.x86_64" >> "$GITHUB_ENV"
+      - name: Native readback, scene-only save, persistence and lost settings contracts
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/godot-native-contracts"
@@ -111,14 +122,29 @@ jobs:
           cp -R integrations/godot/addons/semwright "$fixture/addons/"
           cp integrations/godot/tests/*_contract.gd "$fixture/tests/"
           printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Native Contracts"' > "$fixture/project.godot"
-          for contract in readback scene_save; do
-            log="verification/godot-real-ci/${contract}-contract.log"
-            timeout 90 "$GODOT_BIN" --headless --path "$fixture" \
-              --script "res://tests/${contract}_contract.gd" 2>&1 | tee "$log"
-            grep -q "^${contract^^}_FIXTURE_TESTS PASS:" "$log"
-            if grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" "$log"; then
-              exit 1
-            fi
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            for contract in readback scene_save persistence lost_settings; do
+              log="verification/godot-real-ci/${contract}-contract-$(basename "$godot").log"
+              timeout 90 "$godot" --headless --path "$fixture" \
+                --script "res://tests/${contract}_contract.gd" 2>&1 | tee "$log"
+              grep -q "^${contract^^}_FIXTURE_TESTS PASS:" "$log"
+              if grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" "$log"; then
+                exit 1
+              fi
+            done
+          done
+      - name: Scene-only save in the open editor
+        run: |
+          set -euo pipefail
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            fixture="$(mktemp -d "$RUNNER_TEMP/godot-scene-save-editor.XXXXXX")"
+            mkdir -p "$fixture/addons"
+            cp -R integrations/godot/addons/semwright integrations/godot/tests/scene_save_editor "$fixture/addons/"
+            printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Scene Save"' \
+              '[editor_plugins]' 'enabled=PackedStringArray("res://addons/scene_save_editor/plugin.cfg")' > "$fixture/project.godot"
+            log="verification/godot-real-ci/scene-save-editor-$(basename "$godot").log"
+            timeout 90 "$godot" --headless --editor --path "$fixture" 2>&1 | tee "$log"
+            grep -q "^SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS:" "$log"
           done
       - name: Adoption protection contract with a real GDExtension
         run: |
@@ -148,16 +174,110 @@ jobs:
           python3 -m py_compile crates/driver-godot/tools/e2e_real.py
       - name: Real Godot semantic acceptance
         env:
-          SEMWRIGHT_TEST_GODOT_BIN: ${{ env.GODOT_BIN }}
-          SEMWRIGHT_GODOT_TRACE: ${{ github.workspace }}/verification/godot-real-ci/godot-real-trace.json
           BIN_DIR: ${{ github.workspace }}/target/debug
         run: |
           set -o pipefail
-          python3 -u crates/driver-godot/tools/e2e_real.py 2>&1 | tee verification/godot-real-ci/godot-real-e2e.log
-          ! grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" verification/godot-real-ci/godot-real-trace.json
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            name="$(basename "$godot")"
+            trace="$GITHUB_WORKSPACE/verification/godot-real-ci/godot-real-trace-$name.json"
+            SEMWRIGHT_TEST_GODOT_BIN="$godot" SEMWRIGHT_GODOT_TRACE="$trace" \
+              python3 -u crates/driver-godot/tools/e2e_real.py 2>&1 \
+              | tee "verification/godot-real-ci/godot-real-e2e-$name.log"
+            if grep -E "ERROR:|SCRIPT ERROR:|Parse Error:" "$trace"; then
+              exit 1
+            fi
+          done
+      - name: Connect and disconnect an existing project
+        env:
+          BIN_DIR: ${{ github.workspace }}/target/debug
+        run: |
+          set -o pipefail
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev
+          bash scripts/dev/ci-driver-bwrap-profile.sh verification/godot-real-ci/sandbox-setup.log
+          cargo build --locked \
+            -p semwright-cli --bin semwright \
+            -p semwright-daemon --bin semwrightd \
+            -p semwright-plugin-host --bin semwright-sandbox 2>&1 | tee verification/godot-real-ci/connect-build.log
+          for godot in "$GODOT_BIN" "$GODOT_4_8_BIN"; do
+            SEMWRIGHT_TEST_GODOT_BIN="$godot" python3 -u crates/driver-godot/tools/connect_real.py 2>&1 \
+              | tee "verification/godot-real-ci/godot-connect-$(basename "$godot").log"
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
           name: godot-real-evidence
           path: verification/godot-real-ci
+          retention-days: 14
+
+  # Windows has no certified Godot suite yet. This is the one path that owners use there.
+  windows-connect:
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      # The commands hash the 180 MB godot.exe more than once.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: godot-windows-connect
+      - name: Install pinned Godot 4.7.2
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -m "$RUNNER_TEMP")
+          mkdir -p "$temp/godot" verification/godot-windows-ci
+          name="Godot_v4.7.2-stable_win64.exe"
+          curl -fL --retry 4 --retry-delay 2 \
+            "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/$name.zip" \
+            -o "$temp/godot.zip"
+          echo "731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953  $temp/godot.zip" | sha256sum -c -
+          7z x -y -o"$temp/godot" "$temp/godot.zip" > /dev/null
+          echo "SEMWRIGHT_TEST_GODOT_BIN=$temp/godot/$name" >> "$GITHUB_ENV"
+      - name: Godot command tests
+        run: cargo test --locked -p semwright-cli --lib godot
+      - name: Build the installed programs
+        # One run tells about the tests and about the real connection. The feature makes the
+        # Host log a driver's own error, which the installed programs keep to themselves.
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo build --locked
+          -p semwright-cli --bin semwright
+          -p semwright-daemon --bin semwrightd
+          -p semwright-driver-godot --bin semwright-godot-driver
+          -p semwright-plugin-host --bin semwright-sandbox
+          --features semwright-driver-host/tool-failure-diagnostics
+      - name: Connect and disconnect an existing project
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python -u crates/driver-godot/tools/connect_real.py 2>&1 \
+            | tee verification/godot-windows-ci/godot-connect.log
+      - name: Scene-only save in the open editor
+        # Windows cannot replace a scene file that another program holds.
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          fixture="$(cygpath -m "$RUNNER_TEMP")/godot-scene-save-editor"
+          mkdir -p "$fixture/addons"
+          cp -R integrations/godot/addons/semwright integrations/godot/tests/scene_save_editor "$fixture/addons/"
+          printf '%s\n' 'config_version=5' '[application]' 'config/name="Semwright Scene Save"' \
+            '[editor_plugins]' 'enabled=PackedStringArray("res://addons/scene_save_editor/plugin.cfg")' > "$fixture/project.godot"
+          log="$(cygpath -m "$PWD")/verification/godot-windows-ci/scene-save-editor.log"
+          # godot.exe is not a console program, so its output comes from its log file.
+          status=0
+          timeout 120 "$SEMWRIGHT_TEST_GODOT_BIN" --headless --editor --path "$fixture" --log-file "$log" || status=$?
+          cat "$log"
+          test "$status" -eq 0
+          grep -q "^SCENE_SAVE_EDITOR_FIXTURE_TESTS PASS:" "$log"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: godot-windows-connect-evidence
+          path: verification/godot-windows-ci
           retention-days: 14

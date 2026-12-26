@@ -190,5 +190,21 @@ assert bpy.data.objects["Boat"].hide_render
 limited = store.adoption(2)
 assert len(limited["entries"]) == 2 and limited["omitted"] == limited["summary"]["entries"] - 2
 assert all(entry["coverage"] == "opaque" for entry in limited["entries"])
+assert limited["next_offset"] == 2
+rest = store.adoption(4096, limited["next_offset"])
+assert rest["next_offset"] is None and rest["omitted"] == 0
+assert len(rest["entries"]) == limited["summary"]["entries"] - 2
+
+# A file with thousands of datablocks is mapped in pages that fit the driver frame.
+for index in range(4000):
+    bpy.data.materials.new(f"Material for part {index:05d}")
+paths, offset = set(), 0
+while offset is not None:
+    page = store.adoption(4096, offset)
+    assert len(json.dumps(page, separators=(",", ":")).encode()) < 1_048_576 - 8192
+    paths.update(entry["path"] for entry in page["entries"])
+    assert page["next_offset"] is None or page["next_offset"] > offset
+    offset = page["next_offset"]
+assert len(paths) == page["summary"]["entries"] > 4000
 
 print("ADOPTION_ORACLE PASS", json.dumps(adoption["summary"]))

@@ -15,6 +15,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/long_film.rs"]
+mod long_film;
+
 fn digest(path: &Path) -> String {
     hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
 }
@@ -495,6 +498,116 @@ async fn sequence_ref(
     )
     .await?;
     Ok(page_ref(&sequences, "Main"))
+}
+
+/// A film too long to keep every decoded frame: the report keeps a digest per
+/// frame and 16 sampled PNGs, and the custody record describes those 16.
+async fn live_long_film(
+    originals: &AudioLiveOriginals,
+    provider: &DriverProvider,
+    capabilities: &[semwright_backend_api::ProvidedCapability],
+    output: &Path,
+) -> AudioLiveResult<()> {
+    const FRAMES: u64 = 500;
+    const NAME: &str = "long-video-only.mkv";
+    let made = call(
+        originals,
+        provider,
+        capabilities,
+        "driver.mlt-video.project.create",
+        json!({"profile":{"width":160,"height":90,"fps_num":25,"fps_den":1,
+            "progressive":true,"sample_aspect_num":1,"sample_aspect_den":1,
+            "display_aspect_num":16,"display_aspect_den":9,"colorspace":709,"audio_channels":2}}),
+    )
+    .await?;
+    let mut project = made["project"].as_str().unwrap().to_owned();
+    let mut revision = made["revision"].as_str().unwrap().to_owned();
+    for step in ["sequence", "asset", "track", "clip"] {
+        let (name, args) = match step {
+            "sequence" => (
+                "driver.mlt-video.sequence.create",
+                json!({"project":project,"expected_revision":revision,"name":"Main"}),
+            ),
+            "asset" => (
+                "driver.mlt-video.asset.import",
+                json!({"project":project,"expected_revision":revision,"kind":"file",
+                    "name":"Long Video","root":"media","path":"long-source.mkv"}),
+            ),
+            "track" => {
+                let sequence = sequence_ref(originals, provider, capabilities, &project).await?;
+                (
+                    "driver.mlt-video.track.create",
+                    json!({"project":project,"expected_revision":revision,"sequence":sequence,
+                        "name":"Long Track","kind":"video"}),
+                )
+            }
+            _ => {
+                let sequence = sequence_ref(originals, provider, capabilities, &project).await?;
+                let assets = call(
+                    originals,
+                    provider,
+                    capabilities,
+                    "driver.mlt-video.asset.list",
+                    json!({"project":project,"limit":100}),
+                )
+                .await?;
+                let tracks = call(
+                    originals,
+                    provider,
+                    capabilities,
+                    "driver.mlt-video.track.list",
+                    json!({"project":project,"sequence":sequence,"limit":100}),
+                )
+                .await?;
+                (
+                    "driver.mlt-video.clip.insert",
+                    json!({"project":project,"expected_revision":revision,"sequence":sequence,
+                        "track":page_ref(&tracks,"Long Track"),"asset":page_ref(&assets,"Long Video"),
+                        "start":0,"source_in":0,"source_out":FRAMES,"name":"Long Clip"}),
+                )
+            }
+        };
+        let value = call(originals, provider, capabilities, name, args).await?;
+        project = value["project"].as_str().unwrap().to_owned();
+        revision = value["resulting_revision"].as_str().unwrap().to_owned();
+    }
+    let sequence = sequence_ref(originals, provider, capabilities, &project).await?;
+    let started = call(
+        originals,
+        provider,
+        capabilities,
+        "driver.mlt-video.render.start",
+        json!({"project":project,"expected_revision":revision,"sequence":sequence,
+            "profile":"lossless-video-only","output":NAME}),
+    )
+    .await?;
+    let job = started["job"].as_str().unwrap();
+    let terminal = loop {
+        let status = call(
+            originals,
+            provider,
+            capabilities,
+            "driver.mlt-video.render.status",
+            json!({"job":job}),
+        )
+        .await?;
+        match status["state"].as_str().unwrap() {
+            "succeeded" | "failed" | "cancelled" | "unknown" => break status,
+            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    };
+    assert_eq!(terminal["state"], "succeeded", "Long film: {terminal:#}");
+    let result = call(
+        originals,
+        provider,
+        capabilities,
+        "driver.mlt-video.render.result",
+        json!({"job":job}),
+    )
+    .await?;
+    assert_eq!(result["media"]["frames"], FRAMES);
+    long_film::check(output, NAME, FRAMES);
+    Ok(())
 }
 
 // This selects a private test destination created by the external custodian.
@@ -1109,7 +1222,7 @@ fn audio_live_tool_stream(
     (Some(bytes), observed, error)
 }
 
-// Instrument the eight closed fixture/oracle Command objects, including the
+// Instrument the closed fixture/oracle Command objects, including the
 // distinct-stereo tail regression. Every process is spawned at most once,
 // with original bytes written directly to exclusive owner files.
 // This does not add a runtime executor, sandbox, decoder, timeout or retry.
@@ -1124,6 +1237,7 @@ fn audio_live_command(
     audio_live_require(
         [
             "fixture-h264",
+            "fixture-long",
             "fixture-sync-markers",
             "fixture-motion-frames",
             "fixture-caption-overlay",
@@ -2473,6 +2587,7 @@ fn motion_live_manifest(executable: PathBuf, node_sha256: String) -> Manifest {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }],
         network: false,
         nvidia_gpu: false,
@@ -3429,6 +3544,32 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
         &fixtures.join("sine.wav"),
         &media.path().join("sine.wav"),
     )?;
+    let long_source = media.path().join("long-source.mkv");
+    let status = audio_live_command(
+        &audio_originals,
+        "fixture-long",
+        Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x90:r=25",
+                "-frames:v",
+                "500",
+                "-c:v",
+                "ffv1",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+            ])
+            .arg(&long_source),
+    )?
+    .status;
+    assert!(status.success(), "failed to create the long input fixture");
     let h264_source = media.path().join("h264-source.mp4");
     let status = audio_live_command(
         &audio_originals,
@@ -3685,6 +3826,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec!["melt".into(), "ffprobe".into(), "ffmpeg".into()],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "melt-root".into(),
@@ -3695,6 +3837,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "ffprobe-root".into(),
@@ -3705,6 +3848,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
             DriverToolMount {
                 root: "ffmpeg-root".into(),
@@ -3715,6 +3859,7 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
                 dependencies: vec![],
                 nvidia_gpu: false,
                 resources: None,
+                windows_lpac: Vec::new(),
             },
         ],
         network: false,
@@ -4628,6 +4773,14 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
         assert_eq!(checked_streams[0]["codec_type"], "video");
         assert_eq!(checked_streams[0]["codec_name"], "ffv1");
         assert_eq!(checked_streams[0]["nb_read_frames"], "50");
+
+        live_long_film(
+            &audio_originals,
+            provider.as_ref(),
+            &capabilities,
+            output.path(),
+        )
+        .await?;
 
         // Exercise the same curated H.264 consumer used by the launch film in a
         // separate project born at 1920x1080/30. Reprofiling the earlier 160x90/25

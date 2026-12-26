@@ -5,8 +5,8 @@
 //! operator invocation.
 use async_trait::async_trait;
 use semwright_driver_sdk::{
-    Capability, Driver, DriverExecutionContext, DriverInterfaces, RuntimeToolArg, RuntimeToolCwd,
-    RuntimeToolSession, descriptor_digest, serve,
+    Capability, Driver, DriverExecutionContext, DriverInterfaces, MAX_TOOL_SESSION_IDLE,
+    RuntimeToolArg, RuntimeToolCwd, RuntimeToolSession, descriptor_digest, serve,
 };
 use semwright_types::{CommandDescriptor, Error, ErrorCode, Idempotency, Result, Risk};
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use std::{
 
 mod authoring_runtime;
 
-use semwright_driver_blender::effect;
+use semwright_driver_blender::{BLENDER_STARTUP_LIMIT, effect};
 
 const DRIVER_ID: &str = "blender";
 const DRIVER_SCOPE: &str = "driver:blender";
@@ -28,9 +28,8 @@ const SCRATCH_MOUNT: &str = "scratch";
 const FONT_CONFIG_MOUNT: &str = "font-config";
 const BLENDER_TOOL: &str = "blender";
 const SESSION_RUNNER_TOOL: &str = "blender-session-runner";
-const MAX_DRIVER_SESSIONS: usize = 2;
 /// Blender release series this sandboxed driver verifies end to end in CI. The driver runs on Linux
-/// only; macOS and Windows evidence for these series comes from the add-on bridge, not this driver.
+/// and Windows; `docs/blender/SEMANTIC_COMPLETENESS.md` says which evidence each system has.
 const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
 /// Oldest Blender the driver starts against. Newer uncertified versions start too, with operation
 /// families gated by the runtime feature probe instead of a fixed version list.
@@ -91,6 +90,20 @@ fn curated_capabilities() -> Result<Vec<Capability>> {
         descriptor.name = format!("driver.{}", descriptor.name);
         descriptor.requires = vec![DRIVER_SCOPE.into()];
         descriptor.backends = vec![DRIVER_SCOPE.into()];
+        // The add-on opens over the scene a person may be working on, and saves what they have not
+        // saved in it. This Blender belongs to the session alone, so opening can only replace what
+        // the session itself did not save, and saving only writes what the session did.
+        if descriptor.name == "driver.blender.file.open" {
+            descriptor.description = "Open a workspace .blend in this session's own Blender, without scripts. Unsaved changes of the session are discarded.".into();
+        }
+        if matches!(
+            descriptor.name.as_str(),
+            "driver.blender.file.open" | "driver.blender.file.save_current"
+        ) {
+            descriptor.risk = Risk::Mutating;
+            descriptor.idempotency = Idempotency::Idempotent;
+            descriptor.interactive_consent = false;
+        }
         let object_type = descriptor
             .name
             .split('.')
@@ -105,7 +118,9 @@ fn curated_capabilities() -> Result<Vec<Capability>> {
             .unwrap_or_default();
         let mut tags = vec!["blender".into(), "native".into(), "curated".into()];
         match descriptor.name.as_str() {
-            "driver.blender.file.save" | "driver.blender.export.glb" => {
+            "driver.blender.file.save"
+            | "driver.blender.file.save_current"
+            | "driver.blender.export.glb" => {
                 tags.push(semwright_driver_sdk::artifact_output_tag("model/3d")?)
             }
             "driver.blender.render" => {
@@ -326,6 +341,15 @@ fn semantic_root_schema() -> Value {
     json!({"type":"string","enum":["actions","annotations","armatures","brushes","cache_files","cameras","collections","curves","fonts","grease_pencils","grease_pencils_v3","hair_curves","images","lattices","lights","lightprobes","linestyles","masks","materials","meshes","metaballs","movieclips","node_groups","objects","paint_curves","palettes","particles","pointclouds","scenes","shape_keys","sounds","speakers","textures","volumes","worlds"]})
 }
 
+/// Roots a state snapshot reads: the semantic roots, plus roots it compares by content only.
+fn state_root_schema() -> Value {
+    let mut schema = semantic_root_schema();
+    if let Some(roots) = schema["enum"].as_array_mut() {
+        roots.push(json!("texts"));
+    }
+    schema
+}
+
 fn semantic_value_schema() -> Value {
     // JSON Schema integer is a subset of number (e.g. 1.0 validates as both).
     // Use anyOf so ordinary Blender float/vector values are not rejected by
@@ -385,7 +409,7 @@ fn semantic_descriptor(
 fn semantic_state_capability(value: &Value) -> Capability {
     let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
     let name = json!({"type":"string","minLength":1,"maxLength":256});
-    let identity = json!({"type":"object","properties":{"root":semantic_root_schema(),"name":name.clone()},"required":["root","name"],"additionalProperties":false});
+    let identity = json!({"type":"object","properties":{"root":state_root_schema(),"name":name.clone()},"required":["root","name"],"additionalProperties":false});
     let target = json!({"anyOf":[{"type":"null"},{"const":"external"},identity.clone()]});
     let property_id =
         json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"});
@@ -396,22 +420,23 @@ fn semantic_state_capability(value: &Value) -> Capability {
             "detail":{"type":"array","maxItems":8,"items":identity.clone()}
         },"additionalProperties":false}),
         json!({"type":"object","properties":{
-            "schema":{"const":"blender-semantic-state/v1"},
+            "schema":{"const":"blender-semantic-state/v2"},
             "blender_version":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":99}},
             "generation":{"type":"integer","minimum":1},
             "complete":{"type":"boolean"},
             "ids":{"type":"array","maxItems":1024,"items":{"type":"object","properties":{
-                "root":semantic_root_schema(),"name":name.clone(),"rna_type":{"type":"string","maxLength":256},
+                "root":state_root_schema(),"name":name.clone(),"rna_type":{"type":"string","maxLength":256},
                 "values":digest.clone(),"relations":digest.clone(),"content":digest.clone(),"complete":{"type":"boolean"}
             },"required":["root","name","rna_type","values","relations","content","complete"],"additionalProperties":false}},
             "details":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
-                "root":semantic_root_schema(),"name":name,
+                "root":state_root_schema(),"name":name,
                 "properties":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":value.clone()},
                 "pointers":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"target":target,"writable":{"type":"boolean"}},"required":["target","writable"],"additionalProperties":false}},
                 "collections":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"members":{"type":"array","maxItems":4096,"items":{"anyOf":[{"const":"external"},identity]}},"linkable":{"type":"boolean"}},"required":["members","linkable"],"additionalProperties":false}},
-                "content":{"type":"object","maxProperties":1025,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
-            },"required":["root","name","properties","pointers","collections","content"],"additionalProperties":false}}
-        },"required":["schema","blender_version","generation","complete","ids","details"],"additionalProperties":false}),
+                "content":{"type":"object","maxProperties":1028,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
+            },"required":["root","name","properties","pointers","collections","content"],"additionalProperties":false}},
+            "gaps":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":256}}
+        },"required":["schema","blender_version","generation","complete","ids","details","gaps"],"additionalProperties":false}),
         Risk::ReadOnly,
         Idempotency::ReadOnly,
     );
@@ -526,7 +551,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.rename",
             "Rename one named RNA object while rotating revision-bound references safely",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","minLength":1,"maxLength":128}},"required":["ref","name"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","minLength":1,"maxLength":128},"allow_shared":allow_shared.clone()},"required":["ref","name"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"name":{"type":"string","maxLength":128},"changed":{"type":"boolean"},"generation":{"type":"integer","minimum":1}},"required":["ref","name","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -550,7 +575,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.custom.set",
             "Set one bounded JSON-compatible Blender custom property",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"},"value":semantic_value_schema()},"required":["ref","key","value"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"},"value":semantic_value_schema(),"allow_shared":allow_shared.clone()},"required":["ref","key","value"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","maxLength":128},"value":semantic_value_schema(),"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","key","value","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
@@ -558,7 +583,7 @@ fn semantic_capabilities() -> Vec<Capability> {
         semantic_descriptor(
             "driver.blender.semantic.custom.remove",
             "Remove one bounded Blender custom property",
-            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"}},"required":["ref","key"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.:-]*$"},"allow_shared":allow_shared.clone()},"required":["ref","key"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"key":{"type":"string","maxLength":128},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","key","changed","generation"],"additionalProperties":false}),
             Risk::Destructive,
             Idempotency::Destructive,
@@ -645,6 +670,14 @@ fn semantic_capabilities() -> Vec<Capability> {
             json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"target_ref":{"oneOf":[semantic_ref_schema(),{"type":"null"}]},"changed":{"const":true},"generation":{"type":"integer","minimum":1}},"required":["ref","property","target_ref","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::Idempotent,
+        ),
+        semantic_descriptor(
+            "driver.blender.semantic.relation.single_user",
+            "Give one user its own copy of the shared datablock it points to, leaving the other users on the original: an Object (property data), a material slot (material), a group node (node_tree) or animation data (action)",
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"property":property_id.clone(),"name":{"type":"string","minLength":1,"maxLength":128,"description":"New exact name for the copy"},"allow_shared":allow_shared.clone()},"required":["ref","property","name"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"ref":semantic_ref_schema(),"root":semantic_root_schema(),"name":{"type":"string","maxLength":256},"rna_type":{"type":"string","maxLength":256},"copied":{"type":"boolean","description":"False when it already had only this user"},"generation":{"type":"integer","minimum":1}},"required":["ref","root","name","rna_type","copied","generation"],"additionalProperties":false}),
+            Risk::MutatingReversible,
+            Idempotency::NonIdempotent,
         ),
         semantic_descriptor(
             "driver.blender.armature.bone.add",
@@ -1540,6 +1573,7 @@ fn adoption_capability() -> Capability {
         "driver.blender.adoption.scan",
         "Map the open .blend file for adoption without changing it: typed datablocks, datablocks that also hold add-on data, drivers or script nodes, Python texts, and protected linked data",
         json!({"type":"object","properties":{
+            "offset":{"type":"integer","minimum":0,"maximum":1000000},
             "max_entries":{"type":"integer","minimum":1,"maximum":4096}
         },"additionalProperties":false}),
         json!({"type":"object","properties":{
@@ -1554,6 +1588,7 @@ fn adoption_capability() -> Capability {
                 "code":count.clone(),"opaque":count.clone(),"protected":count.clone()
             },"required":["entries","semantic","partial","code","opaque","protected"],"additionalProperties":false},
             "omitted":count,
+            "next_offset":{"type":["integer","null"],"minimum":1},
             "entries":{"type":"array","maxItems":4096,"items":{"type":"object","properties":{
                 "path":{"type":"string","maxLength":600},
                 "kind":{"type":"string","maxLength":64},
@@ -1565,7 +1600,7 @@ fn adoption_capability() -> Capability {
                 "details":{"type":"object"}
             },"required":["path","kind","coverage","protected","reason","ops","controls","details"],"additionalProperties":false}},
             "rules":{"type":"array","maxItems":16,"items":text}
-        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","entries","rules"],"additionalProperties":false}),
+        },"required":["schema","app","blender_version","file","complete","enabled_addons","summary","omitted","next_offset","entries","rules"],"additionalProperties":false}),
         Risk::ReadOnly,
         Idempotency::ReadOnly,
     );
@@ -1916,7 +1951,34 @@ fn capabilities() -> Result<Vec<Capability>> {
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
     values.push(adoption_capability());
+    for value in &mut values {
+        allow_session_start(&mut value.descriptor);
+    }
     Ok(values)
+}
+
+/// The first command of a session also waits for Blender to start. The runner gives Blender up to
+/// `BLENDER_STARTUP_LIMIT`; the seconds on top let its answer, or its reason, arrive.
+const SESSION_START_MS: u64 = BLENDER_STARTUP_LIMIT.as_millis() as u64 + 5_000;
+/// The longest a driver command may run.
+const MAX_COMMAND_MS: u64 = 300_000;
+
+/// The Broker and the Host stop a command when its descriptor says so, whichever part of it is
+/// slow, so the descriptor has to include the start of Blender. Managed authoring keeps the
+/// single budget that its plan is bound to.
+fn allow_session_start(descriptor: &mut CommandDescriptor) {
+    if !authoring_runtime::handles(&descriptor.name) {
+        descriptor.timeout_ms = (descriptor.timeout_ms + SESSION_START_MS).min(MAX_COMMAND_MS);
+    }
+}
+
+/// The time a command has once Blender is running, without the start it may have waited for.
+fn work_ms(descriptor: &CommandDescriptor) -> u64 {
+    if descriptor.timeout_ms < MAX_COMMAND_MS {
+        descriptor.timeout_ms - SESSION_START_MS
+    } else {
+        MAX_COMMAND_MS
+    }
 }
 
 fn capability(command: &str) -> Result<Capability> {
@@ -1939,6 +2001,32 @@ fn shared_data_conflict(value: &Value) -> Result<Error> {
         })
 }
 
+/// Fixed text for a refused call. The bridge sends only a code, so nothing from the file is quoted.
+const REJECTED_MESSAGE: &str = "Blender rejected the typed operation";
+const STALE_REFERENCE_MESSAGE: &str = "A reference or plan in this call is out of date because the Blender file changed after it was read. Look it up again and use the new one";
+
+fn bridge_error(code: &str) -> Error {
+    let code = bridge_error_code(code);
+    let message = if code == ErrorCode::StaleReference {
+        STALE_REFERENCE_MESSAGE
+    } else {
+        REJECTED_MESSAGE
+    };
+    Error::new(code, message)
+}
+
+/// A save refused because the file on disk is not the one this session last read.
+fn file_refusal(value: &Value) -> Result<Error> {
+    serde_json::from_value::<semwright_types::FileRefusal>(value.clone())
+        .map(semwright_types::FileRefusal::into_error)
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProtocolMismatch,
+                "Blender file refusal exceeds its fixed schema",
+            )
+        })
+}
+
 fn bridge_error_code(value: &str) -> ErrorCode {
     match value {
         "NotFound" => ErrorCode::NotFound,
@@ -1951,6 +2039,22 @@ fn bridge_error_code(value: &str) -> ErrorCode {
         "Unavailable" => ErrorCode::Unavailable,
         _ => ErrorCode::BackendFailed,
     }
+}
+
+/// The host no longer knows the session. Blender also answers `NotFound`, for a name that does not
+/// exist, so the two must not share a code: one ends the session and the other must not.
+fn session_gone(mut error: Error) -> Error {
+    if error.code == ErrorCode::NotFound {
+        error.code = ErrorCode::Unavailable;
+    }
+    error
+}
+
+/// Whether this failure means the Blender process can no longer be used. Closing it discards every
+/// change the person or the agent has not saved, so an ordinary refusal never does, and neither does
+/// a command that was cancelled or took too long: the Host lets Blender finish it.
+fn ends_session(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::Unavailable | ErrorCode::ProtocolMismatch)
 }
 
 fn session_arguments() -> Vec<RuntimeToolArg> {
@@ -2074,16 +2178,19 @@ fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
             {
                 return Err(shared_data_conflict(shared)?);
             }
+            if code == "Conflict"
+                && error.len() == 2
+                && let Some(reason) = error.get("file")
+            {
+                return Err(file_refusal(reason)?);
+            }
             if error.len() != 1 {
                 return Err(Error::new(
                     ErrorCode::ProtocolMismatch,
                     "Blender error response exceeds its fixed schema",
                 ));
             }
-            Err(Error::new(
-                bridge_error_code(code),
-                "Blender rejected the typed operation",
-            ))
+            Err(bridge_error(code))
         }
         _ => Err(Error::new(
             ErrorCode::ProtocolMismatch,
@@ -2438,6 +2545,7 @@ impl BlenderDriver {
                 Duration::from_millis(timeout_ms.max(1)),
             )
             .await
+            .map_err(session_gone)
     }
 
     async fn ensure_session(
@@ -2448,17 +2556,11 @@ impl BlenderDriver {
         if let Some(session) = self.sessions.get(context.session()) {
             return Ok(session.clone());
         }
-        if self.sessions.len() >= MAX_DRIVER_SESSIONS {
-            return Err(Error::new(
-                ErrorCode::ResourceExhausted,
-                "Blender DriverProvider session capacity is exhausted",
-            ));
-        }
         let session = context
             .start_runtime_tool_session_args(
                 SESSION_RUNNER_TOOL,
                 session_arguments(),
-                Duration::from_secs(3_600),
+                MAX_TOOL_SESSION_IDLE,
                 Some(RuntimeToolCwd {
                     mount: SCRATCH_MOUNT.into(),
                     relative: String::new(),
@@ -2468,8 +2570,8 @@ impl BlenderDriver {
 
         let summary = match async {
             let timeout_ms = match deadline {
-                Some(deadline) => deadline.timeout_ms(20_000)?,
-                None => 20_000,
+                Some(deadline) => deadline.timeout_ms(SESSION_START_MS)?,
+                None => SESSION_START_MS,
             };
             Self::exchange(
                 context,
@@ -2654,22 +2756,13 @@ impl Driver for BlenderDriver {
                 &session,
                 command,
                 args,
-                capability.descriptor.timeout_ms,
+                work_ms(&capability.descriptor),
             )
             .await
         };
         let value = match result {
             Ok(value) => value,
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::Unavailable
-                        | ErrorCode::ProtocolMismatch
-                        | ErrorCode::Timeout
-                        | ErrorCode::Cancelled
-                        | ErrorCode::NotFound
-                ) =>
-            {
+            Err(error) if ends_session(error.code) => {
                 self.sessions.remove(context.session());
                 self.runtimes.remove(context.session());
                 let _ = context.close_runtime_tool_session(&session).await;
@@ -2688,6 +2781,18 @@ impl Driver for BlenderDriver {
         };
         Self::validate_output(&capability, &value)?;
         Ok(value)
+    }
+
+    /// The Host closed Blender because the user session that had it open is over.
+    async fn tool_session_ended(&mut self, session: &RuntimeToolSession) {
+        self.sessions.retain(|user, open| {
+            let over = open == session;
+            if over {
+                self.runtimes.remove(user);
+                self.authoring.remove(user);
+            }
+            !over
+        });
     }
 
     async fn health(&mut self) -> Result<Value> {
@@ -2721,6 +2826,31 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_does_not_exist_keeps_the_session_and_a_lost_session_ends_it() {
+        for code in [
+            "NotFound",
+            "Conflict",
+            "InvalidArgument",
+            "PolicyDenied",
+            "Unsupported",
+        ] {
+            let reply = serde_json::to_vec(&json!({"ok":false,"error":{"code":code}})).unwrap();
+            let error = decode_bridge_response(&reply).unwrap_err();
+            assert_eq!(format!("{:?}", error.code), code);
+            assert!(!ends_session(error.code), "{code} must not close Blender");
+        }
+        let gone = session_gone(Error::new(ErrorCode::NotFound, "unknown session"));
+        assert_eq!(gone.code, ErrorCode::Unavailable);
+        assert!(ends_session(gone.code));
+        assert!(ends_session(ErrorCode::ProtocolMismatch));
+        for code in [ErrorCode::Timeout, ErrorCode::Cancelled] {
+            assert!(!ends_session(
+                session_gone(Error::new(code, "transport")).code
+            ));
+        }
+    }
 
     fn summary_for(version: [u64; 3], missing: &[&str]) -> Value {
         let features: serde_json::Map<String, Value> = RUNTIME_FEATURES
@@ -2910,6 +3040,43 @@ mod tests {
     }
 
     #[test]
+    fn the_first_command_can_wait_for_blender_to_start() {
+        // Before this the Broker stopped a first read after ten seconds, while Blender was starting.
+        assert!(u128::from(SESSION_START_MS) > BLENDER_STARTUP_LIMIT.as_millis());
+        for capability in capabilities().unwrap() {
+            let descriptor = &capability.descriptor;
+            assert!(
+                descriptor.timeout_ms <= MAX_COMMAND_MS,
+                "{}",
+                descriptor.name
+            );
+            if authoring_runtime::handles(&descriptor.name) {
+                continue;
+            }
+            assert!(
+                descriptor.timeout_ms >= SESSION_START_MS + 10_000,
+                "{} leaves no time to start Blender",
+                descriptor.name
+            );
+            // Waiting for the start does not give the command itself more time.
+            assert!(
+                work_ms(descriptor) + SESSION_START_MS == descriptor.timeout_ms
+                    || descriptor.timeout_ms == MAX_COMMAND_MS,
+                "{}",
+                descriptor.name
+            );
+        }
+        let read = capability("driver.blender.introspect.summary")
+            .unwrap()
+            .descriptor;
+        assert_eq!(work_ms(&read), 10_000);
+        let bake = capability("driver.blender.effect.apply")
+            .unwrap()
+            .descriptor;
+        assert_eq!(work_ms(&bake), MAX_COMMAND_MS);
+    }
+
+    #[test]
     fn catalog_declares_generic_artifact_outputs() {
         let capabilities = capabilities().unwrap();
         let saved = capabilities
@@ -3049,6 +3216,29 @@ mod tests {
     }
 
     #[test]
+    fn only_in_its_own_blender_a_session_opens_and_saves_without_asking_every_time() {
+        let rows: Vec<CommandDescriptor> = serde_json::from_str(LEGACY_DESCRIPTORS).unwrap();
+        for (name, asks_every_time) in [
+            ("blender.file.open", false),
+            ("blender.file.save_current", false),
+            ("blender.file.save", true),
+        ] {
+            // The Blender a person has open.
+            let theirs = rows.iter().find(|row| row.name == name).unwrap();
+            assert_eq!(theirs.risk, Risk::Destructive, "{name}");
+            assert!(theirs.interactive_consent, "{name}");
+            let own = capability(&format!("driver.{name}")).unwrap().descriptor;
+            let risk = if asks_every_time {
+                Risk::Destructive
+            } else {
+                Risk::Mutating
+            };
+            assert_eq!(own.risk, risk, "driver.{name}");
+            assert_eq!(own.interactive_consent, asks_every_time, "driver.{name}");
+        }
+    }
+
+    #[test]
     fn semantic_state_is_read_only_portable_and_bounded() {
         let capability = capability("driver.blender.semantic.state").unwrap();
         assert_eq!(capability.descriptor.risk, Risk::ReadOnly);
@@ -3060,13 +3250,15 @@ mod tests {
             .map(|index| json!({"root":"objects","name":format!("Cube{index}")}))
             .collect();
         assert!(!input.is_valid(&json!({ "detail": nine })));
-        assert!(!input.is_valid(&json!({"detail":[{"root":"texts","name":"script"}]})));
+        // Texts are compared by content, so their details can be read; layout data is never read.
+        assert!(input.is_valid(&json!({"detail":[{"root":"texts","name":"script"}]})));
+        assert!(!input.is_valid(&json!({"detail":[{"root":"screens","name":"Layout"}]})));
         assert!(!input.is_valid(&json!({"ref":"blender-rna/v1/objects/Q3ViZQ@1"})));
 
         // Fixture shaped like a real snapshot; values are illustrative, not observed.
         let digest = "a".repeat(64);
         let snapshot = json!({
-            "schema":"blender-semantic-state/v1",
+            "schema":"blender-semantic-state/v2",
             "blender_version":[4,5,14],
             "generation":3,
             "complete":true,
@@ -3077,10 +3269,22 @@ mod tests {
                 "pointers":{"parent":{"target":null,"writable":true},"data":{"target":{"root":"meshes","name":"Cube"},"writable":false},"library":{"target":"external","writable":false}},
                 "collections":{"users_collection":{"members":[{"root":"collections","name":"Collection"}],"linkable":false}},
                 "content":{"modifiers":digest,"material_slots":digest}
-            }]
+            }],
+            "gaps":[]
         });
         let output = jsonschema::validator_for(&capability.descriptor.output_schema).unwrap();
         assert!(output.is_valid(&snapshot));
+        let mut incomplete = snapshot.clone();
+        incomplete["complete"] = json!(false);
+        incomplete["gaps"] =
+            json!(["collection_items at meshes/Room.vertex_colors[0].data (16384)"]);
+        assert!(output.is_valid(&incomplete));
+        let mut unnamed = snapshot.clone();
+        unnamed.as_object_mut().unwrap().remove("gaps");
+        assert!(
+            !output.is_valid(&unnamed),
+            "a snapshot always says what it could not read"
+        );
         let mut with_ref = snapshot.clone();
         with_ref["ids"][0]["ref"] = json!("blender-rna/v1/objects/Q3ViZQ@3");
         assert!(
@@ -3325,6 +3529,18 @@ mod tests {
     }
 
     #[test]
+    fn an_out_of_date_reference_says_to_look_it_up_again() {
+        let failure = |code: &str| {
+            let reply = json!({"ok": false, "error": {"code": code}});
+            decode_bridge_response(&serde_json::to_vec(&reply).unwrap()).unwrap_err()
+        };
+        let stale = failure("StaleReference");
+        assert_eq!(stale.code, ErrorCode::StaleReference);
+        assert_eq!(stale.message, STALE_REFERENCE_MESSAGE);
+        assert_eq!(failure("NotFound").message, REJECTED_MESSAGE);
+    }
+
+    #[test]
     fn shared_data_refusal_names_the_affected_objects() {
         let error = decode_bridge_response(
             br#"{"ok":false,"error":{"code":"Conflict","shared":{"rna_type":"Material","name":"Wood","objects":["Chair.001","Chair.002","Chair.003"],"count":3,"complete":true,"hint":"copy"}}}"#,
@@ -3333,7 +3549,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(
             error.message,
-            "Material 'Wood' is shared by 3 objects (Chair.001, Chair.002, Chair.003). Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+            "Material 'Wood' is shared by 3 objects (Chair.001, Chair.002, Chair.003). To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them."
         );
         assert_eq!(error.candidates, ["Chair.001", "Chair.002", "Chair.003"]);
 
@@ -3348,7 +3564,7 @@ mod tests {
         assert!(
             error
                 .message
-                .starts_with("Mesh 'Seat?Mesh' is shared by 12 objects (S.0, S.1, S.2, S.3, S.4, S.5, S.6, S.7, ...). Generic semantics"),
+                .starts_with("Mesh 'Seat?Mesh' is shared by 12 objects (S.0, S.1, S.2, S.3, S.4, S.5, S.6, S.7, ...). To change one Object only, give it its own copy with driver.blender.semantic."),
             "{}",
             error.message
         );
@@ -3369,8 +3585,30 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_save_says_why_and_what_to_do() {
+        let failure = |error: Value| {
+            let reply = json!({"ok": false, "error": error});
+            decode_bridge_response(&serde_json::to_vec(&reply).unwrap()).unwrap_err()
+        };
+        let changed = failure(json!({"code":"Conflict","file":"changed_on_disk"}));
+        assert_eq!(changed.code, ErrorCode::Conflict);
+        assert!(changed.outcome_known);
+        assert!(changed.message.contains("changed on disk"));
+        for malformed in [
+            json!({"code":"NotFound","file":"changed_on_disk"}),
+            json!({"code":"Conflict","file":"any other text"}),
+            json!({"code":"Conflict","file":"changed_on_disk","message":"leak"}),
+        ] {
+            assert_eq!(failure(malformed).code, ErrorCode::ProtocolMismatch);
+        }
+    }
+
+    #[test]
     fn content_writes_accept_allow_shared() {
         for command in [
+            "driver.blender.semantic.rename",
+            "driver.blender.semantic.custom.set",
+            "driver.blender.semantic.custom.remove",
             "driver.blender.semantic.property.set",
             "driver.blender.semantic.property.reset",
             "driver.blender.semantic.relation.set",

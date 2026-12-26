@@ -61,48 +61,62 @@ async fn fixture(stop: CancellationToken, requests: Arc<Mutex<Vec<String>>>) -> 
             let Ok((mut stream, _)) = accepted else {
                 break;
             };
-            let mut bytes = [0u8; 8192];
-            let size =
-                match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut bytes)).await {
-                    Ok(Ok(size)) => size,
-                    _ => continue,
+            let requests = requests.clone();
+            // The browser opens connections ahead of need and may leave them idle, so none of
+            // them may hold up the one that carries a request.
+            tokio::spawn(async move {
+                let mut bytes = [0u8; 8192];
+                let size =
+                    match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut bytes))
+                        .await
+                    {
+                        Ok(Ok(size)) => size,
+                        _ => return,
+                    };
+                let line = String::from_utf8_lossy(&bytes[..size])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                requests.lock().await.push(line.clone());
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                if path == "/large-file" {
+                    let body = vec![b'x'; 128 * 1024];
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=large.bin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    return;
+                }
+                let body = match path {
+                    "/frames" => {
+                        "<!doctype html><title>Frames</title><div id='stable'>Stable</div><iframe src='/frame-a'></iframe>"
+                    }
+                    "/frame-a" => {
+                        "<!doctype html><p>Frame A</p><a href='/frame-b' aria-label='Next Frame'>Next Frame</a>"
+                    }
+                    "/frame-b" => "<!doctype html><p>Frame B</p>",
+                    "/popup" => "<!doctype html><title>Semwright Popup</title><p>Popup ready</p>",
+                    _ => {
+                        "<!doctype html><title>Semwright fixture</title><form action='/done'><label>Name<input id='name' name='name' aria-label='Name'></label><label><input id='remember' type='checkbox' aria-label='Remember me'>Remember me</label><label>Country<select id='country' aria-label='Country'><option>Mexico</option><option>Canada</option></select></label><label>Upload<input id='upload' type='file' aria-label='Upload'></label><button id='submit'>Submit</button></form><div id='editor' role='textbox' aria-label='Editor' contenteditable='true'>Draft</div><button id='dialog' onclick=\"confirm('Confirm semantic action')\">Open dialog</button><button id='late' hidden>Loaded later</button><script>setTimeout(()=>document.getElementById('late').hidden=false,150);for(const type of ['mousedown','mouseup','click','submit'])addEventListener(type,e=>{document.title=(document.title+' '+type+':'+(e.target.id||e.target.nodeName)).slice(-400)},true)</script><div id='shadow-host'><template shadowrootmode='open'><button id='shadow-save'>Shadow Save</button></template></div><div id='drag-source' draggable='true' aria-label='Drag source' style='width:96px;height:32px'>Drag source</div><div id='drag-target' aria-label='Drag target' style='width:96px;height:32px'>Drag target</div><div aria-hidden='true' style='height:2400px'></div><a id='popup' target='_blank' href='/popup'>Open popup</a><a id='download' href='/file' download='fixture.txt'>Download</a><a id='large-download' href='/large-file' download='large.bin'>Large Download</a>"
+                    }
                 };
-            let line = String::from_utf8_lossy(&bytes[..size])
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            requests.lock().await.push(line.clone());
-            let path = line.split_whitespace().nth(1).unwrap_or("/");
-            if path == "/large-file" {
-                let body = vec![b'x'; 128 * 1024];
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=large.bin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                // The page after the form has the same content under its own title, so a test can
+                // tell which of the two the tab shows.
+                let body = if path.starts_with("/done") {
+                    body.replacen("Semwright fixture", "Semwright submitted", 1)
+                } else {
+                    body.to_owned()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
                 );
-                let _ = stream.write_all(headers.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-                continue;
-            }
-            let body = match path {
-                "/frames" => {
-                    "<!doctype html><title>Frames</title><div id='stable'>Stable</div><iframe src='/frame-a'></iframe>"
-                }
-                "/frame-a" => {
-                    "<!doctype html><p>Frame A</p><a href='/frame-b' aria-label='Next Frame'>Next Frame</a>"
-                }
-                "/frame-b" => "<!doctype html><p>Frame B</p>",
-                "/popup" => "<!doctype html><title>Semwright Popup</title><p>Popup ready</p>",
-                _ => {
-                    "<!doctype html><title>Semwright fixture</title><form action='/done'><label>Name<input id='name' name='name' aria-label='Name'></label><label><input id='remember' type='checkbox' aria-label='Remember me'>Remember me</label><label>Country<select id='country' aria-label='Country'><option>Mexico</option><option>Canada</option></select></label><label>Upload<input id='upload' type='file' aria-label='Upload'></label><button id='submit'>Submit</button></form><div id='editor' role='textbox' aria-label='Editor' contenteditable='true'>Draft</div><button id='dialog' onclick=\"confirm('Confirm semantic action')\">Open dialog</button><button id='late' hidden>Loaded later</button><script>setTimeout(()=>document.getElementById('late').hidden=false,150)</script><div id='shadow-host'><template shadowrootmode='open'><button id='shadow-save'>Shadow Save</button></template></div><div id='drag-source' draggable='true' aria-label='Drag source' style='width:96px;height:32px'>Drag source</div><div id='drag-target' aria-label='Drag target' style='width:96px;height:32px'>Drag target</div><div aria-hidden='true' style='height:2400px'></div><a id='popup' target='_blank' href='/popup'>Open popup</a><a id='download' href='/file' download='fixture.txt'>Download</a><a id='large-download' href='/large-file' download='large.bin'>Large Download</a>"
-                }
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
         }
     });
     Ok(origin)
@@ -241,6 +255,34 @@ async fn semantic_query(
         }
     })
     .await?
+}
+
+/// Waits until a tab shows the page whose title starts with `title`. History commands act on the
+/// page that is showing, so sending one before the last navigation arrives goes to a wrong page.
+async fn page_shown(browser: &Chromium, ctx: &Context, title: &str) -> TestResult {
+    let mut tabs = Value::Null;
+    let shown = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(value) = browser.execute(ctx, "browser.tab.list", &json!({})).await {
+                tabs = value;
+            }
+            if tabs["tabs"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["title"]
+                        .as_str()
+                        .is_some_and(|shown| shown.starts_with(title))
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await;
+    if shown.is_err() {
+        return Err(format!("no tab shows the page \"{title}\"; tabs: {tabs}").into());
+    }
+    Ok(())
 }
 
 async fn frame_by_origin(
@@ -550,7 +592,7 @@ async fn exercise(
     browser
         .execute(ctx, "browser.element.click", &json!({"_target":submit}))
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let submitted = tokio::time::timeout(Duration::from_secs(10), async {
         while !requests
             .lock()
             .await
@@ -560,7 +602,19 @@ async fn exercise(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await?;
+    .await;
+    if submitted.is_err() {
+        // The fixture page keeps its latest input events in its title, so this tells a click
+        // that never arrived from one that hit something else, and from a lost request.
+        let tabs = browser.execute(ctx, "browser.tab.list", &json!({})).await;
+        let requests = requests.lock().await;
+        return Err(format!(
+            "the form was not submitted as typed; requests: {requests:?}; tabs: {tabs:?}"
+        )
+        .into());
+    }
+    // The server has the request, but the browser may not show its answer yet.
+    page_shown(browser, ctx, "Semwright submitted").await?;
     assert_eq!(
         browser.validate(&input).await.unwrap_err().code,
         ErrorCode::StaleReference
@@ -569,11 +623,13 @@ async fn exercise(
         .execute(ctx, "browser.page.back", &json!({"_target":tab}))
         .await?;
     assert_eq!(back["changed"], true);
+    page_shown(browser, ctx, "Semwright fixture").await?;
     let _ = semantic_query(browser, ctx, &tab, "textbox", "Name").await?;
     let forward = browser
         .execute(ctx, "browser.page.forward", &json!({"_target":tab}))
         .await?;
     assert_eq!(forward["changed"], true);
+    page_shown(browser, ctx, "Semwright submitted").await?;
     let _ = semantic_query(browser, ctx, &tab, "textbox", "Name").await?;
     browser
         .execute(

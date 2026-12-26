@@ -33,7 +33,7 @@ fn write_startup_diagnostic(error: &semwright_types::Error) {
 
 #[tokio::main]
 async fn main() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let entry_args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if entry_args
@@ -72,7 +72,7 @@ async fn main() {
     .await;
     if let Err(error) = result {
         write_startup_diagnostic(&error);
-        eprintln!("godot driver stopped: {:?}", error.code);
+        eprintln!("godot driver stopped: {:?}: {}", error.code, error.message);
         std::process::exit(1);
     }
 }

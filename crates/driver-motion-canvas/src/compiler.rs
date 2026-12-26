@@ -47,8 +47,9 @@ fn attr(out: &mut String, name: &str, value: Value) -> Result<()> {
     out.push_str(&format!(" {name}={{{}}}", expression(&value)?));
     Ok(())
 }
-pub(crate) fn easing(value: Easing) -> &'static str {
-    match value {
+/// The upstream function behind a named easing, or `None` for a custom curve.
+pub(crate) fn easing(value: Easing) -> Option<&'static str> {
+    Some(match value {
         Easing::Linear => "linear",
         Easing::Sin => "sin",
         Easing::Cos => "cos",
@@ -82,7 +83,32 @@ pub(crate) fn easing(value: Easing) -> &'static str {
         Easing::EaseInElastic => "easeInElastic",
         Easing::EaseOutElastic => "easeOutElastic",
         Easing::EaseInOutElastic => "easeInOutElastic",
-    }
+        Easing::CubicBezier(_) | Easing::Spring(_) => return None,
+    })
+}
+fn easing_expression(value: Easing) -> Result<String> {
+    Ok(match value {
+        Easing::CubicBezier(c) => format!(
+            "cubicBezier({},{},{},{})",
+            serde_json::to_string(&c.x1)?,
+            serde_json::to_string(&c.y1)?,
+            serde_json::to_string(&c.x2)?,
+            serde_json::to_string(&c.y2)?
+        ),
+        Easing::Spring(s) => format!("spring({})", serde_json::to_string(&s.bounce)?),
+        named => easing(named)
+            .ok_or_else(|| Error::invalid("Unknown easing"))?
+            .into(),
+    })
+}
+/// Whether generated source needs the first-party motion library. Scenes that do not use
+/// it keep their earlier bytes.
+fn uses_motion_library(scene: &Scene) -> bool {
+    scene
+        .nodes
+        .iter()
+        .any(|n| !n.properties.pixel_effects.is_empty())
+        || scene.animations.iter().any(|a| easing(a.easing).is_none())
 }
 
 pub(crate) fn transition_function(value: TransitionKind) -> &'static str {
@@ -144,6 +170,7 @@ fn signal(kind: NodeKind, property: &AnimatedProperty) -> Result<String> {
             }
             return Ok(descriptor.upstream_name);
         }
+        PixelEffect(_) => return Err(Error::invalid("Pixel effects are not node signals")),
     };
     Ok(value.into())
 }
@@ -455,6 +482,9 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
     core_import.push_str("} from '@motion-canvas/core';\n");
     out.push_str(&core_import);
     out.push_str("import {parser as jsParser} from '@lezer/javascript';\nimport {parser as pythonParser} from '@lezer/python';\nimport {parser as rustParser} from '@lezer/rust';\n");
+    if uses_motion_library(scene) {
+        out.push_str("import {cubicBezier,spring,installPixelEffects,pixelEffectParameter} from '../semwright-motion-library';\n");
+    }
     for (index, asset) in project.assets.iter().enumerate() {
         let query = if asset.kind == AssetKind::Svg {
             "raw"
@@ -477,7 +507,18 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
     for node in scene.nodes.iter().filter(|n| n.parent.is_none()) {
         out.push_str(&node_source(scene, node, project, &indices, &assets, 4)?);
     }
-    out.push_str("  </>);\n  yield* all(\n");
+    out.push_str("  </>);\n");
+    for (index, node) in scene.nodes.iter().enumerate() {
+        let effects = &node.properties.pixel_effects;
+        if !effects.is_empty() {
+            // Decoded as data, never spliced into source as an object literal.
+            out.push_str(&format!(
+                "  installPixelEffects(n{index}(),JSON.parse({}));\n",
+                security::js_string(&serde_json::to_string(effects)?)
+            ));
+        }
+    }
+    out.push_str("  yield* all(\n");
     out.push_str(&format!(
         "    waitFor({}),\n",
         validate::seconds(scene.duration_ms)
@@ -496,9 +537,8 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
             .find(|node| node.id == animation.target)
             .expect("validated target")
             .kind;
-        let property = signal(target_kind, &animation.property)?;
         let duration = validate::seconds(end - start);
-        let timing = easing(animation.easing);
+        let timing = easing_expression(animation.easing)?;
         out.push_str(&format!(
             "    delay({}, (function* () {{\n",
             validate::seconds(start)
@@ -518,7 +558,25 @@ fn scene_source(scene: &Scene, project: &Project) -> Result<String> {
                 let from = animation.from.as_ref().unwrap_or(&default_from);
                 out.push_str(&format!("      yield* tween({duration}, v => n{target}().text(Math.round(({}) + (({}) - ({})) * {timing}(v)).toString()));\n", animated(target_kind, from, &animation.property, &project.theme)?, animated(target_kind, &animation.to, &animation.property, &project.theme)?, animated(target_kind, from, &animation.property, &project.theme)?));
             }
+            AnimatedProperty::PixelEffect(effect) => {
+                let from = match &animation.from {
+                    Some(from) => animated(target_kind, from, &animation.property, &project.theme)?,
+                    None => "p.get()".into(),
+                };
+                let to = animated(
+                    target_kind,
+                    &animation.to,
+                    &animation.property,
+                    &project.theme,
+                )?;
+                out.push_str(&format!(
+                    "      const p = pixelEffectParameter(n{target}(),{},{}), from = {from}, ease = {timing};\n      yield* tween({duration}, v => p.set(from + (({to}) - from) * ease(v)));\n",
+                    security::js_string(&effect.effect),
+                    security::js_string(effect.parameter.name()),
+                ));
+            }
             _ => {
+                let property = signal(target_kind, &animation.property)?;
                 if let Some(from) = &animation.from {
                     out.push_str(&format!(
                         "      n{target}().{property}({});\n",
@@ -549,6 +607,13 @@ pub fn compile(project: &Project) -> Result<Generated> {
         files.insert(
             "src/semwright-authoring-native.ts".into(),
             crate::authoring::runtime_source().to_vec(),
+        );
+    }
+    if project.authoring.is_some() || project.scenes.iter().any(uses_motion_library) {
+        files.insert(
+            "src/semwright-motion-library.ts".into(),
+            include_bytes!("../../../integrations/composition/motion/semwright-motion-library.ts")
+                .to_vec(),
         );
     }
     let mut source = String::from(

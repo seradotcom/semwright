@@ -8,11 +8,14 @@ mod host_stdin_custody;
 ))]
 mod private_custody;
 mod recovery;
+mod remote_mcp;
 use clap::Parser;
+use semwright_core::project_policy::ProjectSetup;
 use semwright_core::{Approver, Broker, NoApprover, audit::Audit};
 use semwright_daemon::approval_dialog::DesktopDialog;
 use semwright_daemon::client_questions::{ClientQuestions, RoutedApprover};
 use semwright_daemon::console::Console;
+use semwright_daemon::safety::Safety;
 use semwright_daemon::{config, server};
 use semwright_driver_host::DriverProvider;
 use semwright_federation::{
@@ -21,9 +24,12 @@ use semwright_federation::{
 use semwright_platform_common::{artifact::ArtifactHandoff, filesystem::Filesystem};
 use semwright_plugin_host::Host;
 use semwright_policy::Policy;
+use semwright_protocol::{
+    broker_control::{self, BrokerRecord, DriverOff},
+    default_endpoint, runtime_directory,
+};
 #[cfg(unix)]
 use semwright_protocol::{current_uid, private_directory};
-use semwright_protocol::{default_endpoint, runtime_directory};
 use semwright_types::*;
 use std::{
     collections::BTreeSet,
@@ -70,6 +76,16 @@ fn protected_runtime_paths(runtime: &Path, state: &Path, data_root: Option<&Path
         protected.push(root.to_path_buf());
     }
     protected
+}
+
+/// The MCP upstream registry and the folder with bearer tokens of remote upstreams, where
+/// they exist. Both stay out of reach of every filesystem grant.
+fn protected_upstream_paths(registry: &Path) -> Result<Vec<PathBuf>> {
+    let secrets = semwright_federation::remote::secret_directory(registry)?;
+    Ok([registry.to_path_buf(), secrets]
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect())
 }
 
 fn main() {
@@ -135,12 +151,17 @@ async fn run(args: Args) -> Result<()> {
         .map(semwright_platform_services::retain_private_setup_directory)
         .transpose()?;
     let runtime = runtime_directory()?;
+    // Owner tools look for the broker on the default endpoint only.
+    let on_default_endpoint = args.socket.is_none() && !args.fake;
     #[cfg(not(target_os = "windows"))]
     let socket = match args.socket {
         Some(path) => path,
         None => default_endpoint(if args.fake { "fake" } else { "broker" })?,
     };
-    let config = config::load(args.config.as_deref())?;
+    let started_ms = broker_control::now_ms();
+    let mut config = config::load(args.config.as_deref())?;
+    let missing_grants = config::set_aside_missing_driver_grants(&mut config);
+    let config = config;
     let max_sessions = config.max_sessions;
     #[cfg(feature = "private-host-stdin-custody")]
     let mut stdin_custody =
@@ -183,10 +204,17 @@ async fn run(args: Args) -> Result<()> {
             .cloned()
             .collect::<Vec<_>>();
         upstreams.extend(registry.upstreams.into_iter().filter(|entry| entry.enabled));
+        let remote_upstreams = registry
+            .remote
+            .into_iter()
+            .filter(|entry| entry.enabled)
+            .collect::<Vec<_>>();
         let mut upstream_slugs = BTreeSet::new();
         if upstreams
             .iter()
-            .any(|entry| !upstream_slugs.insert(entry.slug.clone()))
+            .map(|entry| &entry.slug)
+            .chain(remote_upstreams.iter().map(|entry| &entry.slug))
+            .any(|slug| !upstream_slugs.insert(slug.clone()))
         {
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -210,10 +238,8 @@ async fn run(args: Args) -> Result<()> {
         if let Some(path) = &args.config {
             protected.push(path.clone());
         }
-        if let Some(path) = &upstream_registry_path
-            && path.exists()
-        {
-            protected.push(path.clone());
+        if let Some(path) = &upstream_registry_path {
+            protected.extend(protected_upstream_paths(path)?);
         }
         for path in config.plugins.iter().chain(&config.drivers) {
             if path.exists() {
@@ -247,6 +273,7 @@ async fn run(args: Args) -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         config::confine_grants(&config, &protected)?;
+        config::confine_driver_folders(&config, args.config.as_deref())?;
         #[cfg(unix)]
         let home = std::env::var_os("HOME");
         #[cfg(not(unix))]
@@ -300,11 +327,19 @@ async fn run(args: Args) -> Result<()> {
             )?))
         };
         let mut questions = None;
+        let mut safety = None;
+        let mut project_setup = None;
+        let mut permissions_window = None;
         let approver: Arc<dyn Approver> = if args.approval_console {
             Arc::new(Console)
         } else if args.approval_dialog {
-            let window: Arc<dyn Approver> = match DesktopDialog::validate() {
-                Ok(()) => Arc::new(DesktopDialog),
+            let window: Arc<dyn Approver> = match desktop_approver() {
+                Ok(desktop) => {
+                    safety = desktop.safety;
+                    project_setup = desktop.project_setup;
+                    permissions_window = desktop.permissions;
+                    desktop.approver
+                }
                 Err(error) => {
                     tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
                     Arc::new(NoApprover)
@@ -340,6 +375,12 @@ async fn run(args: Args) -> Result<()> {
             semwright_platform_services::current_user_principal()?,
         )?;
         broker.configure_project_policies(&state.join("permissions"))?;
+        if let Some(setup) = project_setup {
+            broker.configure_project_setup(setup);
+        }
+        if let Some(window) = &permissions_window {
+            window.attach(semwright_daemon::permissions_view::broker_backend(&broker));
+        }
         if !config.governed.is_empty() {
             broker.configure_governed(config.governed.clone())?;
         }
@@ -354,6 +395,16 @@ async fn run(args: Args) -> Result<()> {
         }
         let stop = CancellationToken::new();
         let mut recovery_tasks = Vec::new();
+        // Capturing a driver's startup needs its failure to reach the caller. Otherwise one
+        // driver that cannot start must not take every other application down with it.
+        let drivers_are_required = [
+            #[cfg(feature = "private-host-stdin-custody")]
+            stdin_custody.is_some(),
+            #[cfg(feature = "private-driver-startup-stderr")]
+            startup_stderr.is_some(),
+        ]
+        .contains(&true);
+        let mut drivers_off = Vec::new();
         for path in &config.drivers {
             #[cfg(feature = "private-driver-startup-stderr")]
             let retained = startup_stderr
@@ -375,6 +426,18 @@ async fn run(args: Args) -> Result<()> {
                     retained
                 }
             };
+            let driver_id = retained.parsed().id.clone();
+            if let Some(grant) =
+                config::missing_driver_grant(retained.parsed(), &missing_grants)
+            {
+                let reason = format!("its folder or file `{grant}` no longer exists");
+                tracing::warn!(driver = %driver_id, %reason, "driver left off");
+                drivers_off.push(DriverOff {
+                    id: driver_id,
+                    reason,
+                });
+                continue;
+            }
             // Folders this driver can write to, for placing its work inside a project.
             let writable_folders: Vec<std::path::PathBuf> = retained
                 .parsed()
@@ -438,7 +501,18 @@ async fn run(args: Args) -> Result<()> {
             if observes_startup && let Some(custody) = &startup_stderr {
                 custody.connection_result(&connected);
             }
-            let provider = connected?;
+            let provider = match connected {
+                Ok(provider) => provider,
+                Err(error) if drivers_are_required => return Err(error),
+                Err(error) => {
+                    tracing::error!(driver = %driver_id, %error, "driver left off: it could not start");
+                    drivers_off.push(DriverOff {
+                        id: driver_id,
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
+            };
             broker.mount_driver_provider(provider.clone()).await?;
             if let Some(projects) = broker.projects() {
                 use semwright_backend_api::Provider;
@@ -466,7 +540,7 @@ async fn run(args: Args) -> Result<()> {
             }
         }
 
-        if args.fake && !upstreams.is_empty() {
+        if args.fake && !(upstreams.is_empty() && remote_upstreams.is_empty()) {
             return Err(Error::new(
                 ErrorCode::PolicyDenied,
                 "Fake mode cannot launch trusted MCP upstream processes",
@@ -481,6 +555,18 @@ async fn run(args: Args) -> Result<()> {
             )
             .await?;
             broker.mount_provider(provider).await?;
+        }
+        // Remote upstreams connect in the background and reconnect after the server
+        // restarts; an application that is not running never blocks the broker.
+        if let Some(path) = &upstream_registry_path {
+            for upstream in remote_upstreams {
+                recovery_tasks.push(tokio::spawn(remote_mcp::supervise(
+                    broker.clone(),
+                    upstream,
+                    path.clone(),
+                    stop.child_token(),
+                )));
+            }
         }
         // Learned workflows may depend on configured plugins, drivers, or federated MCPs.
         // Restore them only after all owner-configured providers are present in the catalog.
@@ -510,24 +596,62 @@ async fn run(args: Args) -> Result<()> {
             }
             signal.cancel();
         });
+        let pid = std::process::id();
+        if on_default_endpoint {
+            let record = BrokerRecord {
+                version: 1,
+                pid,
+                config: args.config.as_deref().map(std::path::absolute).transpose()?,
+                respawnable: args.approval_dialog
+                    && args.config.is_some()
+                    && args.mcp_upstreams.is_none()
+                    && args.log_format == "pretty",
+                started_ms,
+                drivers_off,
+            };
+            if let Err(error) = broker_control::publish(&runtime, &record) {
+                tracing::warn!(%error, "owner tools cannot restart this broker");
+            }
+            let runtime = runtime.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                while !stop.is_cancelled() {
+                    if broker_control::take_stop_request(&runtime, pid) {
+                        tracing::info!("stopping: an owner tool changed the configuration");
+                        stop.cancel();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            });
+        }
         tracing::info!(
             fake = args.fake,
             "broker ready; authorization defaults deny side effects"
         );
         #[cfg(target_os = "windows")]
-        let result = server::serve_reserved_windows_endpoint(
+        let result = server::serve_reserved_windows_endpoint_with_safety(
             endpoint,
             broker,
             questions,
+            safety,
             stop.clone(),
             max_sessions,
         )
         .await;
         #[cfg(not(target_os = "windows"))]
-        let result =
-            server::serve_with_options(&socket, broker, questions, stop.clone(), max_sessions)
-                .await;
+        let result = server::serve_with_safety(
+            &socket,
+            broker,
+            questions,
+            safety,
+            stop.clone(),
+            max_sessions,
+        )
+        .await;
         stop.cancel();
+        if on_default_endpoint && let Err(error) = broker_control::retract(&runtime, pid) {
+            tracing::warn!(%error, "broker record left behind");
+        }
         for task in recovery_tasks {
             task.abort();
         }
@@ -620,6 +744,94 @@ mod data_root_grant_tests {
             protected_runtime_paths(&runtime, &state, None),
             vec![runtime, state]
         );
+    }
+}
+
+/// The broker's own approval surface. On Windows, a card that never takes focus, with a tray
+/// indicator, pause and a stop shortcut; it falls back to the modal window if the card cannot
+/// start. Elsewhere, the modal approval window.
+struct DesktopApprover {
+    approver: Arc<dyn Approver>,
+    safety: Option<Arc<Safety>>,
+    /// The surface that asks how a new project starts. Only the Windows card has one; elsewhere
+    /// a project without a policy keeps asking about each operation.
+    project_setup: Option<Arc<dyn ProjectSetup>>,
+    /// The window where the owner reviews and changes project permissions, opened from the
+    /// tray. Windows only.
+    permissions: Option<semwright_daemon::permissions_window::PermissionsWindow>,
+}
+
+fn desktop_approver() -> Result<DesktopApprover> {
+    #[cfg(target_os = "windows")]
+    {
+        let safety = Arc::new(Safety::default());
+        match semwright_daemon::approval_card::windows::start(safety.clone()) {
+            Ok(started) => {
+                let card = started.card;
+                return Ok(DesktopApprover {
+                    approver: card.clone(),
+                    safety: Some(safety),
+                    project_setup: Some(card),
+                    permissions: Some(started.permissions),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "approval card unavailable; using the approval window");
+            }
+        }
+    }
+    DesktopDialog::validate()?;
+    Ok(DesktopApprover {
+        approver: Arc::new(DesktopDialog),
+        safety: None,
+        project_setup: None,
+        permissions: None,
+    })
+}
+
+#[cfg(test)]
+mod upstream_token_grant_tests {
+    use super::*;
+
+    fn confine(path: &Path, protected: &[PathBuf]) -> Result<()> {
+        let mut config = config::Config::default();
+        config
+            .policy
+            .filesystem
+            .push(semwright_policy::FilesystemGrant {
+                name: "test-scope".into(),
+                path: path.to_path_buf(),
+                read: true,
+                write: false,
+            });
+        config::confine_grants(&config, protected)
+    }
+
+    #[test]
+    fn grants_that_reach_stored_tokens_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let base = temp.path().to_path_buf();
+        #[cfg(not(windows))]
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let config_dir = base.join("config");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        semwright_platform_services::private_directory(&config_dir).unwrap();
+        let registry = config_dir.join("mcp-upstreams.toml");
+        assert!(protected_upstream_paths(&registry).unwrap().is_empty());
+
+        // Only the token folder exists, so only it can cause the refusals below.
+        semwright_federation::remote::save_token(&registry, "figma", "s3cret").unwrap();
+        let secrets = semwright_federation::remote::secret_directory(&registry).unwrap();
+        let protected = protected_upstream_paths(&registry).unwrap();
+        assert_eq!(protected, vec![secrets.clone()]);
+
+        for path in [&secrets, &config_dir, &base] {
+            let error = confine(path, &protected).expect_err("the grant reaches the tokens");
+            assert_eq!(error.code, ErrorCode::PolicyDenied, "{}", path.display());
+        }
+        confine(&workspace, &protected).unwrap();
     }
 }
 

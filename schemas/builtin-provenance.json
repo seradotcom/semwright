@@ -166,6 +166,19 @@
     ],
     "untrusted_metadata": false
   },
+  "blender.file.save_current": {
+    "aliases": [],
+    "app": "org.blender.Blender",
+    "object_types": [],
+    "provider": "blender-native",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "blender",
+      "file"
+    ],
+    "untrusted_metadata": false
+  },
   "blender.material.assign": {
     "aliases": [],
     "app": "org.blender.Blender",

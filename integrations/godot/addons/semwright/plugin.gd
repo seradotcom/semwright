@@ -2,7 +2,8 @@
 extends EditorPlugin
 
 const BRIDGE_VERSION := 1
-const MAX_NODES := 4000
+const PAGE_VALUES := 8192
+const PAGE_CHARS := 700000
 const MAX_FILES := 4096
 const MAX_EVENT_PAYLOAD_CHARS := 12000
 const RECONNECT_BASE_MS := 250
@@ -38,6 +39,9 @@ const SceneSaveOps = preload("res://addons/semwright/ops/scene_save_ops.gd")
 const RefOps = preload("res://addons/semwright/ops/ref_ops.gd")
 const VariantCodec = preload("res://addons/semwright/ops/variant_codec.gd")
 const AdoptionOps = preload("res://addons/semwright/ops/adoption_ops.gd")
+const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
+const Pairing = preload("res://addons/semwright/ops/pairing.gd")
+const LostSettingsOps = preload("res://addons/semwright/ops/lost_settings_ops.gd")
 
 var _ws: WebSocketPeer
 var _phase := "disconnected"
@@ -54,18 +58,31 @@ var _reconnect_attempt := 0
 var _reconnect_at_ms := 0
 var _authenticated_once := false
 var _pre_ready_failures := 0
+# With a pairing file, Semwright may simply not be running yet: keep trying quietly.
+var _waits_for_broker := false
 
 func _enter_tree() -> void:
     _bind_editor_events()
     _manual_disconnect = false
-    _port = int(OS.get_environment("SEMWRIGHT_GODOT_PORT"))
-    _project = OS.get_environment("SEMWRIGHT_GODOT_PROJECT")
-    _secret = OS.get_environment("SEMWRIGHT_GODOT_SECRET")
-    if _port <= 0 or _project.length() != 64 or _secret.length() != 64:
+    if not _load_pairing():
         # Offline loading is intentional for headless validation/export and for projects
         # where the owner has not paired Semwright. Do not warn in that case.
         return
     _connect_bridge()
+
+# The environment wins. Otherwise the owner's pairing file, written by `semwright godot connect`,
+# is read again before each connection attempt, so an open editor follows a changed connection.
+func _load_pairing() -> bool:
+    var pairing := Pairing.from_environment()
+    _waits_for_broker = pairing.is_empty()
+    if _waits_for_broker:
+        pairing = Pairing.from_owner_file(ProjectSettings.globalize_path("res://"))
+    if pairing.is_empty():
+        return false
+    _port = pairing["port"]
+    _project = pairing["project"]
+    _secret = pairing["secret"]
+    return true
 
 func _exit_tree() -> void:
     _manual_disconnect = true
@@ -133,6 +150,11 @@ func _on_resources_reimported(resources: PackedStringArray) -> void:
 func _connect_bridge() -> void:
     if _manual_disconnect:
         return
+    if _waits_for_broker and not _load_pairing():
+        _manual_disconnect = true
+        _phase = "disconnected"
+        set_process(false)
+        return
     _ws = WebSocketPeer.new()
     _ws.inbound_buffer_size = 524288
     _ws.outbound_buffer_size = 524288
@@ -152,7 +174,8 @@ func _schedule_reconnect(reason: String) -> void:
         _phase = "disconnected"
         set_process(false)
         return
-    if not _authenticated_once:
+    var broker_answered := _hello_sent
+    if not _authenticated_once and (broker_answered or not _waits_for_broker):
         _pre_ready_failures += 1
         if _pre_ready_failures >= PRE_READY_FAILURE_LIMIT:
             push_error("Semwright: bridge authentication/bootstrap failed repeatedly: %s" % reason)
@@ -191,7 +214,7 @@ func _process(_delta: float) -> void:
                 return
             _handle_message(parsed)
     elif state == WebSocketPeer.STATE_CLOSED:
-        if _phase != "disconnected":
+        if _phase != "disconnected" and (_hello_sent or not _waits_for_broker):
             push_warning("Semwright: bridge disconnected; scheduling reconnect.")
         _schedule_reconnect("socket closed")
 
@@ -291,24 +314,37 @@ func _handle_request(message: Dictionary) -> void:
         _send_error(id, "invalid_argument", "malformed request")
         return
     var result := _guard_protected_scene(op, args)
+    var stored: Array[String] = []
+    if result.is_empty() and args.has("expect") and op not in SCENE_NEUTRAL_MUTATIONS:
+        result = PersistenceOps.guard(self, op, args)
+        stored = PersistenceOps.stored_files(EditorInterface.get_edited_scene_root(), op, args, _resolve_node)
     if result.is_empty():
         result = _dispatch(op, args)
+        if bool(result.get("applied", false)) and not stored.is_empty():
+            if PersistenceOps.save_files(stored):
+                result["affected"].append_array(stored)
+            else:
+                result = _error("backend_failed", "the change was made but %s could not be written" % ", ".join(stored))
     if result.has("_error"):
-        _send_error(id, str(result.get("_code", "backend_failed")), str(result["_error"]))
+        _send_error(id, str(result.get("_code", "backend_failed")), str(result["_error"]), result.get("_refusal", {}))
     else:
         _send({"type":"response","id":id,"ok":true,"value":result})
 
-func _send_error(id: String, code: String, message: String) -> void:
-    _send({"type":"response","id":id,"ok":false,"code":code,"message":message.left(512)})
+func _send_error(id: String, code: String, message: String, refusal := {}) -> void:
+    var response := {"type":"response","id":id,"ok":false,"code":code,"message":message.left(512)}
+    if not refusal.is_empty():
+        response["refusal"] = refusal
+    _send(response)
 
 func _dispatch(op: String, args: Dictionary) -> Dictionary:
     match op:
         "project.inspect": return _project_inspect()
         "project.files": return _project_files()
-        "scene.inspect": return _scene_inspect()
+        "scene.inspect": return _scene_inspect(args)
         "scene.create": return _scene_create(args)
         "scene.open": return _scene_open(args)
         "scene.save": return _scene_save(args)
+        "scene.save.drop_lost": return _scene_save_drop_lost(args)
         "node.inspect": return _node_inspect(args)
         "node.create": return _node_create(args)
         "node.patch": return _node_patch(args)
@@ -487,12 +523,18 @@ func _dispatch(op: String, args: Dictionary) -> Dictionary:
 func _stamp() -> Dictionary:
     return {"revision":_revision,"fingerprint":_fingerprint()}
 
+# Covers every node of the open scene, so a change a person makes anywhere in it is noticed.
 func _fingerprint() -> String:
     var root := EditorInterface.get_edited_scene_root()
-    var rows: Array = []
-    var fingerprint_budget := {"remaining": 8192}
-    if root != null:
-        _collect_nodes(root, root, rows, fingerprint_budget)
+    var ctx := HashingContext.new()
+    ctx.start(HashingContext.HASH_SHA256)
+    for node in _scene_nodes(root):
+        var row := [str(root.get_path_to(node)), node.get_class(), _sorted_groups(node)]
+        for property in node.get_property_list():
+            if int(property.usage) & PROPERTY_USAGE_STORAGE and property.name != "owner":
+                row.append(property.name)
+                row.append(_fingerprint_value(node.get(property.name)))
+        ctx.update(var_to_bytes(row))
     var input_rows: Array = []
     for action in _project_input_actions():
         var events: Array = []
@@ -514,50 +556,67 @@ func _fingerprint() -> String:
         input_rows.append([action["name"], action["deadzone"], events])
     var state := {
         "scene": "" if root == null else str(root.scene_file_path),
-        "nodes": rows,
         "input": input_rows,
         "main_scene": str(ProjectSettings.get_setting("application/run/main_scene", "")),
     }
-    var ctx := HashingContext.new()
-    ctx.start(HashingContext.HASH_SHA256)
     ctx.update(JSON.stringify(state).to_utf8_buffer())
     return ctx.finish().hex_encode()
 
-func _collect_nodes(root: Node, node: Node, rows: Array, budget: Dictionary = {}) -> void:
-    if budget.is_empty():
-        budget["remaining"] = 8192
-    if rows.size() >= MAX_NODES or int(budget.get("remaining", 0)) <= 0:
-        return
-    var stored := {}
-    for p in node.get_property_list():
-        if int(budget.get("remaining", 0)) <= 0:
-            break
-        if int(p.get("usage", 0)) & PROPERTY_USAGE_STORAGE == 0:
-            continue
-        var property_name := str(p.get("name", ""))
-        if property_name in ["owner"]:
-            continue
-        budget["remaining"] = int(budget["remaining"]) - 1
-        var value = node.get(property_name)
-        var normalized = _fingerprint_value(value, budget)
-        if normalized != null:
-            stored[property_name] = normalized
+# An object by what identifies it across reads; every other value as it is.
+func _fingerprint_value(value):
+    if value is Resource:
+        return [value.get_class(), value.resource_path]
+    if value is Object:
+        return [value.get_class(), str(value.get_path()) if value is Node and value.is_inside_tree() else ""]
+    return value
+
+# The root and everything below it, parents before their children, in scene order.
+func _scene_nodes(root: Node) -> Array[Node]:
+    var nodes: Array[Node] = []
+    var pending: Array[Node] = []
+    if root != null:
+        pending.append(root)
+    while not pending.is_empty():
+        var node: Node = pending.pop_back()
+        nodes.append(node)
+        var children := node.get_children()
+        children.reverse()
+        pending.append_array(children)
+    return nodes
+
+func _sorted_groups(node: Node) -> Array:
     var groups: Array = node.get_groups()
     groups.sort()
-    rows.append({
+    return groups
+
+func _node_row(root: Node, node: Node, budget: Dictionary) -> Dictionary:
+    var stored := {}
+    for property in node.get_property_list():
+        if int(budget["remaining"]) <= 0:
+            break
+        if int(property.usage) & PROPERTY_USAGE_STORAGE == 0 or property.name == "owner":
+            continue
+        budget["remaining"] = int(budget["remaining"]) - 1
+        var normalized = VariantCodec.encode(self, node.get(property.name), 0, budget)
+        if normalized != null:
+            stored[str(property.name)] = normalized
+    var row := _node_outline(root, node)
+    row["stored"] = stored
+    if _page_full(budget):
+        row["truncated"] = true
+    return row
+
+# The largest single step of the codec takes two values, a key and what it holds.
+func _page_full(budget: Dictionary) -> bool:
+    return int(budget["remaining"]) < 2
+
+func _node_outline(root: Node, node: Node) -> Dictionary:
+    return {
         "path": str(root.get_path_to(node)),
         "name": str(node.name),
         "class": node.get_class(),
-        "groups": groups,
-        "stored": stored,
-    })
-    for child in node.get_children():
-        _collect_nodes(root, child, rows, budget)
-
-func _fingerprint_value(value, budget: Dictionary = {}):
-    if budget.is_empty():
-        budget["remaining"] = 4096
-    return VariantCodec.encode(self, value, 0, budget)
+        "groups": _sorted_groups(node),
+    }
 
 func _check_expect(args: Dictionary) -> Dictionary:
     var expect = args.get("expect", {})
@@ -571,6 +630,12 @@ func _check_expect(args: Dictionary) -> Dictionary:
 func _mutation_result(applied: bool, affected: Array, undo: String) -> Dictionary:
     return {"applied":applied,"stamp":_stamp(),"affected":affected,"undo":undo}
 
+# Says when the open scene has settings that the files it uses no longer have a place for.
+func with_lost_settings(result: Dictionary) -> Dictionary:
+    var lost := LostSettingsOps.report(EditorInterface.get_edited_scene_root())
+    if not lost.is_empty(): result["lost_settings"] = lost
+    return result
+
 func _project_inspect() -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
     return {
@@ -579,7 +644,7 @@ func _project_inspect() -> Dictionary:
             "name": str(ProjectSettings.get_setting("application/config/name", "")),
             "engine": str(Engine.get_version_info().get("string", "unknown")),
             "scene": "" if root == null else str(root.scene_file_path),
-            "unsaved": not EditorInterface.get_unsaved_scenes().is_empty(),
+            "unsaved": not EditorOps.unsaved_scenes(self).is_empty(),
         }
     }
 
@@ -599,11 +664,24 @@ func _walk_files(path: String, files: Array[String]) -> void:
         if not directory.begins_with("."):
             _walk_files(path.path_join(directory), files)
 
-func _scene_inspect() -> Dictionary:
+# One page of the scene. A page ends early when it is full; next_offset says where to go on.
+func _scene_inspect(args: Dictionary) -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
+    var all := _scene_nodes(root)
+    var offset := int(args.get("offset", 0))
+    var end := mini(all.size(), offset + int(args.get("limit", 1000)))
+    var with_properties := bool(args.get("properties", true))
+    var budget := {"remaining": PAGE_VALUES}
+    var characters := 0
     var nodes: Array = []
-    if root != null:
-        _collect_nodes(root, root, nodes)
+    for index in range(offset, end):
+        var row := _node_row(root, all[index], budget) if with_properties else _node_outline(root, all[index])
+        characters += JSON.stringify(row).length()
+        # A row cut short by the budget belongs to the next page, unless it is alone in this one.
+        if not nodes.is_empty() and (_page_full(budget) or characters > PAGE_CHARS):
+            break
+        nodes.append(row)
+    var next := offset + nodes.size()
     var current_stamp := _stamp()
     var scene_ref = null
     if root != null:
@@ -611,6 +689,8 @@ func _scene_inspect() -> Dictionary:
     return {"stamp":current_stamp,"data":{
         "scene":"" if root == null else str(root.scene_file_path),
         "scene_ref":scene_ref,
+        "total":all.size(),
+        "next_offset":next if next < all.size() and not nodes.is_empty() else null,
         "nodes":nodes
     }}
 
@@ -638,6 +718,8 @@ func _scene_create(args: Dictionary) -> Dictionary:
     if err != OK:
         return _error("backend_failed", "failed to save scene")
     EditorInterface.open_scene_from_path(path)
+    if not _is_edited_scene(path):
+        return _error("backend_failed", "the scene was created but Godot did not open it")
     _revision += 1
     return _mutation_result(true, [path], "Create scene")
 
@@ -652,8 +734,16 @@ func _scene_open(args: Dictionary) -> Dictionary:
     if not ResourceLoader.exists(path):
         return _error("not_found", "scene does not exist")
     EditorInterface.open_scene_from_path(path)
+    # Godot reports a scene it could not open only to the person at the editor. Without this check
+    # the next edit would land in whichever scene was open before.
+    if not _is_edited_scene(path):
+        return PersistenceOps.open_failure(path)
     _revision += 1
-    return _mutation_result(true, [path], "Open scene")
+    return with_lost_settings(_mutation_result(true, [path], "Open scene"))
+
+func _is_edited_scene(path: String) -> bool:
+    var root := EditorInterface.get_edited_scene_root()
+    return root != null and str(root.scene_file_path) == path.simplify_path()
 
 func _scene_save(args: Dictionary) -> Dictionary:
     var conflict := _check_expect(args)
@@ -668,13 +758,35 @@ func _scene_save(args: Dictionary) -> Dictionary:
         if result.has("_error"): return result
         if result.applied: _revision += 1
         return _mutation_result(result.applied, [str(root.scene_file_path)], "Save scene only; external resources not saved")
-    if bool(args.get("dry_run", false)):
+    var refused := LostSettingsOps.guard([root])
+    if not refused.is_empty(): return refused
+    return _save_edited_scene(root, bool(args.get("dry_run", false)))
+
+# Saves after a person accepted to lose exactly the settings that scene.save reported.
+func _scene_save_drop_lost(args: Dictionary) -> Dictionary:
+    var conflict := _check_expect(args)
+    if not conflict.is_empty(): return conflict
+    var root := EditorInterface.get_edited_scene_root()
+    if root == null:
+        return _error("not_found", "no edited scene")
+    var lost := LostSettingsOps.find(root)
+    if lost.is_empty():
+        return _error("conflict", "the scene has no lost settings; use scene.save")
+    if lost.names.size() != int(args.get("count", 0)):
+        return LostSettingsOps.as_error(lost)
+    return _save_edited_scene(root, bool(args.get("dry_run", false)))
+
+func _save_edited_scene(root: Node, dry_run: bool) -> Dictionary:
+    if dry_run:
         return _mutation_result(false, [str(root.scene_file_path)], "dry-run")
-    var err := EditorInterface.save_scene()
-    if err != OK:
-        return _error("backend_failed", "save_scene failed")
+    # Godot also writes external resources it considers edited, including ones it upgraded on load.
+    var before := PersistenceOps.file_times()
+    if not SceneSaveOps.write_open_scene(str(root.scene_file_path)):
+        return _error("backend_failed", SceneSaveOps.NOT_WRITTEN)
     _revision += 1
-    return _mutation_result(true, [str(root.scene_file_path)], "Save scene")
+    var affected := [str(root.scene_file_path)]
+    affected.append_array(PersistenceOps.rewritten_files(before, affected[0]))
+    return _mutation_result(true, affected, "Save scene")
 
 func _node_inspect(args: Dictionary) -> Dictionary:
     var node := _resolve_node(str(args.get("path", "")))
@@ -761,6 +873,9 @@ func _node_remove(args: Dictionary) -> Dictionary:
     var protected := AdoptionOps.first_opaque_in_subtree(node)
     if protected != null:
         return _error("permission_denied", "Semwright does not delete %s because it is a %s node from a native extension it cannot verify" % [str(root.get_path_to(protected)), protected.get_class()])
+    var broken: PackedStringArray = PersistenceOps.references(root, node, "node.remove").blocking
+    if not broken.is_empty():
+        return PersistenceOps.broken_references(root, node, broken)
     if bool(args.get("dry_run", false)):
         return _mutation_result(false, [str(args.get("target", ""))], "dry-run")
     var path := str(root.get_path_to(node))

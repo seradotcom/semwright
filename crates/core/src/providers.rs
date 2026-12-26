@@ -597,6 +597,7 @@ impl Broker {
         let revision = catalog.touch(previous)?;
         lease.epoch.cancel();
         drop(catalog);
+        lease.provider.invalidated();
         self.provider_lifecycle("provider.disconnected", &lease, revision);
         Ok(revision)
     }
@@ -1296,6 +1297,8 @@ impl Broker {
                             escalation: None,
                             pairing: Some(prompt.clone()),
                             remember: None,
+                            application: None,
+                            subject: None,
                             shown: shown.clone(),
                         },
                         cancellation.clone(),
