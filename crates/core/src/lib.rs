@@ -162,10 +162,10 @@ pub struct Approval {
     pub shown: ApprovalShown,
 }
 /// Opens the question about a write that would replace a file the agent did not write.
-const REPLACE_NOTICE: &str =
+pub const REPLACE_NOTICE: &str =
     "This replaces a file that already exists. Its current contents will be lost.";
 /// Follows [`REPLACE_NOTICE`] when nothing can tell whether the file changes meanwhile.
-const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
+pub const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
 /// Builtin commands that can only stop something or give up authority. They run also when the
 /// record of changes is full: refusing them would leave more going on, not less.
 const STOPPING_COMMANDS: [&str; 8] = [

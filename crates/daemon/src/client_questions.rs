@@ -262,6 +262,7 @@ mod tests {
 
     fn approval(risk: Risk) -> Approval {
         Approval {
+            subject: None,
             session: SESSION.into(),
             request_id: REQUEST.into(),
             command: "driver.figma.frame.rename".into(),
@@ -285,7 +286,6 @@ mod tests {
             pairing: None,
             remember: None,
             application: None,
-            subject: None,
             shown: Default::default(),
         }
     }
