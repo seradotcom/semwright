@@ -1081,7 +1081,7 @@
     ],
     "untrusted_metadata": false
   },
-  "governed.blender.adopt": {
+  "governed.adopt": {
     "aliases": [],
     "app": null,
     "object_types": [],
@@ -1089,13 +1089,12 @@
     "source": "builtin",
     "source_version": "1.1.0",
     "tags": [
-      "blender",
       "governed",
       "adopt"
     ],
     "untrusted_metadata": false
   },
-  "governed.blender.apply": {
+  "governed.apply": {
     "aliases": [],
     "app": null,
     "object_types": [],
@@ -1103,13 +1102,12 @@
     "source": "builtin",
     "source_version": "1.1.0",
     "tags": [
-      "blender",
       "governed",
       "apply"
     ],
     "untrusted_metadata": false
   },
-  "governed.blender.discard": {
+  "governed.discard": {
     "aliases": [],
     "app": null,
     "object_types": [],
@@ -1117,13 +1115,12 @@
     "source": "builtin",
     "source_version": "1.1.0",
     "tags": [
-      "blender",
       "governed",
       "discard"
     ],
     "untrusted_metadata": false
   },
-  "governed.blender.propose": {
+  "governed.propose": {
     "aliases": [],
     "app": null,
     "object_types": [],
@@ -1131,7 +1128,6 @@
     "source": "builtin",
     "source_version": "1.1.0",
     "tags": [
-      "blender",
       "governed",
       "propose"
     ],

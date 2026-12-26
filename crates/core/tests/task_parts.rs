@@ -183,8 +183,13 @@ impl Backend for Copies {
         )]
     }
     async fn execute(&self, _: &Context, _: &str, args: &Value) -> Result<Value> {
+        // What the code tool worked on reads differently from the document it started from.
+        let worked = args["source_path"]
+            .as_str()
+            .is_some_and(|path| path.contains("-work"));
+        let digest = if worked { "1" } else { "0" }.repeat(64);
         Ok(json!({
-            "copied":true,"atomic":true,"bytes":7,"sha256":"0".repeat(64),
+            "copied":true,"atomic":true,"bytes":7,"sha256":digest,
             "source":{"root":args["source_root"],"path":args["source_path"]},
             "destination":{"root":args["destination_root"],"path":args["destination_path"]},
             "semantic_type":args["semantic_type"],"media_type":args["media_type"]
@@ -321,7 +326,7 @@ impl<P: Provider + 'static> Studio<P> {
                     "desktop.observe".into(),
                     "blender.observe".into(),
                     "blender.modify".into(),
-                    "governed.blender".into(),
+                    "governed".into(),
                     "driver:blender".into(),
                     "filesystem.read:work".into(),
                     "filesystem.write:work".into(),
@@ -808,6 +813,9 @@ async fn an_imported_tool_that_changes_something_asks_when_there_is_a_part() {
 async fn a_governed_plan_asks_when_there_is_a_part() {
     const RUN: &str = "external.studio.run_code";
     let dir = tempfile::tempdir().unwrap();
+    for folder in ["semwright-shadow", "semwright-frozen"] {
+        std::fs::create_dir(dir.path().join(folder)).unwrap();
+    }
     let grants = vec![FilesystemGrant {
         name: "work".into(),
         path: dir.path().to_owned(),
@@ -830,20 +838,21 @@ async fn a_governed_plan_asks_when_there_is_a_part() {
         .unwrap();
     studio
         .broker
-        .configure_governed_blender(
+        .configure_governed(vec![
             serde_json::from_value(json!({
-                "tool":RUN,"code_argument":"code","path_argument":"path","root":"work",
-                "upstream_shadow_directory":"/shadow"
+                "name":"blender","tool":RUN,"code_argument":"code","path_argument":"path",
+                "root":"work","upstream_shadow_directory":"/shadow","document_suffix":".blend",
+                "adapter":"driver.blender"
             }))
             .unwrap(),
-        )
+        ])
         .unwrap();
     assert!(studio.part("attic", &["Attic"]).await.ok);
     let starts = r#"Semwright cannot tell whether this stays inside "Attic""#;
-    let script = json!({"blend":"house.blend","code":"pass"});
+    let script = json!({"profile":"blender","document":"house.blend","code":"pass"});
     // The script can do anything to the copy, so running it asks, and so does adopting the copy.
     let declined = studio
-        .call("attic", "governed.blender.propose", script.clone())
+        .call("attic", "governed.propose", script.clone())
         .await;
     assert!(!declined.ok);
     assert!(studio.driver.ran.lock().unwrap().is_empty());
@@ -853,13 +862,11 @@ async fn a_governed_plan_asks_when_there_is_a_part() {
         .lock()
         .unwrap()
         .push(ApprovalAnswer::Once);
-    let proposed = studio
-        .call("attic", "governed.blender.propose", script)
-        .await;
+    let proposed = studio.call("attic", "governed.propose", script).await;
     assert!(proposed.ok, "{proposed:?}");
     let plan = proposed.data.unwrap();
     let adopt = json!({"plan_id":plan["plan_id"],"plan_digest":plan["plan_digest"]});
-    let declined = studio.call("attic", "governed.blender.adopt", adopt).await;
+    let declined = studio.call("attic", "governed.adopt", adopt).await;
     assert_eq!(declined.error.unwrap().code, ErrorCode::PolicyDenied);
     let asked = studio.owner.asked.lock().unwrap();
     assert_eq!(asked.len(), 3);
@@ -870,4 +877,58 @@ async fn a_governed_plan_asks_when_there_is_a_part() {
         "{asked:?}"
     );
     assert!(asked[2].0.contains("house.blend"));
+}
+
+/// A profile without an adapter names no application, so its plans cannot be placed in a part:
+/// running the code and adopting the copy both ask, whichever application the part is of.
+#[tokio::test]
+async fn a_governed_plan_without_an_adapter_asks_about_any_part() {
+    const RUN: &str = "external.notes.run_script";
+    let dir = tempfile::tempdir().unwrap();
+    for folder in ["semwright-shadow", "semwright-frozen"] {
+        std::fs::create_dir(dir.path().join(folder)).unwrap();
+    }
+    let grants = vec![FilesystemGrant {
+        name: "work".into(),
+        path: dir.path().to_owned(),
+        read: true,
+        write: true,
+    }];
+    let tool = Fixed::from(SourceKind::ExternalMcp, "notes", &[RUN], vec![]);
+    let studio = Studio::with(false, tool, vec![Arc::new(Copies)], grants).await;
+    studio
+        .broker
+        .configure_governed(vec![
+            serde_json::from_value(json!({
+                "name":"notes","tool":RUN,"code_argument":"script","path_argument":"file",
+                "root":"work","upstream_shadow_directory":"/shadow","document_suffix":".txt"
+            }))
+            .unwrap(),
+        ])
+        .unwrap();
+    let part = json!({"app":"godot","inside":["res://main.tscn#Shelf"]});
+    assert!(studio.call("shelf", "permissions.part.use", part).await.ok);
+    studio
+        .owner
+        .answers
+        .lock()
+        .unwrap()
+        .push(ApprovalAnswer::Once);
+    let script = json!({"profile":"notes","document":"todo.txt","code":"edit()"});
+    let proposed = studio.call("shelf", "governed.propose", script).await;
+    assert!(proposed.ok, "{proposed:?}");
+    let plan = proposed.data.unwrap();
+    let adopt = json!({"plan_id":plan["plan_id"],"plan_digest":plan["plan_digest"]});
+    let declined = studio.call("shelf", "governed.adopt", adopt).await;
+    assert_eq!(declined.error.unwrap().code, ErrorCode::PolicyDenied);
+    let asked = studio.owner.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|(question, _)| question
+                .starts_with("Semwright cannot tell whether this stays inside")),
+        "{asked:?}"
+    );
+    assert!(asked[1].0.contains("todo.txt"), "{asked:?}");
 }
