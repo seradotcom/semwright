@@ -585,6 +585,11 @@ def mock_bpy(version=(4, 5, 0)):
     return bpy
 
 
+def file_hooks():
+    return types.SimpleNamespace(load_pre=[], load_post=[], load_post_fail=[], save_post=[],
+                                 persistent=lambda function: function)
+
+
 class DispatcherTests(unittest.TestCase):
     def setUp(self):
         self.root = real_temp(self)
@@ -898,6 +903,58 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual((self.root / "task.blend").read_bytes(), b"other writer")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
 
+    def test_a_file_blender_cannot_read_or_write_says_so(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        hooks = self.bpy.app.handlers = file_hooks()
+        self.commands = Commands(self.bpy, self.temp.name)
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+
+        def broken(filepath, **_):
+            for hook in hooks.load_pre + hooks.load_post_fail:
+                hook(filepath, None)
+            raise RuntimeError("Error: Cannot open file /somewhere/private")
+        self.bpy.ops.wm = types.SimpleNamespace(open_mainfile=broken, save_as_mainfile=broken)
+        for command, path, reason in (("blender.file.open", "scene.blend", "not_readable"),
+                                      ("blender.file.save", "scene.blend", "not_written"),
+                                      ("blender.file.save_current", "scene.blend", "not_written"),
+                                      ("blender.file.save_new", "copy.blend", "not_written")):
+            with self.subTest(command=command), self.assertRaises(CommandError) as caught:
+                self.commands(command, {"path": path})
+            self.assertEqual(getattr(caught.exception, "file_refusal", None), reason)
+            self.assertNotIn("private", str(caught.exception))
+        self.assertEqual([(p.name, p.read_bytes()) for p in self.root.iterdir()], [("scene.blend", b"original")])
+
+    def test_a_file_that_opened_with_problems_is_the_open_one(self):
+        for name in ("scene.blend", "other.blend"):
+            (self.root / name).write_bytes(b"original")
+        hooks = self.bpy.app.handlers = file_hooks()
+        self.commands = Commands(self.bpy, self.temp.name)
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        # Blender raises for any problem it reports, also after it put the new file in place.
+        ran = hooks.load_pre + hooks.load_post
+
+        def reports(filepath, **_):
+            for hook in ran:
+                hook(filepath, None)
+            raise RuntimeError("Error: Failed to read blend file /somewhere/private")
+        self.bpy.ops.wm.open_mainfile = reports
+        opened = self.commands("blender.file.open", {"path": "other.blend"})
+        row = next(row for row in json.loads((ROOT / "schemas/commands.json").read_text(encoding="utf-8"))
+                   if row["name"] == "blender.file.open")
+        self.assertLessEqual(set(opened), set(row["output_schema"]["properties"]))
+        self.assertIn("Blender reported problems", opened.pop("warning"))
+        self.assertEqual(opened, {"changed": True, "path": "other.blend", "use_scripts": False})
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.commands("blender.file.save_current", {"path": "other.blend"})
+        # When Blender does not say which file is open now, neither does the answer.
+        ran = []
+        with self.assertRaises(CommandError) as caught:
+            self.commands("blender.file.open", {"path": "scene.blend"})
+        self.assertEqual(caught.exception.code, "BackendFailed")
+
     def test_render_replaces_only_its_own_pictures(self):
         render, during = self.bpy.context.scene.render, []
 
@@ -1040,7 +1097,7 @@ class DispatcherTests(unittest.TestCase):
         """Opening another file must not leave the way free to put it over the one open before."""
         for name in ("scene.blend", "other.blend"):
             (self.root / name).write_bytes(b"keep")
-        hooks = types.SimpleNamespace(load_pre=[], load_post=[], save_post=[], persistent=lambda function: function)
+        hooks = file_hooks()
         self.bpy.app.handlers = hooks
         self.commands = Commands(self.bpy, self.temp.name)
         self.writer()
@@ -1114,7 +1171,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(contents, {"scene.blend": b"ours 3", "scene.blend1": b"ours 2", "scene.blend2": b"ours 1"})
 
     def test_files_opened_or_saved_from_the_interface_count_as_seen(self):
-        hooks = types.SimpleNamespace(load_pre=[], load_post=[], save_post=[], persistent=lambda function: function)
+        hooks = file_hooks()
         self.bpy.app.handlers = hooks
         scene = self.root / "scene.blend"
         scene.write_bytes(b"original")
@@ -1127,7 +1184,7 @@ class DispatcherTests(unittest.TestCase):
         hooks.save_post[0](str(scene), None)  # the user saved it from Blender
         self.commands("blender.file.save", {"path": "scene.blend"})
         self.commands.seen.close()
-        self.assertEqual((hooks.load_pre, hooks.load_post, hooks.save_post), ([], [], []))
+        self.assertEqual((hooks.load_pre, hooks.load_post, hooks.load_post_fail, hooks.save_post), ([], [], [], []))
 
     def test_the_file_open_at_startup_counts_as_seen(self):
         scene = self.root / "scene.blend"
