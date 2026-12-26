@@ -7,7 +7,7 @@
 use crate::project_card::{FIRST_RUN_BUTTONS, first_run_choice, first_run_question};
 use crate::{
     approval_dialog::{answer, buttons, choice_for_label, describe, offer_notes},
-    safety::{Safety, waits_for_person},
+    safety::Safety,
 };
 use async_trait::async_trait;
 use semwright_core::project_policy::{FirstRun, ProjectIntro, ProjectSetup};
@@ -260,16 +260,6 @@ impl Approver for CardApprover {
             Ended::Pressed(label) => answer(choice_for_label(label), &approval),
             Ended::Stopped => ApprovalAnswer::Declined,
         };
-        // The person kept using the computer while the card waited, or paused the agent. An
-        // approved desktop action waits for them again instead of running over them.
-        if answer != ApprovalAnswer::Declined && waits_for_person(&approval.command, approval.risk)
-        {
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => return Ok(ApprovalAnswer::Declined),
-                clear = self.safety.wait_until_clear(&cancellation) => clear?,
-            }
-        }
         Ok(answer)
     }
 }
@@ -785,52 +775,6 @@ mod tests {
         safety.stop();
         let _ = (first.await, second.await);
         assert!(record.surfaces().is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_approved_desktop_action_waits_for_the_pause() {
-        let (surface, presses, safety, approver) = setup(CARD_TIMEOUT);
-        let spawn_one = |command: &str, token| spawn(&approver, approval(command, false), token);
-
-        let typing = spawn_one("input.type", CancellationToken::new());
-        settle().await;
-        safety.set_paused(true);
-        presses.pressed(1, 0);
-        settle().await;
-        assert!(!typing.is_finished());
-        // The card is gone and the next question is not held up by the wait.
-        assert_eq!(surface.lines().last().unwrap(), "hide 1");
-        assert_eq!(safety.status().approvals_waiting, 0);
-        let driver = spawn_one("driver.blender.light.set", CancellationToken::new());
-        settle().await;
-        presses.pressed(2, 0);
-        assert_eq!(driver.await.unwrap().unwrap(), ApprovalAnswer::Once);
-        assert!(!typing.is_finished());
-        safety.set_paused(false);
-        assert_eq!(typing.await.unwrap().unwrap(), ApprovalAnswer::Once);
-
-        // Declining needs no wait; a stop or a cancellation ends one.
-        safety.set_paused(true);
-        let declined = spawn_one("pointer.click", CancellationToken::new());
-        settle().await;
-        presses.pressed(3, 1);
-        assert_eq!(declined.await.unwrap().unwrap(), ApprovalAnswer::Declined);
-        let stopped = spawn_one("pointer.click", CancellationToken::new());
-        settle().await;
-        presses.pressed(4, 0);
-        settle().await;
-        safety.stop();
-        assert_eq!(stopped.await.unwrap().unwrap(), ApprovalAnswer::Declined);
-        let token = CancellationToken::new();
-        let abandoned = spawn_one("pointer.click", token.clone());
-        settle().await;
-        presses.pressed(5, 0);
-        settle().await;
-        token.cancel();
-        assert_eq!(
-            abandoned.await.unwrap().unwrap_err().code,
-            ErrorCode::Cancelled
-        );
     }
 
     #[tokio::test]
