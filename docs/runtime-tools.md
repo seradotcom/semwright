@@ -26,8 +26,8 @@ Protocol v8 also adds provider-scoped persistent runtime-tool sessions for appli
 
 A persistent session holds work that may not be saved yet, so Driver Host ends one only in these cases:
 
-- The user sessions that used it are over. Driver Host tells the driver, which hears it in `Driver::tool_session_ended`, and ends the process's standard input. The process then has five minutes to finish what it is doing, keep what was not saved, and exit by itself; after that it is stopped. A request that the owner stopped keeps the ten seconds it had. Up to 16 processes per provider may be ending this way at once, and any more are stopped at once.
-- The driver closes it, or the provider disconnects.
+- The user sessions that used it are over. Driver Host tells the driver, which hears it in `Driver::tool_session_ended`, and ends the process's standard input. The process then has five minutes to finish what it is doing, keep what was not saved, and exit by itself; after that it is stopped. A request that the owner stops, before the user sessions end or after it, has ten seconds. Up to 16 processes per provider may be ending this way at once, and any more are stopped at once.
+- The driver closes it, or the provider disconnects. A disconnect also stops the processes that were still ending.
 - It had no request for the time the driver asked for, up to seven days. It ends the same way.
 - Its process ends or breaks the framing.
 - It still has not answered five minutes after its caller left.

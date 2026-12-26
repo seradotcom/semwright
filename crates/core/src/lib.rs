@@ -1045,6 +1045,10 @@ impl Broker {
         self.release_session(session);
         self.for_each_driver(|driver| driver.stop_user_session(session));
     }
+    /// The same limit for applications that are still working although their session is over.
+    pub fn stop_ending_applications(&self) {
+        self.for_each_driver(|driver| driver.stop_ending_applications());
+    }
     fn for_each_driver(&self, act: impl Fn(&semwright_driver_host::DriverProvider)) {
         if let Ok(catalog) = self.registry.read() {
             for lease in catalog.providers.values() {

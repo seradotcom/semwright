@@ -697,20 +697,33 @@ class Commands:
         """Save the open scene, which came from `path` if from any file, to the recovery folder."""
         folder = self.workspace.root / RECOVERY_FOLDER
         folder.mkdir(exist_ok=True)
-        name = Path(path).name if path else "untitled.blend"
-        copied = RECOVERY_NAME.fullmatch(name)
-        stem = copied.group(1) if copied else Path(name).stem
-        stem = stem.encode()[:120].decode(errors="ignore")
+        stem = self.recovery_stem(path or "untitled.blend")
         when = time.strftime("%Y%m%d-%H%M%SZ", time.gmtime())
         args = {"path": f"{RECOVERY_FOLDER}/{stem}-{when}-{secrets.token_hex(2)}.blend"}
         self.workspace.path(args["path"], ".blend")
-        if sum(entry.stat(follow_symlinks=False).st_size for entry in os.scandir(folder)) >= RECOVERY_BYTES:
+        if self.recovery_full():
             raise CommandError("ResourceExhausted", "The recovery folder is full")
         # The copies belong in no Git history, and Godot must not import them.
         for name, text in ((".gitignore", "*\n"), (".gdignore", "")):
             with contextlib.suppress(FileExistsError), open(folder / name, "x") as marker:
                 marker.write(text)
         return self.save_new(args, kept_space=True)["path"]
+
+    @staticmethod
+    def recovery_stem(path):
+        """The start of the name of each copy of `path`. A copy of a copy starts like the first."""
+        name = Path(path).name
+        copied = RECOVERY_NAME.fullmatch(name)
+        stem = copied.group(1) if copied else Path(name).stem
+        return stem.encode()[:120].decode(errors="ignore")
+
+    def recovery_full(self):
+        """Whether the recovery folder takes no more copies."""
+        used = 0
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(self.workspace.root / RECOVERY_FOLDER):
+                used += entry.stat(follow_symlinks=False).st_size
+        return used >= RECOVERY_BYTES
 
     def recovery_copies(self, path=None):
         """The copies in the recovery folder, newest first. With `path`, those of a file with that
@@ -719,7 +732,7 @@ class Commands:
         with contextlib.suppress(OSError):
             for entry in os.scandir(self.workspace.root / RECOVERY_FOLDER):
                 copied = RECOVERY_NAME.fullmatch(entry.name)
-                if copied and (path is None or copied.group(1) == Path(path).stem):
+                if copied and (path is None or copied.group(1) == self.recovery_stem(path)):
                     found.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name))
             if path is not None:
                 saved = os.stat(self.workspace.root / path).st_mtime_ns

@@ -212,19 +212,20 @@ that nobody saved, Semwright first saves a copy of it in the `semwright-recovery
 workspace, such as `semwright-recovery/scene-20261222-193005Z-4f1c.blend`. The file you were working
 on is never touched. The next `driver.blender.file.open` of a file with that name returns the newest
 copy as `recovery_copy` when it is newer than the file, and `driver.blender.introspect.summary` lists
-the last five as `recovery_copies`.
+the last five as `recovery_copies`. What a plan replays, or a composition that went to its own file, is
+not unsaved work.
 
 Semwright never deletes a copy: remove the ones you do not need. Once the folder holds 2 GiB, no more
-copies are written until you do. The folder tells Git to ignore the copies and Godot not to import
-them.
+copies are written until you do, and the summary says so in `recovery_full`. The folder tells Git to
+ignore the copies and Godot not to import them. A copy has no record of its own in the audit log.
 
 A command that makes a new file (a copy, a render or an export) is refused while the disk has less
 than 2 GB free, so that one task cannot fill it. That space is kept for saves over a file that exists
 and for these copies.
 
 There is no copy when Blender crashes, when it does not answer for five minutes, when the client asks
-to close it, when it is still working ten seconds after the owner stopped all work, or when the broker
-or the computer stops first. Save important work as you go.
+to close it, when it is still working ten seconds after the owner stopped all work, when the copy
+cannot be written, or when the broker or the computer stops first. Save important work as you go.
 
 ## Isolation
 

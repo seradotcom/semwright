@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -3635,6 +3636,43 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         real_after,
         "a plan that no longer applies saves nothing"
     );
+
+    // A session that ends keeps a copy of its unsaved work, and none of what a plan replayed.
+    let plan = json!({"base":"effect-base.blend","target":"effect-target.blend"});
+    let cube = json!({"name":"SemwrightUnsaved","primitive":"cube"});
+    for (session, command, args) in [
+        ("plans", "driver.blender.effect.plan", plan),
+        ("draws", "driver.blender.object.create", cube),
+    ] {
+        let context = Context {
+            session: session.into(),
+            request_id: semwright_types::unique_id(),
+            cancellation: CancellationToken::new(),
+        };
+        let descriptor = &find(&capabilities, command).descriptor;
+        Provider::execute(provider.as_ref(), &context, descriptor, &args)
+            .await
+            .unwrap();
+        provider.end_user_session(session);
+    }
+    let copies = || {
+        let folder = std::fs::read_dir(workspace_path.join("semwright-recovery"));
+        let names = folder.into_iter().flatten().map(|entry| entry.unwrap());
+        let names = names.map(|entry| entry.file_name().into_string().unwrap());
+        names
+            .filter(|name| name.ends_with(".blend"))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..600 {
+        if !copies().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let copies = copies();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(copies[0].starts_with("untitled-"), "{copies:?}");
 
     Provider::shutdown(provider.as_ref()).await.unwrap();
 }
