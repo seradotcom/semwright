@@ -5,6 +5,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 BIN_DIR = pathlib.Path(os.environ.get("BIN_DIR", ROOT / "target" / "debug"))
 DRIVER = BIN_DIR / "semwright-godot-driver"
 GODOT = pathlib.Path(os.environ["SEMWRIGHT_TEST_GODOT_BIN"]).resolve()
+# Certified engine versions; the workflow runs this file once with each.
+CERTIFIED = ("4.7.2", "4.8")
+ENGINE = next((
+    version for version in CERTIFIED
+    if subprocess.run(
+        [str(GODOT), "--version"], capture_output=True, text=True, check=True,
+    ).stdout.startswith(f"{version}.stable")
+), None)
 FIXTURE = ROOT / "integrations/godot/fixtures/basic"
 PLUGIN = ROOT / "integrations/godot/addons/semwright"
 CHILD_EVENTS = []
@@ -18,6 +26,9 @@ if not DRIVER.is_file():
     raise SystemExit(f"missing Godot driver binary: {DRIVER}")
 if not GODOT.is_file():
     raise SystemExit(f"missing pinned Godot binary: {GODOT}")
+
+if ENGINE is None:
+    raise SystemExit(f"{GODOT} is not a certified Godot version: {', '.join(CERTIFIED)}")
 
 def file_sha(path):
     h = hashlib.sha256()
@@ -115,6 +126,90 @@ def assert_no_godot_errors(label, result):
 def stamp(value):
     return value["stamp"]
 
+# A scene as Godot writes it, with an instanced scene and a stored path to one of its own nodes.
+ADOPTED_LAMP = """[gd_scene format=3]
+
+[node name="Lamp" type="Node2D"]
+
+[node name="Bulb" type="Node2D" parent="."]
+"""
+ADOPTED_ROOM = """[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://adopted/lamp.tscn" id="1_lamp"]
+
+[node name="Room" type="Node2D"]
+
+[node name="Door" type="Node2D" parent="."]
+
+[node name="Follow" type="RemoteTransform2D" parent="."]
+remote_path = NodePath("../Door")
+
+[node name="Lamp" parent="." instance=ExtResource("1_lamp")]
+"""
+ADOPTED_LOST = """[gd_scene format=3]
+
+[ext_resource type="Texture2D" path="res://adopted/gone.png" id="1_gone"]
+
+[node name="Lost" type="Sprite2D"]
+texture = ExtResource("1_gone")
+"""
+
+# Its settings for Shade were made before Shade was taken out of lamp.tscn.
+ADOPTED_DESK = """[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://adopted/lamp.tscn" id="1_lamp"]
+
+[node name="Lamp" instance=ExtResource("1_lamp")]
+
+[node name="Shade" parent="." index="0"]
+modulate = Color(1, 0, 0, 1)
+
+[node name="Bulb" parent="." index="1"]
+position = Vector2(8, 8)
+"""
+
+ADOPTED_SHOP = """[gd_scene format=3]
+
+[ext_resource type="Script" path="res://adopted/shop.gd" id="1_shop"]
+
+[node name="Shop" type="Node2D"]
+script = ExtResource("1_shop")
+
+[node name="Box" type="Node2D" parent="."]
+
+[node name="Title" type="Node2D" parent="Box"]
+"""
+ADOPTED_SHOP_SCRIPT = """class_name AdoptedShop
+extends Node2D
+@onready var box := $Box
+@onready var title := box.get_node("Title") as Node2D
+func same() -> AdoptedShop:
+    return self
+"""
+
+# A scene larger than one page. Its script stands in for a person working in the editor: it moves
+# the last node when the file appears.
+ADOPTED_CROWD_NODES = 700
+ADOPTED_CROWD_SCRIPT = """@tool
+extends Node2D
+func _process(_delta):
+    if Engine.is_editor_hint() and FileAccess.file_exists("res://.move"):
+        DirAccess.remove_absolute(ProjectSettings.globalize_path("res://.move"))
+        get_child(get_child_count() - 1).position.x += 100
+"""
+ADOPTED_CROWD = (
+    '[gd_scene format=3]\n\n[ext_resource type="Script" path="res://adopted/crowd.gd" id="1"]\n\n'
+    '[node name="Crowd" type="Node2D"]\nscript = ExtResource("1")\n'
+) + "".join(
+    f'\n[node name="Walker{index:03d}" type="Sprite2D" parent="."]\n' for index in range(ADOPTED_CROWD_NODES - 1)
+)
+# Its first node alone holds more values than a page.
+ADOPTED_TABLE = (
+    '[gd_scene format=3]\n\n[node name="Table" type="Node2D"]\nmetadata/rows = '
+    + str([list(range(256)) for _ in range(40)])
+    + '\n\n[node name="Leg" type="Node2D" parent="."]\nposition = Vector2(3, 4)\n'
+)
+
 def V2(x, y):
     return {"$type": "Vector2", "value": [x, y]}
 
@@ -165,6 +260,11 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         "    return float(semantic_value) * delta\n"
     )
     # A third-party add-on scene: Semwright may open it but never changes it.
+    (project / "adopted").mkdir()
+    for name, text in (("lamp", ADOPTED_LAMP), ("room", ADOPTED_ROOM), ("lost", ADOPTED_LOST), ("desk", ADOPTED_DESK), ("shop", ADOPTED_SHOP), ("crowd", ADOPTED_CROWD), ("table", ADOPTED_TABLE)):
+        (project / "adopted" / f"{name}.tscn").write_text(text)
+    (project / "adopted" / "crowd.gd").write_text(ADOPTED_CROWD_SCRIPT)
+    (project / "adopted" / "shop.gd").write_text(ADOPTED_SHOP_SCRIPT)
     (project / "addons" / "vendor").mkdir(parents=True, exist_ok=True)
     (project / "addons" / "vendor" / "panel.tscn").write_text(
         '[gd_scene format=3]\n\n[node name="Panel" type="Control"]\n\n'
@@ -217,7 +317,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         assert interfaces["interfaces"]["native_refs"] is True
         catalog, _ = request(driver, {"type": "capabilities", "id": "caps"}, "capabilities")
         caps = {x["descriptor"]["name"]: x for x in catalog["capabilities"]}
-        assert len(caps) == 189, len(caps)
+        assert len(caps) == 190, len(caps)
 
         env = os.environ.copy()
         env.update({
@@ -405,6 +505,33 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         assert file_sha(vendor_scene) == vendor_before, "protected add-on scene changed"
         assert adopted["res://addons/semwright/"]["coverage"] in {"code", "opaque"}
 
+        # Scenes made outside Semwright: a scene Godot cannot open is reported and the scene open
+        # before it stays open, and an edit inside an instanced scene is refused instead of lost.
+        opened = call("driver.godot.scene.open", {
+            "session": sid, "path": "res://adopted/room.tscn", "expect": st, "dry_run": False,
+        })
+        st = stamp(opened)
+        for name, extra, code in (
+            ("driver.godot.scene.open", {"path": "res://adopted/lost.tscn"}, "NotFound"),
+            ("driver.godot.node.patch", {"target": "Lamp/Bulb", "properties": [{"name": "visible", "value": False}]}, "PermissionDenied"),
+            ("driver.godot.node.remove", {"target": "Lamp/Bulb"}, "PermissionDenied"),
+            ("driver.godot.node.remove", {"target": "Door"}, "Conflict"),
+        ):
+            refused, _ = execute_failure(driver, caps, name, dict(
+                extra, session=sid, expect=st, dry_run=False,
+            ), f"adopted-{name}-{code}")
+            assert refused["code"] == code and refused["scene_refusal"]["count"] <= 1, (name, refused)
+        # The export step below packs the whole project, so the broken scene leaves with its test.
+        (project / "adopted" / "lost.tscn").unlink()
+        renamed = call("driver.godot.node.rename", {
+            "session": sid, "target": "Door", "name": "Gate", "expect": st, "dry_run": False,
+        })
+        st = stamp(renamed)
+        saved = call("driver.godot.scene.save", {"session": sid, "expect": st, "dry_run": False})
+        st = stamp(saved)
+        adopted_room = (project / "adopted" / "room.tscn").read_text()
+        assert 'remote_path = NodePath("../Gate")' in adopted_room and "Door" not in adopted_room, adopted_room
+
 
         def mutate(name, args):
             global st
@@ -413,6 +540,106 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             value = call(name, payload)
             st = stamp(value)
             return value
+
+        # Godot would erase the settings of a node that the base scene lost, when it saves the scene
+        # and also when it runs the project. Both are refused until somebody accepts the loss.
+        desk = project / "adopted" / "desk.tscn"
+        desk_before = desk.read_text()
+        opened = mutate("driver.godot.scene.open", {"path": "res://adopted/desk.tscn"})
+        assert opened["lost_settings"] == {
+            "subject": "res://adopted/desk.tscn", "file": "res://adopted/lamp.tscn", "names": ["Shade"], "count": 1,
+        }, opened
+        mutate("driver.godot.node.patch", {"target": "Bulb", "properties": [{"name": "position", "value": V2(9, 9)}]})
+        for name, extra in (
+            ("driver.godot.scene.save", {}),
+            ("driver.godot.scene.save", {"save_external_resources": False}),
+            ("driver.godot.editor.run.start", {"mode": "current"}),
+            ("driver.godot.scene.save.drop_lost", {"count": 2}),
+        ):
+            refused, _ = execute_failure(driver, caps, name, dict(
+                extra, session=sid, expect=st, dry_run=False,
+            ), f"adopted-desk-{name}")
+            assert refused["code"] == "Conflict" and refused["scene_refusal"]["reason"] == "lost_settings", (name, refused)
+            assert refused["candidates"] == ["Shade"] and desk.read_text() == desk_before, (name, refused)
+        # Godot answers OK to a save that could not put the scene in place. A link to another file
+        # system is such a scene on Linux, like a file that another program holds on Windows.
+        elsewhere = pathlib.Path("/dev/shm") / f"semwright-desk-{os.getpid()}.tscn"
+        if elsewhere.parent.is_dir():
+            shutil.copy2(desk, elsewhere)
+            desk.unlink()
+            desk.symlink_to(elsewhere)
+            refused, _ = execute_failure(driver, caps, "driver.godot.scene.save.drop_lost", {
+                "count": 1, "session": sid, "expect": st, "dry_run": False,
+            }, "adopted-desk-held-drop-lost")
+            assert refused["code"] == "BackendFailed" and desk.read_text() == desk_before, refused
+            # The same scene without the lost settings, for a plain save.
+            elsewhere.write_text(desk_before.split('[node name="Shade"')[0])
+            held = elsewhere.read_text()
+            for extra in ({}, {"save_external_resources": False}):
+                refused, _ = execute_failure(driver, caps, "driver.godot.scene.save", dict(
+                    extra, session=sid, expect=st, dry_run=False,
+                ), f"adopted-desk-held-{len(extra)}")
+                assert refused["code"] == "BackendFailed" and desk.read_text() == held, refused
+            desk.unlink()
+            elsewhere.unlink()
+            desk.write_text(desk_before)
+        mutate("driver.godot.scene.save.drop_lost", {"count": 1})
+        desk_after = desk.read_text()
+        assert "Shade" not in desk_after and "Vector2(9, 9)" in desk_after, desk_after
+        # Saving only the scene works for one that inherits another, like this one.
+        mutate("driver.godot.node.patch", {"target": "Bulb", "properties": [{"name": "position", "value": V2(5, 6)}]})
+        saved = mutate("driver.godot.scene.save", {"save_external_resources": False})
+        assert saved["affected"] == ["res://adopted/desk.tscn"], saved
+        assert "Vector2(5, 6)" in desk.read_text(), desk.read_text()
+
+        # A script names the node through another one and declares a class. The rename waits until the
+        # script has the new name, and then goes through.
+        mutate("driver.godot.scene.open", {"path": "res://adopted/shop.tscn"})
+        refused, _ = execute_failure(driver, caps, "driver.godot.node.rename", {
+            "target": "Box/Title", "name": "Label", "session": sid, "expect": st, "dry_run": False,
+        }, "adopted-shop-rename")
+        assert refused["scene_refusal"]["reason"] == "broken_references", refused
+        assert refused["candidates"] == ['"Title" in the script res://adopted/shop.gd of the scene root'], refused
+        mutate("driver.godot.script.write", {
+            "path": "res://adopted/shop.gd",
+            "source": ADOPTED_SHOP_SCRIPT.replace('"Title"', '"Label"'),
+            "expected_sha256": hashlib.sha256(ADOPTED_SHOP_SCRIPT.encode()).hexdigest(),
+        })
+        mutate("driver.godot.node.rename", {"target": "Box/Title", "name": "Label"})
+        mutate("driver.godot.scene.save", {})
+
+        # A large scene is read whole, in pages, and a change a person makes anywhere in it ends the
+        # stamp an edit was planned with.
+        mutate("driver.godot.scene.open", {"path": "res://adopted/crowd.tscn"})
+        paths, offset = [], 0
+        while offset is not None:
+            page = call("driver.godot.scene.inspect", {"session": sid, "offset": offset})["data"]
+            assert page["total"] == ADOPTED_CROWD_NODES and page["nodes"], page["total"]
+            assert page["nodes"][-1]["stored"]["position"], page["nodes"][-1]
+            paths += [row["path"] for row in page["nodes"]]
+            assert page["next_offset"] in (None, len(paths)), page["next_offset"]
+            offset = page["next_offset"]
+        assert paths == ["."] + [f"Walker{index:03d}" for index in range(ADOPTED_CROWD_NODES - 1)]
+        outline = call("driver.godot.scene.inspect", {"session": sid, "properties": False})["data"]
+        assert [row["path"] for row in outline["nodes"]] == paths and outline["next_offset"] is None
+        assert all("stored" not in row for row in outline["nodes"])
+        (project / ".move").write_text("")
+        for _ in range(100):
+            if not (project / ".move").exists():
+                break
+            time.sleep(0.05)
+        last = {"target": paths[-1], "properties": [{"name": "position", "value": V2(5, 5)}], "session": sid}
+        refused, _ = execute_failure(driver, caps, "driver.godot.node.patch", dict(
+            last, expect=st, dry_run=False,
+        ), "adopted-crowd-changed")
+        assert refused["code"] == "Conflict", refused
+        st = stamp(call("driver.godot.scene.inspect", {"session": sid, "limit": 1}))
+        mutate("driver.godot.scene.open", {"path": "res://adopted/table.tscn"})
+        table = call("driver.godot.scene.inspect", {"session": sid})["data"]
+        assert [row["path"] for row in table["nodes"]] == ["."] and table["nodes"][0]["truncated"], table["nodes"][0]["path"]
+        leg = call("driver.godot.scene.inspect", {"session": sid, "offset": table["next_offset"]})["data"]
+        assert [row["path"] for row in leg["nodes"]] == ["Leg"] and leg["next_offset"] is None
+        assert leg["nodes"][0]["stored"]["position"] == V2(3, 4) and "truncated" not in leg["nodes"][0], leg
 
         # Versioned introspection is descriptive only. It can search and describe
         # metadata but cannot invoke discovered methods.
@@ -424,7 +651,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
             "session": sid, "class": "Node3D", "include_inherited": True,
             "properties": True, "methods": True, "signals": True, "enums": True,
         })
-        assert api_node3d["data"]["engine_version"].startswith("4.7.2")
+        assert api_node3d["data"]["engine_version"].startswith(ENGINE)
         assert any(row["name"] == "transform" for row in api_node3d["data"]["properties"])
         assert any(row["name"] == "translate" for row in api_node3d["data"]["methods"])
 

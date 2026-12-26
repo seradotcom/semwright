@@ -1,7 +1,9 @@
 name: MLT runtime tools
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-mlt-video/**'
       - 'crates/driver-motion-canvas/**'
@@ -20,7 +22,7 @@ defaults:
   run:
     shell: bash
 concurrency:
-  group: mlt-runtime-tools-${{ github.ref }}-${{ github.event_name }}
+  group: mlt-runtime-tools-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0
@@ -29,6 +31,7 @@ env:
   PLAYWRIGHT_BROWSERS_PATH: '0'
 jobs:
   live-linux:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:

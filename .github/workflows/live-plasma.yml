@@ -1,4 +1,5 @@
 name: Plasma Wayland live
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -13,6 +14,7 @@ on:
       - 'crates/platform-services/**'
       - '.github/workflows/live-plasma.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/platform-linux/**'
       - 'crates/platform-linux-sys/**'
@@ -23,18 +25,21 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: plasma-live-${{ github.ref }}-${{ github.event_name }}
+  group: plasma-live-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  # Immutable KDE neon User amd64 manifest, verified in the upstream registry.
-  KDE_NEON_IMAGE: invent-registry.kde.org/neon/docker-images/plasma@sha256:ae20f39f4f27c463fc2db0cb47f33703408afdd59641ce9b1337dec3319eee28
+  # KDE neon User image for amd64: an unmodified copy, with the same digest, of
+  # invent-registry.kde.org/neon/docker-images/plasma. KDE removes older images
+  # and refuses hosted runners at times. mirror-kde-neon-image.yml says how to
+  # move to a newer one.
+  KDE_NEON_IMAGE: ghcr.io/seradotcom/kde-neon-plasma-ci@sha256:4f7fe31fa7f26bed4ed7ac6ac492638b1a6fb3dd975fc42cee0a0ac057cc8272
 
 jobs:
   plasma-wayland:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -117,9 +122,22 @@ jobs:
 
       - name: Pull pinned KDE neon Plasma 6 image
         run: |
-          docker pull "$KDE_NEON_IMAGE"
-          docker image inspect "$KDE_NEON_IMAGE"             --format '{{json .RepoDigests}}'             | tee verification/live-plasma-ci/container-image.log
-          grep -q 'sha256:ae20f39f4f27c463fc2db0cb47f33703408afdd59641ce9b1337dec3319eee28'             verification/live-plasma-ci/container-image.log
+          set -euo pipefail
+          pulled=false
+          for attempt in 1 2 3; do
+            if docker pull "$KDE_NEON_IMAGE"; then
+              pulled=true
+              break
+            fi
+            sleep $((attempt * 10))
+          done
+          if [[ "$pulled" != true ]]; then
+            echo "::error file=.github/workflows/live-plasma.yml::Cannot pull $KDE_NEON_IMAGE. No test ran. Check that the package is public and still has this digest; mirror-kde-neon-image.yml says how to copy an image again."
+            exit 1
+          fi
+          docker image inspect "$KDE_NEON_IMAGE" --format '{{json .RepoDigests}}' \
+            | tee verification/live-plasma-ci/container-image.log
+          grep -qF "${KDE_NEON_IMAGE#*@}" verification/live-plasma-ci/container-image.log
 
       - name: Real KWin 6 virtual Wayland bridge lifecycle
         run: |

@@ -1,4 +1,5 @@
 name: Native X11 EWMH live
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -14,6 +15,7 @@ on:
       - 'crates/platform-services/**'
       - '.github/workflows/live-x11-ewmh.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/backends/**'
       - 'crates/platform-linux/**'
@@ -25,7 +27,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: x11-ewmh-live-${{ github.ref }}-${{ github.event_name }}
+  group: x11-ewmh-live-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0
@@ -34,7 +36,7 @@ env:
 
 jobs:
   openbox-ewmh:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

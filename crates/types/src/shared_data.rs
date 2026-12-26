@@ -26,13 +26,13 @@ impl SharedDataHint {
     fn text(self) -> &'static str {
         match self {
             Self::Copy => {
-                "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+                "To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them."
             }
             Self::ObjectData => {
-                "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them."
+                "To change one Object only, give it its own copy with driver.blender.semantic.relation.single_user on the Object and property 'data', or pass allow_shared: true to change all of them."
             }
             Self::SlotLink => {
-                "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them."
+                "To give one Object its own material, call driver.blender.semantic.relation.single_user on this slot and property 'material', or set the slot's link to 'OBJECT' first. Pass allow_shared: true to change all of them."
             }
         }
     }
@@ -52,14 +52,36 @@ pub struct SharedDataRefusal {
     pub hint: SharedDataHint,
 }
 
-fn valid_name(value: &str) -> bool {
+pub(crate) fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= MAX_NAME_CHARS
 }
 
-fn printable(value: &str) -> String {
+/// Invisible and bidirectional formatting characters, which could make a name read differently.
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+pub(crate) fn printable(value: &str) -> String {
     value
         .chars()
-        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || is_format_char(ch) {
+                '?'
+            } else {
+                ch
+            }
+        })
         .collect()
 }
 
@@ -129,13 +151,22 @@ mod tests {
         assert!(error.outcome_known);
         assert!(
             error.message.starts_with(
-                "Material 'Wood' is shared by 2 objects (Chair.001, Chair?002). Copy it with"
+                "Material 'Wood' is shared by 2 objects (Chair.001, Chair?002). To change only one user"
             ),
             "{}",
             error.message
         );
         assert_eq!(error.candidates, ["Chair.001", "Chair?002"]);
         assert_eq!(error.shared_data.as_deref(), Some(&refusal()));
+    }
+
+    #[test]
+    fn invisible_and_bidirectional_characters_are_replaced() {
+        assert_eq!(
+            printable("Silla\u{202e}1\u{200b}\u{2066}\u{feff}"),
+            "Silla?1???"
+        );
+        assert_eq!(printable("Stuhl größer 椅子"), "Stuhl größer 椅子");
     }
 
     #[test]

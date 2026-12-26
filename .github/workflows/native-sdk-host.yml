@@ -1,4 +1,5 @@
 name: Native SDK real Host
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   push:
     branches: [main]
@@ -30,6 +31,7 @@ on:
       - 'Cargo.lock'
       - 'scripts/dev/ci-driver-bwrap-profile.sh'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/native-sdk/**'
       - 'examples/native/**'
@@ -72,8 +74,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-sdk-host-${{ github.ref }}
-  cancel-in-progress: false
+  group: native-sdk-host-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     shell: bash
@@ -87,6 +89,7 @@ env:
   SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
 jobs:
   native-host:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:

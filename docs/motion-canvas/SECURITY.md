@@ -1,6 +1,6 @@
 # Motion Canvas security model
 
-The managed format exists because arbitrary TypeScript is executable code. The first-party driver deliberately does **not** expose eval, arbitrary TS/TSX, shell commands, arbitrary npm install, arbitrary remote scripts or arbitrary easing/generator expressions.
+The managed format exists because arbitrary TypeScript is executable code. The first-party driver deliberately does **not** expose eval, arbitrary TS/TSX, shell commands, arbitrary npm install, arbitrary remote scripts or arbitrary easing/generator expressions. Custom curves and [pixel effects](MOTION_LIBRARY.md) are bounded numbers interpreted by first-party code; they need neither WebGL nor a GPU.
 
 ## Trust boundaries
 

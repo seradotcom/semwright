@@ -8,6 +8,8 @@ use std::{
 };
 pub mod blender;
 pub mod connect;
+pub mod godot;
+pub mod mcp_connect;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -77,6 +79,11 @@ pub enum Command {
     Blender {
         #[command(subcommand)]
         command: blender::BlenderCommand,
+    },
+    /// Connect an existing Godot 4 project with one command, open it, check it or disconnect it.
+    Godot {
+        #[command(subcommand)]
+        command: godot::GodotCommand,
     },
     Doctor,
     #[command(visible_alias = "capability")]
@@ -612,6 +619,48 @@ pub enum Mcp {
         #[command(subcommand)]
         command: McpUpstream,
     },
+    /// Put an MCP server reached by URL behind Semwright in one step: add it, review its
+    /// tools, and grant Semwright permission to use it. Restart the broker afterwards.
+    Connect {
+        /// Streamable HTTP endpoint, e.g. http://127.0.0.1:3845/mcp or https://host/mcp.
+        url: String,
+        /// Semwright name for the server (default: derived from the server's own name).
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        options: McpConnectOptions,
+    },
+    /// Find MCP servers reached by URL in your MCP clients' settings and put them behind
+    /// Semwright. Without clients or --detected, lists what it finds and changes nothing.
+    Import {
+        #[arg(value_enum)]
+        clients: Vec<connect::ClientKind>,
+        /// Look in every supported client.
+        #[arg(long, conflicts_with = "clients")]
+        detected: bool,
+        /// Import only these entries (by their name in the client).
+        #[arg(long = "only", value_name = "NAME")]
+        only: Vec<String>,
+        #[command(flatten)]
+        options: McpConnectOptions,
+    },
+}
+#[derive(Args, Debug, Clone)]
+pub struct McpConnectOptions {
+    /// Read a bearer token from standard input.
+    #[arg(long)]
+    pub token_stdin: bool,
+    /// Accept the suggested risk of every tool without asking.
+    #[arg(long)]
+    pub accept_suggested: bool,
+    /// Grant Semwright permission to use the server (adds external-mcp:NAME to
+    /// policy.allow) without asking.
+    #[arg(long)]
+    pub grant: bool,
+    /// Replace an existing definition with the same name. For the same URL, its tool reviews
+    /// and its stored token are kept unless you give a new token.
+    #[arg(long)]
+    pub replace: bool,
 }
 #[derive(Subcommand, Debug)]
 pub enum McpUpstream {
@@ -649,6 +698,52 @@ pub enum McpUpstream {
     /// Launch the pinned executable, negotiate MCP and list its tools, then shut it down.
     Doctor {
         slug: String,
+    },
+    /// Add a remote MCP server reached over Streamable HTTP.
+    AddRemote {
+        slug: String,
+        url: String,
+        /// Read a bearer token from standard input and store it in an owner-only file.
+        #[arg(long)]
+        token_stdin: bool,
+        #[arg(long)]
+        expected_name: Option<String>,
+        #[arg(long)]
+        expected_version: Option<String>,
+        #[arg(long, default_value_t = 30_000)]
+        request_timeout_ms: u64,
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Replace or remove the stored bearer token of a remote server (read from stdin).
+    Token {
+        slug: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Connect, list the server's tools with their suggested and reviewed risk, disconnect.
+    Tools {
+        slug: String,
+    },
+    /// Let Semwright use a server that is already connected: adds external-mcp:SLUG to
+    /// policy.allow. Its definition, reviews and token stay as they are.
+    Grant {
+        slug: String,
+    },
+    /// Record the risk of the server's tools. Reviewed read-only tools run without approval.
+    Review {
+        slug: String,
+        /// Accept the suggested risk for every tool that has a suggestion.
+        #[arg(long)]
+        accept_suggested: bool,
+        /// Set one tool's risk: TOOL=read_only|mutating_reversible|mutating|destructive|code_execution.
+        #[arg(long = "set", value_name = "TOOL=RISK")]
+        set: Vec<String>,
+        /// Forget the review of a tool so it asks every time again.
+        #[arg(long = "forget", value_name = "TOOL")]
+        forget: Vec<String>,
     },
 }
 #[derive(Subcommand, Debug)]
@@ -937,6 +1032,9 @@ pub enum Audit {
     Tail {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Only operations that may have changed something or that a person was asked about.
+        #[arg(long)]
+        changes: bool,
     },
 }
 
@@ -1583,11 +1681,19 @@ pub fn request(cli: &Cli) -> Result<Option<ExecuteRequest>> {
             Plugin::Scaffold { .. } => return Ok(None),
         },
         Command::Audit {
-            command: Audit::Tail { limit },
-        } => ("audit.tail".into(), json!({"limit":limit})),
+            command: Audit::Tail { limit, changes },
+        } => (
+            "audit.tail".into(),
+            if *changes {
+                json!({"limit":limit,"changes":true})
+            } else {
+                json!({"limit":limit})
+            },
+        ),
         Command::Setup { .. }
         | Command::Connect { .. }
         | Command::Blender { .. }
+        | Command::Godot { .. }
         | Command::Watch { .. }
         | Command::Driver { .. }
         | Command::Mcp { .. }
@@ -1690,6 +1796,22 @@ mod tests {
             .unwrap()
             .validate_input(&r.command, &r.args)
             .unwrap();
+    }
+    #[test]
+    fn audit_tail_asks_for_changes_only_when_told_to() {
+        for (flags, args) in [
+            (&[][..], json!({"limit": 20})),
+            (&["--changes"][..], json!({"limit": 20, "changes": true})),
+        ] {
+            let c =
+                Cli::try_parse_from(["semwright", "audit", "tail"].iter().chain(flags)).unwrap();
+            let r = request(&c).unwrap().unwrap();
+            assert_eq!((r.command.as_str(), &r.args), ("audit.tail", &args));
+            semwright_registry::Registry::builtin()
+                .unwrap()
+                .validate_input(&r.command, &r.args)
+                .unwrap();
+        }
     }
     #[test]
     fn read_elements_takes_a_window_reference() {

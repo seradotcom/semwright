@@ -217,7 +217,9 @@ impl WindowsWorkspaceMountState {
             .checked_add(acl_in_use)
             .ok_or_else(|| stale("Workspace ACL byte extent overflowed"))?;
         let sid = PSID(self.sid.as_ptr().cast_mut().cast());
+        let expects_traverse = grants_folder_traverse(self.permissions, self.inheritance);
         let mut allow_seen = false;
+        let mut traverse_seen = false;
         let mut deny_seen = false;
         for index in 0..acl_info.AceCount {
             let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -279,18 +281,21 @@ impl WindowsWorkspaceMountState {
             }
             // SAFETY: both SIDs are retained for this synchronous comparison.
             if unsafe { EqualSid(ace_sid, sid).is_ok() } {
-                let (seen, expected) = if allowed {
-                    (&mut allow_seen, self.permissions)
+                let flags = u32::from(header.AceFlags);
+                let (seen, expected, inheritance) = if !allowed {
+                    (&mut deny_seen, self.denied_permissions, self.inheritance)
+                } else if expects_traverse && flags == CONTAINER_INHERIT_ACE.0 {
+                    (&mut traverse_seen, FILE_TRAVERSE.0, CONTAINER_INHERIT_ACE)
                 } else {
-                    (&mut deny_seen, self.denied_permissions)
+                    (&mut allow_seen, self.permissions, self.inheritance)
                 };
-                if *seen || mask != expected || u32::from(header.AceFlags) != self.inheritance.0 {
+                if *seen || mask != expected || flags != inheritance.0 {
                     return Err(stale("The original Windows workspace ACEs changed"));
                 }
                 *seen = true;
             }
         }
-        if !allow_seen || !deny_seen {
+        if !allow_seen || !deny_seen || traverse_seen != expects_traverse {
             return Err(stale(
                 "The original Windows workspace allow/deny ACEs are absent",
             ));
@@ -515,14 +520,7 @@ mod tests {
         revoke_mount_sid(&path, sid).unwrap();
         assert!(!dacl_has_sid(&path, sid).unwrap());
         assert!(!dacl_has_deny(&path, sid, state.denied_permissions, state.inheritance).unwrap());
-        set_mount_ace(
-            &path,
-            sid,
-            GRANT_ACCESS,
-            state.permissions,
-            state.inheritance,
-        )
-        .unwrap();
+        set_mount_allow(&path, sid, state.permissions, state.inheritance).unwrap();
         assert!(dacl_has_grant(&path, sid, state.permissions, state.inheritance).unwrap());
         assert!(!dacl_has_deny(&path, sid, state.denied_permissions, state.inheritance).unwrap());
         assert_eq!(
@@ -654,6 +652,27 @@ mod tests {
             state.inheritance,
         )
         .unwrap();
+        assert_eq!(
+            binding.validate_current().unwrap_err().code,
+            ErrorCode::StaleReference
+        );
+    }
+    #[test]
+    fn retained_workspace_rejects_lost_folder_traverse() {
+        let fixture = Fixture::new();
+        let binding = fixture.binding();
+        let state = fixture.state();
+        let path = wide_null(fixture.mount.source.as_os_str()).unwrap();
+        let sid = PSID(state.sid.as_ptr().cast_mut().cast());
+        binding.validate_current().unwrap();
+        // The same allow and deny entries without the traverse entry are not the original grant.
+        revoke_mount_sid(&path, sid).unwrap();
+        for (mode, permissions) in [
+            (DENY_ACCESS, state.denied_permissions),
+            (GRANT_ACCESS, state.permissions),
+        ] {
+            set_mount_ace(&path, sid, mode, permissions, state.inheritance).unwrap();
+        }
         assert_eq!(
             binding.validate_current().unwrap_err().code,
             ErrorCode::StaleReference

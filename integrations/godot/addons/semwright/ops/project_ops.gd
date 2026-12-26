@@ -1,6 +1,9 @@
 @tool
 extends RefCounted
 
+const EditorOps = preload("res://addons/semwright/ops/editor_ops.gd")
+const PersistenceOps = preload("res://addons/semwright/ops/persistence_ops.gd")
+
 static func scene_reload(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
     if not conflict.is_empty(): return conflict
@@ -12,7 +15,7 @@ static func scene_reload(ctx, args: Dictionary) -> Dictionary:
         return ctx._mutation_result(false, [path], "dry-run")
     EditorInterface.reload_scene_from_path(path)
     ctx._revision += 1
-    return ctx._mutation_result(true, [path], "Reload scene")
+    return ctx.with_lost_settings(ctx._mutation_result(true, [path], "Reload scene"))
 
 static func scene_instantiate(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
@@ -48,12 +51,17 @@ static func node_rename(ctx, args: Dictionary) -> Dictionary:
     var name = str(args.get("name", ""))
     if name.is_empty() or name.length() > 96 or name.contains("/"):
         return ctx._error("invalid_argument", "invalid node name")
+    var root = EditorInterface.get_edited_scene_root()
+    var references = PersistenceOps.references(root, node, "node.rename")
+    if not references.blocking.is_empty():
+        return PersistenceOps.broken_references(root, node, references.blocking)
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [str(args.get("target", ""))], "dry-run")
     node.name = name
+    var affected = [str(root.get_path_to(node))] + PersistenceOps.apply_references(root, references.fixable)
     EditorInterface.mark_scene_as_unsaved()
     ctx._revision += 1
-    return ctx._mutation_result(true, [str(EditorInterface.get_edited_scene_root().get_path_to(node))], "Rename node")
+    return ctx._mutation_result(true, affected, "Rename node")
 
 static func node_reparent(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
@@ -63,13 +71,17 @@ static func node_reparent(ctx, args: Dictionary) -> Dictionary:
     var root = EditorInterface.get_edited_scene_root()
     if node == null or parent == null or node == root or node == parent or node.is_ancestor_of(parent):
         return ctx._error("invalid_argument", "invalid reparent operation")
+    var references = PersistenceOps.references(root, node, "node.reparent")
+    if not references.blocking.is_empty():
+        return PersistenceOps.broken_references(root, node, references.blocking)
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [str(args.get("target", ""))], "dry-run")
     node.reparent(parent, bool(args.get("keep_global_transform", true)))
     node.owner = root
+    var affected = [str(root.get_path_to(node))] + PersistenceOps.apply_references(root, references.fixable)
     EditorInterface.mark_scene_as_unsaved()
     ctx._revision += 1
-    return ctx._mutation_result(true, [str(root.get_path_to(node))], "Reparent node")
+    return ctx._mutation_result(true, affected, "Reparent node")
 
 static func group_set(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
@@ -105,13 +117,13 @@ static func input_remove(ctx, args: Dictionary) -> Dictionary:
 
 static func assets_status(ctx, _args: Dictionary) -> Dictionary:
     var fs = EditorInterface.get_resource_filesystem()
-    return {"stamp":ctx._stamp(),"data":{"scanning":fs.is_scanning(),"importing":fs.is_importing(),"progress":clampf(fs.get_scanning_progress(), 0.0, 1.0)}}
+    return {"stamp":ctx._stamp(),"data":{"scanning":fs.is_scanning(),"importing":EditorOps.is_importing(fs),"progress":clampf(fs.get_scanning_progress(), 0.0, 1.0)}}
 
 static func assets_rescan(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)
     if not conflict.is_empty(): return conflict
     var fs = EditorInterface.get_resource_filesystem()
-    if fs.is_scanning() or fs.is_importing(): return ctx._error("conflict", "resource filesystem is already busy")
+    if fs.is_scanning() or EditorOps.is_importing(fs): return ctx._error("conflict", "resource filesystem is already busy")
     if bool(args.get("dry_run", false)): return ctx._mutation_result(false, ["res://"], "dry-run")
     fs.scan()
     ctx._revision += 1

@@ -1,6 +1,7 @@
 @tool
 extends RefCounted
 
+const LostSettingsOps = preload("res://addons/semwright/ops/lost_settings_ops.gd")
 const MAX_SELECTION := 256
 
 static func state(ctx, _args: Dictionary) -> Dictionary:
@@ -14,11 +15,27 @@ static func state(ctx, _args: Dictionary) -> Dictionary:
     return {"stamp": ctx._stamp(), "data": {
         "scene": "" if root == null else str(root.scene_file_path),
         "scene_class": "" if root == null else root.get_class(),
-        "unsaved_scenes": Array(EditorInterface.get_unsaved_scenes()),
+        "unsaved_scenes": unsaved_scenes(ctx),
         "playing": EditorInterface.is_playing_scene(),
         "selected_nodes": selected,
         "selected_files": Array(EditorInterface.get_selected_paths()),
     }}
+
+# Godot added get_unsaved_scenes() in 4.7. Older editors report the open scene as unsaved once it
+# has an undo step, so a scene that was changed and then saved still counts as unsaved there.
+static func unsaved_scenes(ctx) -> Array:
+    if EditorInterface.has_method("get_unsaved_scenes"):
+        return Array(EditorInterface.call("get_unsaved_scenes"))
+    var root := EditorInterface.get_edited_scene_root()
+    if root == null:
+        return []
+    var undo: EditorUndoRedoManager = ctx.get_undo_redo()
+    var history := undo.get_history_undo_redo(undo.get_object_history_id(root))
+    return [str(root.scene_file_path)] if history != null and history.has_undo() else []
+
+# EditorFileSystem.is_importing() is new in Godot 4.7; older editors only report scanning.
+static func is_importing(fs: EditorFileSystem) -> bool:
+    return bool(fs.call("is_importing")) if fs.has_method("is_importing") else fs.is_scanning()
 
 static func selection_get(ctx, _args: Dictionary) -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
@@ -63,6 +80,9 @@ static func run_start(ctx, args: Dictionary) -> Dictionary:
     var affected: Array[String] = [mode]
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, affected, "dry-run")
+    # Godot saves every scene with unsaved changes before it runs the project.
+    var refused := LostSettingsOps.guard_run()
+    if not refused.is_empty(): return refused
     match mode:
         "main":
             EditorInterface.play_main_scene()

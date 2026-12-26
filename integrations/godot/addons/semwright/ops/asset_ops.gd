@@ -1,6 +1,7 @@
 @tool
 extends RefCounted
 
+const EditorOps = preload("res://addons/semwright/ops/editor_ops.gd")
 const MAX_DEPENDENCIES := 512
 const MAX_IMPORT_PARAMS := 128
 
@@ -22,7 +23,7 @@ static func inspect(ctx, args: Dictionary) -> Dictionary:
         "resource_exists": ResourceLoader.exists(path),
         "resource_uid": uid,
         "import_sidecar": FileAccess.file_exists(path + ".import"),
-        "is_importing": fs.is_importing(),
+        "is_importing": EditorOps.is_importing(fs),
     }}
 
 static func dependencies(ctx, args: Dictionary) -> Dictionary:
@@ -49,13 +50,13 @@ static func reimport(ctx, args: Dictionary) -> Dictionary:
     if not ctx._safe_res(path) or not FileAccess.file_exists(path):
         return ctx._error("not_found", "asset source does not exist")
     var fs := EditorInterface.get_resource_filesystem()
-    if fs.is_importing() or fs.is_scanning():
+    if EditorOps.is_importing(fs) or fs.is_scanning():
         return ctx._error("unavailable", "resource filesystem is busy")
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [path], "dry-run")
     fs.reimport_files(PackedStringArray([path]))
     ctx._revision += 1
-    return ctx._mutation_result(true, [path], "Reimport asset")
+    return ctx.with_lost_settings(ctx._mutation_result(true, [path], "Reimport asset"))
 
 static func import_inspect(ctx, args: Dictionary) -> Dictionary:
     var path := str(args.get("path", ""))
@@ -109,7 +110,7 @@ static func import_configure(ctx, args: Dictionary) -> Dictionary:
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [path], "dry-run")
     var fs := EditorInterface.get_resource_filesystem()
-    if fs.is_importing() or fs.is_scanning():
+    if EditorOps.is_importing(fs) or fs.is_scanning():
         return ctx._error("unavailable", "resource filesystem is busy")
     for item in updates:
         cfg.set_value("params", str(item["key"]), item["value"])

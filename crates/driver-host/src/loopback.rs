@@ -71,6 +71,11 @@ pub(crate) struct LoopbackProxy {
     listener: StdMutex<Option<TcpListener>>,
 }
 
+/// The first start of a driver includes the antivirus scan of its program. A driver that stops
+/// instead of connecting is noticed at once, not after this long.
+#[cfg(windows)]
+const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[cfg(windows)]
 async fn connect_expected_pipe(
     server: &mut NamedPipeServer,
@@ -81,7 +86,7 @@ async fn connect_expected_pipe(
         _ = stop.cancelled() => {
             return Err(Error::new(ErrorCode::Cancelled, "Loopback proxy stopped"));
         }
-        result = tokio::time::timeout(Duration::from_secs(5), server.connect()) => result,
+        result = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect()) => result,
     };
     match connected {
         Ok(Ok(())) => {}

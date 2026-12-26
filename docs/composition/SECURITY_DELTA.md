@@ -33,7 +33,7 @@ Figma still has best-effort revalidation rather than native compare-and-swap. Co
 
 ## Motion Canvas delta
 
-The high-level Film is typed data. Generated TypeScript imports a fixed first-party Motion Canvas implementation; Film fields cannot contain executable JavaScript, shell commands, package names, remote URLs, shaders or arbitrary signal names.
+The high-level Film is typed data. Generated TypeScript imports a fixed first-party Motion Canvas implementation; Film fields cannot contain executable JavaScript, shell commands, package names, remote URLs, shader source or arbitrary signal names. Custom curves and pixel effects are bounded numbers for first-party code; see [Motion library](../motion-canvas/MOTION_LIBRARY.md).
 
 Authoring projects seal the derived managed model. External drift is detected before deterministic recompilation rather than silently overwritten.
 
