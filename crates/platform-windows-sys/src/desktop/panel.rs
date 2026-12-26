@@ -387,7 +387,14 @@ fn paint_panel(window: HWND) {
                                 TEXT
                             },
                         );
-                        DrawTextW(dc, text.as_ptr(), -1, &mut rect, DT_WORDBREAK | DT_NOPREFIX);
+                        // Unclipped: the last letter of a line can reach past its measured width.
+                        DrawTextW(
+                            dc,
+                            text.as_ptr(),
+                            -1,
+                            &mut rect,
+                            DT_WORDBREAK | DT_NOPREFIX | DT_NOCLIP,
+                        );
                     }
                 }
                 SelectObject(dc, fonts.normal as HGDIOBJ);

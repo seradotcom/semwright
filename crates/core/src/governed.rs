@@ -377,6 +377,28 @@ impl GovernedController {
             .any(|profile| profile.denied_tools.iter().any(|name| name == command))
     }
 
+    /// The application a governed request changes a document of: the one its profile's adapter
+    /// drives, named by `profile` or by the profile of the plan `plan_id` names. `None` when the
+    /// profile has no adapter or nothing names one, so the caller cannot place the change.
+    pub fn application(&self, args: &Value) -> Option<String> {
+        let profile = match args.get("profile").and_then(Value::as_str) {
+            Some(name) => self.profiles.get(name)?,
+            None => {
+                let plans = self.plans.lock().ok()?;
+                let plan = plans.get(args.get("plan_id")?.as_str()?)?;
+                self.profiles.get(&plan.profile)?
+            }
+        };
+        let adapter = profile.adapter.as_deref()?;
+        Some(
+            adapter
+                .strip_prefix("driver.")?
+                .split('.')
+                .next()?
+                .to_owned(),
+        )
+    }
+
     fn profile(&self, args: &Value) -> Result<&GovernedProfileConfig> {
         let name = text(args, "profile")?;
         self.profiles
@@ -828,16 +850,29 @@ impl GovernedController {
                 listed
             })
             .collect();
-        Ok(json!({
+        let mut summary = json!({
             "profile": plan.profile,
             "replace": plan.document,
             "with_shadow_sha256": plan.target_sha256,
             "typed_changes": plan.typed.as_array().map_or(0, Vec::len),
+            "typed_listed": false,
             "opaque_changes": opaque.len(),
             "opaque": listed,
             "opaque_listed": listed.len(),
-        })
-        .to_string())
+        });
+        // The typed changes are listed by datablock when the list fits the question; the count
+        // is always shown.
+        if let Some(typed) = crate::effect_summary::typed_changes(&plan.typed) {
+            let mut listed = summary.clone();
+            listed["typed"] = Value::Object(typed);
+            listed["typed_listed"] = json!(true);
+            if semwright_policy::displayed_summary_len(&listed.to_string())
+                <= semwright_policy::MAX_APPROVAL_SUMMARY_CHARS
+            {
+                summary = listed;
+            }
+        }
+        Ok(summary.to_string())
     }
 
     pub async fn adopt(
@@ -1230,6 +1265,29 @@ mod tests {
                 other => Err(Error::new(ErrorCode::Unsupported, other.to_owned())),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_governed_change_is_placed_by_its_profile_application() {
+        let governed = controller();
+        assert_eq!(
+            governed.application(&blend_args()).as_deref(),
+            Some("blender")
+        );
+        let notes = json!({"profile": "notes", "document": "notes/todo.txt"});
+        assert_eq!(
+            governed.application(&notes),
+            None,
+            "no adapter names no application"
+        );
+        let fake = Fake::new(typed_plan());
+        let proposal = propose(&governed, &fake).await;
+        let plan = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
+        assert_eq!(governed.application(&plan).as_deref(), Some("blender"));
+        assert_eq!(
+            governed.application(&json!({"plan_id": "0".repeat(32)})),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1749,6 +1807,12 @@ mod tests {
         assert_eq!(
             summary["opaque"],
             json!([{"id": {"root": "meshes", "name": "Cube"}, "kind": "content"}])
+        );
+        // The owner reads each typed change by datablock, not only how many there are.
+        assert_eq!(summary["typed_listed"], true);
+        assert_eq!(
+            summary["typed"],
+            json!({"objects/Cube": {"set": {"location": [5.0, 0.0, 0.0]}}})
         );
         // The broker lets exactly this copy replace the real file once adoption is approved.
         assert!(governed.adoption_handoff("s2", &args).is_err());

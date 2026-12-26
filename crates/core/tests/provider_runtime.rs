@@ -1662,6 +1662,70 @@ async fn oversized_approval_summary_is_refused_instead_of_truncated() {
     broker.shutdown().await;
 }
 
+#[tokio::test]
+async fn an_effect_apply_question_lists_the_changes_by_datablock() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
+    let identity = ProviderIdentity::external(SourceKind::Driver, "blender", "1").unwrap();
+    let provider = FixtureProvider::with_identity(identity.clone());
+    let mut apply = command(&identity, "effect.apply");
+    apply.risk = Risk::Destructive;
+    apply.idempotency = Idempotency::NonIdempotent;
+    apply.dry_run = false;
+    apply.input_schema = json!({"type":"object"});
+    provider.commands.lock().unwrap().push(apply);
+    let approver = ScriptedApprover::new(ApprovalAnswer::Declined);
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [identity.id.clone()].into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![],
+        audit,
+        approver.clone(),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(provider.clone()).await.unwrap();
+    let declined = call(
+        broker.clone(),
+        "driver.blender.effect.apply".into(),
+        json!({
+            "path": "scene.blend",
+            "typed": [
+                {"op": "set_property", "id": {"root": "objects", "name": "Cube"}, "property": "location", "value": [1.0, 0.0, 0.0]},
+                {"op": "remove_datablock", "id": {"root": "meshes", "name": "Old"}}
+            ],
+            "expected_base": "a".repeat(64),
+            "expected_state": "b".repeat(64),
+        }),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(!declined.ok);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    let asked = approver.summaries.lock().unwrap().last().cloned().unwrap();
+    let shown: Value = serde_json::from_str(
+        asked
+            .strip_prefix("\"driver.blender.effect.apply\" ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        shown,
+        json!({
+            "file": "scene.blend",
+            "changes": 2,
+            "objects/Cube": {"set": {"location": [1.0, 0.0, 0.0]}},
+            "meshes/Old": {"remove": true}
+        })
+    );
+    broker.shutdown().await;
+}
+
 struct ScriptedApprover {
     answer: Mutex<semwright_core::ApprovalAnswer>,
     prompts: AtomicUsize,
@@ -2563,6 +2627,88 @@ async fn a_project_rule_does_not_apply_when_the_driver_works_outside_the_project
     assert_eq!(fixture.approver.prompts(), 2);
     // Nothing longer than once is offered there, so the answer counted as once.
     assert_eq!(projects.active(&session).unwrap().policy.rules.len(), 1);
+    fixture.broker.shutdown().await;
+}
+
+/// Add a negative rule to the confirmed policy of project "demo", as the owner would.
+fn add_never(fixture: &GrantFixture, never: semwright_policy::Never) {
+    let projects = fixture.broker.projects().unwrap();
+    let semwright_policy::Loaded::Confirmed(mut policy) = projects.store().load("demo").unwrap()
+    else {
+        panic!("confirmed policy expected");
+    };
+    policy.never.insert(never);
+    projects.confirm(&policy).unwrap();
+}
+
+fn assert_denied_without_asking(fixture: &GrantFixture, envelope: &Envelope, prompts: usize) {
+    assert!(!envelope.ok, "{envelope:?}");
+    assert_eq!(
+        envelope.error.as_ref().unwrap().code,
+        ErrorCode::PolicyDenied
+    );
+    assert_eq!(fixture.approver.prompts(), prompts);
+}
+
+#[tokio::test]
+async fn a_never_rule_overrides_every_permission_the_owner_kept() {
+    let namespace = |fixture: &GrantFixture| fixture.provider.identity.namespace.clone();
+    for answer in [
+        ApprovalAnswer::Remember,
+        ApprovalAnswer::Task,
+        ApprovalAnswer::Session(GrantScope::Provider),
+    ] {
+        for app in [false, true] {
+            let (fixture, mut session) = project_fixture(answer).await;
+            if matches!(answer, ApprovalAnswer::Session(_)) {
+                // Session permissions are offered outside a project; the session joins the
+                // project after it holds one.
+                session = unique_id();
+                assert!(fixture.call(&session, "count").await.ok);
+                let covered = fixture.call(&session, "count").await;
+                assert_eq!(covered.execution.policy_decision, "allow_under_grant");
+                fixture
+                    .broker
+                    .projects()
+                    .unwrap()
+                    .bind(&session, "demo", None)
+                    .unwrap();
+            } else {
+                assert!(fixture.call(&session, "count").await.ok);
+                let kept = fixture.call(&session, "count").await;
+                assert!(kept.ok, "{kept:?}");
+                assert_ne!(
+                    kept.execution.policy_decision, "allow_after_confirmation",
+                    "{answer:?} should have been kept"
+                );
+            }
+            let prompts = fixture.approver.prompts();
+            add_never(
+                &fixture,
+                if app {
+                    semwright_policy::Never::App("org.example.Editor".into())
+                } else {
+                    semwright_policy::Never::Command(format!("{}count", namespace(&fixture)))
+                },
+            );
+            let envelope = fixture.call(&session, "count").await;
+            assert_denied_without_asking(&fixture, &envelope, prompts);
+            fixture.broker.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn never_delete_holds_even_against_an_approval() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Once).await;
+    // Without the rule, a destructive change asks and the owner may approve it.
+    assert!(fixture.call(&session, "progress").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+    add_never(&fixture, semwright_policy::Never::Delete);
+    let envelope = fixture.call(&session, "progress").await;
+    assert_denied_without_asking(&fixture, &envelope, 1);
+    // Ordinary changes are untouched by it.
+    assert!(fixture.call(&session, "count").await.ok);
     fixture.broker.shutdown().await;
 }
 

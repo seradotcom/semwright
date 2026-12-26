@@ -328,8 +328,8 @@ of its root is refused. The policy must grant `governed`, the imported tool, `ar
 
 A profile with an `adapter` names a driver namespace (it must start with `driver.`) that
 implements `<adapter>.effect.plan` and `<adapter>.effect.apply`. The adapter reports the effect the
-owner reviews and receives the path of the real document, so an imported MCP server cannot be one; its plans carry typed changes and the opaque residue the replay could
-not reproduce. A profile without one still keeps the upstream off the real file: its plan has no
+owner reviews and receives the path of the real document, so an imported MCP server cannot be
+one; its plans carry typed changes and the opaque residue the replay could not reproduce. A profile without one still keeps the upstream off the real file: its plan has no
 typed changes and lists a changed document as one opaque `document` entry with the SHA-256 and
 size before and after, which only `governed.adopt` can apply.
 
@@ -344,12 +344,19 @@ size before and after, which only `governed.adopt` can apply.
   `<adapter>.effect.apply`, which saves only when the result matches the planned state. A plan
   with opaque changes is refused unless `typed_only` drops them explicitly, and a plan with no
   typed changes is refused. When the saved file reads differently after reopening, `persisted`
-  is false and `changed_on_save` names what changed.
+  is false and `changed_on_save` names what changed. With the Blender adapter, the approval
+  question for `driver.blender.effect.apply` names the file and lists the changes by datablock
+  (`objects/Cube`), with each property and the value it gets, each pointer and its new target,
+  the members linked or unlinked, and what is created or removed. An operation the list cannot
+  show faithfully, such as a second change to the same property, makes the question show the raw
+  arguments instead.
 - `governed.adopt {plan_id, plan_digest}` replaces the real file with the frozen shadow result,
   opaque changes included, after the same base check, and reads the file back. It is
-  destructive and asks the operator with a summary of the plan that lists the opaque entries
-  (up to 32, with the total count, and the size before and after where the entry has one). A
-  plan whose result is identical to its base is refused with `Conflict` before anyone is asked.
+  destructive and asks the operator with a summary of the plan that lists the typed changes by
+  datablock in the same form when they fit the question (`typed_listed`), and the opaque entries
+  (up to 32, with the size before and after where the entry has one). Both totals are always
+  shown. A plan whose result is identical to its base is refused with `Conflict` before anyone is
+  asked.
 - `governed.discard {plan_id}` forgets a plan. Shadow and frozen files are kept, about three
   copies of the document per proposal plus one per check; the broker has no delete primitive, so
   the owner removes old plan files by hand when no plan is open.

@@ -78,6 +78,8 @@ const SEMANTIC_PY: &str = include_str!("semantic.py");
 #[cfg(test)]
 const OPERATIONS_PY: &str = include_str!("operations.py");
 #[cfg(test)]
+const PARTS_PY: &str = include_str!("parts.py");
+#[cfg(test)]
 const BRIDGE_PY: &str = include_str!("bridge.py");
 
 fn curated_capabilities() -> Result<Vec<Capability>> {
@@ -498,6 +500,26 @@ fn semantic_capabilities() -> Vec<Capability> {
                 "root":semantic_root_schema(),"identifier":{"type":"string","maxLength":256},"name":{"type":"string","maxLength":512},"description":{"type":"string","maxLength":2048},
                 "properties":{"type":"array","maxItems":1024,"items":property.clone()},"truncated":{"type":"boolean"}
             },"required":["root","identifier","name","description","properties","truncated"],"additionalProperties":false}),
+            Risk::ReadOnly,
+            Idempotency::ReadOnly,
+        ),
+        semantic_descriptor(
+            "driver.blender.semantic.outside",
+            "Say what a change would reach outside some collections, without making it: the Objects, data and scene settings it would change that are not only in them and were not made in this session. `known` is false when Semwright cannot tell",
+            json!({"type":"object","properties":{
+                "command":{"type":"string","minLength":1,"maxLength":128,"pattern":"^driver\\.blender\\.[a-z_.]+$"},
+                "args":{"type":"object"},
+                "collections":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}}
+            },"required":["command","args","collections"],"additionalProperties":false}),
+            json!({"type":"object","properties":{
+                "known":{"type":"boolean"},
+                "outside":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
+                    "type":{"type":"string","maxLength":64},
+                    "name":{"type":"string","maxLength":256},
+                    "collections":{"type":"array","maxItems":4,"items":{"type":"string","maxLength":256}}
+                },"required":["type","name","collections"],"additionalProperties":false}},
+                "count":{"type":"integer","minimum":0}
+            },"required":["known","outside","count"],"additionalProperties":false}),
             Risk::ReadOnly,
             Idempotency::ReadOnly,
         ),
@@ -3378,6 +3400,35 @@ mod tests {
             operations.len(),
             "bridge wires an operation without a descriptor"
         );
+    }
+
+    /// The outside check follows the references of a command. A change without one has to be
+    /// listed in `parts.py`, or be one of the few whose reach is only known when it runs.
+    #[test]
+    fn the_outside_check_knows_every_change() {
+        const ONLY_KNOWN_WHEN_IT_RUNS: [&str; 2] =
+            ["driver.blender.effect.", "driver.blender.composition."];
+        for capability in capabilities().unwrap() {
+            let name = &capability.descriptor.name;
+            if !capability.descriptor.risk.mutates()
+                || ONLY_KNOWN_WHEN_IT_RUNS
+                    .iter()
+                    .any(|family| name.starts_with(family))
+            {
+                continue;
+            }
+            let follows_a_reference = capability.descriptor.input_schema["properties"]
+                .as_object()
+                .is_some_and(|properties| {
+                    properties
+                        .keys()
+                        .any(|key| key == "ref" || key.ends_with("_ref"))
+                });
+            assert!(
+                follows_a_reference || PARTS_PY.contains(&format!("\"{name}\"")),
+                "parts.py does not know what {name} changes"
+            );
+        }
     }
 
     #[test]
