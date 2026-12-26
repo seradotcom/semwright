@@ -14,6 +14,8 @@ from .validation import CommandError, ensure_nodes, validate
 from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
+# What Python must not release while Blender runs.
+KEPT = []
 
 
 def canonical_existing(path):
@@ -552,18 +554,43 @@ class Commands:
             return answer
         raise CommandError("Unsupported", "Unimplemented host command")
 
+    def _save_as_it_is(self, **arguments):
+        """Save without working the scene out. Every operator called from Python does that first, and
+        again at the end, for the view layer in use. A scene can be too heavy for it: Blender closes
+        and takes the unsaved work along. Where there is a window, it has shown the scene already."""
+        if not getattr(self.bpy.app, "background", False):
+            return self.bpy.ops.wm.save_as_mainfile(**arguments)
+        import _bpy
+        if hasattr(_bpy.ops, "call"):
+            return _bpy.ops.call("wm.save_as_mainfile", arguments)
+        # Since Blender 5.1 it is part of the call itself. So the call gets the view layer of an
+        # empty scene, which belongs to no document.
+        holder = self.bpy.data.temp_data()
+        with holder as apart:
+            # Before 5.2.6, Blender hands this out without counting the reference.
+            KEPT.append((holder, apart))
+            scene = apart.scenes.new("Semwright")
+            with self.bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+                return self.bpy.ops.wm.save_as_mainfile(**arguments)
+
+    def write_copy(self, path):
+        """Write the scene to a file of our own. The open document keeps its name and its file."""
+        try:
+            result = self._save_as_it_is(filepath=path, check_existing=False, copy=True)
+            if "FINISHED" not in result:
+                raise CommandError("BackendFailed", "Save did not finish")
+            os.chmod(path, 0o600)
+        except RuntimeError as error:
+            raise FileRefusal("not_written") from error
+        finally:
+            self.seen.forget(path)
+
     @contextlib.contextmanager
     def written_copy(self, target):
         """The scene saved under a temporary name next to `target`, removed if it is still there."""
         temporary = os.path.join(os.path.dirname(target), f".semwright-save-{secrets.token_hex(8)}.blend")
         try:
-            try:
-                result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
-            except RuntimeError as error:
-                raise FileRefusal("not_written") from error
-            if "FINISHED" not in result:
-                raise CommandError("BackendFailed", "Save did not finish")
-            os.chmod(temporary, 0o600)
+            self.write_copy(temporary)
             yield temporary
         finally:
             for leftover in (temporary, temporary + "1"):
@@ -571,17 +598,17 @@ class Commands:
                     os.unlink(leftover)
                 except FileNotFoundError:
                     pass
-            self.seen.forget(temporary)
+
+    def check_replace(self, target, replace):
+        """Refuse a save over work that this session has not read, unless it may replace it."""
+        reason = None if replace else self.seen.refusal(target)
+        if reason:
+            raise FileRefusal(reason)
 
     def save(self, args, own_versions=True):
         target = self.workspace.path(args["path"], ".blend")
-
-        def check():
-            reason = None if args.get("replace", False) else self.seen.refusal(target)
-            if reason:
-                raise FileRefusal(reason)
-
-        check()
+        replace = args.get("replace", False)
+        self.check_replace(target, replace)
         filepaths = getattr(getattr(self.bpy.context, "preferences", None), "filepaths", None)
         backups = getattr(filepaths, "save_version", 0)
         if not own_versions:
@@ -591,7 +618,7 @@ class Commands:
             backups = 0 if self.seen.wrote(target) else max(1, backups)
         with self.written_copy(target) as temporary:
             # Writing a large scene takes a while; look again right before replacing the file.
-            check()
+            self.check_replace(target, replace)
             # Moving the file keeps this state. Reading it again afterwards could take a save that
             # someone else makes in that moment for ours.
             state = file_state(temporary)

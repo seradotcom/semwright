@@ -17,6 +17,7 @@ use semwright_types::{Error, Result};
 use std::{
     cell::RefCell,
     collections::VecDeque,
+    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -24,12 +25,14 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
-        BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER,
-        DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-        DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW,
-        GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromRect, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject,
-        SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW,
+        CreatePen, CreateRectRgn, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
+        DT_END_ELLIPSIS, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+        DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetMonitorInfoW,
+        GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, LineTo,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MoveToEx, PAINTSTRUCT, PS_SOLID,
+        ReleaseDC, RoundRect, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT, UpdateWindow,
     },
     System::{
         LibraryLoader::GetModuleHandleW, SystemServices::MK_LBUTTON, Threading::GetCurrentProcessId,
@@ -50,28 +53,30 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AppendMenuW, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
-            DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GA_ROOT, GetAncestor,
-            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK, HICON,
-            HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDI_INFORMATION, IDI_WARNING,
-            IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-            LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LoadCursorW, LoadIconW, MA_NOACTIVATE,
-            MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, NONCLIENTMETRICSW,
-            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-            SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
-            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos,
-            SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-            WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
-            WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-            WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
-            WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
-            WS_OVERLAPPEDWINDOW, WS_POPUP,
+            DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx,
+            GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
+            GetWindowThreadProcessId, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+            IDI_INFORMATION, IDI_WARNING, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer,
+            LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED,
+            LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+            MSLLHOOKSTRUCT, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE,
+            SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+            SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+            TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED,
+            WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+            WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
         },
     },
 };
 
+mod look;
 mod panel;
+use look::{CardFonts, Icon, Theme, arrange, draw_mark, program_icon, round_window, rounded};
 use panel::{Panel, PanelCommand};
 pub use panel::{PanelButton, PanelLine, PanelStyle};
 
@@ -125,17 +130,29 @@ const REAL_CLICK_WINDOW: Duration = Duration::from_millis(500);
 /// How long a card must have been on screen before a press on it counts.
 const ARMING_DELAY: Duration = Duration::from_millis(700);
 const ARMING_TIMER: usize = 1;
+/// Repaints the time left, once a second while a card is up.
+const COUNTDOWN_TIMER: usize = 2;
+/// The time left stands out from here on.
+const LAST_CALL: Duration = Duration::from_secs(30);
 const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_millis(250);
 
 // Layout in 96-DPI pixels.
-const CARD_WIDTH: i32 = 460;
+const CARD_WIDTH: i32 = 420;
+/// Height of the label that says how many more questions wait.
+const BADGE: i32 = 22;
 const MARGIN: i32 = 16;
 const PADDING: i32 = 16;
+/// The card's own spacing.
+const CARD_PADDING: i32 = 20;
+const MARK: i32 = 16;
+/// The line along the top edge of a question that needs care.
+const STRIPE: i32 = 3;
+const ICON: i32 = 40;
+const ICON_GAP: i32 = 14;
+const DETAILS_INSET: i32 = 8;
 const GAP: i32 = 8;
 const BUTTON_HEIGHT: i32 = 32;
 const BUTTON_PADDING: i32 = 14;
-/// The one-pixel WS_BORDER frame between the card's placement and its client area.
-const BORDER: i32 = 1;
 const WHEEL_STEP: i32 = 48;
 /// Created at this size; the panel sizes itself when first shown.
 const PANEL_DEFAULT: i32 = 640;
@@ -146,21 +163,45 @@ const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
 const BACKGROUND: COLORREF = rgb(250, 250, 250);
 const TEXT: COLORREF = rgb(28, 28, 28);
 const MUTED: COLORREF = rgb(96, 96, 96);
-const DISABLED_TEXT: COLORREF = rgb(160, 160, 160);
-const DISABLED_EDGE: COLORREF = rgb(216, 216, 216);
 const BUTTON_FILL: COLORREF = rgb(255, 255, 255);
 const BUTTON_EDGE: COLORREF = rgb(160, 160, 160);
-const HOVER_FILL: COLORREF = rgb(232, 240, 250);
-const PRESSED_FILL: COLORREF = rgb(0, 95, 184);
-const PRESSED_TEXT: COLORREF = rgb(255, 255, 255);
+
+/// What a card says. Every string is drawn as plain text; the caller has already made any
+/// text it did not write itself safe to show.
+#[derive(Debug, Clone, Default)]
+pub struct CardContent {
+    pub heading: String,
+    pub lead: String,
+    /// A short label that stands out, for actions that need care.
+    pub warning: Option<String>,
+    /// Always visible, in smaller text. May be empty.
+    pub notes: String,
+    /// The exact request, behind a "Details" line the person can open. May be empty.
+    pub details: String,
+    /// Whether the details start open.
+    pub details_open: bool,
+    /// The program the question is about: its name, for a letter while there is no icon.
+    pub program: Option<String>,
+    /// Its file, to read its icon from. Only a path the broker resolved.
+    pub executable: Option<PathBuf>,
+    /// The last one declines, and shows the time left when there is a limit.
+    pub buttons: Vec<String>,
+    /// The button drawn as the usual answer, if any.
+    pub primary: Option<usize>,
+    /// How long the caller waits before it declines the question. Only shown: the caller ends
+    /// the question itself. `None` shows no time.
+    pub expires_in: Option<Duration>,
+}
 
 enum Command {
     Show {
         id: u64,
-        heading: String,
-        body: String,
-        buttons: Vec<String>,
+        content: Box<CardContent>,
         waiting: usize,
+    },
+    Icon {
+        id: u64,
+        icon: Icon,
     },
     Waiting {
         id: u64,
@@ -249,12 +290,10 @@ impl Desktop {
 
     /// Show a card in the center of the primary work area, or where the person last dragged
     /// one, without activating it, replacing any card shown. `waiting` is how many more questions are queued behind it.
-    pub fn show_card(&self, id: u64, heading: &str, body: &str, buttons: &[&str], waiting: usize) {
+    pub fn show_card(&self, id: u64, content: CardContent, waiting: usize) {
         self.send(Command::Show {
             id,
-            heading: heading.to_owned(),
-            body: body.to_owned(),
-            buttons: buttons.iter().map(|label| (*label).to_owned()).collect(),
+            content: Box::new(content),
             waiting,
         });
     }
@@ -308,24 +347,29 @@ struct Fonts {
     bold: HFONT,
 }
 
+/// The font Windows uses for messages, at `dpi`.
+fn message_font(dpi: u32) -> LOGFONTW {
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+        // SAFETY: NONCLIENTMETRICSW is plain data; all-zero is a valid value.
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `metrics` is a correctly sized NONCLIENTMETRICSW.
+    unsafe {
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
+            0,
+            dpi,
+        )
+    };
+    metrics.lfMessageFont
+}
+
 impl Fonts {
     fn new(dpi: u32) -> Self {
-        let mut metrics = NONCLIENTMETRICSW {
-            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-            // SAFETY: NONCLIENTMETRICSW is plain data; all-zero is a valid value.
-            ..unsafe { std::mem::zeroed() }
-        };
-        // SAFETY: `metrics` is a correctly sized NONCLIENTMETRICSW.
-        unsafe {
-            SystemParametersInfoForDpi(
-                SPI_GETNONCLIENTMETRICS,
-                metrics.cbSize,
-                (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
-                0,
-                dpi,
-            )
-        };
-        let mut regular = metrics.lfMessageFont;
+        let mut regular = message_font(dpi);
         let mut heavy = regular;
         heavy.lfWeight = 700;
         heavy.lfHeight = regular.lfHeight * 6 / 5;
@@ -354,13 +398,17 @@ impl Drop for Fonts {
 
 struct Card {
     id: u64,
-    heading: Vec<u16>,
-    body: Vec<u16>,
-    buttons: Vec<Vec<u16>>,
+    content: CardContent,
     waiting: usize,
+    shown_at: Instant,
+    icon: Option<Icon>,
     /// Client-area rectangles, computed by layout.
     button_rects: Vec<RECT>,
+    heading_rect: RECT,
+    /// The part of the card that scrolls when it does not fit.
     body_rect: RECT,
+    /// What the body holds, positioned from its top before scrolling.
+    parts: Vec<(Part, RECT)>,
     /// Where the card was placed on screen, in the coordinates this thread used to place it.
     screen_rect: RECT,
     body_height: i32,
@@ -369,14 +417,64 @@ struct Card {
     /// time the card is placed, so its buttons arm only once the person could see them.
     visible_since: Option<Instant>,
     /// The button under a real press, until release.
-    pressed: Option<usize>,
+    pressed: Option<Press>,
     /// The button under the mouse, only for how it looks.
-    hover: Option<usize>,
+    hover: Option<Press>,
     /// While the person drags the card: where on it they hold it, from its top-left corner.
     grip: Option<POINT>,
 }
 
+/// One block of the card's body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Lead,
+    Warning,
+    Notes,
+    /// Opens and closes the details. It works like a button, so only a person can press it.
+    Toggle,
+    Details,
+}
+
+/// What a finished click did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Press {
+    Button(usize),
+    Toggle,
+}
+
 impl Card {
+    fn new(id: u64, content: CardContent, waiting: usize) -> Self {
+        Self {
+            id,
+            content,
+            waiting,
+            shown_at: Instant::now(),
+            icon: None,
+            button_rects: Vec::new(),
+            heading_rect: RECT::default(),
+            body_rect: RECT::default(),
+            parts: Vec::new(),
+            screen_rect: RECT::default(),
+            body_height: 0,
+            scroll: 0,
+            visible_since: None,
+            pressed: None,
+            hover: None,
+            grip: None,
+        }
+    }
+
+    /// The time left to answer.
+    fn time_left(&self, now: Instant) -> Option<Duration> {
+        let total = self.content.expires_in?;
+        Some(total.saturating_sub(now.saturating_duration_since(self.shown_at)))
+    }
+
+    /// Whether this is the button that declines, which is also what the end of the time does.
+    fn declines(&self, button: usize) -> bool {
+        button + 1 == self.content.buttons.len()
+    }
+
     fn armed(&self, at: Instant) -> bool {
         self.visible_since
             .is_some_and(|since| at.saturating_duration_since(since) >= ARMING_DELAY)
@@ -384,21 +482,44 @@ impl Card {
 
     /// The button a person's click is on. The point comes from the low-level hook and is tested
     /// against where the card was placed; what a window message says is never used.
-    fn button_under(&self, click: HookClick) -> Option<usize> {
+    fn button_under(&self, click: HookClick) -> Option<Press> {
         self.button_at(click.point)
     }
 
-    fn button_at(&self, screen: POINT) -> Option<usize> {
+    fn button_at(&self, screen: POINT) -> Option<Press> {
         if !contains(&self.screen_rect, screen) {
             return None;
         }
         let point = POINT {
-            x: screen.x - self.screen_rect.left - BORDER,
-            y: screen.y - self.screen_rect.top - BORDER,
+            x: screen.x - self.screen_rect.left,
+            y: screen.y - self.screen_rect.top,
         };
-        self.button_rects
+        if let Some(index) = self
+            .button_rects
             .iter()
             .position(|rect| contains(rect, point))
+        {
+            return Some(Press::Button(index));
+        }
+        // Only where it is visible: the body can be scrolled.
+        let toggle = self
+            .parts
+            .iter()
+            .find(|(part, _)| *part == Part::Toggle)
+            .map(|(_, rect)| self.in_body(*rect))?;
+        (contains(&self.body_rect, point) && contains(&toggle, point)).then_some(Press::Toggle)
+    }
+
+    /// A body block's rectangle in the client area, at the current scroll position.
+    fn in_body(&self, rect: RECT) -> RECT {
+        let (x, y) = (self.body_rect.left, self.body_rect.top - self.scroll);
+        moved(
+            rect,
+            POINT {
+                x: rect.left + x,
+                y: rect.top + y,
+            },
+        )
     }
 
     /// A press begins. It counts only if the card had been on screen long enough when the
@@ -434,7 +555,7 @@ impl Card {
     }
 
     /// The press ends: the button, if the release is on the same one.
-    fn release(&mut self, up: Option<HookClick>) -> Option<usize> {
+    fn release(&mut self, up: Option<HookClick>) -> Option<Press> {
         let pressed = self.pressed.take()?;
         (self.button_under(up?) == Some(pressed)).then_some(pressed)
     }
@@ -450,7 +571,10 @@ struct Ui {
     panel: Option<Panel>,
     /// Where the person last dragged a card, for the next ones. Kept until the broker ends.
     moved_to: Option<POINT>,
-    fonts: Option<Fonts>,
+    fonts: Option<CardFonts>,
+    theme: Theme,
+    /// Windows rounds the card and gives it a shadow; otherwise the card draws its edge.
+    rounded: bool,
     tooltip: String,
     indicator: Indicator,
     paused: bool,
@@ -603,7 +727,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             card_class.as_ptr(),
             title.as_ptr(),
-            WS_POPUP | WS_BORDER,
+            WS_POPUP,
             0,
             0,
             CARD_WIDTH,
@@ -680,6 +804,8 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             panel: None,
             moved_to: None,
             fonts: None,
+            theme: look::LIGHT,
+            rounded: round_window(card_window),
             tooltip: "Semwright: Idle".into(),
             indicator: Indicator::Idle,
             paused: false,
@@ -786,30 +912,29 @@ fn drain_commands() {
         match command {
             Command::Show {
                 id,
-                heading,
-                body,
-                buttons,
+                content,
                 waiting,
             } => {
-                with_ui(|ui| {
-                    ui.card = Some(Card {
-                        id,
-                        heading: wide(&heading),
-                        body: wide(&body),
-                        buttons: buttons.iter().map(|label| wide(label)).collect(),
-                        waiting,
-                        button_rects: Vec::new(),
-                        body_rect: RECT::default(),
-                        screen_rect: RECT::default(),
-                        body_height: 0,
-                        scroll: 0,
-                        visible_since: None,
-                        pressed: None,
-                        hover: None,
-                        grip: None,
-                    })
-                });
+                let executable = content.executable.clone();
+                with_ui(|ui| ui.card = Some(Card::new(id, *content, waiting)));
                 place_card();
+                if let Some(executable) = executable {
+                    load_icon(id, executable);
+                }
+            }
+            Command::Icon { id, icon } => {
+                let window = with_ui(|ui| match &mut ui.card {
+                    Some(card) if card.id == id => {
+                        card.icon = Some(icon);
+                        Some(ui.card_window)
+                    }
+                    _ => None,
+                })
+                .flatten();
+                if let Some(window) = window {
+                    // SAFETY: the card window owned by this thread.
+                    unsafe { InvalidateRect(window, std::ptr::null(), 0) };
+                }
             }
             Command::Waiting { id, waiting } => {
                 let window = with_ui(|ui| match &mut ui.card {
@@ -836,7 +961,10 @@ fn drain_commands() {
                 .flatten();
                 if let Some(window) = window {
                     // SAFETY: the card window owned by this thread.
-                    unsafe { ShowWindow(window, SW_HIDE) };
+                    unsafe {
+                        KillTimer(window, COUNTDOWN_TIMER);
+                        ShowWindow(window, SW_HIDE);
+                    }
                 }
             }
             Command::Status {
@@ -858,6 +986,29 @@ fn drain_commands() {
             }
         }
     }
+}
+
+/// Read the program's icon on its own thread; the card shows a letter until it arrives, or
+/// for good if it never does.
+fn load_icon(id: u64, executable: PathBuf) {
+    let Some((commands, host, dpi)) = with_ui(|ui| {
+        let dpi = ui.fonts.as_ref().map_or(96, |fonts| fonts.dpi);
+        (ui.commands.clone(), ui.host as isize, dpi)
+    }) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("semwright-card-icon".into())
+        .spawn(move || {
+            let Some(icon) = program_icon(&executable, scale(ICON, dpi)) else {
+                return;
+            };
+            if let Ok(mut commands) = commands.lock() {
+                commands.push_back(Command::Icon { id, icon });
+            }
+            // SAFETY: posting to a window owned by the UI thread; a stale handle only fails.
+            unsafe { PostMessageW(host as HWND, WM_COMMANDS, 0, 0) };
+        });
 }
 
 fn scale(value: i32, dpi: u32) -> i32 {
@@ -1016,9 +1167,96 @@ fn drop_card(window: HWND) {
     }
 }
 
-/// Lay the card out for its window's DPI, size it to its content (at most 70% of the work
+/// Position the blocks of the card's body for `width`, and return them with their height.
+fn body_parts(
+    dc: HDC,
+    fonts: &CardFonts,
+    content: &CardContent,
+    width: i32,
+) -> (Vec<(Part, RECT)>, i32) {
+    let dpi = fonts.dpi;
+    let wrap = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+    let mut parts = Vec::new();
+    let mut bottom = 0;
+    let mut place = |part, size: RECT, space: i32| {
+        let top = if bottom == 0 {
+            0
+        } else {
+            bottom + scale(space, dpi)
+        };
+        bottom = top + size.bottom;
+        parts.push((
+            part,
+            RECT {
+                left: 0,
+                top,
+                right: size.right,
+                bottom,
+            },
+        ));
+    };
+    if !content.lead.is_empty() {
+        let mut size = text_rect(dc, fonts.text, &wide(&content.lead), width, wrap);
+        size.right = width;
+        place(Part::Lead, size, 0);
+    }
+    if let Some(warning) = &content.warning {
+        let mut size = text_rect(
+            dc,
+            fonts.small_bold,
+            &wide(warning),
+            width,
+            DT_SINGLELINE | DT_NOPREFIX,
+        );
+        size.right = (size.right + scale(16, dpi)).min(width);
+        size.bottom += scale(8, dpi);
+        place(Part::Warning, size, 10);
+    }
+    if !content.notes.is_empty() {
+        let mut size = text_rect(dc, fonts.small, &wide(&content.notes), width, wrap);
+        size.right = width;
+        place(Part::Notes, size, 10);
+    }
+    if !content.details.is_empty() {
+        let mut size = text_rect(
+            dc,
+            fonts.small_bold,
+            &wide(toggle_label(content)),
+            width,
+            DT_SINGLELINE,
+        );
+        size.right += scale(12, dpi);
+        size.bottom += scale(8, dpi);
+        place(Part::Toggle, size, 6);
+        if content.details_open {
+            let inset = scale(DETAILS_INSET, dpi);
+            let mut size = text_rect(
+                dc,
+                fonts.small,
+                &wide(&content.details),
+                width - 2 * inset,
+                wrap,
+            );
+            size.right = width;
+            size.bottom += 2 * inset;
+            place(Part::Details, size, 4);
+        }
+    }
+    (parts, bottom)
+}
+
+fn toggle_label(content: &CardContent) -> &'static str {
+    if content.details_open {
+        "Hide details"
+    } else {
+        "Details"
+    }
+}
+
+/// Lay the card out for its window's DPI, size it to its content (at most 85% of the work
 /// area), and show it without activating it: in the center of the primary work area, or where
-/// the person last dragged a card, moved as needed to be fully on that screen.
+/// the person last dragged a card, moved as needed to be fully on that screen. A card that is
+/// already up stays where it is.
 fn place_card() {
     let Some(window) = with_ui(|ui| ui.card_window) else {
         return;
@@ -1028,8 +1266,18 @@ fn place_card() {
         0 => 96,
         dpi => dpi,
     };
-    let moved_to = with_ui(|ui| ui.moved_to).flatten();
-    let work = match moved_to {
+    let theme = Theme::current();
+    let origin = with_ui(|ui| {
+        let placed = ui.card.as_ref().map(|card| card.screen_rect);
+        ui.moved_to.or(placed
+            .filter(|rect| rect.right > rect.left)
+            .map(|rect| POINT {
+                x: rect.left,
+                y: rect.top,
+            }))
+    })
+    .flatten();
+    let work = match origin {
         // A point just inside the corner, so the monitor is the one the card is mostly read on.
         Some(origin) => work_area_at(moved(
             RECT {
@@ -1043,102 +1291,105 @@ fn place_card() {
         None => primary_work_area(),
     };
     let geometry = with_ui(|ui| {
+        ui.theme = theme;
         if ui.fonts.as_ref().is_none_or(|fonts| fonts.dpi != dpi) {
-            ui.fonts = Some(Fonts::new(dpi));
+            ui.fonts = Some(CardFonts::new(dpi));
         }
         let fonts = ui.fonts.as_ref()?;
         let card = ui.card.as_mut()?;
-        let padding = scale(PADDING, dpi);
+        let padding = scale(CARD_PADDING, dpi);
         let gap = scale(GAP, dpi);
+        let width = scale(CARD_WIDTH, dpi).min((work.right - work.left) - 2 * scale(MARGIN, dpi));
+        let inner = width - 2 * padding;
+        let beside = if card.content.program.is_some() {
+            scale(ICON + ICON_GAP, dpi)
+        } else {
+            0
+        };
         // SAFETY: a screen DC released below; GetDC does not send messages.
         let dc = unsafe { GetDC(window) };
-        let mut widths = Vec::new();
-        for label in &card.buttons {
-            let mut size = SIZE::default();
-            // SAFETY: NUL-terminated label; the length excludes the terminator.
-            unsafe {
-                let previous = SelectObject(dc, fonts.normal as HGDIOBJ);
-                GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut size);
-                SelectObject(dc, previous);
-            }
-            widths.push(size.cx + 2 * scale(BUTTON_PADDING, dpi));
-        }
-        // Wide enough for every button in one row, within the work area.
-        let buttons_width =
-            widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1).max(0) + 2 * padding;
-        let width = scale(CARD_WIDTH, dpi)
-            .max(buttons_width)
-            .min((work.right - work.left) - 2 * scale(MARGIN, dpi));
-        let inner = width - 2 * padding;
-        let caption = text_rect(
-            dc,
-            fonts.normal,
-            &wide("Semwright approval"),
-            inner,
-            DT_SINGLELINE,
-        );
+        let widths: Vec<i32> = card
+            .content
+            .buttons
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                // Room for the longest time shown, so the buttons do not move as it runs.
+                let time = card.content.expires_in.filter(|_| card.declines(index));
+                let text = wide(&format!(
+                    "{label}{}",
+                    time.map(countdown).unwrap_or_default()
+                ));
+                text_rect(dc, fonts.text, &text, inner, DT_SINGLELINE | DT_NOPREFIX).right
+                    + 2 * scale(BUTTON_PADDING, dpi)
+            })
+            .collect();
+        let caption = text_rect(dc, fonts.small, &wide("Semwright"), inner, DT_SINGLELINE).bottom;
         let heading = text_rect(
             dc,
-            fonts.bold,
-            &card.heading,
-            inner,
-            DT_WORDBREAK | DT_NOPREFIX,
-        );
-        let body = text_rect(
-            dc,
-            fonts.normal,
-            &card.body,
-            inner,
-            DT_WORDBREAK | DT_NOPREFIX,
-        );
+            fonts.title,
+            &wide(&card.content.heading),
+            inner - beside,
+            DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+        )
+        .bottom;
+        let (parts, body_height) = body_parts(dc, fonts, &card.content, inner - beside);
         // SAFETY: the DC obtained above.
         unsafe { ReleaseDC(window, dc) };
+
+        let caption_height = caption.max(scale(MARK, dpi));
+        let heading_top = scale(14, dpi) + caption_height + scale(14, dpi);
+        let body_top = heading_top + heading + scale(4, dpi);
         let button_height = scale(BUTTON_HEIGHT, dpi);
-        let fixed = padding
-            + caption.bottom
-            + gap
-            + heading.bottom
-            + gap
-            + 2 * gap
-            + button_height
-            + padding;
-        let max_height = (work.bottom - work.top) * 7 / 10;
-        let body_visible = body.bottom.min((max_height - fixed).max(scale(48, dpi)));
-        let height = fixed + body_visible;
-        let body_top = padding + caption.bottom + gap + heading.bottom + gap;
+        let placed = arrange(&widths, inner, gap);
+        let rows = placed.last().map_or(0, |(row, _, _)| row + 1);
+        let footer = 2 * scale(14, dpi) + rows * button_height + (rows - 1).max(0) * gap;
+        let below = scale(16, dpi) + footer;
+        let max_height = (work.bottom - work.top) * 17 / 20;
+        let body_visible = body_height.min((max_height - body_top - below).max(scale(48, dpi)));
+        // Never shorter than the icon beside the text.
+        let content = (body_top + body_visible)
+            .max(heading_top + if beside > 0 { scale(ICON, dpi) } else { 0 });
+        let height = content + below;
+        card.heading_rect = RECT {
+            left: padding + beside,
+            top: heading_top,
+            right: width - padding,
+            bottom: heading_top + heading,
+        };
         card.body_rect = RECT {
-            left: padding,
+            left: padding + beside,
             top: body_top,
             right: width - padding,
             bottom: body_top + body_visible,
         };
-        card.body_height = body.bottom;
+        card.parts = parts;
+        card.body_height = body_height;
         card.scroll = 0;
         card.visible_since = None;
         card.pressed = None;
         card.hover = None;
         card.grip = None;
-        // Buttons right-aligned, in order, wrapping is not needed for the fixed labels.
-        let top = height - padding - button_height;
-        let mut right = width - padding;
-        let mut rects = vec![RECT::default(); widths.len()];
-        for (index, button_width) in widths.iter().enumerate().rev() {
-            rects[index] = RECT {
-                left: right - button_width,
-                top,
-                right,
-                bottom: top + button_height,
-            };
-            right -= button_width + gap;
-        }
-        card.button_rects = rects;
+        let buttons_top = height - footer + scale(14, dpi);
+        card.button_rects = placed
+            .iter()
+            .map(|(row, left, button_width)| {
+                let top = buttons_top + row * (button_height + gap);
+                RECT {
+                    left: padding + left,
+                    top,
+                    right: padding + left + button_width,
+                    bottom: top + button_height,
+                }
+            })
+            .collect();
         let size = RECT {
             left: 0,
             top: 0,
             right: width,
             bottom: height,
         };
-        card.screen_rect = match moved_to {
+        card.screen_rect = match origin {
             Some(origin) => inside(moved(size, origin), work),
             None => centered(size, work),
         };
@@ -1158,7 +1409,8 @@ fn place_card() {
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            InvalidateRect(window, std::ptr::null(), 1);
+            SetTimer(window, COUNTDOWN_TIMER, 1000, None);
+            InvalidateRect(window, std::ptr::null(), 0);
         }
     }
 }
@@ -1166,174 +1418,364 @@ fn place_card() {
 fn paint(window: HWND) {
     // SAFETY: PAINTSTRUCT is plain data; all-zero is a valid value.
     let mut paint: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-    // SAFETY: WM_PAINT for this window; EndPaint below.
-    let dc = unsafe { BeginPaint(window, &mut paint) };
-    with_ui(|ui| {
-        let (Some(fonts), Some(card)) = (ui.fonts.as_ref(), ui.card.as_mut()) else {
-            return;
+    let mut client = RECT::default();
+    // SAFETY: WM_PAINT for this window; EndPaint below. The card is drawn off screen and
+    // copied at once, so it never flickers; those objects are created and deleted here.
+    unsafe {
+        let dc = BeginPaint(window, &mut paint);
+        windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut client);
+        let memory = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, client.right.max(1), client.bottom.max(1));
+        let previous = SelectObject(memory, bitmap as HGDIOBJ);
+        SetBkMode(memory, TRANSPARENT as i32);
+        with_ui(|ui| draw_card(ui, window, memory, client));
+        BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
+        SelectObject(memory, previous);
+        DeleteObject(bitmap as HGDIOBJ);
+        DeleteDC(memory);
+        EndPaint(window, &paint);
+    }
+}
+
+fn draw_text(dc: HDC, font: HFONT, color: COLORREF, text: &str, mut rect: RECT, flags: u32) {
+    let text = wide(text);
+    // SAFETY: a valid DC and font; `text` is NUL-terminated and DT_NOPREFIX leaves it as is.
+    unsafe {
+        let previous = SelectObject(dc, font as HGDIOBJ);
+        SetTextColor(dc, color);
+        DrawTextW(dc, text.as_ptr(), -1, &mut rect, flags | DT_NOPREFIX);
+        SelectObject(dc, previous);
+    }
+}
+
+fn fill_rect(dc: HDC, rect: RECT, color: COLORREF) {
+    // SAFETY: a valid DC and a brush created and deleted here.
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush as HGDIOBJ);
+    }
+}
+
+/// The time left as it follows a button's label. Rounded up, so it never says 0:00 while an
+/// answer still counts.
+fn countdown(left: Duration) -> String {
+    let seconds = left.as_millis().div_ceil(1000);
+    format!(" ({}:{:02})", seconds / 60, seconds % 60)
+}
+
+fn draw_card(ui: &mut Ui, window: HWND, dc: HDC, client: RECT) {
+    let theme = ui.theme;
+    let (Some(fonts), Some(card)) = (ui.fonts.as_ref(), ui.card.as_mut()) else {
+        return;
+    };
+    let now = Instant::now();
+    let since = *card.visible_since.get_or_insert(now);
+    let armed = card.armed(now);
+    if !armed {
+        // Paint again once the buttons work. The margin covers the timer's resolution.
+        let left = ARMING_DELAY.saturating_sub(now.saturating_duration_since(since));
+        // SAFETY: a timer on this window, handled in its procedure.
+        unsafe { SetTimer(window, ARMING_TIMER, left.as_millis() as u32 + 20, None) };
+    }
+    let card = &*card;
+    let dpi = fonts.dpi;
+    let padding = scale(CARD_PADDING, dpi);
+    fill_rect(dc, client, theme.background);
+
+    if card.content.warning.is_some() {
+        // An action that needs care is marked along the top edge too.
+        let top = RECT {
+            bottom: scale(STRIPE, dpi),
+            ..client
         };
-        let now = Instant::now();
-        let since = *card.visible_since.get_or_insert(now);
-        let armed = card.armed(now);
-        if !armed {
-            // Paint again once the buttons work. The margin covers the timer's resolution.
-            let left = ARMING_DELAY.saturating_sub(now.saturating_duration_since(since));
-            // SAFETY: a timer on this window, handled in its procedure.
-            unsafe { SetTimer(window, ARMING_TIMER, left.as_millis() as u32 + 20, None) };
-        }
-        let dpi = fonts.dpi;
-        let padding = scale(PADDING, dpi);
-        let gap = scale(GAP, dpi);
-        let mut client = RECT::default();
-        // SAFETY: drawing on the DC from BeginPaint with objects created and deleted here.
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut client);
-            let background = CreateSolidBrush(BACKGROUND);
-            FillRect(dc, &client, background);
-            DeleteObject(background as HGDIOBJ);
-            SetBkMode(dc, TRANSPARENT as i32);
-            let previous = SelectObject(dc, fonts.normal as HGDIOBJ);
+        fill_rect(dc, top, theme.caution);
+    }
 
-            let width = client.right - 2 * padding;
-            let mut caption = RECT {
-                left: padding,
-                top: padding,
-                right: padding + width,
-                bottom: padding,
-            };
-            let caption_text = wide("Semwright approval");
-            DrawTextW(
+    // Who is asking and how many more questions wait.
+    let mark = scale(MARK, dpi);
+    let caption = RECT {
+        left: padding,
+        top: scale(14, dpi),
+        right: client.right - padding,
+        bottom: card.heading_rect.top - scale(14, dpi),
+    };
+    let mark_top = (caption.top + caption.bottom - mark) / 2;
+    draw_mark(dc, padding, mark_top, mark, theme.background);
+    let name = RECT {
+        left: padding + mark + scale(8, dpi),
+        ..caption
+    };
+    let line = DT_SINGLELINE | DT_VCENTER;
+    draw_text(dc, fonts.small_bold, theme.muted, "Semwright", name, line);
+    if card.waiting > 0 {
+        let text = format!("{} more waiting", card.waiting);
+        let width = text_rect(dc, fonts.small, &wide(&text), client.right, DT_SINGLELINE).right;
+        let height = scale(BADGE, dpi);
+        let top = (caption.top + caption.bottom - height) / 2;
+        let badge = RECT {
+            left: caption.right - width - 2 * scale(10, dpi),
+            top,
+            right: caption.right,
+            bottom: top + height,
+        };
+        let (fill, edge) = (theme.badge, theme.badge_edge);
+        rounded(dc, &badge, height / 2, fill, edge, theme.background);
+        draw_text(dc, fonts.small, theme.text, &text, badge, line | DT_CENTER);
+    }
+
+    if let Some(program) = &card.content.program {
+        draw_program(dc, fonts, &theme, card, program);
+    }
+    let wrap = DT_WORDBREAK | DT_EDITCONTROL | DT_NOCLIP;
+    draw_text(
+        dc,
+        fonts.title,
+        theme.text,
+        &card.content.heading,
+        card.heading_rect,
+        wrap,
+    );
+
+    let clip = card.body_rect;
+    // Only the top and bottom cut the text: a letter may reach slightly past its line's width.
+    // SAFETY: a region created and deleted here, on this DC.
+    unsafe {
+        let region = CreateRectRgn(0, clip.top, client.right, clip.bottom);
+        SelectClipRgn(dc, region);
+        DeleteObject(region as HGDIOBJ);
+    }
+    for (part, rect) in &card.parts {
+        let rect = card.in_body(*rect);
+        match part {
+            Part::Lead => draw_text(dc, fonts.text, theme.muted, &card.content.lead, rect, wrap),
+            Part::Notes => draw_text(
                 dc,
-                caption_text.as_ptr(),
-                -1,
-                &mut caption,
-                DT_SINGLELINE | DT_CALCRECT,
-            );
-            caption.right = padding + width;
-            SetTextColor(dc, MUTED);
-            DrawTextW(
-                dc,
-                caption_text.as_ptr(),
-                -1,
-                &mut caption,
-                DT_SINGLELINE | DT_LEFT,
-            );
-            if card.waiting > 0 {
-                let waiting = wide(&format!("{} more waiting", card.waiting));
-                DrawTextW(
+                fonts.small,
+                theme.muted,
+                &card.content.notes,
+                rect,
+                wrap,
+            ),
+            Part::Warning => {
+                rounded(
                     dc,
-                    waiting.as_ptr(),
-                    -1,
-                    &mut caption,
-                    DT_SINGLELINE | DT_RIGHT,
+                    &rect,
+                    scale(4, dpi),
+                    theme.warning,
+                    theme.warning,
+                    theme.background,
+                );
+                let text = card.content.warning.as_deref().unwrap_or_default();
+                draw_text(
+                    dc,
+                    fonts.small_bold,
+                    theme.warning_text,
+                    text,
+                    rect,
+                    line | DT_CENTER | DT_END_ELLIPSIS,
                 );
             }
-
-            SelectObject(dc, fonts.bold as HGDIOBJ);
-            SetTextColor(dc, TEXT);
-            let mut heading = RECT {
-                left: padding,
-                top: caption.bottom + gap,
-                right: padding + width,
-                bottom: card.body_rect.top - gap,
-            };
-            DrawTextW(
-                dc,
-                card.heading.as_ptr(),
-                -1,
-                &mut heading,
-                DT_WORDBREAK | DT_NOPREFIX,
-            );
-
-            SelectObject(dc, fonts.normal as HGDIOBJ);
-            let clip = card.body_rect;
-            let mut body = RECT {
-                left: clip.left,
-                top: clip.top - card.scroll,
-                right: clip.right,
-                bottom: clip.top - card.scroll + card.body_height,
-            };
-            let region = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(
-                clip.left,
-                clip.top,
-                clip.right,
-                clip.bottom,
-            );
-            windows_sys::Win32::Graphics::Gdi::SelectClipRgn(dc, region);
-            DrawTextW(
-                dc,
-                card.body.as_ptr(),
-                -1,
-                &mut body,
-                DT_WORDBREAK | DT_NOPREFIX,
-            );
-            windows_sys::Win32::Graphics::Gdi::SelectClipRgn(dc, std::ptr::null_mut());
-            DeleteObject(region as HGDIOBJ);
-            if card.body_height > clip.bottom - clip.top {
-                SetTextColor(dc, MUTED);
-                let mut hint = RECT {
-                    left: padding,
-                    top: clip.bottom,
-                    right: padding + width,
-                    bottom: clip.bottom + 2 * gap,
+            Part::Toggle => {
+                let hot = card.hover == Some(Press::Toggle) || card.pressed == Some(Press::Toggle);
+                let color = match (armed, hot) {
+                    (false, _) => theme.disabled,
+                    (true, true) => theme.text,
+                    (true, false) => theme.muted,
                 };
-                let more = wide("Scroll for more");
-                DrawTextW(
-                    dc,
-                    more.as_ptr(),
-                    -1,
-                    &mut hint,
-                    DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
-                );
-                SetTextColor(dc, TEXT);
+                let text = toggle_label(&card.content);
+                draw_text(dc, fonts.small_bold, color, text, rect, line);
+                chevron(dc, rect, color, card.content.details_open, dpi);
             }
+            Part::Details => {
+                rounded(
+                    dc,
+                    &rect,
+                    scale(6, dpi),
+                    theme.details,
+                    theme.details,
+                    theme.background,
+                );
+                let inset = scale(DETAILS_INSET, dpi);
+                let text = RECT {
+                    left: rect.left + inset,
+                    top: rect.top + inset,
+                    right: rect.right - inset,
+                    bottom: rect.bottom - inset,
+                };
+                draw_text(
+                    dc,
+                    fonts.small,
+                    theme.text,
+                    &card.content.details,
+                    text,
+                    wrap,
+                );
+            }
+        }
+    }
+    // SAFETY: removes the clip set above.
+    unsafe { SelectClipRgn(dc, std::ptr::null_mut()) };
 
-            let (edge_color, label_color) = if armed {
-                (BUTTON_EDGE, TEXT)
+    let footer = RECT {
+        top: card
+            .button_rects
+            .first()
+            .map_or(client.bottom, |rect| rect.top - scale(14, dpi)),
+        ..client
+    };
+    if card.body_height > clip.bottom - clip.top + card.scroll {
+        let hint = RECT {
+            top: clip.bottom,
+            bottom: footer.top,
+            ..clip
+        };
+        draw_text(dc, fonts.small, theme.muted, "Scroll for more", hint, line);
+    }
+    fill_rect(dc, footer, theme.footer);
+    fill_rect(
+        dc,
+        RECT {
+            bottom: footer.top + 1,
+            ..footer
+        },
+        theme.line,
+    );
+    for (index, (rect, label)) in card
+        .button_rects
+        .iter()
+        .zip(&card.content.buttons)
+        .enumerate()
+    {
+        let this = Some(Press::Button(index));
+        let hot = card.hover == this;
+        let (fill, edge, text) = if card.pressed == this {
+            (theme.pressed, theme.pressed, theme.pressed_text)
+        } else if !armed {
+            (theme.footer, theme.line, theme.disabled)
+        } else if card.content.primary == Some(index) {
+            let fill = if hot {
+                theme.accent_hover
             } else {
-                (DISABLED_EDGE, DISABLED_TEXT)
+                theme.accent
             };
-            let edge = CreatePen(PS_SOLID, 1, edge_color);
-            let previous_pen = SelectObject(dc, edge as HGDIOBJ);
-            let corner = scale(6, dpi);
-            for (index, (rect, label)) in card.button_rects.iter().zip(&card.buttons).enumerate() {
-                let (fill_color, text_color) = if card.pressed == Some(index) {
-                    (PRESSED_FILL, PRESSED_TEXT)
-                } else if armed && card.hover == Some(index) {
-                    (HOVER_FILL, label_color)
-                } else {
-                    (BUTTON_FILL, label_color)
-                };
-                SetTextColor(dc, text_color);
-                let fill = CreateSolidBrush(fill_color);
-                let previous_brush = SelectObject(dc, fill as HGDIOBJ);
-                RoundRect(
-                    dc,
-                    rect.left,
-                    rect.top,
-                    rect.right,
-                    rect.bottom,
-                    corner,
-                    corner,
-                );
-                let mut text = *rect;
-                DrawTextW(
-                    dc,
-                    label.as_ptr(),
-                    -1,
-                    &mut text,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER,
-                );
-                SelectObject(dc, previous_brush);
-                DeleteObject(fill as HGDIOBJ);
-            }
-            SelectObject(dc, previous_pen);
-            DeleteObject(edge as HGDIOBJ);
-            SelectObject(dc, previous);
+            (fill, fill, theme.accent_text)
+        } else if hot {
+            (theme.button_hover, theme.edge, theme.text)
+        } else {
+            (theme.button, theme.edge, theme.text)
+        };
+        rounded(dc, rect, scale(4, dpi), fill, edge, theme.footer);
+        let flags = line | DT_CENTER | DT_END_ELLIPSIS;
+        let Some(left) = card.time_left(now).filter(|_| card.declines(index)) else {
+            draw_text(dc, fonts.text, text, label, *rect, flags);
+            continue;
+        };
+        // The label and the time are centered together, and only the time changes color.
+        let time = countdown(left);
+        let width =
+            |text: &str| text_rect(dc, fonts.text, &wide(text), client.right, DT_SINGLELINE).right;
+        let (label_width, time_width) = (width(label), width(&time));
+        let start = rect.left + (rect.right - rect.left - label_width - time_width).max(0) / 2;
+        let label_rect = RECT {
+            left: start,
+            right: start + label_width,
+            ..*rect
+        };
+        let time_rect = RECT {
+            left: label_rect.right,
+            ..*rect
+        };
+        let color = if card.pressed == this || !armed {
+            text
+        } else if left <= LAST_CALL {
+            theme.caution_text
+        } else {
+            theme.muted
+        };
+        draw_text(dc, fonts.text, text, label, label_rect, line);
+        draw_text(dc, fonts.text, color, &time, time_rect, line);
+    }
+    if !ui.rounded {
+        // SAFETY: a valid DC and a brush created and deleted here.
+        unsafe {
+            let brush = CreateSolidBrush(theme.edge);
+            FrameRect(dc, &client, brush);
+            DeleteObject(brush as HGDIOBJ);
         }
-    });
-    // SAFETY: pairs with BeginPaint above.
-    unsafe { EndPaint(window, &paint) };
+    }
+}
+
+/// The program's icon, or its first letter on a tile while there is none.
+fn draw_program(dc: HDC, fonts: &CardFonts, theme: &Theme, card: &Card, program: &str) {
+    let size = scale(ICON, fonts.dpi);
+    let (left, top) = (scale(CARD_PADDING, fonts.dpi), card.heading_rect.top);
+    if let Some(icon) = &card.icon {
+        // SAFETY: a valid DC and an icon the card owns.
+        unsafe {
+            DrawIconEx(
+                dc,
+                left,
+                top,
+                icon.handle(),
+                size,
+                size,
+                0,
+                std::ptr::null_mut(),
+                DI_NORMAL,
+            )
+        };
+        return;
+    }
+    let tile = RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    };
+    rounded(
+        dc,
+        &tile,
+        scale(6, fonts.dpi),
+        theme.details,
+        theme.line,
+        theme.background,
+    );
+    let letter: String = program
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_uppercase().collect())
+        .unwrap_or_default();
+    draw_text(
+        dc,
+        fonts.title,
+        theme.muted,
+        &letter,
+        tile,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+    );
+}
+
+/// The small arrow after "Details", down when it opens and up when it closes.
+fn chevron(dc: HDC, toggle: RECT, color: COLORREF, open: bool, dpi: u32) {
+    let arm = scale(3, dpi);
+    let right = toggle.right - scale(1, dpi);
+    let middle = (toggle.top + toggle.bottom) / 2;
+    let (side, tip) = if open {
+        (middle + arm / 2, middle + arm / 2 - arm)
+    } else {
+        (middle - arm / 2, middle - arm / 2 + arm)
+    };
+    // SAFETY: a valid DC and a pen created and deleted here.
+    unsafe {
+        let pen = CreatePen(PS_SOLID, scale(1, dpi).max(1), color);
+        let previous = SelectObject(dc, pen as HGDIOBJ);
+        MoveToEx(dc, right - 2 * arm, side, std::ptr::null_mut());
+        LineTo(dc, right - arm, tip);
+        LineTo(dc, right + 1, side + if open { 1 } else { -1 });
+        SelectObject(dc, previous);
+        DeleteObject(pen as HGDIOBJ);
+    }
 }
 
 fn contains(rect: &RECT, point: POINT) -> bool {
@@ -1395,7 +1837,11 @@ unsafe extern "system" fn card_procedure(
             let click = person_click(window, Over::Card, |ui| ui.last_up.take());
             let pressed = with_ui(|ui| {
                 let card = ui.card.as_mut()?;
-                card.release(click).map(|button| (card.id, button))
+                let press = card.release(click)?;
+                if press == Press::Toggle {
+                    card.content.details_open = !card.content.details_open;
+                }
+                Some((card.id, press))
             })
             .flatten();
             // SAFETY: this window, and this thread's own capture, if any; ending it drops the
@@ -1404,9 +1850,19 @@ unsafe extern "system" fn card_procedure(
                 ReleaseCapture();
                 InvalidateRect(window, std::ptr::null(), 0);
             }
-            if let Some((card, button)) = pressed {
-                emit(DesktopEvent::Pressed { card, button });
+            match pressed {
+                Some((card, Press::Button(button))) => {
+                    emit(DesktopEvent::Pressed { card, button });
+                }
+                // The buttons may move, so they wait again after this.
+                Some((_, Press::Toggle)) => place_card(),
+                None => {}
             }
+            return 0;
+        }
+        WM_TIMER if wparam == COUNTDOWN_TIMER => {
+            // SAFETY: this window.
+            unsafe { InvalidateRect(window, std::ptr::null(), 0) };
             return 0;
         }
         WM_TIMER if wparam == ARMING_TIMER => {
@@ -1670,28 +2126,53 @@ mod tests {
             right: left + 80,
             bottom: 132,
         };
+        let content = CardContent {
+            buttons: vec!["Approve once".into(), "Decline".into()],
+            details: "Command".into(),
+            ..Default::default()
+        };
         Card {
-            id: 1,
-            heading: wide("Allow?"),
-            body: wide(""),
-            buttons: vec![wide("Approve once"), wide("Decline")],
-            waiting: 0,
             button_rects: vec![button(100), button(200)],
-            body_rect: RECT::default(),
+            body_rect: RECT {
+                left: 20,
+                top: 40,
+                right: 400,
+                bottom: 90,
+            },
+            parts: vec![(
+                Part::Toggle,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 80,
+                    bottom: 20,
+                },
+            )],
             screen_rect: RECT {
                 left: 1000,
                 top: 500,
                 right: 1460,
                 bottom: 700,
             },
-            body_height: 0,
-            scroll: 0,
             visible_since,
-            pressed: None,
-            hover: None,
-            grip: None,
+            ..Card::new(1, content, 0)
         }
     }
+
+    #[test]
+    fn the_details_line_is_pressed_only_where_it_is_visible() {
+        let ready = Instant::now() + ARMING_DELAY;
+        let mut card = card(Some(ready - ARMING_DELAY));
+        let toggle = POINT { x: 1030, y: 545 };
+        card.press(click(ready, toggle));
+        assert!(card.grip.is_none());
+        assert_eq!(card.release(click(ready, toggle)), Some(Press::Toggle));
+        // Scrolled out of view, the same spot only holds the card.
+        card.scroll = 30;
+        card.press(click(ready, toggle));
+        assert!(card.pressed.is_none() && card.grip.is_some());
+    }
+
     const APPROVE: POINT = POINT { x: 1140, y: 615 };
     const REFUSE: POINT = POINT { x: 1240, y: 615 };
 
@@ -1716,7 +2197,7 @@ mod tests {
 
         let mut armed = card(Some(shown));
         armed.press(click(ready, APPROVE));
-        assert_eq!(armed.release(click(ready, APPROVE)), Some(0));
+        assert_eq!(armed.release(click(ready, APPROVE)), Some(Press::Button(0)));
 
         let mut unseen = card(None);
         unseen.press(click(ready, APPROVE));
@@ -1734,7 +2215,7 @@ mod tests {
         let ready = shown + ARMING_DELAY;
         let mut card = card(Some(shown));
         card.press(click(ready, REFUSE));
-        assert_eq!(card.release(click(ready, REFUSE)), Some(1));
+        assert_eq!(card.release(click(ready, REFUSE)), Some(Press::Button(1)));
 
         // Pressed on one button, released on another, off the buttons or never seen.
         for up in [
@@ -1772,7 +2253,7 @@ mod tests {
         assert!(card.grip.is_none());
         assert_eq!(
             card.release(click(ready, POINT { x: 840, y: 515 })),
-            Some(0)
+            Some(Press::Button(0))
         );
 
         // A button never drags, also while it is disabled, and neither does a click the hook
@@ -1873,5 +2354,25 @@ mod tests {
     fn layout_scales_with_dpi() {
         assert_eq!(scale(CARD_WIDTH, 96), CARD_WIDTH);
         assert_eq!(scale(CARD_WIDTH, 144), CARD_WIDTH * 3 / 2);
+    }
+
+    #[test]
+    fn the_time_left_counts_down_and_stops_at_zero() {
+        let mut card = card(None);
+        assert!(card.time_left(Instant::now()).is_none());
+        card.content.expires_in = Some(Duration::from_secs(200));
+        let shown = card.shown_at;
+        let left = |seconds| card.time_left(shown + Duration::from_secs(seconds));
+        assert_eq!(left(50), Some(Duration::from_secs(150)));
+        assert_eq!(left(999), Some(Duration::ZERO));
+        assert_eq!(countdown(Duration::from_millis(271_001)), " (4:32)");
+        assert_eq!(countdown(Duration::from_millis(1)), " (0:01)");
+    }
+
+    #[test]
+    fn the_time_is_on_the_button_that_declines() {
+        let card = card(None);
+        assert_eq!(card.content.buttons[1], "Decline");
+        assert!(card.declines(1) && !card.declines(0));
     }
 }
