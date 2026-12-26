@@ -97,7 +97,8 @@ app is never interrupted and a keystroke can never answer it.
   refused until the owner closes it. Open applications stay open, such as the agent's Blender,
   until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
   its unsaved changes are lost; its next command says so. A stop does not undo what was already
-  written. The chat can go on, but it has to ask for every permission again. A pause set from the
+  written. The chat can go on, but it has to ask for every session permission again. It stays in
+  its project, with the rules remembered there and any limit it works under. A pause set from the
   menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,
   the menu does not show it, and the menu item still works.
 - **Pause while you use the computer.** While you press keys or mouse buttons outside Semwright's
@@ -346,7 +347,7 @@ After you decline three questions of a session in a row, its questions rest for 
 further refusal doubles the rest, up to 30 minutes. Meanwhile, whatever would ask is refused without
 opening a window, and the answer tells the agent how long to wait and to talk to you. Everything that
 needs no question goes on, and so do the questions of other sessions. One approval starts the count
-again; a question that expires does not count.
+again; a question that expires does not count. Stopping the work does not end the rest.
 
 The audit log records those requests with the decision `deny` and no `approval`.
 
