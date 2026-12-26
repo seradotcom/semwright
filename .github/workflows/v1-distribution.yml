@@ -162,6 +162,40 @@ jobs:
             --arch "${{ matrix.arch }}" \
             --output dist \
             --report "dist/certification-windows-${{ matrix.arch }}.json"
+      - name: Install the portable ZIP for the current user
+        # The package as an owner gets it, not the build tree: its own installer, its own
+        # programs and the sandbox's view of the install folder.
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist -Filter 'semwright-*-windows-x86_64.zip' | Select-Object -First 1
+          $work = Join-Path $env:RUNNER_TEMP 'package'
+          Expand-Archive $zip.FullName $work
+          $bundle = Get-ChildItem $work -Directory | Select-Object -First 1
+          $prefix = Join-Path $env:LOCALAPPDATA 'Programs\Semwright'
+          & (Join-Path $bundle.FullName 'Install-Semwright.ps1') -Prefix $prefix
+          $bin = Join-Path $prefix 'bin'
+          Get-ChildItem $bin | Format-Table Name, Length
+          if (-not (Test-Path (Join-Path $bin 'semwright-godot-driver.exe'))) { throw 'The package has no semwright-godot-driver.' }
+          "PACKAGE_BIN_DIR=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Install pinned Godot 4.7.2
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -m "$RUNNER_TEMP")
+          mkdir -p "$temp/godot"
+          name="Godot_v4.7.2-stable_win64.exe"
+          curl -fL --retry 4 --retry-delay 2 \
+            "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/$name.zip" \
+            -o "$temp/godot.zip"
+          echo "731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953  $temp/godot.zip" | sha256sum -c -
+          7z x -y -o"$temp/godot" "$temp/godot.zip" > /dev/null
+          echo "SEMWRIGHT_TEST_GODOT_BIN=$temp/godot/$name" >> "$GITHUB_ENV"
+      - name: Connect a Godot project with the installed package
+        if: matrix.arch == 'x86_64'
+        run: |
+          # The log stays out of dist/, which holds only the gated package files.
+          BIN_DIR="$PACKAGE_BIN_DIR" python -u crates/driver-godot/tools/connect_real.py
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: semwright-v1-windows-${{ matrix.arch }}-${{ github.sha }}
