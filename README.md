@@ -131,7 +131,7 @@ code, not its effect. Semwright can put that same tool behind a governed path:
    the version the plan started from.
 4. **Verify.** The file is saved only when the result matches the planned state, and is read back.
 
-[Governed Blender code tools →](docs/mcp-federation.md#governed-blender-code-tools)
+[Governed code tools →](docs/mcp-federation.md#governed-code-tools)
 
 ## MCP and Semwright
 

@@ -118,22 +118,29 @@
         }
     }
 
-    & $Cli setup | Out-Null
-    Write-Host 'Created the observe-only configuration (existing files were kept).'
-
     # Windows PowerShell 5.1 turns any stderr line of a native command into a terminating
     # error under 'Stop', even when it is redirected. Judge these calls by exit code only.
-    function Invoke-Cli([string[]]$Arguments, [switch]$Quiet) {
+    # -HideOutput drops the CLI's normal output but keeps its errors on screen.
+    function Invoke-Cli([string[]]$Arguments, [switch]$Quiet, [switch]$HideOutput) {
         $Previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
             # Out-Host keeps the CLI's output out of this function's return value.
-            if ($Quiet) { & $Cli @Arguments *> $null } else { & $Cli @Arguments | Out-Host }
+            if ($Quiet) { & $Cli @Arguments *> $null }
+            elseif ($HideOutput) { & $Cli @Arguments | Out-Null }
+            else { & $Cli @Arguments | Out-Host }
             return ($LASTEXITCODE -eq 0)
         } finally {
             $ErrorActionPreference = $Previous
         }
     }
+
+    # Native exit codes never stop this script by themselves, so check this one.
+    if (-not (Invoke-Cli @('setup') -HideOutput)) {
+        throw ("semwright setup failed (exit code $LASTEXITCODE), so Semwright is not ready. " +
+            "Run & `"$Cli`" setup to see why, then run this installer again.")
+    }
+    Write-Host 'Created the observe-only configuration (existing files were kept).'
 
     # Older releases have no `connect`.
     $CanConnect = Invoke-Cli @('connect', '--help') -Quiet

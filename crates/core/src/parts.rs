@@ -62,6 +62,8 @@ enum Works {
     InWindow,
     /// In the application these names stand for.
     In(Vec<String>),
+    /// In the application of the governed profile the request names, or of its plan.
+    Governed,
     /// Nothing the broker knows says where.
     Unknown,
 }
@@ -91,14 +93,14 @@ fn works(descriptor: &CommandDescriptor, metadata: &Metadata, processes: &[Strin
                 .collect(),
         ),
         SourceKind::Builtin if works_a_window(name) => Works::InWindow,
-        // These change the .blend itself, by a copy over it or through other commands.
+        // These change a governed document, by a copy over it or through other commands.
         SourceKind::Builtin
             if matches!(
                 name,
-                "governed.blender.adopt" | "governed.blender.apply" | "governed.blender.propose"
+                "governed.adopt" | "governed.apply" | "governed.propose"
             ) =>
         {
-            Works::In(vec!["blender".into()])
+            Works::Governed
         }
         SourceKind::Builtin => metadata
             .app
@@ -255,6 +257,7 @@ impl Broker {
         &self,
         session: &str,
         descriptor: &CommandDescriptor,
+        args: &Value,
         metadata: &Metadata,
         reference: Option<&Reference>,
         provider: Option<&ProviderLease>,
@@ -278,6 +281,13 @@ impl Broker {
             Works::Unknown => None,
             Works::In(names) => Some(names),
             Works::InWindow => self.window_program(reference).await.map(|name| vec![name]),
+            // A profile without an adapter, or with one that names no application that has parts,
+            // cannot be placed, so every part is asked about.
+            Works::Governed => self
+                .governed()
+                .and_then(|governed| governed.application(args))
+                .filter(|app| APPS.iter().any(|known| names_app(known, app)))
+                .map(|app| vec![app]),
         };
         Ok(APPS
             .into_iter()
@@ -390,7 +400,14 @@ impl Broker {
         provider: Option<&ProviderLease>,
     ) -> Result<Option<String>> {
         let Some((app, part)) = self
-            .part_of(&context.session, descriptor, metadata, reference, provider)
+            .part_of(
+                &context.session,
+                descriptor,
+                args,
+                metadata,
+                reference,
+                provider,
+            )
             .await?
         else {
             return Ok(None);
@@ -472,7 +489,7 @@ mod tests {
             "artifact.handoff",
             "clipboard.write",
             "filesystem.write",
-            "governed.blender.discard",
+            "governed.discard",
             "notifications.send",
             "permissions.revoke",
             "plugin.install",
@@ -515,6 +532,7 @@ mod tests {
                         || name.starts_with("project."),
                     "{name} changes something and a part does not look at it"
                 ),
+                Works::Governed => assert!(name.starts_with("governed."), "{name}"),
                 Works::Unknown => panic!("{name}"),
             }
         }

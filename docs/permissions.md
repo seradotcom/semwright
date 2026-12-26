@@ -740,7 +740,9 @@ Before a change of that application runs, the broker looks at what it reaches:
 - When the broker cannot tell, you are asked too. That is always the case for a change that does
   not go through the driver of that application:
   - the built-in `blender.*` commands, which work in the Blender you have open, and the
-    `governed.blender.*` ones;
+    `governed.*` ones, placed in the application of their profile's adapter; a profile without
+    an adapter, or with one for an application that has no parts, names none, so its changes ask
+    whatever part the session has;
   - the application's window, and typing, clicking or closing a window when Semwright cannot name
     the program behind it, which on Linux and macOS is always the case;
   - an imported MCP tool or a plugin, whatever it is for, because nothing says which application

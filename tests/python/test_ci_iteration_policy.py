@@ -11,7 +11,8 @@ WORKFLOWS = ROOT / ".github/workflows"
 NOT_DRAFT = "github.event.pull_request.draft != true"
 DRAFT_GROUP = "-${{ github.event.pull_request.draft && 'draft' || 'full' }}"
 # Short checks that also run on drafts.
-DRAFT_WORKFLOWS = {"effect-governance.yml", "r16-closeout.yml", "repository-secret-scan.yml"}
+DRAFT_WORKFLOWS = {"effect-governance.yml", "installer-scripts.yml", "r16-closeout.yml",
+                   "repository-secret-scan.yml"}
 DRAFT_JOBS = {"scope", "source-contracts", "static-lints", "draft-check"}
 
 
