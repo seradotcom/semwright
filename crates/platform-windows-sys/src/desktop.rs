@@ -65,10 +65,15 @@ use windows_sys::Win32::{
             WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
             WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
             WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
-            WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
+            WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
+            WS_OVERLAPPEDWINDOW, WS_POPUP,
         },
     },
 };
+
+mod panel;
+use panel::{Panel, PanelCommand};
+pub use panel::{PanelButton, PanelLine, PanelStyle};
 
 /// What the person did on the surface. Delivered on the UI thread: handlers must not block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +87,17 @@ pub enum DesktopEvent {
     /// Real keyboard or mouse button input outside Semwright's own windows. Reported at most
     /// every 250 ms.
     PersonInput,
+    /// The tray's permissions item.
+    OpenPermissions,
+    /// A permissions panel button was pressed with real input, on the content sent with
+    /// `revision`.
+    PanelPressed {
+        revision: u64,
+        line: usize,
+        button: usize,
+    },
+    /// The person closed the permissions panel.
+    PanelClosed,
 }
 
 /// The notification area icon.
@@ -103,6 +119,7 @@ const TRAY_ID: u32 = 1;
 const HOTKEY_ID: i32 = 1;
 const MENU_PAUSE: usize = 10;
 const MENU_STOP: usize = 11;
+const MENU_PERMISSIONS: usize = 12;
 /// A press and release count as one click only when both were real and recent.
 const REAL_CLICK_WINDOW: Duration = Duration::from_millis(500);
 /// How long a card must have been on screen before a press on it counts.
@@ -120,6 +137,8 @@ const BUTTON_PADDING: i32 = 14;
 /// The one-pixel WS_BORDER frame between the card's placement and its client area.
 const BORDER: i32 = 1;
 const WHEEL_STEP: i32 = 48;
+/// Created at this size; the panel sizes itself when first shown.
+const PANEL_DEFAULT: i32 = 640;
 
 const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     red as u32 | (green as u32) << 8 | (blue as u32) << 16
@@ -155,6 +174,7 @@ enum Command {
         indicator: Indicator,
         paused: bool,
     },
+    Panel(PanelCommand),
     Quit,
 }
 
@@ -246,6 +266,22 @@ impl Desktop {
     /// Hide the card if it is still the one shown.
     pub fn hide_card(&self, id: u64) {
         self.send(Command::Hide { id });
+    }
+
+    /// Show the permissions panel with `lines`, replacing what it shows. Presses report
+    /// `revision`, so a press on content that was since replaced can be ignored. `activate`
+    /// brings it to the front; leave it false when the panel opens without the person asking.
+    pub fn show_panel(&self, revision: u64, title: &str, lines: Vec<PanelLine>, activate: bool) {
+        self.send(Command::Panel(PanelCommand::Show {
+            revision,
+            title: title.to_owned(),
+            lines,
+            activate,
+        }));
+    }
+
+    pub fn close_panel(&self) {
+        self.send(Command::Panel(PanelCommand::Close));
     }
 
     pub fn set_status(&self, tooltip: &str, indicator: Indicator, paused: bool) {
@@ -410,6 +446,8 @@ struct Ui {
     host: HWND,
     card_window: HWND,
     card: Option<Card>,
+    panel_window: HWND,
+    panel: Option<Panel>,
     /// Where the person last dragged a card, for the next ones. Kept until the broker ends.
     moved_to: Option<POINT>,
     fonts: Option<Fonts>,
@@ -428,6 +466,14 @@ struct Ui {
     last_report: Option<Instant>,
 }
 
+/// Which of Semwright's answering windows a hook point lies on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Over {
+    Elsewhere,
+    Card,
+    Panel,
+}
+
 /// One left-button event as the low-level mouse hook saw it.
 #[derive(Clone, Copy)]
 struct HookClick {
@@ -435,27 +481,34 @@ struct HookClick {
     injected: bool,
     /// Where it happened, in per-monitor-aware screen coordinates.
     point: POINT,
-    /// Whether that point lies on the visible card.
-    on_card: bool,
+    /// Which visible Semwright window that point lies on.
+    over: Over,
 }
 
-/// The click behind a button message the card received, if a person made it: the hook must
-/// have seen it moments ago, not injected, on the card. A synthetic click fails because the
+/// The click behind a button message a window received, if a person made it: the hook must
+/// have seen it moments ago, not injected, on that window. A synthetic click fails because the
 /// hook marks it injected; a posted message fails because the hook saw no matching person's
-/// click on the card.
-fn real_click(seen: Option<HookClick>) -> Option<HookClick> {
-    seen.filter(|click| !click.injected && click.on_card && click.at.elapsed() < REAL_CLICK_WINDOW)
+/// click on the window.
+fn real_click(seen: Option<HookClick>, on: Over) -> Option<HookClick> {
+    seen.filter(|click| {
+        !click.injected && click.over == on && click.at.elapsed() < REAL_CLICK_WINDOW
+    })
 }
 
-/// Whether the card is the window under a real click. Another window can cover the card; a
-/// click on that window is not a click on the card, even if a message is posted to the card at
-/// the same time. Call from the card's window procedure, where coordinates are per-monitor
-/// aware like the hook's; inside the hook this query can answer in scaled coordinates.
-fn uncovered(window: HWND, click: HookClick) -> bool {
+/// The person's click behind a button message `window` just received. Another window can cover
+/// it; a click on that window is not a click on this one, even if a message is posted here at
+/// the same time. Call from the window's procedure, where coordinates are per-monitor aware
+/// like the hook's; inside the hook this query can answer in scaled coordinates.
+fn person_click(
+    window: HWND,
+    on: Over,
+    take: impl FnOnce(&mut Ui) -> Option<HookClick>,
+) -> Option<HookClick> {
+    let click = with_ui(|ui| real_click(take(ui), on)).flatten()?;
     // SAFETY: a plain query with a point value.
     let under =
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(click.point) };
-    under == window
+    (under == window).then_some(click)
 }
 
 /// Whether a low-level hook point lies on the visible card. The hook reports per-monitor-aware
@@ -518,7 +571,11 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let host_class = wide("SemwrightDesktopHost");
     let card_class = wide("SemwrightApprovalCard");
-    if !class(&host_class, host_procedure) || !class(&card_class, card_procedure) {
+    let panel_class = wide("SemwrightPermissions");
+    if !class(&host_class, host_procedure)
+        || !class(&card_class, card_procedure)
+        || !class(&panel_class, panel::panel_procedure)
+    {
         let _ = ready.send(Err(Error::unavailable(
             "The desktop approval window class could not be registered",
         )));
@@ -526,7 +583,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
     }
     let title = wide("Semwright");
     // SAFETY: registered classes and NUL-terminated strings; no parent window.
-    let (host, card_window) = unsafe {
+    let (host, card_window, panel_window) = unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let host = CreateWindowExW(
             0,
@@ -556,9 +613,23 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             instance,
             std::ptr::null(),
         );
-        (host, card)
+        let panel = CreateWindowExW(
+            0,
+            panel_class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            PANEL_DEFAULT,
+            PANEL_DEFAULT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        (host, card, panel)
     };
-    if host.is_null() || card_window.is_null() {
+    if host.is_null() || card_window.is_null() || panel_window.is_null() {
         let _ = ready.send(Err(Error::unavailable(
             "The desktop approval window could not be created on this desktop",
         )));
@@ -589,6 +660,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             if shortcut {
                 UnregisterHotKey(host, HOTKEY_ID);
             }
+            DestroyWindow(panel_window);
             DestroyWindow(card_window);
             DestroyWindow(host);
         }
@@ -604,6 +676,8 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             host,
             card_window,
             card: None,
+            panel_window,
+            panel: None,
             moved_to: None,
             fonts: None,
             tooltip: "Semwright: Idle".into(),
@@ -673,11 +747,13 @@ fn tray(message: u32) {
 
 fn shutdown() {
     tray(NIM_DELETE);
-    if let Some((host, card, mouse, keyboard, shortcut)) = with_ui(|ui| {
+    if let Some((host, card, panel, mouse, keyboard, shortcut)) = with_ui(|ui| {
         ui.fonts = None;
+        ui.panel = None;
         (
             ui.host,
             ui.card_window,
+            ui.panel_window,
             ui.mouse_hook,
             ui.keyboard_hook,
             ui.shortcut,
@@ -692,6 +768,7 @@ fn shutdown() {
             if shortcut {
                 UnregisterHotKey(host, HOTKEY_ID);
             }
+            DestroyWindow(panel);
             DestroyWindow(card);
             DestroyWindow(host);
             PostQuitMessage(0);
@@ -774,6 +851,7 @@ fn drain_commands() {
                 });
                 tray(NIM_MODIFY);
             }
+            Command::Panel(command) => panel::handle(command),
             Command::Quit => {
                 shutdown();
                 return;
@@ -1277,9 +1355,7 @@ unsafe extern "system" fn card_procedure(
         // The position in these messages is ignored: anyone can post them. Only the click the
         // hook saw says which button the person is on.
         WM_LBUTTONDOWN => {
-            let click = with_ui(|ui| real_click(ui.last_down.take()))
-                .flatten()
-                .filter(|click| uncovered(window, *click));
+            let click = person_click(window, Over::Card, |ui| ui.last_down.take());
             let held = with_ui(|ui| {
                 ui.card.as_mut().is_some_and(|card| {
                     card.press(click);
@@ -1316,9 +1392,7 @@ unsafe extern "system" fn card_procedure(
             return 0;
         }
         WM_LBUTTONUP => {
-            let click = with_ui(|ui| real_click(ui.last_up.take()))
-                .flatten()
-                .filter(|click| uncovered(window, *click));
+            let click = person_click(window, Over::Card, |ui| ui.last_up.take());
             let pressed = with_ui(|ui| {
                 let card = ui.card.as_mut()?;
                 card.release(click).map(|button| (card.id, button))
@@ -1400,6 +1474,12 @@ fn show_menu(host: HWND) {
         }
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&tooltip).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_PERMISSIONS,
+            wide("Permissions\u{2026}").as_ptr(),
+        );
         let pause = if paused {
             "Resume agent"
         } else {
@@ -1430,6 +1510,7 @@ fn show_menu(host: HWND) {
     match choice {
         MENU_PAUSE => emit(DesktopEvent::TogglePause),
         MENU_STOP => emit(DesktopEvent::Stop),
+        MENU_PERMISSIONS => emit(DesktopEvent::OpenPermissions),
         _ => {}
     }
 }
@@ -1497,15 +1578,22 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let injected = info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
         let message = wparam as u32;
-        let mut on_the_card = false;
+        let mut over = Over::Elsewhere;
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
             with_ui(|ui| {
-                on_the_card = on_card(ui, info.pt);
+                // The card is topmost, so it wins where the two overlap.
+                over = if on_card(ui, info.pt) {
+                    Over::Card
+                } else if panel::on_panel(ui, info.pt) {
+                    Over::Panel
+                } else {
+                    Over::Elsewhere
+                };
                 let click = HookClick {
                     at: Instant::now(),
                     injected,
                     point: info.pt,
-                    on_card: on_the_card,
+                    over,
                 };
                 match message {
                     WM_LBUTTONDOWN => ui.last_down = Some(click),
@@ -1532,7 +1620,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 )
             };
             let report = with_ui(|ui| {
-                if on_the_card || on_card(ui, info.pt) || own_window(ui, target) {
+                // The card is topmost, so its rectangle is enough. The permissions panel can lie
+                // behind another program, whose clicks are the person's: only a click that lands
+                // on the panel's own window is left out.
+                if on_card(ui, info.pt) || own_window(ui, target) {
                     false
                 } else {
                     report_activity(ui)
@@ -1609,7 +1700,7 @@ mod tests {
             at,
             injected: false,
             point,
-            on_card: true,
+            over: Over::Card,
         })
     }
 
@@ -1729,22 +1820,24 @@ mod tests {
     #[test]
     fn only_a_recent_person_click_on_the_card_counts() {
         let now = Instant::now();
-        let real_click = |seen| real_click(seen).is_some();
-        let click = |at, injected, on_card| {
+        let real_click = |seen, on| real_click(seen, on).is_some();
+        let click = |at, injected, over| {
             Some(HookClick {
                 at,
                 injected,
                 point: APPROVE,
-                on_card,
+                over,
             })
         };
-        assert!(real_click(click(now, false, true)));
-        assert!(!real_click(click(now, true, true)));
-        assert!(!real_click(click(now, false, false)));
-        assert!(!real_click(None));
+        assert!(real_click(click(now, false, Over::Card), Over::Card));
+        assert!(real_click(click(now, false, Over::Panel), Over::Panel));
+        assert!(!real_click(click(now, false, Over::Card), Over::Panel));
+        assert!(!real_click(click(now, true, Over::Card), Over::Card));
+        assert!(!real_click(click(now, false, Over::Elsewhere), Over::Card));
+        assert!(!real_click(None, Over::Card));
         let old = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
         if old != now {
-            assert!(!real_click(click(old, false, true)));
+            assert!(!real_click(click(old, false, Over::Card), Over::Card));
         }
     }
 

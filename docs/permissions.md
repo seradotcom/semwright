@@ -97,7 +97,8 @@ app is never interrupted and a keystroke can never answer it.
   refused until the owner closes it. Open applications stay open, such as the agent's Blender,
   until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
   its unsaved changes are lost; its next command says so. A stop does not undo what was already
-  written. The chat can go on, but it has to ask for every permission again. A pause set from the
+  written. The chat can go on, but it has to ask for every session permission again. It stays in
+  its project, with the rules remembered there and any limit it works under. A pause set from the
   menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,
   the menu does not show it, and the menu item still works.
 - **Pause while you use the computer.** While you press keys or mouse buttons outside Semwright's
@@ -346,7 +347,7 @@ After you decline three questions of a session in a row, its questions rest for 
 further refusal doubles the rest, up to 30 minutes. Meanwhile, whatever would ask is refused without
 opening a window, and the answer tells the agent how long to wait and to talk to you. Everything that
 needs no question goes on, and so do the questions of other sessions. One approval starts the count
-again; a question that expires does not count.
+again; a question that expires does not count. Stopping the work does not end the rest.
 
 The audit log records those requests with the decision `deny` and no `approval`.
 
@@ -502,6 +503,27 @@ The audit log records, for each operation of a session that works in a project, 
 the digest of the policy in force, its verdict and the rule that applied. Decisions read
 `allow_under_project_policy` or `allow_under_task_permission` when a question was removed.
 
+### The permissions window (Windows)
+
+**Permissions…** in the tray menu opens a window with one page per project. It shows what the
+policy allows (looking, editing per application, and each kind of effect: files, output, the
+screen, code and publishing, and sharing the desktop), the rules remembered from approvals with
+how often and when each was last used, and any change that waits for the owner. A rule unused
+for 30 days is marked for review. Each rule can be suspended, resumed or revoked. A rule stopped by
+an integration update was written for the earlier version, so it can only be revoked: choose
+**Remember for this project** the next time Semwright asks to keep it for the new one.
+
+Edits to the policy rows apply only when you press **Save**. A change that adds authority, made
+by editing the working file or by choosing **Set up permissions** on the first-run card, is shown
+as a list of changes with **Confirm changes**; until then the project keeps its current policy.
+Only what the window shows is saved: if the project changed after you looked, nothing is saved and
+the window asks you to look again.
+Choosing **Set up permissions** opens this window on the new project without taking focus.
+
+Like the approval card, the window takes only real mouse clicks: a click another program sends or
+injects does nothing. Buttons wait a moment after the content changes, so a double click cannot
+confirm something you have not read. macOS and Linux have no permissions window yet.
+
 ### What this does not cover
 
 Semwright governs only what goes through it. An agent that also has its own terminal or file
@@ -581,6 +603,37 @@ None of these commands can give a project more permissions. `revoke` only remove
 rules and ends every session permission issued under them; adding, resuming or widening a rule
 is the owner's decision in a Semwright window. A policy the owner has not confirmed is never
 used by these reports.
+
+## Replacing a file that already exists
+
+Creating a file and losing one are different decisions, so `filesystem.write` and
+`artifact.handoff` ask before they replace a file, also when `confirm_mutations=false`. The
+question says that the current contents will be lost, has the risk class `destructive` and is
+never covered by a session permission. `permissions.check` and a dry run report it in advance.
+
+There is no question when:
+
+- nothing exists at that path;
+- the same session wrote the file and its contents have not changed since;
+- the copy is the one the owner just approved by adopting a governed Blender plan.
+
+An answer covers only the contents that were there when the question was asked. If someone saves
+the file in the meantime, the write fails with `Conflict` and their version stays. Semwright
+compares the contents immediately before replacing them, so a save in that last instant, between
+the comparison and the replacement, can still be lost. A file that appears between the check and
+the write also stays: a new file is published without replacing, or, on macOS, after looking again
+immediately before writing.
+
+A file that cannot be compared is not replaced: above 64 MiB, or when reading it fails, the write
+is refused without a question. In a folder granted for writing but not for reading, Semwright
+cannot see what is there: the first write over an existing file fails with `Conflict`, and sending
+it again asks the owner. That question says that changes saved there before the answer will be
+lost too. For the same reason, a session that rewrites its own file there is asked every time.
+
+`overwrite:false` on `artifact.handoff` never replaces a file and never asks.
+
+Files that an application driver writes, such as a Blender render, follow the rules of that
+driver's own commands.
 
 ## Cross-root artifact transfer
 

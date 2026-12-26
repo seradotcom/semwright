@@ -2472,6 +2472,10 @@ async fn a_session_can_raise_only_a_few_first_run_questions() {
         setup.intros.lock().unwrap().len(),
         semwright_core::MAX_FIRST_RUN_QUESTIONS
     );
+    // Stopping the work does not let the session ask again.
+    fixture.broker.stop_session(&session);
+    let bound = use_project(session, "fresh-stopped".into()).await;
+    assert!(matches!(bound, Bound::NeedsSetup));
     // The limit is per session.
     use_project(unique_id(), "fresh-other".into()).await;
     assert_eq!(
@@ -2579,6 +2583,29 @@ async fn a_task_permission_is_not_saved_and_ends_with_its_session() {
     projects.bind(&session, "demo", None).unwrap();
     assert!(fixture.call(&session, "count").await.ok);
     assert_eq!(fixture.approver.prompts(), 3);
+    fixture.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_takes_back_a_task_permission_and_keeps_the_limit_of_the_session() {
+    let (fixture, session) = project_fixture(ApprovalAnswer::Task).await;
+    let projects = fixture.broker.projects().unwrap();
+    assert!(fixture.call(&session, "count").await.ok);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 1);
+    fixture.broker.stop_session(&session);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 2);
+
+    let read_only = semwright_policy::TaskLimit {
+        read_only: true,
+        ..Default::default()
+    };
+    projects.bind(&session, "demo", Some(read_only)).unwrap();
+    fixture.broker.stop_session(&session);
+    let refused = fixture.call(&session, "count").await.error.unwrap();
+    assert_eq!(refused.code, ErrorCode::PolicyDenied);
+    assert_eq!(fixture.approver.prompts(), 2);
     fixture.broker.shutdown().await;
 }
 
@@ -3512,5 +3539,14 @@ async fn questions_of_a_session_rest_after_three_refusals_in_a_row() {
     assert!(fixture.call(&other, "count").await.ok);
     refused("count").await;
     assert_eq!(fixture.approver.prompts(), 7);
+
+    // Stopping the work does not end the rest, or the session could ask again right away. The end
+    // of the session does.
+    fixture.broker.stop_session(&session);
+    refused("count").await;
+    assert_eq!(fixture.approver.prompts(), 7);
+    fixture.broker.revoke_session(&session);
+    assert!(fixture.call(&session, "count").await.ok);
+    assert_eq!(fixture.approver.prompts(), 8);
     fixture.broker.shutdown().await;
 }
