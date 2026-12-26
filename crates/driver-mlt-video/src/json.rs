@@ -194,11 +194,22 @@ pub fn ordered(pairs: &[(&str, String)]) -> String {
     s
 }
 pub fn parse(bytes: &[u8]) -> Result<Value> {
-    if bytes.is_empty() || bytes.len() > MAX_JSON {
+    parse_bounded(bytes, MAX_JSON, MAX_NODES)
+}
+pub const MAX_NODES: usize = 16_384;
+/// The same duplicate-key parser with an explicit caller-closed budget, for
+/// complete media observations whose size is bounded by their frame count.
+pub fn parse_bounded(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<Value> {
+    if bytes.is_empty() || bytes.len() > max_bytes {
         return Err(Error::limit("JSON byte budget exceeded"));
     }
     let s = std::str::from_utf8(bytes).map_err(|_| Error::invalid("JSON is not UTF-8"))?;
-    let mut p = Parser { s, i: 0, nodes: 0 };
+    let mut p = Parser {
+        s,
+        i: 0,
+        nodes: 0,
+        max_nodes,
+    };
     let v = p.value(0)?;
     p.ws();
     if p.i != s.len() {
@@ -210,6 +221,7 @@ struct Parser<'a> {
     s: &'a str,
     i: usize,
     nodes: usize,
+    max_nodes: usize,
 }
 impl Parser<'_> {
     fn error(&self, message: &str) -> Error {
@@ -241,7 +253,7 @@ impl Parser<'_> {
     }
     fn value(&mut self, depth: usize) -> Result<Value> {
         self.nodes += 1;
-        if depth > 40 || self.nodes > 16384 {
+        if depth > 40 || self.nodes > self.max_nodes {
             return Err(Error::limit("JSON structure budget exceeded"));
         }
         self.ws();
