@@ -166,18 +166,24 @@ jobs:
         # The package as an owner gets it, not the build tree: its own installer, its own
         # programs and the sandbox's view of the install folder.
         if: matrix.arch == 'x86_64'
-        shell: pwsh
         run: |
-          $zip = Get-ChildItem dist -Filter 'semwright-*-windows-x86_64.zip' | Select-Object -First 1
-          $work = Join-Path $env:RUNNER_TEMP 'package'
-          Expand-Archive $zip.FullName $work
-          $bundle = Get-ChildItem $work -Directory | Select-Object -First 1
-          $prefix = Join-Path $env:LOCALAPPDATA 'Programs\Semwright'
-          & (Join-Path $bundle.FullName 'Install-Semwright.ps1') -Prefix $prefix
-          $bin = Join-Path $prefix 'bin'
-          Get-ChildItem $bin | Format-Table Name, Length
-          if (-not (Test-Path (Join-Path $bin 'semwright-godot-driver.exe'))) { throw 'The package has no semwright-godot-driver.' }
-          "PACKAGE_BIN_DIR=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          set -euo pipefail
+          zip=$(cygpath -w "$(ls dist/semwright-*-windows-x86_64.zip | head -n 1)")
+          script="$RUNNER_TEMP/install-package.ps1"
+          cat > "$script" <<'PS1'
+          param([string]$Zip, [string]$Work, [string]$Prefix)
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive -LiteralPath $Zip -DestinationPath $Work
+          $bundle = Get-ChildItem -LiteralPath $Work -Directory | Select-Object -First 1
+          & (Join-Path $bundle.FullName 'Install-Semwright.ps1') -Prefix $Prefix
+          PS1
+          prefix="$LOCALAPPDATA\Programs\Semwright"
+          pwsh -NoProfile -NonInteractive -File "$(cygpath -w "$script")" \
+            -Zip "$zip" -Work "$(cygpath -w "$RUNNER_TEMP/package")" -Prefix "$prefix"
+          bin="$prefix\bin"
+          ls -l "$(cygpath -u "$bin")"
+          test -f "$(cygpath -u "$bin")/semwright-godot-driver.exe" || { echo 'The package has no semwright-godot-driver.' >&2; exit 1; }
+          echo "PACKAGE_BIN_DIR=$bin" >> "$GITHUB_ENV"
       - name: Install pinned Godot 4.7.2
         if: matrix.arch == 'x86_64'
         run: |
