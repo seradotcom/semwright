@@ -118,11 +118,15 @@ app is never interrupted and a keystroke can never answer it.
   Figma edits through their drivers) keep running. The broker checks this for every operation
   when it starts and again right before it acts, so it also covers an action you just approved
   and each step of a recipe or workflow that is already running. After a wait, an action whose
-  permission you took back meanwhile is refused, and so is `pointer.click`, because the pointer may
-  be somewhere else by then. For the same reason a `pointer.click` that would need a question on
-  the card is refused without asking; `pointer.click_at` carries its position and can ask. A recipe step that waits longer than its own
+  permission you took back meanwhile is refused. A recipe step that waits longer than its own
   timeout ends without acting. Only real input counts; the broker records that
   input happened, never which key or where you typed.
+- **Your mouse stays yours.** On Windows, `pointer.click` presses wherever the pointer is, so it
+  runs only while the pointer is exactly where the same session left it. If you moved it, even
+  without pressing anything, the click is refused. A `pointer.click` that would need a question on
+  the card is refused without asking, because answering would move the pointer.
+  `pointer.click_at` carries its position and can ask. `pointer.scroll` still scrolls wherever the
+  pointer is.
 
 The card cannot be answered from the keyboard or with assistive technology, because it accepts
 only real clicks. Use the console mode when that matters.
