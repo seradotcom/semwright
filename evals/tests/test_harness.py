@@ -90,6 +90,15 @@ class FakeProcess:
         return self.replies.pop(0)
 
 
+class StagedRuntimeTests(unittest.TestCase):
+    def test_blender_gets_the_files_that_the_product_stages(self):
+        runners = runtime.DRIVER_SRC / "bin"
+        for runner in ("session_runner.rs", "session_runner/windows.rs"):
+            source = (runners / runner).read_text(encoding="utf-8")
+            staged = set(re.findall(r'package\s*\.join\("([^"]+)"\)', source)) - {"__init__.py"}
+            self.assertEqual(set(runtime.RUNTIME_FILES), staged, runner)
+
+
 class LoopTests(unittest.TestCase):
     def test_scripted_plan_receives_results_and_counts(self):
         seen = []
