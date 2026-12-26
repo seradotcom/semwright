@@ -30,6 +30,11 @@ const GODOT_PROJECT: &str = "driver.godot.project.inspect";
 pub const PART_OUTSIDE: &str = "This changes something outside ";
 /// Opens the same question when nothing can tell what the change reaches.
 pub const PART_UNKNOWN: &str = "Semwright cannot tell whether this stays inside ";
+/// Opens the question about a save that could leave a file nobody can open. The path follows, as
+/// a JSON string.
+pub const SAVE_TOO_HEAVY: &str = "The scene got too heavy: a second Blender could not open and play it in 25 seconds. If it is saved, ";
+/// Opens the same question when the check could not be made.
+pub const SAVE_NOT_TRIED: &str = "Semwright could not try whether ";
 
 /// Whether a command changes a document through the program's own window, or ends the program.
 /// Moving a window or bringing it to the front changes nothing in it.
@@ -201,11 +206,9 @@ fn question(part: &BTreeSet<String>, answer: Option<&Outside>) -> Option<String>
 fn save_question(path: &Value, answer: &Value) -> Option<String> {
     match answer["still_opens"].as_str() {
         Some("yes") => None,
-        Some("no") => Some(format!(
-            "The scene got too heavy: a second Blender could not open and play it in 25 seconds. If it is saved, {path} may not open any more."
-        )),
+        Some("no") => Some(format!("{SAVE_TOO_HEAVY}{path} may not open any more.")),
         _ => Some(format!(
-            "Semwright could not try whether {path} would still open after this save."
+            "{SAVE_NOT_TRIED}{path} would still open after this save."
         )),
     }
 }
