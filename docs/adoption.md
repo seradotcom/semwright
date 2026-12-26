@@ -128,7 +128,7 @@ project with `driver.blender.file.open` first.
 | --- | --- | --- |
 | Datablocks Semwright edits (objects, meshes, materials, node groups, scenes...) | semantic | Custom properties, node-group inputs and Geometry Nodes modifier inputs are typed controls with their defaults and limits. |
 | Datablocks that also hold third-party add-on data, scripted drivers or OSL script nodes | partial, protected | The typed part stays editable; the datablock is never deleted. Add-ons bundled with Blender, such as Cycles, count as understood. |
-| Python text datablocks | code | Changes go through `governed.blender.propose` on a shadow copy and are reviewed by their effect. Registered scripts that run on load are protected. |
+| Python text datablocks | code | Changes go through `governed.propose` with the `blender` profile on a shadow copy and are reviewed by their effect. Registered scripts that run on load are protected. |
 | Linked library data and libraries | opaque, protected | Edit them in their source file. |
 
 ### Protection in Blender

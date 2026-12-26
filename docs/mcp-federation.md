@@ -290,60 +290,85 @@ SDK cancellation mechanism. Broker timeouts also cancel the provider context.
 External tool error text is not copied into trusted error channels. Semwright reports a
 bounded generic backend failure and retains provenance/audit metadata.
 
-## Governed Blender code tools
+## Governed code tools
 
-A Blender MCP that runs Python is imported as `privilege_sensitive`: approving it approves code,
-not effects. The owner can instead route a file-oriented code tool through the governed commands:
+An application MCP that runs code is imported as `privilege_sensitive`: approving it approves code,
+not effects. The owner can instead route a file-oriented code tool through the governed commands,
+one `[[governed]]` profile per application:
 
 ```toml
-[governed_blender]
+[[governed]]
+name = "blender"
 tool = "<imported capability that runs code against a .blend path>"
 code_argument = "code"
 path_argument = "blend_file"
 denied_tools = ["<imported capability that runs code in a live session>"]
-root = "blender_workspace"          # filesystem grant whose path is the Blender driver workspace
+root = "blender_workspace"          # filesystem grant that holds the documents
 shadow_directory = "semwright-shadow"
 frozen_directory = "semwright-frozen"
 upstream_shadow_directory = "/workspace/shadow"
+document_suffix = ".blend"
+semantic_type = "model/3d"          # optional, recorded on every copy
+media_type = "application/x-blender"
+adapter = "driver.blender"          # optional: driver with effect.plan and effect.apply
 ```
 
 The upstream must mount `<root>/<shadow_directory>` writable at `upstream_shadow_directory` and
 have no other view of the workspace; in particular it must not see `<root>/<frozen_directory>`.
 The shadow directory holds only each plan's working copy. The pristine base, the frozen result,
 digest checks and read-backs live in the frozen directory, so a script cannot rewrite what its
-effect is compared with. The policy must grant `governed.blender`, the imported tool,
-`artifact.handoff` on `root`, and the Blender driver's effect commands.
+effect is compared with. Both directories must exist before the first proposal, and a proposal names the one that is
+missing: a plan's files are
+named after its plan id (`<plan_id>-base<suffix>`, `<plan_id>-work<suffix>`) inside them, because a
+file handoff creates no folder. Profiles must not share a tool or govern a tool another profile denies.
+No two shadow or frozen directories may be the same folder or lie one inside the other: names are
+compared without letter case, and the broker compares the real paths of the filesystem roots, so
+two grants that name one folder count as one. A document inside any shadow or frozen directory
+of its root is refused. The policy must grant `governed`, the imported tool, `artifact.handoff` on
+`root`, and, with an adapter, its effect commands.
 
-- `governed.blender.propose {blend, code}` copies the file into the frozen and shadow directories,
-  runs the tool on the shadow copy, freezes the result and asks the Blender driver to reproduce it
-  with typed changes (`driver.blender.effect.plan`). Both plan inputs are checked against their
-  pinned digests afterwards, and the proposal fails with `Conflict` if either changed. It returns
-  the typed changes, the opaque residue the replay could not reproduce, and a single-use plan id
-  and digest. The real file is not written.
-- `governed.blender.apply {plan_id, plan_digest, typed_only?}` checks that the real file still has
-  the bytes the plan started from (`Conflict` otherwise) and replays the typed changes with
-  `driver.blender.effect.apply`, which saves only when the result matches the planned state. A
-  plan with opaque changes is refused unless `typed_only` drops them explicitly. The approval
+A profile with an `adapter` names a driver namespace (it must start with `driver.`) that
+implements `<adapter>.effect.plan` and `<adapter>.effect.apply`. The adapter reports the effect the
+owner reviews and receives the path of the real document, so an imported MCP server cannot be
+one; its plans carry typed changes and the opaque residue the replay could not reproduce. A profile without one still keeps the upstream off the real file: its plan has no
+typed changes and lists a changed document as one opaque `document` entry with the SHA-256 and
+size before and after, which only `governed.adopt` can apply.
+
+- `governed.propose {profile, document, code}` copies the document into the frozen and shadow
+  directories, runs the tool on the shadow copy and freezes the result. With an adapter it asks
+  the driver to reproduce the effect with typed changes and checks both plan inputs against
+  their pinned digests afterwards; the proposal fails with `Conflict` if either changed. It
+  returns the typed changes, the opaque residue, and a single-use plan id and digest, and passes
+  on the adapter's `not_observed` list of what it never reads. The real file is not written.
+- `governed.apply {plan_id, plan_digest, typed_only?}` checks that the real file still has the
+  bytes the plan started from (`Conflict` otherwise) and replays the typed changes with
+  `<adapter>.effect.apply`, which saves only when the result matches the planned state. A plan
+  with opaque changes is refused unless `typed_only` drops them explicitly, and a plan with no
+  typed changes is refused. When the saved file reads differently after reopening, `persisted`
+  is false and `changed_on_save` names what changed. With the Blender adapter, the approval
   question for `driver.blender.effect.apply` names the file and lists the changes by datablock
   (`objects/Cube`), with each property and the value it gets, each pointer and its new target,
   the members linked or unlinked, and what is created or removed. An operation the list cannot
   show faithfully, such as a second change to the same property, makes the question show the raw
   arguments instead.
-- `governed.blender.adopt {plan_id, plan_digest}` replaces the real file with the frozen shadow
-  result, opaque changes included, after the same base check, and reads the file back. It is
+- `governed.adopt {plan_id, plan_digest}` replaces the real file with the frozen shadow result,
+  opaque changes included, after the same base check, and reads the file back. It is
   destructive and asks the operator with a summary of the plan that lists the typed changes by
   datablock in the same form when they fit the question (`typed_listed`), and the opaque entries
-  (up to 32). Both totals are always shown.
-- `governed.blender.discard {plan_id}` forgets a plan. Shadow and frozen files are kept, about
-  three copies of the `.blend` per proposal plus one per check; the broker has no delete
-  primitive, so the owner removes old plan directories by hand when no plan is open.
+  (up to 32, with the size before and after where the entry has one). Both totals are always
+  shown. A plan whose result is identical to its base is refused with `Conflict` before anyone is
+  asked.
+- `governed.discard {plan_id}` forgets a plan. Shadow and frozen files are kept, about three
+  copies of the document per proposal plus one per check; the broker has no delete primitive, so
+  the owner removes old plan files by hand when no plan is open.
 
-Plans live in broker memory, belong to the session that proposed them and are consumed by the
-first apply or adopt, whatever its outcome. Each step is a nested broker call with its own policy,
-approval and audit. At most 64 plans are open at once, and at most 16 per session. The tools listed
-in `denied_tools` are refused with no fallback. The governed `tool` itself stays callable under
-ordinary policy: granting it without confirmation lets a session run code in the shadow mount
-outside a proposal, so keep it on confirmation or leave it ungranted.
+`governed.apply` reports `route_fidelity: typed_after_shadow` and `governed.adopt` reports
+`opaque_adopt`. Plans live in broker memory, belong to the session that proposed them and are
+consumed by the first apply or adopt, whatever its outcome. Each step is a nested broker call with
+its own policy, approval and audit. At most 64 plans are open at once, and at most 16 per session.
+The tools listed in `denied_tools` are refused with no fallback. The governed `tool` itself stays
+callable under ordinary policy: granting it without confirmation lets a session run code in the
+shadow mount outside a proposal, so keep it on confirmation or leave it ungranted.
 
 ## Current limits
 
