@@ -2,11 +2,14 @@
 pub mod audit;
 mod catalog;
 mod declines;
+mod desktop_hold;
 mod effect_summary;
 pub mod governed;
 mod jobs;
 mod project_graph;
 pub mod project_policy;
+pub use desktop_hold::{DesktopHold, waits_for_person};
+pub use parts::{PART_OUTSIDE, PART_UNKNOWN, SAVE_NOT_TRIED, SAVE_TOO_HEAVY};
 pub use project_graph::RebuildCatalogSnapshot;
 mod native_reads;
 mod operation_permits;
@@ -162,10 +165,10 @@ pub struct Approval {
     pub shown: ApprovalShown,
 }
 /// Opens the question about a write that would replace a file the agent did not write.
-const REPLACE_NOTICE: &str =
+pub const REPLACE_NOTICE: &str =
     "This replaces a file that already exists. Its current contents will be lost.";
 /// Follows [`REPLACE_NOTICE`] when nothing can tell whether the file changes meanwhile.
-const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
+pub const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
 /// Builtin commands that can only stop something or give up authority. They run also when the
 /// record of changes is full: refusing them would leave more going on, not less.
 const STOPPING_COMMANDS: [&str; 8] = [
@@ -456,6 +459,13 @@ impl Drop for ActiveCall {
 /// cannot tell.
 pub type DesktopProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
+/// A held place in the execution gate, given up when dropped.
+#[allow(dead_code)]
+enum ExecutionPass<'a> {
+    Alone(tokio::sync::RwLockWriteGuard<'a, ()>),
+    Shared(tokio::sync::RwLockReadGuard<'a, ()>),
+}
+
 pub struct Broker {
     registry: StdRwLock<ProviderCatalog>,
     policy: Policy,
@@ -494,6 +504,7 @@ pub struct Broker {
     unattended: StdMutex<unattended::Unattended>,
     /// Reports whether the interactive input desktop is locked; `None` where unknown.
     desktop_locked: StdRwLock<Option<DesktopProbe>>,
+    desktop_hold: StdRwLock<Option<Arc<dyn DesktopHold>>>,
     events: StdMutex<Events>,
     broadcast: broadcast::Sender<Event>,
     environment: Value,
@@ -566,6 +577,7 @@ impl Broker {
             approved_handoffs: StdMutex::default(),
             unattended: StdMutex::new(unattended::Unattended::default()),
             desktop_locked: StdRwLock::new(None),
+            desktop_hold: StdRwLock::new(None),
             events: StdMutex::new(Events {
                 sequence: 0,
                 history: VecDeque::new(),
@@ -1168,6 +1180,52 @@ impl Broker {
             .map_err(|_| Error::new(ErrorCode::Internal, "Desktop probe lock poisoned"))? =
             Some(probe);
         Ok(())
+    }
+    /// Hold desktop control back whenever `hold` says so. Trusted host initialization; never
+    /// reachable from a command.
+    pub fn configure_desktop_hold(&self, hold: Arc<dyn DesktopHold>) -> Result<()> {
+        *self
+            .desktop_hold
+            .write()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Desktop hold lock poisoned"))? =
+            Some(hold);
+        Ok(())
+    }
+    /// The hold that applies to `request`, if it controls the desktop.
+    fn desktop_hold(&self, request: &ExecuteRequest, risk: Risk) -> Option<Arc<dyn DesktopHold>> {
+        if request.dry_run || !waits_for_person(&request.command, risk) {
+            return None;
+        }
+        self.desktop_hold
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+    /// Take this operation's place in the execution gate: alone, or shared with other reads.
+    async fn pass_execution_gate(
+        &self,
+        exclusive: bool,
+        provider_stop: &CancellationToken,
+        cancellation: &CancellationToken,
+    ) -> Result<ExecutionPass<'_>> {
+        let pass = async {
+            if exclusive {
+                ExecutionPass::Alone(self.execution_gate.write().await)
+            } else {
+                ExecutionPass::Shared(self.execution_gate.read().await)
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = provider_stop.cancelled() => Err(Error::unavailable(
+                "Provider generation changed while queued",
+            )),
+            _ = cancellation.cancelled() => Err(Error::new(
+                ErrorCode::Cancelled,
+                "Cancelled while queued",
+            )),
+            pass = pass => Ok(pass),
+        }
     }
     fn desktop_is_locked(&self) -> bool {
         self.desktop_locked
@@ -2283,6 +2341,12 @@ impl Broker {
                 "Cancelled before authorization",
             ));
         }
+        // Before anything is decided or asked: a request that arrives while the person needs
+        // the desktop waits instead of failing.
+        let hold = self.desktop_hold(request, descriptor.risk);
+        if let Some(hold) = &hold {
+            hold.wait_until_clear(&cancellation).await?;
+        }
         let reference = if native_ref_capable {
             self.resolve_reference(session, &request.args)?
         } else {
@@ -2669,20 +2733,10 @@ impl Broker {
         let exclusive = descriptor.risk.mutates()
             || descriptor.risk == Risk::SecretAccess
             || needs_confirmation;
-        let read_guard;
-        let write_guard;
-        if exclusive {
-            write_guard = Some(
-                tokio::select! {biased; _=provider_stop.cancelled()=>return Err(Error::unavailable("Provider generation changed while queued")), _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")),guard=self.execution_gate.write()=>guard},
-            );
-            read_guard = None;
-        } else {
-            read_guard = Some(
-                tokio::select! {biased; _=provider_stop.cancelled()=>return Err(Error::unavailable("Provider generation changed while queued")), _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")),guard=self.execution_gate.read()=>guard},
-            );
-            write_guard = None;
-        }
-        let mut execution_guards = Some((read_guard, write_guard));
+        let mut execution_guards = Some(
+            self.pass_execution_gate(exclusive, &provider_stop, &cancellation)
+                .await?,
+        );
         if let Some(bound) = &bound {
             self.check_bound_provider(session, bound, selected_provider.as_ref())?;
         }
@@ -2748,6 +2802,9 @@ impl Broker {
                 .ok_or_else(|| Error::unavailable("Plugin host not configured"))?
                 .validate_install(&manifest)?;
         }
+        // What let this operation through, checked again if it then waits for the person.
+        let mut covered_by = None;
+        let mut acts_on = None;
         if needs_confirmation {
             // Grant identity comes only from broker-resolved values: the session, the provider
             // lease selected above and the application the policy check just authorized.
@@ -2782,6 +2839,7 @@ impl Broker {
                 .as_ref()
                 .filter(|_| is_ui_action(&request.command))
                 .map(|(backend, target)| format!("{backend}:proc:{}", target.process));
+            acts_on = ui_action.as_ref().map(|(_, target)| target.clone());
             let pinned_target = window_capture_target
                 .as_deref()
                 .or(ui_action_target.as_deref());
@@ -2868,7 +2926,17 @@ impl Broker {
             if let Authorization::Covered(grant) = &authorization {
                 audit.grant(grant);
                 audit.decision("allow_under_grant");
+                covered_by = Some(grant.clone());
             } else {
+                // On the card the person answers with the mouse, so the pointer would end on the
+                // button and the host would refuse the click. Nobody is asked for nothing.
+                if hold.is_some() && request.command == "pointer.click" {
+                    audit.decision("deny");
+                    return Err(Error::new(
+                        ErrorCode::StaleReference,
+                        "Answering a question about this click would move the pointer, so it was not asked; use pointer.click_at, which carries its position",
+                    ));
+                }
                 let escalation = match &authorization {
                     Authorization::Escalated {
                         grant,
@@ -3079,6 +3147,61 @@ impl Broker {
                     }
                 }
                 audit.decision("allow_after_confirmation");
+            }
+        }
+        // The person may have come back, or paused the agent, while this operation waited for
+        // its turn or for an answer. Everything else keeps running meanwhile, so the gate is
+        // given up during the wait, and the target and its focus are checked after it.
+        if let Some(hold) = &hold {
+            let mut waited = false;
+            while !hold.clear() {
+                waited = true;
+                drop(execution_guards.take());
+                hold.wait_until_clear(&cancellation).await?;
+                execution_guards = Some(
+                    self.pass_execution_gate(exclusive, &provider_stop, &cancellation)
+                        .await?,
+                );
+            }
+            if waited {
+                // What allowed this operation may have ended during the wait. The provider's
+                // generation was checked with the gate; the rules, the reference and its focus
+                // follow.
+                let withdrawn = match &covered_by {
+                    Some(permission) => !self
+                        .grants
+                        .lock()
+                        .map_err(|_| Error::new(ErrorCode::Internal, "Grant lock poisoned"))?
+                        .is_live(permission, Instant::now()),
+                    None => false,
+                };
+                if withdrawn {
+                    audit.decision("deny");
+                    return Err(Error::new(
+                        ErrorCode::PolicyDenied,
+                        "The permission for this operation ended while it waited for the person; request it again",
+                    ));
+                }
+                if let Err(error) = self
+                    .runs()?
+                    .still_open(Instant::now(), std::time::SystemTime::now())
+                {
+                    audit.decision("deny");
+                    return Err(error);
+                }
+                if let (Some(reference), Some(before)) = (&reference, &acts_on)
+                    && self
+                        .ui_action_target(reference)
+                        .await
+                        .is_none_or(|(_, now)| {
+                            now.process != before.process || now.name != before.name
+                        })
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleReference,
+                        "The control changed while the operation waited for the person; observe it again",
+                    ));
+                }
             }
         }
         if let Some(bound) = &bound {
