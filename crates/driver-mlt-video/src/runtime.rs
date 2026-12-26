@@ -5097,7 +5097,7 @@ pub(crate) mod native_closure_test_tools {
     #[test]
     #[ignore = "requires real FFmpeg/ffprobe in SEMWRIGHT_TEST_FFMPEG/SEMWRIGHT_TEST_FFPROBE"]
     fn real_decoder_observes_eighteen_second_1080p_films_with_bounded_samples() {
-        // Six seconds still retain every frame in the unchanged schema 2.
+        // Six seconds use the same single decode and samples as eighteen.
         observe_real_film(
             crate::color::ObservationProfile::MltVisualFfv1,
             "short.mkv",

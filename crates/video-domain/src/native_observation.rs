@@ -290,22 +290,20 @@ pub const FRAME_DIGEST_SOURCE: &str =
 pub const FRAME_RETENTION: &str = "sampled-decoded-png-first-last-evenly-spaced-v1";
 const STRUCTURE_NODE_LIMIT_V3: usize = 400_000;
 
-/// True when the closed schema-1/2 profile still fits: every decoded PNG is
-/// retained and the report stays within the one-MiB wire. Such observations
-/// keep that exact format; longer films use the sampled schema 3.
+/// True when the sample roster already is the whole film. Such observations keep
+/// the closed schema-1/2 format, with every decoded PNG; longer films use the
+/// sampled schema 3, which digests every frame while decoding it once.
+/// Schema-1/2 reports of longer films, written before, still parse.
 pub fn retains_every_frame(width: u32, height: u32, count: u64) -> bool {
-    if width == 0 || height == 0 || width > 4096 || height > 4096 || count == 0 {
-        return false;
-    }
-    let row = u64::from(width) * 4 + 1;
-    let png = (row + row.div_ceil(4) + 64) * u64::from(height) + 65_536;
-    png.checked_mul(count)
-        .is_some_and(|retained| retained <= RETAINED_PNG_LIMIT)
-        && count * 2048 + 65_536 <= MAX_JSON as u64
+    width != 0
+        && height != 0
+        && width <= 4096
+        && height <= 4096
+        && (1..=SAMPLED_PNG_FRAMES).contains(&count)
 }
 
-/// Frames whose decoded PNG is retained: all of them when the schema-1/2
-/// profile fits, otherwise the schema-3 sample roster.
+/// Frames whose decoded PNG is retained: all of them for schema 1/2, otherwise
+/// the schema-3 sample roster.
 pub fn retained_frame_indices(width: u32, height: u32, count: u64) -> Vec<u64> {
     if retains_every_frame(width, height, count) {
         (0..count).collect()
@@ -352,11 +350,7 @@ pub fn observation_budget(width: u32, height: u32, count: u64) -> Result<Observa
     // use only Z_NO_FLUSH/Z_FINISH. No ICC/EXIF/other frame side data admitted.
     let row = u64::from(width) * 4 + 1;
     let png = (row + row.div_ceil(4) + 64) * u64::from(height) + 65_536;
-    let sampled = if retains_every_frame(width, height, count) {
-        count
-    } else {
-        count.min(SAMPLED_PNG_FRAMES)
-    };
+    let sampled = count.min(SAMPLED_PNG_FRAMES);
     let retained = png
         .checked_mul(sampled)
         .ok_or_else(|| Error::limit("PNG bound overflow"))?;
@@ -1892,15 +1886,15 @@ mod complete_tests {
     }
     #[test]
     fn portable_complete_profile_retains_bounded_samples_for_long_films() {
-        // Films that fit the schema-1/2 profile keep every PNG and its budget.
-        let budget = observation_budget(1920, 1080, 180).unwrap();
-        assert!(retains_every_frame(1920, 1080, 180));
-        assert_eq!(budget.rgba_bytes_per_frame * 180, 1_492_992_000);
-        assert_eq!(budget.sampled_frames, 180);
-        assert_eq!(budget.retained_png_bytes_upper_bound, 1_890_866_880);
-        assert_eq!(budget.peak_free_bytes, 7_097_350_128);
-        assert!(retains_every_frame(1920, 1080, 204));
-        assert!(!retains_every_frame(1920, 1080, 205));
+        // Only a film no longer than the sample roster keeps every PNG.
+        for (width, height) in [(32, 32), (1920, 1080), (4096, 2160)] {
+            assert!(retains_every_frame(width, height, 1));
+            assert!(retains_every_frame(width, height, 16));
+            assert!(!retains_every_frame(width, height, 17));
+        }
+        assert!(!retains_every_frame(1920, 1080, 0));
+        assert_eq!(retained_frame_indices(1920, 1080, 16).len(), 16);
+        assert_eq!(retained_frame_indices(1920, 1080, 17).len(), 16);
         // Longer films retain the sample roster at a fixed disk peak.
         let film = observation_budget(1920, 1080, 540).unwrap();
         assert_eq!(film.png_bytes_upper_bound, 10_504_816);
@@ -1909,6 +1903,9 @@ mod complete_tests {
         assert_eq!(film.peak_free_bytes, 3_651_770_480);
         let ceiling = observation_budget(1920, 1080, 8_128).unwrap();
         assert_eq!(ceiling.peak_free_bytes, film.peak_free_bytes);
+        let short_film = observation_budget(1920, 1080, 180).unwrap();
+        assert_eq!(short_film.sampled_frames, SAMPLED_PNG_FRAMES);
+        assert_eq!(short_film.peak_free_bytes, film.peak_free_bytes);
         assert!(observation_budget(1920, 1080, 8_129).is_err());
         assert!(observation_budget(1920, 1080, 36_000).is_err());
         assert!(observation_budget(0, 1080, 180).is_err());
