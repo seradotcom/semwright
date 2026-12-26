@@ -1163,10 +1163,13 @@ def run(request):
         raise CommandError("InvalidArgument", "Malformed Blender driver frame")
     if request["command"] == "driver.blender._effect.call":
         # Driver-internal: what a plan replays is nobody's unsaved work, also when it is cut short.
+        # What was unsaved before it, and is still open because the plan's file did not open, is.
+        settled = unsaved.settled == semantic.generation
         try:
             return run(request["args"])
         finally:
-            unsaved.settled = semantic.generation
+            if settled:
+                unsaved.settled = semantic.generation
     with parts.running(request["command"], request["args"]):
         return dispatch(request["command"], request["args"])
 
