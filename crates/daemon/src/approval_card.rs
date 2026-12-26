@@ -4,10 +4,11 @@
 //! are waiting. Like the approval window, the card belongs to the broker: no client or agent
 //! can see or answer it, and only real mouse clicks press its buttons (the desktop surface
 //! enforces that). The person's stop declines every question at once.
-use crate::project_card::{FIRST_RUN_BUTTONS, first_run_choice, first_run_question};
+use crate::card_text::{CardText, approval_text, first_run_text};
+use crate::project_card::{FIRST_RUN_BUTTONS, first_run_choice};
 use crate::{
-    approval_dialog::{answer, buttons, choice_for_label, describe, offer_notes},
-    safety::{Safety, waits_for_person},
+    approval_dialog::{answer, buttons, choice_for_label},
+    safety::Safety,
 };
 use async_trait::async_trait;
 use semwright_core::project_policy::{FirstRun, ProjectIntro, ProjectSetup};
@@ -29,7 +30,7 @@ pub const CARD_TIMEOUT: Duration = crate::approval_dialog::APPROVAL_TIMEOUT;
 
 /// Where a card is drawn. The surface reports the pressed button's index through `pressed`.
 pub trait CardSurface: Send + Sync {
-    fn show(&self, id: u64, heading: &str, body: &str, buttons: &[&'static str], waiting: usize);
+    fn show(&self, id: u64, text: &CardText, buttons: &[&'static str], waiting: usize);
     fn set_waiting(&self, id: u64, waiting: usize);
     fn hide(&self, id: u64);
 }
@@ -66,17 +67,6 @@ impl Presses {
             let _ = sender.send(button);
         }
     }
-}
-
-/// The card text: what is asked, what the session option covers, and when it expires.
-pub fn card_question(approval: &Approval) -> (String, String) {
-    let (heading, mut body) = describe(approval);
-    body.push_str(&offer_notes(approval, &buttons(approval)));
-    body.push_str(&format!(
-        "\n\nThe agent waits for your answer and Semwright holds its own desktop control. No answer within {} minutes declines.",
-        CARD_TIMEOUT.as_secs() / 60
-    ));
-    (heading, body)
 }
 
 pub struct CardApprover {
@@ -183,8 +173,7 @@ impl CardApprover {
     /// `Stopped` when they stopped all agent work. `on_shown` runs once the card is visible.
     async fn ask(
         &self,
-        heading: &str,
-        body: &str,
+        text: CardText,
         labels: &[&'static str],
         cancellation: &CancellationToken,
         stop: &CancellationToken,
@@ -214,13 +203,12 @@ impl CardApprover {
             *shown = Some(id);
         }
         let shown = Shown { approver: self, id };
-        self.surface.show(
-            id,
-            heading,
-            body,
-            labels,
-            self.queued.load(Ordering::Acquire),
-        );
+        let text = CardText {
+            expires_in: Some(self.timeout),
+            ..text
+        };
+        self.surface
+            .show(id, &text, labels, self.queued.load(Ordering::Acquire));
         on_shown();
         let outcome = tokio::select! {
             biased;
@@ -249,10 +237,10 @@ impl Approver for CardApprover {
     ) -> Result<ApprovalAnswer> {
         let stop = self.safety.stop_token();
         let labels = buttons(&approval);
-        let (heading, body) = card_question(&approval);
+        let text = approval_text(&approval, &labels);
         // Recorded in the operation's audit record: the card is on screen, not just queued.
         let ended = self
-            .ask(&heading, &body, &labels, &cancellation, &stop, || {
+            .ask(text, &labels, &cancellation, &stop, || {
                 approval.shown.mark("window")
             })
             .await?;
@@ -260,16 +248,6 @@ impl Approver for CardApprover {
             Ended::Pressed(label) => answer(choice_for_label(label), &approval),
             Ended::Stopped => ApprovalAnswer::Declined,
         };
-        // The person kept using the computer while the card waited, or paused the agent. An
-        // approved desktop action waits for them again instead of running over them.
-        if answer != ApprovalAnswer::Declined && waits_for_person(&approval.command, approval.risk)
-        {
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => return Ok(ApprovalAnswer::Declined),
-                clear = self.safety.wait_until_clear(&cancellation) => clear?,
-            }
-        }
         Ok(answer)
     }
 }
@@ -282,20 +260,9 @@ impl ProjectSetup for CardApprover {
         cancellation: CancellationToken,
     ) -> Result<FirstRun> {
         let stop = self.safety.stop_token();
-        let (heading, mut body) = first_run_question(&intro);
-        body.push_str(&format!(
-            "\n\nThe agent waits for your choice. No answer within {} minutes declines.",
-            CARD_TIMEOUT.as_secs() / 60
-        ));
+        let text = first_run_text(&intro);
         let ended = self
-            .ask(
-                &heading,
-                &body,
-                &FIRST_RUN_BUTTONS,
-                &cancellation,
-                &stop,
-                || {},
-            )
+            .ask(text, &FIRST_RUN_BUTTONS, &cancellation, &stop, || {})
             .await?;
         let choice = match ended {
             Ended::Pressed(label) => first_run_choice(label),
@@ -323,22 +290,28 @@ pub mod windows {
     use crate::permissions_window::{PanelEvent, PanelSurface, PermissionsWindow};
     use crate::safety::Status;
     use semwright_platform_services::{
-        DesktopEvent, DesktopSurface, Indicator, PanelButton, PanelLine, PanelStyle,
+        CardContent, DesktopEvent, DesktopSurface, Indicator, PanelButton, PanelLine, PanelStyle,
     };
     use std::sync::OnceLock;
 
     pub struct WindowsCard(DesktopSurface);
 
     impl CardSurface for WindowsCard {
-        fn show(
-            &self,
-            id: u64,
-            heading: &str,
-            body: &str,
-            buttons: &[&'static str],
-            waiting: usize,
-        ) {
-            self.0.show_card(id, heading, body, buttons, waiting);
+        fn show(&self, id: u64, text: &CardText, buttons: &[&'static str], waiting: usize) {
+            let content = CardContent {
+                heading: text.heading.clone(),
+                lead: text.lead.clone(),
+                warning: text.warning.map(Into::into),
+                notes: text.notes.clone(),
+                details: text.details.clone(),
+                details_open: text.details_open,
+                program: text.program.clone(),
+                executable: text.executable.clone(),
+                buttons: buttons.iter().map(|label| (*label).to_owned()).collect(),
+                primary: text.usual.then_some(0),
+                expires_in: text.expires_in,
+            };
+            self.0.show_card(id, content, waiting);
         }
         fn set_waiting(&self, id: u64, waiting: usize) {
             self.0.set_waiting(id, waiting);
@@ -486,9 +459,10 @@ mod tests {
     }
 
     impl CardSurface for Recorder {
-        fn show(&self, id: u64, heading: &str, _: &str, buttons: &[&'static str], waiting: usize) {
+        fn show(&self, id: u64, text: &CardText, buttons: &[&'static str], waiting: usize) {
             self.log.lock().unwrap().push(format!(
-                "show {id} {heading} [{}] +{waiting}",
+                "show {id} {} [{}] +{waiting}",
+                text.heading,
                 buttons.join("|")
             ));
         }
@@ -511,6 +485,7 @@ mod tests {
 
     fn approval(command: &str, offer: bool) -> Approval {
         Approval {
+            subject: None,
             session: "s".into(),
             request_id: command.into(),
             command: command.into(),
@@ -534,7 +509,6 @@ mod tests {
             pairing: None,
             remember: None,
             application: None,
-            subject: None,
             shown: Default::default(),
         }
     }
@@ -788,52 +762,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_approved_desktop_action_waits_for_the_pause() {
-        let (surface, presses, safety, approver) = setup(CARD_TIMEOUT);
-        let spawn_one = |command: &str, token| spawn(&approver, approval(command, false), token);
-
-        let typing = spawn_one("input.type", CancellationToken::new());
-        settle().await;
-        safety.set_paused(true);
-        presses.pressed(1, 0);
-        settle().await;
-        assert!(!typing.is_finished());
-        // The card is gone and the next question is not held up by the wait.
-        assert_eq!(surface.lines().last().unwrap(), "hide 1");
-        assert_eq!(safety.status().approvals_waiting, 0);
-        let driver = spawn_one("driver.blender.light.set", CancellationToken::new());
-        settle().await;
-        presses.pressed(2, 0);
-        assert_eq!(driver.await.unwrap().unwrap(), ApprovalAnswer::Once);
-        assert!(!typing.is_finished());
-        safety.set_paused(false);
-        assert_eq!(typing.await.unwrap().unwrap(), ApprovalAnswer::Once);
-
-        // Declining needs no wait; a stop or a cancellation ends one.
-        safety.set_paused(true);
-        let declined = spawn_one("pointer.click", CancellationToken::new());
-        settle().await;
-        presses.pressed(3, 1);
-        assert_eq!(declined.await.unwrap().unwrap(), ApprovalAnswer::Declined);
-        let stopped = spawn_one("pointer.click", CancellationToken::new());
-        settle().await;
-        presses.pressed(4, 0);
-        settle().await;
-        safety.stop();
-        assert_eq!(stopped.await.unwrap().unwrap(), ApprovalAnswer::Declined);
-        let token = CancellationToken::new();
-        let abandoned = spawn_one("pointer.click", token.clone());
-        settle().await;
-        presses.pressed(5, 0);
-        settle().await;
-        token.cancel();
-        assert_eq!(
-            abandoned.await.unwrap().unwrap_err().code,
-            ErrorCode::Cancelled
-        );
-    }
-
-    #[tokio::test]
     async fn an_unanswered_card_expires_and_hides() {
         let (surface, _, _, approver) = setup(Duration::from_millis(30));
         let error = approver
@@ -845,10 +773,12 @@ mod tests {
     }
 
     #[test]
-    fn card_text_explains_the_wait_and_the_session_terms() {
-        let (heading, body) = card_question(&approval("driver.blender.light.set", true));
-        assert_eq!(heading, "Allow driver.blender.light.set?");
-        assert!(body.contains("up to 50 operations or 15 minutes"));
-        assert!(body.contains("No answer within 5 minutes declines."));
+    fn card_text_explains_the_session_terms() {
+        let approval = approval("driver.blender.light.set", true);
+        let text = approval_text(&approval, &buttons(&approval));
+        assert_eq!(text.heading, "Allow driver.blender.light.set?");
+        assert_eq!(text.program.as_deref(), Some("Blender"));
+        assert!(text.notes.is_empty());
+        assert!(text.details.contains("up to 50 operations or 15 minutes"));
     }
 }

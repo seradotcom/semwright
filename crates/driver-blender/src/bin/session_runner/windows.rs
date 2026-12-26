@@ -5,9 +5,11 @@
 //! the Host-sealed copy itself cannot run), keeps it in a kill-on-close Job Object, and relays
 //! Host frames to the fixed bridge over a local named pipe, since Blender's Python on Windows has
 //! no AF_UNIX sockets.
+use super::second_blender::{self, Tried};
 use semwright_driver_blender::BLENDER_STARTUP_LIMIT;
 use semwright_types::{NativeFailurePhase, unique_id};
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::windows::{
@@ -34,6 +36,7 @@ use windows_sys::Win32::{
 const MAX_FRAME: usize = 1_048_576;
 const MAX_BLENDER_EXECUTABLE: u64 = 1024 * 1024 * 1024;
 const NATIVE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(300);
+const KEEP_TIMEOUT: Duration = Duration::from_secs(60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -49,6 +52,7 @@ const EXPORT_SCOPE_PY: &str =
 const SEMANTIC_PY: &str = include_str!("../../semantic.py");
 const OPERATIONS_PY: &str = include_str!("../../operations.py");
 const PARTS_PY: &str = include_str!("../../parts.py");
+const STILL_OPENS_PY: &str = include_str!("../../still_opens.py");
 const COMMANDS_PY: &str =
     include_str!("../../../../../adapters/blender/semwright_blender/commands.py");
 const COMMANDS_JSON: &str =
@@ -232,6 +236,13 @@ struct Staged {
     pipe: String,
 }
 
+/// The folders a Blender writes to on its own.
+fn create_homes(folder: &Path) -> io::Result<()> {
+    ["user", "home", "temp"]
+        .iter()
+        .try_for_each(|name| fs::create_dir(folder.join(name)))
+}
+
 fn stage_runtime(scratch: &Path) -> io::Result<Staged> {
     ensure_dir(scratch, "scratch root")?;
     let id = unique_id();
@@ -246,6 +257,7 @@ fn stage_runtime(scratch: &Path) -> io::Result<Staged> {
     write_private(&package.join("semantic.py"), SEMANTIC_PY.as_bytes())?;
     write_private(&package.join("operations.py"), OPERATIONS_PY.as_bytes())?;
     write_private(&package.join("parts.py"), PARTS_PY.as_bytes())?;
+    write_private(&package.join("still_opens.py"), STILL_OPENS_PY.as_bytes())?;
     write_private(
         &package.join("authoring_native.py"),
         AUTHORING_PY.as_bytes(),
@@ -253,9 +265,11 @@ fn stage_runtime(scratch: &Path) -> io::Result<Staged> {
     write_private(&package.join("export_scope.py"), EXPORT_SCOPE_PY.as_bytes())?;
     let bridge = session.join("bridge.py");
     write_private(&bridge, BRIDGE_PY.as_bytes())?;
-    for private in ["user", "home", "temp"] {
-        fs::create_dir(session.join(private))?;
-    }
+    write_private(
+        &session.join(second_blender::SCRIPT_NAME),
+        second_blender::SCRIPT.as_bytes(),
+    )?;
+    create_homes(&session)?;
     Ok(Staged {
         session,
         bridge,
@@ -339,16 +353,22 @@ impl Drop for BlenderChild {
     }
 }
 
-fn spawn_blender(args: &Args, staged: &Staged) -> io::Result<BlenderChild> {
-    let blender = runtime_blender(args)?;
+/// Start Blender with one of our scripts. Everything it writes on its own goes to `folder`, which
+/// is removed with it.
+fn spawn_blender(
+    args: &Args,
+    blender: &Path,
+    folder: &Path,
+    script: &Path,
+    script_args: &[&OsStr],
+) -> io::Result<BlenderChild> {
     ensure_dir(&args.workspace, "workspace mount")?;
     ensure_dir(&args.fontconfig, "font-config mount")?;
     let version_root = version_resource_dir(&args.runtime)?;
     for relative in ["", "scripts", "extensions", "datafiles", "python"] {
         ensure_dir(&version_root.join(relative), "Blender runtime component")?;
     }
-    let session = &staged.session;
-    let log_path = session.join("blender.log");
+    let log_path = folder.join("blender.log");
     let log = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -357,9 +377,9 @@ fn spawn_blender(args: &Args, staged: &Staged) -> io::Result<BlenderChild> {
     let log_err = log.try_clone()?;
     let native_log = log.try_clone()?;
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let home = session.join("home");
-    let temp = session.join("temp");
-    let mut command = Command::new(&blender);
+    let home = folder.join("home");
+    let temp = folder.join("temp");
+    let mut command = Command::new(blender);
     command
         .args([
             "--background",
@@ -371,12 +391,10 @@ fn spawn_blender(args: &Args, staged: &Staged) -> io::Result<BlenderChild> {
         ])
         .arg(&log_path)
         .args(["--python-exit-code", "1", "--python"])
-        .arg(&staged.bridge)
+        .arg(script)
         .arg("--")
-        .arg(&staged.pipe)
-        .arg(&args.workspace)
-        .arg(session)
-        .current_dir(session)
+        .args(script_args)
+        .current_dir(folder)
         .env_clear()
         .env("SystemRoot", &system_root)
         .env(
@@ -391,7 +409,7 @@ fn spawn_blender(args: &Args, staged: &Staged) -> io::Result<BlenderChild> {
         .env("BLENDER_SYSTEM_PYTHON", version_root.join("python"))
         .env("PYTHONNOUSERSITE", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("BLENDER_USER_RESOURCES", session.join("user"))
+        .env("BLENDER_USER_RESOURCES", folder.join("user"))
         .env("USERPROFILE", &home)
         .env("APPDATA", &home)
         .env("LOCALAPPDATA", &home)
@@ -415,7 +433,7 @@ fn spawn_blender(args: &Args, staged: &Staged) -> io::Result<BlenderChild> {
     Ok(BlenderChild {
         child,
         job: Some(job),
-        session_dir: session.clone(),
+        session_dir: folder.to_path_buf(),
         native_log,
         workspace: args.workspace.clone(),
     })
@@ -565,11 +583,38 @@ fn failure_response(
     serde_json::to_vec(&value).expect("native diagnostic serializes")
 }
 
+/// Have a second Blender, with the same limits, open and play the file the bridge named.
+fn try_file(args: &Args, blender: &Path, session: &Path) -> Tried {
+    let folder = session.join(second_blender::FOLDER);
+    let request = session.join(second_blender::REQUEST);
+    let script = session.join(second_blender::SCRIPT_NAME);
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir(&folder)
+        .and_then(|()| create_homes(&folder))
+        .and_then(|()| {
+            let script_args = [request.as_os_str(), folder.as_os_str()];
+            spawn_blender(args, blender, &folder, &script, &script_args)
+        })
+        .map_or(Tried::Unknown, |mut blender| {
+            second_blender::watch(&mut blender.child, &folder, BLENDER_STARTUP_LIMIT)
+        })
+}
+
 pub fn run() -> io::Result<()> {
     let args = parse_args()?;
     let staged = stage_runtime(&args.scratch)?;
-    let mut blender = match spawn_blender(&args, &staged) {
-        Ok(blender) => blender,
+    let session = &staged.session;
+    let bridge_args = [
+        staged.pipe.as_ref(),
+        args.workspace.as_os_str(),
+        session.as_os_str(),
+    ];
+    let spawned = runtime_blender(&args).and_then(|executable| {
+        let blender = spawn_blender(&args, &executable, session, &staged.bridge, &bridge_args)?;
+        Ok((executable, blender))
+    });
+    let (executable, mut blender) = match spawned {
+        Ok(spawned) => spawned,
         Err(error) => {
             let _ = fs::remove_dir_all(&staged.session);
             return Err(error);
@@ -595,11 +640,17 @@ pub fn run() -> io::Result<()> {
                 return Err(error);
             }
         };
-        let response = match send_pipe_frame_until(
-            &staged.pipe,
-            &request,
-            Instant::now() + NATIVE_EXCHANGE_TIMEOUT,
-        ) {
+        let send = |message: &[u8]| {
+            send_pipe_frame_until(
+                &staged.pipe,
+                message,
+                Instant::now() + NATIVE_EXCHANGE_TIMEOUT,
+            )
+        };
+        let answered = send(&request).and_then(|response| {
+            second_blender::settle(response, || try_file(&args, &executable, session), send)
+        });
+        let response = match answered {
             Ok(response) => response,
             Err(error) => {
                 let response =
@@ -613,5 +664,11 @@ pub fn run() -> io::Result<()> {
             return Err(error);
         }
     }
+    // Nobody uses this Blender any more. It keeps a copy of what was not saved.
+    send_pipe_frame_until(
+        &staged.pipe,
+        super::KEEP_UNSAVED,
+        Instant::now() + KEEP_TIMEOUT,
+    )?;
     Ok(())
 }

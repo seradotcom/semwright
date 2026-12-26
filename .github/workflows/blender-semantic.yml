@@ -137,7 +137,7 @@ jobs:
           PY
       - name: Bounded semantic security and adversarial refs
         run: |
-          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py crates/driver-blender/tests/file_commands_oracle.py crates/driver-blender/tests/authoring_hostile.py crates/driver-blender/tests/public_file_probe.py crates/driver-blender/src/parts.py crates/driver-blender/tests/parts_oracle.py
+          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py crates/driver-blender/tests/file_commands_oracle.py crates/driver-blender/tests/authoring_hostile.py crates/driver-blender/tests/public_file_probe.py crates/driver-blender/src/parts.py crates/driver-blender/tests/parts_oracle.py crates/driver-blender/src/opens_again.py crates/driver-blender/src/still_opens.py
           python3 crates/driver-blender/tests/semantic_security.py
       - name: Effect snapshot oracle with real Blender
         run: |
