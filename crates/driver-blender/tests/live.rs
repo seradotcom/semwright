@@ -3350,6 +3350,21 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     let blender = Asked(provider.as_ref(), &capabilities);
     let opens = blender.call(still_opens, project.clone()).await;
     assert_eq!(opens["still_opens"], "yes");
+    // Somebody else saves the file: this one is refused at once, unless it may replace theirs.
+    std::fs::write(workspace_path.join("scene.blend"), &before).unwrap();
+    let refused = call(
+        provider.as_ref(),
+        &capabilities,
+        still_opens,
+        project.clone(),
+    );
+    let refused = refused.await.unwrap_err();
+    assert!(refused.message.contains("changed on disk"), "{refused:?}");
+    let replace = json!({"path":"scene.blend","replace":true});
+    let opens = blender.call(still_opens, replace.clone()).await;
+    assert_eq!(opens["still_opens"], "yes");
+    blender.call("driver.blender.file.save", replace).await;
+    let before = std::fs::read(workspace_path.join("scene.blend")).unwrap();
     let cube = json!({"name":"SemwrightHeavy","primitive":"cube"});
     blender
         .call("driver.blender.object.create", cube.clone())

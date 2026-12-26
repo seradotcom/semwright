@@ -414,12 +414,17 @@ impl Broker {
         if app != "blender" || !BLENDER_SAVES.contains(&descriptor.name.as_str()) {
             return Ok(None);
         }
-        // A scene can be saved in a second and still be too heavy for anybody to open.
-        let request = json!({"path":args["path"]});
-        Ok(self
+        // A scene can be saved in a second and still be too heavy for anybody to open. A driver
+        // that cannot try it leaves the owner to decide.
+        let mut request = json!({"path":args["path"]});
+        if let Some(replace) = args.get("replace") {
+            request["replace"] = replace.clone();
+        }
+        let answer = self
             .ask_driver(context, descriptor, provider, BLENDER_STILL_OPENS, &request)
             .await?
-            .and_then(|answer| save_question(&args["path"], &answer)))
+            .unwrap_or_default();
+        Ok(save_question(&args["path"], &answer))
     }
 }
 
