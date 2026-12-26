@@ -17,6 +17,7 @@ mod theme;
 #[cfg(target_os = "linux")]
 mod linux;
 mod model;
+mod own_input;
 #[cfg(target_os = "linux")]
 mod services;
 mod tray;
@@ -50,11 +51,16 @@ pub enum DesktopEvent {
     Pressed { card: u64, button: usize },
     /// The stop shortcut, or the stop item in the status icon's menu.
     Stop,
-    /// The pause or resume item in the status icon's menu.
-    TogglePause,
+    /// The pause item in the status icon's menu.
+    Pause,
+    /// The resume item in the status icon's menu. Not proof of a person; see [`ClickProof`] for
+    /// what is.
+    Resume,
     /// Real keyboard or mouse button input outside Semwright's own windows. Reported at most
     /// every 250 ms.
     PersonInput,
+    /// The display was lost. No card can be shown or answered any more.
+    Closed,
 }
 
 /// What the status icon shows.

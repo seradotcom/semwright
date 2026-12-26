@@ -44,9 +44,16 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+semwright-approval-surface.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb.workspace = true
+zbus = { workspace = true, features = ["blocking-api"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows-sys.workspace = true

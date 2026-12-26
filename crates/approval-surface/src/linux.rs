@@ -40,13 +40,16 @@ pub(crate) enum Command {
         id: u64,
     },
     Appearance(Appearance),
-    OwnInput,
+    /// Semwright starts or ends input of its own.
+    OwnInput(bool),
     /// The desktop says that someone, or Semwright itself, just used the keyboard or mouse.
     Activity,
     /// The desktop's stop shortcut was pressed, or the status icon's stop item.
     Stop,
-    /// The status icon's pause or resume item was chosen.
-    TogglePause,
+    /// The status icon's pause item was chosen.
+    Pause,
+    /// The status icon's resume item was chosen.
+    Resume,
     /// The surface ends.
     End,
 }
@@ -206,6 +209,13 @@ impl Layer {
             Self::Wayland(ui) => ui.run(inbox),
         }
     }
+
+    fn emit(&self, event: DesktopEvent) {
+        match self {
+            Self::X11(ui) => ui.emit(event),
+            Self::Wayland(ui) => ui.emit(event),
+        }
+    }
 }
 
 impl Desktop {
@@ -237,8 +247,9 @@ impl Desktop {
             .spawn(move || match Layer::connect(&display, Box::new(events)) {
                 Ok(mut layer) => {
                     let _ = ready.send(Ok(layer.started()));
-                    // A lost display ends the surface; open questions then expire unanswered.
-                    let _ = layer.run(inbox);
+                    if layer.run(inbox).is_err() {
+                        layer.emit(DesktopEvent::Closed);
+                    }
                 }
                 Err(error) => {
                     let _ = ready.send(Err(error));
@@ -376,10 +387,11 @@ impl Desktop {
         self.send(Command::Appearance(appearance));
     }
 
-    /// Semwright is about to send keyboard or mouse input of its own. Where the system does not
-    /// say who made the input, activity right after this is not reported as a person's.
-    pub fn own_input(&self) {
-        self.send(Command::OwnInput);
+    /// Semwright is about to send keyboard or mouse input of its own, or has just finished. Where
+    /// the system does not say who made the input, activity in between and right after is not
+    /// reported as a person's.
+    pub fn own_input(&self, active: bool) {
+        self.send(Command::OwnInput(active));
     }
 }
 

@@ -161,7 +161,7 @@ impl Services {
         let tray = self.tray.clone();
         self.spawn("semwright-shortcut", move |bus| {
             // Again each time, because the portal may have been started again since.
-            introduce(&bus);
+            let known = introduce(&bus);
             let set = |keys| {
                 if let Ok(mut shortcut) = shortcut.lock() {
                     *shortcut = keys;
@@ -171,7 +171,13 @@ impl Services {
                     tray.menu_changed();
                 }
             };
-            let outcome = zbus::block_on(stop_shortcut(bus.inner(), &card, set));
+            // Without a name the shortcut is never kept, and KDE Plasma 5 opens its settings
+            // each time without a place to set it.
+            let outcome = if known {
+                zbus::block_on(stop_shortcut(bus.inner(), &card, set))
+            } else {
+                Err(failed("the desktop does not know who asks"))
+            };
             // First, so that whoever sees it gone can ask again.
             asked.store(false, Ordering::Relaxed);
             set(None);
@@ -192,10 +198,23 @@ fn portal<'a>(bus: &Connection, interface: &'a str) -> zbus::Result<Proxy<'a>> {
     Proxy::new(bus, PORTAL, "/org/freedesktop/portal/desktop", interface)
 }
 
-fn introduce(bus: &Connection) {
-    // Older portals have no register, and do without a name.
-    let _ = portal(bus, "org.freedesktop.host.portal.Registry")
+/// Tell the portal who is asking. False when it cannot be told: portals before 1.20 have no
+/// register, and give their desktop no name for Semwright.
+fn introduce(bus: &Connection) -> bool {
+    let told = portal(bus, "org.freedesktop.host.portal.Registry")
         .and_then(|registry| registry.call_method("Register", &(APPLICATION, Options::new())));
+    match told {
+        Ok(_) => true,
+        // Refused by a register that is there, such as when it already knows.
+        Err(zbus::Error::MethodError(name, _, _)) => !matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+                | "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.ServiceUnknown"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn appearance(bus: &Connection, card: &Line) -> zbus::Result<()> {

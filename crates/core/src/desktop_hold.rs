@@ -5,6 +5,7 @@
 //! keyboard, pointer or windows, including the steps of recipes and workflows.
 use async_trait::async_trait;
 use semwright_types::{Result, Risk};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// The host's say on whether agents may control the desktop right now.
@@ -15,6 +16,25 @@ pub trait DesktopHold: Send + Sync {
     /// Wait until desktop control is allowed. Ends with an error when `cancellation` fires or
     /// the person stops all agent work.
     async fn wait_until_clear(&self, cancellation: &CancellationToken) -> Result<()>;
+    /// An agent's own keyboard or pointer input starts, or ended. Some desktops report that the
+    /// computer is in use without saying by whom, and the host must not take this for the person.
+    fn own_input(&self, _active: bool) {}
+}
+
+/// Reports an agent's own input for as long as this value lives.
+pub(crate) struct OwnInput(Arc<dyn DesktopHold>);
+
+impl OwnInput {
+    pub fn begin(hold: &Arc<dyn DesktopHold>) -> Self {
+        hold.own_input(true);
+        Self(hold.clone())
+    }
+}
+
+impl Drop for OwnInput {
+    fn drop(&mut self) {
+        self.0.own_input(false);
+    }
 }
 
 /// Commands that act through the shared keyboard, pointer or window manager, and so would

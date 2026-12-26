@@ -102,6 +102,7 @@ semwright-backend-api = { path = "crates/backend-api", version = "=1.1.0" }
 semwright-backends = { path = "crates/backends", version = "=1.1.0" }
 semwright-adapters = { path = "crates/adapters", version = "=1.1.0" }
 semwright-core = { path = "crates/core", version = "=1.1.0" }
+semwright-approval-surface = { path = "crates/approval-surface", version = "=1.1.0" }
 semwright-daemon = { path = "crates/daemon", version = "=1.1.0" }
 semwright-cli = { path = "crates/cli", version = "=1.1.0" }
 semwright-mcp = { path = "crates/mcp", version = "=1.1.0" }

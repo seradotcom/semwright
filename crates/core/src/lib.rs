@@ -2934,7 +2934,11 @@ impl Broker {
                     audit.decision("deny");
                     return Err(Error::new(
                         ErrorCode::StaleReference,
-                        "Answering a question about this click would move the pointer, so it was not asked; use pointer.click_at, which carries its position",
+                        if selected == "windows" {
+                            "Answering a question about this click would move the pointer, so it was not asked; use pointer.click_at, which carries its position"
+                        } else {
+                            "Answering a question about this click would move the pointer, so it was not asked; use ui.invoke on the control, or an application driver"
+                        },
                     ));
                 }
                 let escalation = match &authorization {
@@ -3448,6 +3452,13 @@ impl Broker {
             capability.validate_output(&output)?;
             Ok(output)
         };
+        let _own_input = hold
+            .as_ref()
+            .filter(|_| {
+                semwright_types::desktop_effects(&request.command, &request.args)
+                    .uses_pointer_or_keyboard()
+            })
+            .map(desktop_hold::OwnInput::begin);
         tokio::pin!(action);
         // Signal cancellation before dropping a suspended provider invocation, including task aborts.
         let _cancel_on_drop = context.cancellation.clone().drop_guard();
