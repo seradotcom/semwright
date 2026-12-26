@@ -2633,7 +2633,7 @@ impl Runtime {
                 vec!["-version".into()],
                 inputs.path(),
                 work.path(),
-                Duration::from_secs(2),
+                Duration::from_secs(3),
             )?,
             &cancel,
         )?
@@ -2668,7 +2668,7 @@ impl Runtime {
                     vec!["-query".into(), group.into()],
                     inputs.path(),
                     work.path(),
-                    Duration::from_secs(2),
+                    Duration::from_secs(3),
                 )?,
                 &cancel,
             )?
