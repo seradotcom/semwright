@@ -1486,84 +1486,41 @@ impl App {
         }
 
         let mut samples = Vec::new();
-        for cue in cues {
-            let prior = runtime.decoded_native_rgb_frame(
-                inputs.path(),
-                "original.mkv",
-                cue.start - 1,
-                width,
-                height,
-                &cancel,
-            )?;
-            let source = runtime.decoded_native_rgb_frame(
-                inputs.path(),
-                "original.mkv",
-                cue.start,
-                width,
-                height,
-                &cancel,
-            )?;
-            let master = runtime.decoded_native_rgb_frame(
-                inputs.path(),
-                "master.mp4",
-                cue.start,
-                width,
-                height,
-                &cancel,
-            )?;
-            samples.push(crate::caption_pixels::verify_mask(
-                &prior, &source, &master, width, height, cue.start,
-            )?);
-            if cue.end - cue.start > 1 {
-                let final_source = runtime.decoded_native_rgb_frame(
+        let limit = crate::caption_pixels::frames_per_batch(width, height);
+        for batch in crate::caption_pixels::batches(&cues, frame_count, limit) {
+            let decode = |video: &str, frames: &[u64]| {
+                runtime.decoded_native_rgb_frames(
                     inputs.path(),
-                    "original.mkv",
-                    cue.end - 1,
+                    video,
+                    frames,
                     width,
                     height,
                     &cancel,
-                )?;
-                let final_master = runtime.decoded_native_rgb_frame(
-                    inputs.path(),
-                    "master.mp4",
-                    cue.end - 1,
-                    width,
-                    height,
-                    &cancel,
-                )?;
-                samples.push(crate::caption_pixels::verify_mask(
-                    &prior,
-                    &final_source,
-                    &final_master,
-                    width,
-                    height,
-                    cue.end - 1,
-                )?);
-            }
-            if cue.end < frame_count {
-                let inactive_source = runtime.decoded_native_rgb_frame(
-                    inputs.path(),
-                    "original.mkv",
-                    cue.end,
-                    width,
-                    height,
-                    &cancel,
-                )?;
-                let inactive_master = runtime.decoded_native_rgb_frame(
-                    inputs.path(),
-                    "master.mp4",
-                    cue.end,
-                    width,
-                    height,
-                    &cancel,
-                )?;
-                crate::caption_pixels::verify_inactive(
-                    &prior,
-                    &inactive_source,
-                    &inactive_master,
-                    width,
-                    height,
-                )?;
+                )
+            };
+            let mut source = decode("original.mkv", &batch.source)?;
+            let mut master = decode("master.mp4", &batch.master)?;
+            for cue in batch.cues {
+                let prior = source.frame(cue.prior())?;
+                for frame in cue.active() {
+                    samples.push(crate::caption_pixels::verify_mask(
+                        &prior,
+                        &source.frame(frame)?,
+                        &master.frame(frame)?,
+                        width,
+                        height,
+                        frame,
+                    )?);
+                }
+                if let Some(frame) = cue.after(frame_count) {
+                    crate::caption_pixels::verify_inactive(
+                        &prior,
+                        &source.frame(frame)?,
+                        &master.frame(frame)?,
+                        width,
+                        height,
+                    )?;
+                }
             }
         }
         Ok(crate::caption_pixels::proof(

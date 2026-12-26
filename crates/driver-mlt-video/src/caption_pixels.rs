@@ -9,7 +9,7 @@ use crate::{
     json::{Value, array, obj},
 };
 
-pub const MAX_CUES: usize = 8;
+pub const MAX_CUES: usize = 96;
 pub const MAX_FRAMES: u64 = 900;
 pub const MAX_WIDTH: u32 = 1920;
 pub const MAX_HEIGHT: u32 = 1080;
@@ -21,6 +21,79 @@ pub struct Cue {
     pub end: u64,
 }
 
+impl Cue {
+    /// The inactive frame every active frame of the cue is compared with.
+    pub fn prior(self) -> u64 {
+        self.start - 1
+    }
+    /// First, middle and last frame, without repeats in a cue of one or two frames.
+    pub fn active(self) -> Vec<u64> {
+        let mut frames = vec![
+            self.start,
+            self.start + (self.end - self.start) / 2,
+            self.end - 1,
+        ];
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
+    /// The frame after the cue, where the glyphs must be gone, unless the video ends with it.
+    pub fn after(self, frame_count: u64) -> Option<u64> {
+        (self.end < frame_count).then_some(self.end)
+    }
+    /// The frames read from the FFV1 source. The master needs the same ones except `prior`.
+    fn source_frames(self, frame_count: u64) -> impl Iterator<Item = u64> {
+        [self.prior()]
+            .into_iter()
+            .chain(self.active())
+            .chain(self.after(frame_count))
+    }
+    fn master_frames(self, frame_count: u64) -> impl Iterator<Item = u64> {
+        self.active().into_iter().chain(self.after(frame_count))
+    }
+}
+
+/// Cues whose frames are decoded together, in one pass over each file.
+pub struct Batch {
+    pub cues: Vec<Cue>,
+    pub source: Vec<u64>,
+    pub master: Vec<u64>,
+}
+
+/// Split the cues so that the raw frames of one batch and one file stay within `max_frames`.
+/// Every pass decodes from the first frame, so fewer and fuller batches cost less.
+pub fn batches(cues: &[Cue], frame_count: u64, max_frames: usize) -> Vec<Batch> {
+    let mut batches: Vec<Batch> = Vec::new();
+    for cue in cues.iter().copied() {
+        let mut source: Vec<u64> = cue.source_frames(frame_count).collect();
+        let master: Vec<u64> = cue.master_frames(frame_count).collect();
+        match batches.last_mut() {
+            Some(batch) if batch.source.len() + source.len() <= max_frames => {
+                // The frame after one cue can be the inactive frame before the next one.
+                source.retain(|frame| batch.source.last() != Some(frame));
+                batch.cues.push(cue);
+                batch.source.extend(source);
+                batch.master.extend(master);
+            }
+            _ => batches.push(Batch {
+                cues: vec![cue],
+                source,
+                master,
+            }),
+        }
+    }
+    batches
+}
+
+/// Raw frames one decoding pass may leave in private scratch: no more bytes than one admitted
+/// source file, and always room for the five frames of a cue.
+pub fn frames_per_batch(width: u32, height: u32) -> usize {
+    let frame = u64::from(width) * u64::from(height) * 3;
+    usize::try_from(MAX_SOURCE_BYTES / frame.max(1))
+        .unwrap_or(usize::MAX)
+        .clamp(5, MAX_CUES * 5)
+}
+
 pub fn admit_cues(value: &Value, frame_count: u64) -> Result<Vec<Cue>> {
     if !(2..=MAX_FRAMES).contains(&frame_count) {
         return Err(Error::limit("Caption observation frame budget"));
@@ -28,7 +101,7 @@ pub fn admit_cues(value: &Value, frame_count: u64) -> Result<Vec<Cue>> {
     let values = value.as_array()?;
     if values.is_empty() || values.len() > MAX_CUES {
         return Err(Error::limit(
-            "Read-only caption observation supports 1..8 cues",
+            "Read-only caption observation supports 1..96 cues",
         ));
     }
     let mut cues: Vec<Cue> = Vec::with_capacity(values.len());
@@ -259,6 +332,64 @@ mod tests {
                 "{forged}"
             );
         }
+    }
+    #[test]
+    fn a_cue_is_sampled_at_its_edges_and_in_the_middle() {
+        let cue = |start, end| Cue { start, end };
+        assert_eq!(cue(3, 4).active(), [3]);
+        assert_eq!(cue(3, 5).active(), [3, 4]);
+        assert_eq!(cue(3, 6).active(), [3, 4, 5]);
+        assert_eq!(cue(10, 30).active(), [10, 20, 29]);
+        assert_eq!(cue(10, 30).prior(), 9);
+        assert_eq!(cue(10, 30).after(31), Some(30));
+        assert_eq!(cue(10, 30).after(30), None);
+    }
+    #[test]
+    fn batches_hold_every_frame_once_and_stay_within_the_budget() {
+        // 96 cues in 900 frames, each one frame apart from the next.
+        let cues: Vec<Cue> = (0..MAX_CUES as u64)
+            .map(|index| Cue {
+                start: 1 + index * 9,
+                end: 9 + index * 9,
+            })
+            .collect();
+        let value = array(cues.iter().map(|cue| {
+            obj([
+                ("start_frame", cue.start.into()),
+                ("end_frame_exclusive", cue.end.into()),
+            ])
+        }));
+        assert_eq!(admit_cues(&value, MAX_FRAMES).unwrap(), cues);
+        let limit = frames_per_batch(MAX_WIDTH, MAX_HEIGHT);
+        assert_eq!(limit, 43);
+        let split = batches(&cues, MAX_FRAMES, limit);
+        assert!(split.len() <= 12, "{} passes", split.len());
+        let mut seen = Vec::new();
+        for batch in &split {
+            assert!(batch.source.len() <= limit && batch.master.len() <= limit);
+            for frames in [&batch.source, &batch.master] {
+                assert!(frames.windows(2).all(|pair| pair[0] < pair[1]));
+            }
+            for cue in &batch.cues {
+                assert!(batch.source.contains(&cue.prior()));
+                for frame in cue.active().into_iter().chain(cue.after(MAX_FRAMES)) {
+                    assert!(batch.source.contains(&frame) && batch.master.contains(&frame));
+                }
+            }
+            seen.extend(batch.cues.iter().copied());
+        }
+        assert_eq!(seen, cues);
+        assert_eq!(
+            batches(&cues, MAX_FRAMES, frames_per_batch(160, 90)).len(),
+            1
+        );
+        let one_more = array((0..=MAX_CUES as u64).map(|index| {
+            obj([
+                ("start_frame", (1 + index * 2).into()),
+                ("end_frame_exclusive", (2 + index * 2).into()),
+            ])
+        }));
+        assert!(admit_cues(&one_more, MAX_FRAMES).is_err());
     }
     fn image(width: u32, height: u32, value: u8) -> Vec<u8> {
         vec![value; width as usize * height as usize * 3]

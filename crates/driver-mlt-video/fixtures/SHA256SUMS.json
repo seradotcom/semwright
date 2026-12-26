@@ -1,8 +1,8 @@
 {
   "PROVENANCE.json": "0ad5f992c9cbd885009df4841ccaa617cf885a5b09d72eab87d8008202ab00be",
-  "expected/capabilities.json": "87cf31765550b528ce1ea098188144a318752cf050a7473cd48547df520dca7a",
-  "expected/catalog-wire.json": "4f635afaadb22cadc550950dba0f33be67536f44c43d01bd9c8427919dc6c433",
-  "expected/digests.json": "4e79b6d8ed002f459f0f728aaf9af6988914ef4a556826151ce41d2eeba7c96d",
+  "expected/capabilities.json": "1bcc12c292a8bb79eeb9aa0c6589ee9c3df92b3fd68bcd47deeb3eac2bbf76ca",
+  "expected/catalog-wire.json": "6abd11044ce119dfdc67c61f7185f1d8bfa957be64ae1e805ae121fd1227d382",
+  "expected/digests.json": "09b57d9717822cdeb66709fa5a320e322a6d063f50eb6ab962204dca4af48256",
   "kdenlive/file-uri.kdenlive": "9d9017e08a69bab303b336d922e5d241a12922ac7ab9d26402abb1bc8bc8fcbf",
   "kdenlive/future.kdenlive": "a8f0491fa66e5b6c20f21f75a1c1737ec674b99a09122e5e701ab113ef74741b",
   "kdenlive/multiple.kdenlive": "a2487cea93c77514803dff98a33b3e9967076bd96e1f52ce29aa3b78df56ceb4",
