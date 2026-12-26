@@ -1,6 +1,6 @@
 # Semwright MLT video driver
 
-This Linux-only persistent Driver SDK provider exposes 76 bounded capabilities for offline
+This persistent Driver SDK provider for Linux and Windows exposes 76 bounded capabilities for offline
 video-project inspection, semantic timeline editing, safe save-as publication, render planning
 and owned render jobs. It uses the normal `driver:mlt-video` policy scope and never accepts an
 executable, shell command, environment or raw XML operation from capability arguments.
@@ -131,7 +131,14 @@ A join works in the background for up to one hour, one at a time. It copies its 
 output first, so the output folder needs free space for the sources and twice the film; the request
 fails before copying when there is less. The example manifest gives `mlt-runner` a larger file size
 and more CPU time for this. With the smaller limits of an older manifest, joins still work up to
-1 GiB for the film and for its audio.
+1 GiB for the film and for its audio. These are the Host's outer limits for every command that runs
+through `mlt-runner`; the programs that the other commands start keep their own smaller limits.
+
+The temporary directories are `<output>.join-inputs` and `<output>.join-work`. A join is refused when
+one of them already exists. If the driver itself stops during a join they stay there, with up to two
+copies of the film: delete them by hand and join again with another output path. A job can be read
+only by the session that started it. If that session is gone, the next join can start when the time
+limit of the old one has passed.
 
 ## Explicit video-only lossless FFV1 for downstream native A/V mux
 
