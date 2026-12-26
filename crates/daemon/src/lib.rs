@@ -1,4 +1,5 @@
 //! Owner configuration, local IPC service and trusted operator console.
+pub mod approval_card;
 pub mod approval_dialog;
 pub mod client_questions;
 pub mod config;
@@ -7,4 +8,6 @@ pub mod console;
 #[cfg(target_os = "windows")]
 #[path = "console_windows.rs"]
 pub mod console;
+pub mod project_card;
+pub mod safety;
 pub mod server;

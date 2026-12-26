@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "linux", feature = "test-tools"))]
 
+mod stop;
+
 use semwright_backend_api::{Context, Provider};
 use semwright_driver_host::{DriverProvider, HostStdinCustody};
 use semwright_driver_sdk::{
@@ -694,6 +696,52 @@ async fn linux_v8_runtime_tool_sessions_are_provider_scoped_and_reaped() {
         !finished_marker.exists(),
         "provider shutdown must reap persistent runtime-tool session"
     );
+}
+
+/// What the person's stop does to applications that are open.
+#[tokio::test]
+#[ignore = "requires real Bubblewrap + Landlock support"]
+async fn linux_stop_keeps_applications_open_and_limits_the_running_command() {
+    let binary_dir = tempfile::tempdir().expect("fixture directory");
+    let driver = binary_dir.path().join("driver");
+    let tool = binary_dir.path().join("tool");
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-driver-fixture"), &driver).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-tool-fixture"), &tool).unwrap();
+    harden(&driver);
+    harden(&tool);
+    let workspaces = tempfile::tempdir().unwrap();
+    let config = workspaces.path().join("config");
+    std::fs::write(&config, b"config").unwrap();
+    let mut roots = vec![];
+    for (name, write) in [("tool-workspace", true), ("other-workspace", true)] {
+        let path = workspaces.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        roots.push((name, path, write));
+    }
+    roots.push(("fixture-tool-root", tool.clone(), false));
+    roots.push(("tool-config-root", config.clone(), false));
+    roots.push(("other-config-root", config, false));
+    let roots = roots
+        .into_iter()
+        .map(|(name, path, write)| FilesystemGrant {
+            name: name.into(),
+            path: path.canonicalize().unwrap(),
+            read: true,
+            write,
+        })
+        .collect::<Vec<_>>();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let provider = DriverProvider::connect(
+        manifest_v8(driver, digest(&tool)),
+        state.path(),
+        &sandbox_helper(),
+        &roots,
+        false,
+    )
+    .await
+    .expect("Linux v8 runtime-tool Driver Host");
+    stop::keeps_applications_open(provider, &workspaces.path().join("tool-workspace")).await;
 }
 
 /// An application stays open for as long as a user session needs it: there is room for many, each

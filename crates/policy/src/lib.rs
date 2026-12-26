@@ -343,6 +343,10 @@ pub fn reject_reserved_arguments(args: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Opens the question about a Blender save that skips the check for work saved by others.
+const SAVE_OVER_NOTICE: &str = "This saves over the file even if someone else changed it. \
+     Anything they saved there will be lost.";
+
 /// Select metadata suitable for the trusted operator, never the audit sink.
 /// JSON escaping prevents a malicious field from injecting terminal control codes.
 /// Every argument key is shown; only the values of known secret-bearing keys are redacted.
@@ -369,11 +373,18 @@ pub fn confirmation_summary(command: &str, args: &Value) -> String {
             }
         }
     }
-    format!(
+    let request = format!(
         "{} {}",
         serde_json::to_string(command).unwrap_or_default(),
         Value::Object(redacted)
-    )
+    );
+    let saves_over = matches!(command, "blender.file.save" | "driver.blender.file.save")
+        && args.get("replace") == Some(&Value::Bool(true));
+    if saves_over {
+        format!("{SAVE_OVER_NOTICE} {request}")
+    } else {
+        request
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -548,6 +559,28 @@ mod tests {
         );
         assert!(summary.contains("_destination"));
         assert!(summary.contains("/tmp/elsewhere"));
+    }
+
+    #[test]
+    fn saving_over_work_by_others_says_that_it_is_lost() {
+        for command in ["blender.file.save", "driver.blender.file.save"] {
+            let summary = confirmation_summary(
+                command,
+                &serde_json::json!({"path":"set.blend","replace":true}),
+            );
+            assert!(
+                summary.starts_with("This saves over the file even if someone else changed it.")
+            );
+            assert!(summary.contains("\"path\":\"set.blend\""));
+            for args in [
+                serde_json::json!({"path":"set.blend"}),
+                serde_json::json!({"path":"set.blend","replace":false}),
+            ] {
+                assert!(!confirmation_summary(command, &args).contains("will be lost"));
+            }
+        }
+        let other = serde_json::json!({"path":"set.blend","replace":true});
+        assert!(!confirmation_summary("filesystem.write", &other).contains("will be lost"));
     }
 
     #[test]
