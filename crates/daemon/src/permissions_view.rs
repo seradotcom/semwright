@@ -7,7 +7,7 @@
 use crate::project_card::{REMEMBER, shown, shown_folder};
 use semwright_core::Broker;
 use semwright_policy::{
-    AppAccess, Change, Effect, Guarantee, INTEGRATED_NOTICE, Loaded, ProjectPolicy, Rule,
+    AppAccess, Change, Effect, Guarantee, INTEGRATED_NOTICE, Loaded, Never, ProjectPolicy, Rule,
     RuleState, Setting,
 };
 use semwright_types::{Error, Result};
@@ -137,6 +137,8 @@ pub enum Action {
     PreviousProject,
     NextProject,
     Set(RowKey, Setting),
+    /// Turn a negative rule on or off in the draft.
+    SetNever(Never, bool),
     Save,
     Discard,
     ConfirmPending,
@@ -586,6 +588,20 @@ impl Editor {
                     self.draft = Some((*confirmed, draft));
                 }
             }
+            (Action::SetNever(never, on), Loaded::Confirmed(confirmed)) => {
+                let mut draft = match self.draft.take() {
+                    Some((_, draft)) => draft,
+                    None => (*confirmed).clone(),
+                };
+                if *on {
+                    draft.never.insert(never.clone());
+                } else {
+                    draft.never.remove(never);
+                }
+                if draft != *confirmed {
+                    self.draft = Some((*confirmed, draft));
+                }
+            }
             (Action::Save, Loaded::Confirmed(confirmed)) => {
                 let mut policy = match self.draft.take() {
                     Some((_, draft)) => draft,
@@ -673,6 +689,112 @@ fn change_lines(changes: &[Change]) -> Vec<Line> {
         .collect()
 }
 
+/// The negative rules Semwright can enforce, always offered, in this order.
+pub const NEVER_CHOICES: [Never; 7] = [
+    Never::Delete,
+    Never::Overwrite,
+    Never::OutsideProject,
+    Never::Publish,
+    Never::RunCode,
+    Never::Install,
+    Never::Clipboard,
+];
+
+/// How a negative rule reads in the window.
+pub fn never_text(never: &Never) -> String {
+    match never {
+        Never::Delete => "Never delete".into(),
+        Never::Overwrite => "Never overwrite existing files".into(),
+        Never::OutsideProject => "Never leave the project folder".into(),
+        Never::Publish => "Never publish".into(),
+        Never::RunCode => "Never run code".into(),
+        Never::Install => "Never install extensions".into(),
+        Never::Clipboard => "Never use the clipboard".into(),
+        Never::App(app) => format!("Never use {}", shown(app)),
+        Never::Command(command) => format!("Never run {}", shown(command)),
+    }
+}
+
+/// What a negative rule can promise: the same as the row about the same thing.
+fn never_guarantee(never: &Never) -> Guarantee {
+    match never {
+        Never::Clipboard => row_guarantee(&RowKey::Effect(Effect::Clipboard)),
+        Never::App(app) => row_guarantee(&RowKey::Edit(Some(app.clone()))),
+        Never::Command(command)
+            if [
+                "ui.",
+                "input.",
+                "pointer.",
+                "screen.",
+                "clipboard.",
+                "window.",
+            ]
+            .iter()
+            .any(|family| command.starts_with(family)) =>
+        {
+            Guarantee::VisualInteraction
+        }
+        Never::Delete
+        | Never::Overwrite
+        | Never::OutsideProject
+        | Never::Publish
+        | Never::RunCode
+        | Never::Install
+        | Never::Command(_) => Guarantee::TypedOperation,
+    }
+}
+
+fn never_line(policy: &ProjectPolicy, never: Never) -> Line {
+    let on = policy.never.contains(&never);
+    Line {
+        text: format!(
+            "{}  ·  {}",
+            never_text(&never),
+            never_guarantee(&never).label()
+        ),
+        kind: LineKind::Text,
+        buttons: vec![
+            Button {
+                label: "On".into(),
+                selected: on,
+                action: Action::SetNever(never.clone(), true),
+            },
+            Button {
+                label: "Off".into(),
+                selected: !on,
+                action: Action::SetNever(never, false),
+            },
+        ],
+    }
+}
+
+/// The "Never" section: fixed choices, one per listed application, then any other negative
+/// rule the policy file holds (which can only be turned off here).
+fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
+    let mut lines = vec![
+        line(LineKind::Heading, "Never"),
+        line(
+            LineKind::Note,
+            "A rule here wins over every row, remembered rule, permission and approval. It applies to commands whose effect Semwright knows: clicks and typing in an application follow the rows above.",
+        ),
+    ];
+    for never in NEVER_CHOICES {
+        lines.push(never_line(policy, never));
+    }
+    for app in policy.apps.keys() {
+        lines.push(never_line(policy, Never::App(app.clone())));
+    }
+    for never in &policy.never {
+        let offered = NEVER_CHOICES.contains(never)
+            || matches!(never, Never::App(app) if policy.apps.contains_key(app));
+        if !offered {
+            lines.push(never_line(policy, never.clone()));
+        }
+    }
+    lines.push(line(LineKind::Note, INTEGRATED_NOTICE));
+    lines
+}
+
 fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
     let mut lines = vec![
         line(
@@ -710,12 +832,7 @@ fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
         LineKind::Note,
         "Deleting, running code, publishing and installing can only ask or be denied.",
     ));
-    if !policy.never.is_empty() {
-        lines.push(line(LineKind::Heading, "Never"));
-        for never in &policy.never {
-            lines.push(line(LineKind::Text, format!("{never:?}")));
-        }
-    }
+    lines.extend(never_lines(policy));
     lines.push(line(LineKind::Heading, "Remembered rules"));
     if policy.rules.is_empty() {
         lines.push(line(
@@ -893,6 +1010,94 @@ pub(crate) mod tests {
                 .starts_with("0 rules in use, 1 unused")
         );
         assert!(find(&screen, "can still").1.kind == LineKind::Note);
+    }
+
+    #[test]
+    fn never_rules_are_drafted_and_apply_only_on_save() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut editor = Editor::default();
+        let screen = editor.screen(&backend, NOW);
+        for never in NEVER_CHOICES {
+            let (_, row) = find(&screen, &never_text(&never));
+            assert_eq!(row.buttons[1].label, "Off");
+            assert!(row.buttons[1].selected);
+        }
+        let (index, app) = find(&screen, "Never use blender");
+        assert!(app.buttons[1].selected);
+        let on = screen.action(index, 0).unwrap().clone();
+        let screen = editor.press(&backend, &on, NOW);
+        assert!(find(&screen, "Never use blender").1.buttons[0].selected);
+        let confirmed = |backend: &StoreBackend| match backend.load("robot").unwrap() {
+            Loaded::Confirmed(policy) => *policy,
+            _ => unreachable!(),
+        };
+        assert!(confirmed(&backend).never.is_empty());
+        let (index, _) = find(&screen, "Never delete");
+        let screen = editor.press(&backend, &screen.action(index, 0).unwrap().clone(), NOW);
+        let (line, button) = screen
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(line, item)| {
+                item.buttons
+                    .iter()
+                    .position(|b| b.label == "Save changes")
+                    .map(|button| (line, button))
+            })
+            .unwrap();
+        editor.press(&backend, &screen.action(line, button).unwrap().clone(), NOW);
+        assert_eq!(
+            confirmed(&backend).never,
+            [Never::Delete, Never::App("blender".into())].into()
+        );
+    }
+
+    #[test]
+    fn a_never_rule_from_the_file_can_be_turned_off() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut policy = match backend.load("robot").unwrap() {
+            Loaded::Confirmed(policy) => *policy,
+            _ => unreachable!(),
+        };
+        policy
+            .never
+            .insert(Never::Command("driver.blender.render".into()));
+        backend.store.confirm(&policy).unwrap();
+        let mut editor = Editor::default();
+        let screen = editor.screen(&backend, NOW);
+        let (index, row) = find(&screen, "Never run driver.blender.render");
+        assert!(row.buttons[0].selected);
+        assert_eq!(row.buttons[1].label, "Off");
+        let off = screen.action(index, 1).unwrap().clone();
+        editor.press(&backend, &off, NOW);
+        editor.press(&backend, &Action::Save, NOW);
+        let Loaded::Confirmed(saved) = backend.load("robot").unwrap() else {
+            unreachable!()
+        };
+        assert!(saved.never.is_empty());
+    }
+
+    #[test]
+    fn negative_rules_say_what_they_can_recognise() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let screen = Editor::default().screen(&backend, NOW);
+        assert!(find(&screen, "clicks and typing").1.kind == LineKind::Note);
+        for (text, guarantee) in [
+            ("Never delete", Guarantee::TypedOperation),
+            ("Never publish", Guarantee::TypedOperation),
+            ("Never use blender", Guarantee::TypedOperation),
+            ("Never use the clipboard", Guarantee::VisualInteraction),
+        ] {
+            let row = find(&screen, text).1;
+            assert_eq!(row.text, format!("{text}  ·  {}", guarantee.label()));
+        }
+        assert_eq!(
+            never_guarantee(&Never::Command("ui.invoke".into())),
+            Guarantee::VisualInteraction
+        );
     }
 
     #[test]

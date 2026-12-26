@@ -530,6 +530,20 @@ Only what the window shows is saved: if the project changed after you looked, no
 the window asks you to look again.
 Choosing **Set up permissions** opens this window on the new project without taking focus.
 
+The **Never** section lists the negative rules Semwright can enforce: never delete, never
+overwrite existing files, never leave the project folder, never publish, never run code, never
+install extensions, never use the clipboard, and never use one of the project's applications. A
+negative rule wins over every row, remembered rule, permission and approval: the operation is
+refused without asking.
+
+These rules apply to commands whose effect Semwright knows. Clicks and typing in an application
+follow the rows above instead: pressing **Delete** inside a program, or sending a form on a web
+page, is not a delete or a publish for these rules. "Never use" an application that has a driver
+covers the commands of that driver; clicks in its window follow the rows for other applications.
+"Never delete" refuses every command classed as destructive, which includes some that do not
+delete a file: `driver.blender.file.open`, for example, replaces what is open in Blender. Like
+every limit here, a negative rule covers only what goes through Semwright.
+
 Like the approval card, the window takes only real mouse clicks: a click another program sends or
 injects does nothing. Buttons wait a moment after the content changes, so a double click cannot
 confirm something you have not read. macOS and Linux have no permissions window yet.
