@@ -7,6 +7,8 @@ An Object is inside when every collection that holds it is one of the given ones
 made by the task. Anything made in this session after the document was opened belongs to the task.
 Everything else, including scene settings and data that nothing uses, is outside.
 """
+import contextlib
+
 from .semantic import MAX_NAME, SemanticError, _is_id, _targets_id, _text, _write_owner
 
 MAX_COLLECTIONS = 64
@@ -119,6 +121,8 @@ class Parts:
         self.bpy = bpy
         self.semantic = semantic
         self.opened = set()
+        self.asked = (None, set())
+        self.altered = set()
         # Whether structs of an RNA type can lead to an Object. One that others are based on can: a
         # collection of modifiers says nothing about what each kind of modifier holds.
         kinds = (getattr(getattr(bpy.types, name), "bl_rna", None) for name in dir(bpy.types))
@@ -128,6 +132,44 @@ class Parts:
     def document_opened(self):
         """Remember what the document holds now: none of it was made by this task."""
         self.opened = {item.session_uid for item in self.bpy.data.user_map()}
+        # The scenes that the changes since then can have altered. None when it is not known.
+        self.altered = set()
+
+    @contextlib.contextmanager
+    def running(self, command, args):
+        """Keep which scenes a command can alter while it runs. That is only known when it was the
+        last one asked about: a question alone, such as one the owner declined, alters nothing."""
+        before = self.semantic.generation
+        asked, scenes = self.asked
+        known = asked == (command, args) or command == "driver.blender.file.open"
+        if asked == (command, args) and self.altered is not None:
+            self.altered |= scenes
+        try:
+            yield
+        finally:
+            if not known and self.semantic.generation != before:
+                self.altered = None
+
+    def _showing(self, reached):
+        """The scenes that hold any of the reached items."""
+        return {
+            scene.session_uid for scene in self.bpy.data.scenes
+            if not reached.isdisjoint((scene, top := scene.collection, *top.children_recursive, *scene.objects))
+        }
+
+    def altered_scenes(self):
+        """The names of the scenes that can have changed, or None when that can be any of them."""
+        if self.altered is None:
+            return None
+        scenes = list(self.bpy.data.scenes)
+        found = {
+            scene for scene in scenes
+            if scene.session_uid in self.altered or self._created(scene) or any(map(self._created, scene.objects))
+        }
+        # A scene also shows the one set as its background.
+        while more := {scene for scene in scenes if scene.background_set in found} - found:
+            found |= more
+        return sorted(scene.name for scene in found)
 
     def _created(self, item):
         # An embedded one, such as the scene's own collection, is not listed on its own.
@@ -370,6 +412,7 @@ class Parts:
     def outside(self, command, args, collections):
         if not isinstance(command, str) or not isinstance(args, dict):
             raise SemanticError("InvalidArgument", "A command and its arguments are required")
+        self.asked = (None, set())
         given = self._given(collections)
         written = self._written(command, args)
         if written is None:
@@ -389,6 +432,7 @@ class Parts:
                 continue
             objects, others = self._reached(users, owner, keeps_place)
             reached |= objects | others
+        self.asked = ((command, args), self._showing(reached))
         outside = [item for item in reached if not self._inside(item, given)]
         # What the change writes itself comes first, then the Objects it reaches.
         direct = {*owners, *moved}

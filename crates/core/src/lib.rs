@@ -9,7 +9,7 @@ mod jobs;
 mod project_graph;
 pub mod project_policy;
 pub use desktop_hold::{DesktopHold, waits_for_person};
-pub use parts::{PART_OUTSIDE, PART_UNKNOWN};
+pub use parts::{PART_OUTSIDE, PART_UNKNOWN, SAVE_NOT_TRIED, SAVE_TOO_HEAVY};
 pub use project_graph::RebuildCatalogSnapshot;
 mod native_reads;
 mod operation_permits;
@@ -1056,6 +1056,10 @@ impl Broker {
     pub fn stop_session(&self, session: &str) {
         self.release_session(session);
         self.for_each_driver(|driver| driver.stop_user_session(session));
+    }
+    /// The same limit for applications that are still working although their session is over.
+    pub fn stop_ending_applications(&self) {
+        self.for_each_driver(|driver| driver.stop_ending_applications());
     }
     fn for_each_driver(&self, act: impl Fn(&semwright_driver_host::DriverProvider)) {
         if let Ok(catalog) = self.registry.read() {
