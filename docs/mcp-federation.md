@@ -317,7 +317,9 @@ The upstream must mount `<root>/<shadow_directory>` writable at `upstream_shadow
 have no other view of the workspace; in particular it must not see `<root>/<frozen_directory>`.
 The shadow directory holds only each plan's working copy. The pristine base, the frozen result,
 digest checks and read-backs live in the frozen directory, so a script cannot rewrite what its
-effect is compared with. Profiles must not share a tool or govern a tool another profile denies.
+effect is compared with. Both directories must exist before the first proposal: a plan's files are
+named after its plan id (`<plan_id>-base<suffix>`, `<plan_id>-work<suffix>`) inside them, because a
+file handoff creates no folder. Profiles must not share a tool or govern a tool another profile denies.
 No two shadow or frozen directories may be the same folder or lie one inside the other: names are
 compared without letter case, and the broker compares the real paths of the filesystem roots, so
 two grants that name one folder count as one. A document inside any shadow or frozen directory
@@ -350,7 +352,7 @@ size before and after, which only `governed.adopt` can apply.
   plan whose result is identical to its base is refused with `Conflict` before anyone is asked.
 - `governed.discard {plan_id}` forgets a plan. Shadow and frozen files are kept, about three
   copies of the document per proposal plus one per check; the broker has no delete primitive, so
-  the owner removes old plan directories by hand when no plan is open.
+  the owner removes old plan files by hand when no plan is open.
 
 `governed.apply` reports `route_fidelity: typed_after_shadow` and `governed.adopt` reports
 `opaque_adopt`. Plans live in broker memory, belong to the session that proposed them and are
