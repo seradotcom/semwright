@@ -86,6 +86,14 @@ making it. The broker uses it for tasks that were given a part of the file; see 
 of a document" in `docs/permissions.md`. It lives in `src/parts.py`. A new command that changes
 something without taking a reference has to be added there, or the owner is asked every time.
 
+`driver.blender.file.still_opens` says whether a file would still open after a save over it, without
+saving. The bridge writes a copy to its private folder and answers that it needs a second Blender;
+the session runner starts one with the same limits, which runs `src/opens_again.py` on the copy and,
+if that fails, on the file it would replace. It plays only the scenes that can have changed:
+`src/parts.py` keeps them from what each change was said to reach, and a change that nobody asked
+about counts for all of them. `src/still_opens.py` decides what to try and what the results mean.
+The broker asks this before a task that was given a part of the file saves over it.
+
 ## Typed GLB handoff
 
 `driver.blender.export.glb` is the supported game-asset handoff primitive. It exports exactly one
@@ -196,6 +204,28 @@ cancelled or takes too long does not close it: Blender finishes that command fir
 waits. If Blender still does not answer after five minutes, it is closed.
 
 Commands that change something run one at a time, so a long render makes the other clients wait.
+
+### Copies of unsaved work
+
+When Blender closes because its client ended, or after seven quiet days, and the scene has changes
+that nobody saved, Semwright first saves a copy of it in the `semwright-recovery` folder of the
+workspace, such as `semwright-recovery/scene-20261222-193005Z-4f1c.blend`. The file you were working
+on is never touched. The next `driver.blender.file.open` of a file with that name returns the newest
+copy as `recovery_copy` when it is newer than the file, and `driver.blender.introspect.summary` lists
+the last five as `recovery_copies`. What a plan replays, or a composition that went to its own file, is
+not unsaved work.
+
+Semwright never deletes a copy: remove the ones you do not need. Once the folder holds 2 GiB, no more
+copies are written until you do, and the summary says so in `recovery_full`. The folder tells Git to
+ignore the copies and Godot not to import them. A copy has no record of its own in the audit log.
+
+A command that makes a new file (a copy, a render or an export) is refused while the disk has less
+than 2 GB free, so that one task cannot fill it. That space is kept for saves over a file that exists
+and for these copies.
+
+There is no copy when Blender crashes, when it does not answer for five minutes, when the client asks
+to close it, when it is still working ten seconds after the owner stopped all work, when the copy
+cannot be written, or when the broker or the computer stops first. Save important work as you go.
 
 ## Isolation
 

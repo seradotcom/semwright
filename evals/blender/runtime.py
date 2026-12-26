@@ -31,6 +31,7 @@ RUNTIME_FILES = {
     "semantic.py": DRIVER_SRC / "semantic.py",
     "operations.py": DRIVER_SRC / "operations.py",
     "parts.py": DRIVER_SRC / "parts.py",
+    "still_opens.py": DRIVER_SRC / "still_opens.py",
     "authoring_native.py": DRIVER_SRC / "authoring_native.py",
 }
 MAX_FRAME = 1_048_576

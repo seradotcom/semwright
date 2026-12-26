@@ -116,7 +116,8 @@ app is never interrupted and a keystroke can never answer it.
   session permissions. It also ends an active [unattended run](unattended.md): changes stay
   refused until the owner closes it. Open applications stay open, such as the agent's Blender,
   until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
-  its unsaved changes are lost; its next command says so. A stop does not undo what was already
+  its unsaved changes are lost; its next command says so. The same goes for one whose chat ended
+  while it was working. A stop does not undo what was already
   written. The chat can go on, but it has to ask for every session permission again. It stays in
   its project, with the rules remembered there and any limit it works under. A pause set from the
   menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,
@@ -733,6 +734,15 @@ agent may set one for itself; it can only drop places from it afterwards, also a
 work. If the server cannot set the part, it runs nothing. `permissions.check` reports these changes
 as `unknown`, because what they reach is only known when they run.
 `driver.blender.semantic.outside` answers it for Blender without making the change.
+
+In Blender, a change can stay inside the part and still take the project from everybody: a scene
+that saves in a second can be too heavy for any Blender to open. So before a task with a part saves
+over a file, a second Blender with the same limits opens a copy and plays the scenes that the task
+can have changed, which takes about a second for an ordinary scene. If it cannot in 25 seconds, you
+are asked before the file is replaced; in an unattended run nothing is saved. A scene that was
+already too much for that Blender without the change cannot be compared, so each save of it asks.
+The check looks at some frames of a scene, not at every one, so it cannot catch
+every case. `driver.blender.file.still_opens` answers it without saving.
 
 A part holds the session that has it and nothing else. Another client, a session without a part,
 or a program that the agent can run outside Semwright is not limited by it, so give every task that
