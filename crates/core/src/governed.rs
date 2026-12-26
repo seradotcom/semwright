@@ -171,8 +171,10 @@ struct GovernedPlan {
     session: String,
     profile: String,
     document: String,
-    /// Frozen directory of this plan; the upstream cannot write it.
-    directory: String,
+    /// Start of every frozen file name of this plan, `<frozen_directory>/<plan id>`; the upstream
+    /// cannot write there. Plan files sit in the configured folders themselves, because a file
+    /// handoff writes into an existing folder and creates none.
+    prefix: String,
     base_sha256: String,
     target_sha256: String,
     digest: String,
@@ -185,7 +187,7 @@ struct GovernedPlan {
 impl GovernedPlan {
     /// The frozen copy that adoption puts in place of the real file.
     fn target(&self, profile: &GovernedProfileConfig) -> String {
-        format!("{}/target{}", self.directory, profile.document_suffix)
+        format!("{}-target{}", self.prefix, profile.document_suffix)
     }
 }
 
@@ -454,8 +456,8 @@ impl GovernedController {
         cancellation: &CancellationToken,
     ) -> Result<()> {
         let check = format!(
-            "{}/check-{}{}",
-            plan.directory,
+            "{}-check-{}{}",
+            plan.prefix,
             unique_id(),
             profile.document_suffix
         );
@@ -505,10 +507,10 @@ impl GovernedController {
             }
         }
         let plan_id = unique_id();
-        let directory = format!("{}/{plan_id}", profile.frozen_directory);
-        let base = format!("{directory}/base{suffix}");
-        let target = format!("{directory}/target{suffix}");
-        let work = format!("{}/{plan_id}/work{suffix}", profile.shadow_directory);
+        let prefix = format!("{}/{plan_id}", profile.frozen_directory);
+        let base = format!("{prefix}-base{suffix}");
+        let target = format!("{prefix}-target{suffix}");
+        let work = format!("{}/{plan_id}-work{suffix}", profile.shadow_directory);
         let base_copy = self
             .handoff(
                 executor,
@@ -535,7 +537,7 @@ impl GovernedController {
         tool_args.insert(
             profile.path_argument.clone(),
             json!(format!(
-                "{}/{plan_id}/work{suffix}",
+                "{}/{plan_id}-work{suffix}",
                 profile.upstream_shadow_directory
             )),
         );
@@ -579,7 +581,7 @@ impl GovernedController {
                 // wrote the frozen inputs while the driver read them voids the proposal.
                 for (path, expected) in [(&base, &base_copy.sha256), (&target, &target_copy.sha256)]
                 {
-                    let check = format!("{directory}/check-{}{suffix}", unique_id());
+                    let check = format!("{prefix}-check-{}{suffix}", unique_id());
                     self.handoff(
                         executor,
                         profile,
@@ -668,7 +670,7 @@ impl GovernedController {
                 session: session.into(),
                 profile: profile.name.clone(),
                 document,
-                directory,
+                prefix,
                 base_sha256: base_copy.sha256,
                 target_sha256: target_copy.sha256,
                 digest,
@@ -863,7 +865,7 @@ impl GovernedController {
         .await?;
         // Reading the real file back proves the adopted bytes are what persisted.
         let suffix = &profile.document_suffix;
-        let readback = format!("{}/adopted-{}{suffix}", plan.directory, unique_id());
+        let readback = format!("{}-adopted-{}{suffix}", plan.prefix, unique_id());
         let verified = match self
             .handoff(
                 executor,
@@ -1128,6 +1130,168 @@ mod tests {
         }
     }
 
+    /// The real file handoff on a temporary folder. The upstream tools and the Blender adapter
+    /// read and write the same folder; replacing a file carries the fingerprint the broker hands
+    /// over once the owner approved, as the broker does.
+    struct Disk {
+        root: PathBuf,
+        handoff: semwright_backends::artifact::ArtifactHandoff,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Disk {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            // Roots are pinned by their real path: the temporary folder may sit behind a link.
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            #[cfg(windows)]
+            let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+            // The owner sets up each profile's folders once; plans create nothing else.
+            for folder in [
+                "semwright-shadow",
+                "semwright-frozen",
+                "notes-shadow",
+                "notes-frozen",
+            ] {
+                std::fs::create_dir(root.join(folder)).unwrap();
+            }
+            std::fs::write(root.join("scene.blend"), b"BLENDER-base").unwrap();
+            std::fs::create_dir(root.join("notes")).unwrap();
+            std::fs::write(root.join("notes/todo.txt"), b"first draft").unwrap();
+            let grants = [semwright_policy::FilesystemGrant {
+                name: "workspace".into(),
+                path: root.clone(),
+                read: true,
+                write: true,
+            }];
+            let handoff = semwright_backends::artifact::ArtifactHandoff::new(&grants).unwrap();
+            Self {
+                root,
+                handoff,
+                _dir: dir,
+            }
+        }
+        fn read(&self, path: &str) -> Vec<u8> {
+            std::fs::read(self.root.join(path)).unwrap()
+        }
+        fn upstream(&self, path: &str, mount: &str, folder: &str, bytes: &[u8]) -> Result<Value> {
+            let local = path.replacen(mount, folder, 1);
+            std::fs::write(self.root.join(local), bytes).unwrap();
+            Ok(json!({"stdout": "ok"}))
+        }
+    }
+
+    #[async_trait]
+    impl Executor for Disk {
+        fn describe(&self, _: &str) -> Result<CommandDescriptor> {
+            Err(Error::new(ErrorCode::Unsupported, "not used"))
+        }
+        async fn execute(&self, request: ExecuteRequest, _: CancellationToken) -> Result<Value> {
+            use semwright_backend_api::Backend;
+            let context = semwright_backend_api::Context {
+                session: "s1".into(),
+                request_id: unique_id(),
+                cancellation: CancellationToken::new(),
+            };
+            let mut args = request.args;
+            match request.command.as_str() {
+                HANDOFF => {
+                    if let Some(existing) =
+                        self.handoff.existing_file(&context, HANDOFF, &args).await?
+                    {
+                        args["_replace"] = json!(existing.fingerprint);
+                    }
+                    self.handoff.execute(&context, HANDOFF, &args).await
+                }
+                "mcp.blender.run" => self.upstream(
+                    args["blend_file"].as_str().unwrap(),
+                    "/workspace/shadow",
+                    "semwright-shadow",
+                    b"BLENDER-target",
+                ),
+                "mcp.notes.run" => self.upstream(
+                    args["file"].as_str().unwrap(),
+                    "/workspace/notes",
+                    "notes-shadow",
+                    b"second draft",
+                ),
+                EFFECT_PLAN => {
+                    // The adapter reads both plan inputs from the frozen folder.
+                    for side in ["base", "target"] {
+                        std::fs::metadata(self.root.join(args[side].as_str().unwrap())).unwrap();
+                    }
+                    Ok(typed_plan())
+                }
+                EFFECT_APPLY => {
+                    std::fs::write(self.root.join(args["path"].as_str().unwrap()), b"applied")
+                        .unwrap();
+                    Ok(json!({"applied": 1, "verified": true, "persisted": true}))
+                }
+                other => Err(Error::new(ErrorCode::Unsupported, other.to_owned())),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_profile_proposes_applies_and_adopts_with_real_files() {
+        let governed = controller();
+        // Blender, typed: propose, then apply on the real file.
+        let disk = Disk::new();
+        let proposal = governed
+            .propose(&disk, "s1", &blend_args(), CancellationToken::new())
+            .await
+            .unwrap();
+        let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
+        let applied = governed
+            .apply(&disk, "s1", &args, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(applied["persisted"], true);
+        assert_eq!(disk.read("scene.blend"), b"applied");
+        // Blender, adopted: the frozen result replaces the real file.
+        let disk = Disk::new();
+        let proposal = governed
+            .propose(&disk, "s1", &blend_args(), CancellationToken::new())
+            .await
+            .unwrap();
+        let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
+        let adopted = governed
+            .adopt(&disk, "s1", &args, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(adopted["verified"], true);
+        assert_eq!(disk.read("scene.blend"), b"BLENDER-target");
+        // A profile without an adapter: the whole document is adopted.
+        let disk = Disk::new();
+        let proposal = governed
+            .propose(
+                &disk,
+                "s1",
+                &json!({"profile": "notes", "document": "notes/todo.txt", "code": "edit()"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
+        let adopted = governed
+            .adopt(&disk, "s1", &args, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(adopted["verified"], true);
+        assert_eq!(disk.read("notes/todo.txt"), b"second draft");
+        // Plan files sit in the profile's own folders, never in a new one.
+        for folder in [
+            "semwright-shadow",
+            "semwright-frozen",
+            "notes-shadow",
+            "notes-frozen",
+        ] {
+            for entry in std::fs::read_dir(disk.root.join(folder)).unwrap() {
+                assert!(entry.unwrap().file_type().unwrap().is_file(), "{folder}");
+            }
+        }
+    }
+
     fn typed_plan() -> Value {
         json!({
             "rounds": 1,
@@ -1302,7 +1466,7 @@ mod tests {
     async fn governed_folders_are_never_documents() {
         let governed = controller();
         let fake = Fake::new(typed_plan());
-        for document in ["semwright-frozen/p/base.blend", "Notes-Shadow/p/work.blend"] {
+        for document in ["semwright-frozen/p-base.blend", "Notes-Shadow/p-work.blend"] {
             let refused = governed
                 .propose(
                     &fake,
@@ -1355,11 +1519,11 @@ mod tests {
         let id = proposal["plan_id"].as_str().unwrap();
         assert_eq!(
             calls[2].1["blend_file"],
-            format!("/workspace/shadow/{id}/work.blend")
+            format!("/workspace/shadow/{id}-work.blend")
         );
         assert_eq!(
             calls[4].1,
-            json!({"base": format!("semwright-frozen/{id}/base.blend"), "target": format!("semwright-frozen/{id}/target.blend")})
+            json!({"base": format!("semwright-frozen/{id}-base.blend"), "target": format!("semwright-frozen/{id}-target.blend")})
         );
         // Nothing the plan reads, checks or adopts is under the upstream's mount.
         for (command, args) in &calls {
@@ -1367,7 +1531,7 @@ mod tests {
                 let destination = args["destination_path"].as_str().unwrap();
                 assert!(
                     destination.starts_with("semwright-frozen/")
-                        || destination == format!("semwright-shadow/{id}/work.blend"),
+                        || destination == format!("semwright-shadow/{id}-work.blend"),
                     "{destination}"
                 );
             }
@@ -1387,7 +1551,7 @@ mod tests {
         let proposal = propose(&governed, &fake).await;
         let id = proposal["plan_id"].as_str().unwrap();
         assert_eq!(
-            fake.file(&format!("semwright-frozen/{id}/base.blend"))
+            fake.file(&format!("semwright-frozen/{id}-base.blend"))
                 .unwrap(),
             b"BLENDER-base"
         );
@@ -1395,7 +1559,7 @@ mod tests {
         let (_, plan_args) = calls.iter().find(|(c, _)| c == EFFECT_PLAN).unwrap();
         assert_eq!(
             plan_args["base"],
-            format!("semwright-frozen/{id}/base.blend")
+            format!("semwright-frozen/{id}-base.blend")
         );
         assert_eq!(
             proposal["base_sha256"],
@@ -1573,7 +1737,7 @@ mod tests {
         let id = proposal["plan_id"].as_str().unwrap().to_owned();
         // A late upstream write to the working copy must not reach the real file.
         fake.files.lock().unwrap().insert(
-            format!("semwright-shadow/{id}/work.blend"),
+            format!("semwright-shadow/{id}-work.blend"),
             b"late".to_vec(),
         );
         let args = json!({"plan_id": id, "plan_digest": proposal["plan_digest"]});
@@ -1650,7 +1814,7 @@ mod tests {
                 .all(|(c, _)| c == HANDOFF || c == "mcp.notes.run")
         );
         let (_, upstream) = calls.iter().find(|(c, _)| c == "mcp.notes.run").unwrap();
-        assert_eq!(upstream["file"], format!("/workspace/notes/{id}/work.txt"));
+        assert_eq!(upstream["file"], format!("/workspace/notes/{id}-work.txt"));
         assert_eq!(fake.file("notes/todo.txt").unwrap(), b"first draft");
         assert_eq!(proposal["typed"], json!([]));
         assert_eq!(proposal["fully_typed"], false);
