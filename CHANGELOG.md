@@ -2,6 +2,174 @@
 
 ## Unreleased
 
+## 1.1.0
+
+### Fixes for lost work
+
+These problems are also in 1.0.0, where a session could lose changes that nobody had saved yet.
+Update to 1.1.0 if you use Semwright with Blender or let it replace files.
+
+- Blender: a new file (a copy, a render or an export) is refused when the disk has less than 2 GB
+  left, so that one task cannot fill it and leave everybody else without room to save. Saving over a
+  file that already exists still works.
+- Blender: when a client ends with changes that nobody saved, Semwright saves a copy of the scene in
+  the `semwright-recovery` folder of the workspace. The next session that opens that file hears about
+  it. See "Copies of unsaved work" in `crates/driver-blender/README.md`.
+- Blender: when a task with a part saves a scene that got too heavy to open again, the owner is asked
+  before the file is replaced. A second Blender with the same limits tries a copy first. New
+  read-only command `driver.blender.file.still_opens`.
+- Blender: a save no longer works the scene out first. A scene that is too heavy for that could close
+  Blender during the save, with the unsaved work in it.
+- `filesystem.write` and `artifact.handoff` ask before replacing a file that already exists, also
+  when `confirm_mutations=false`. The question says that the current contents will be lost.
+  Creating a file and rewriting one the same session wrote stay as they were. An approval covers
+  only the contents that were there when it was asked: a file saved in the meantime is kept, and
+  one too large to compare (64 MiB) is not replaced. See "Replacing a file that already exists" in
+  `docs/permissions.md`.
+  Automation that overwrites files made elsewhere now needs an answer, or a new file name.
+- Blender: asking for something that does not exist, such as a mistyped property, object or file name,
+  no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
+  every unsaved change in it was lost.
+
+### Other changes
+
+- On Windows, approval questions appear as a card in the center of the screen, movable with the
+  mouse, that never takes focus. The card says in a plain sentence what the agent wants to do and
+  in which program, keeps the exact request under **Details**, warns about risky actions and
+  follows the light, dark or high-contrast setting. Questions wait in a queue (the card shows how many) instead of
+  opening several windows, and only a real mouse click can answer: synthetic input, posted messages
+  and accessibility Invoke cannot. A notification area icon shows whether the agent is working,
+  waiting or paused, with **Pause agent** and **Stop all agent work**; **Ctrl+Alt+Shift+S** also
+  stops. Stop declines every question, cancels every request, ends an unattended run and revokes
+  every session permission. Open applications keep their unsaved changes; one that is still running a
+  command has 10 seconds to finish before it is closed. While the person types or clicks,
+  desktop-control requests (`input`, `pointer`, `window`, `ui` changes) wait until three seconds
+  after the last input, also when they were just approved. See
+  the approval card (`docs/permissions.md`).
+- Blender: an effect plan no longer looks complete when it could not see a change. Custom
+  properties, nested ones included, and text datablocks are now read (texts by content only, so a
+  change to one is never typed). Every read that fails, value that cannot be represented, budget
+  that runs out and data root the snapshot does not read makes the snapshot incomplete, and the
+  plan's `coverage` entry names each gap and where it is, up to 16. Before, these were skipped
+  silently and a plan could report `fully_typed` with nothing opaque. `effect.apply` names the
+  first gap when it refuses a file it cannot read completely. Every plan also lists in
+  `not_observed` the data no snapshot reads by design. Vertex group weights, the bytes of files
+  packed into the .blend, and custom properties named like one of Blender's own
+  (`obj["location"]`, and on Blender 5 also like an add-on's, `scene["cycles"]`) are now read too.
+  The snapshot schema is now `blender-semantic-state/v2`.
+- Blender: mesh attributes are looked up by name right before they are read, and a name that
+  cannot be read is reported as a gap instead of failing the whole snapshot. Reading a file that
+  Blender 4.5 had saved again could fail with a UTF-8 decode error on an attribute name; it no
+  longer does. Custom normals are now read.
+- Blender: when `effect.apply` saves a file and it reads differently after reopening,
+  `changed_on_save` names the datablocks that changed.
+- Blender: when a file cannot be opened or saved, for example because it is damaged or the disk is
+  full, the answer says so and that nothing changed, instead of a redacted `BackendFailed`.
+- Blender: a file that opened although Blender reported a problem in it, for example a damaged file
+  it links to, is no longer answered as a failure. The answer says that it is open, with a warning.
+- Blender: `blender.material.assign` and `driver.blender.material.assign` change only the Object they
+  name. Before, Objects sharing its data got the material too, data linked from another file could
+  be written, and an Object holding its own material kept it although the command reported a change.
+  To change all users of shared data, assign the material to each Object, or use
+  `driver.blender.semantic.relation.set` with `allow_shared: true`.
+- Blender: opening and saving a file keeps its window layout, what its editors show and the view
+  layer that was active. Before, a save replaced the layout with the default one, and at the next
+  save, also from Blender itself, every text, image or mask that only an editor was using was lost.
+- Blender: new command `blender.file.save_current` saves the scene to the file it came from, and
+  refuses when somebody else changed that file. It always keeps the version from before the session
+  in `.blend1`, also when Blender is set to keep none.
+- Blender: opening a file and saving it back no longer ask every time in the driver's own Blender,
+  which belongs to one session: a permission for the task covers `driver.blender.file.open` and
+  `driver.blender.file.save_current`. In the Blender of the user, `blender.file.open`,
+  `blender.file.save_current` and `blender.file.save` still ask every time.
+- Blender: the question for a save with `replace: true` says that anything others saved in the file
+  will be lost.
+- The question before `driver.blender.effect.apply` changes a file now lists the changes by
+  datablock, with each property and the value it gets, instead of the raw operation list and two
+  state digests. The question before `governed.adopt` lists them the same way when they
+  fit. An operation the list cannot show faithfully, or two opposite changes whose order decides
+  the result, makes the question show the raw arguments.
+- `semwright godot connect <project folder>` connects an existing Godot 4 project in one command:
+  it finds Godot, installs and turns on the add-on, pairs the editor without environment variables,
+  starts Semwright, opens the editor and ends with a read-only scan. `semwright godot disconnect`
+  gives the project back as it was. `detect`, `open` and `status` complete it. The add-on now loads
+  in Godot 4.4, 4.5 and 4.6 too. See `docs/godot.md`.
+- `policy.driver_only` names filesystem grants that only application drivers may use. Generic file
+  commands cannot read or write them, so they cannot go around a driver's protection rules. The
+  broker refuses a configuration in which another grant overlaps one of them.
+- An application driver that cannot start no longer stops the broker. The broker runs without it and
+  says why. A `driver_only` folder that was moved or deleted only turns off the drivers that need it.
+- When an MCP client starts the broker and it stops because of its configuration, the client now shows
+  the reason and the path of the log. Before, it only said that the broker did not answer in time.
+- Godot: `node.rename`, `node.reparent` and `node.remove` go through once the scripts that name the
+  node have the new path. Before, they were still refused. Nodes that a script names through another
+  one, as in `box.get_node("Title")`, are found too.
+- Godot: `script.write` can change a script that declares a `class_name`. Before, it was always
+  rejected.
+- Godot: `scene.save` with `save_external_resources: false` saves through the editor. Before, Godot
+  took the file for changed by another program and offered to reload the scene, which drops all work
+  not saved yet. It is refused while a script or shader has unsaved changes in Godot's own editor,
+  because Godot would write that too.
+- Godot: saving a scene no longer erases its settings for nodes that a scene or model it uses lost,
+  for example when a model was exported again. `scene.save` and `editor.run.start` are refused and
+  name the nodes, and `scene.open`, `scene.reload` and `asset.reimport` report them.
+  `scene.save.drop_lost` accepts the loss and always needs approval.
+- Godot: `scene.save` with `save_external_resources: false` works in scenes that hold instances or
+  inherit another scene. Before, it answered `Unsupported`.
+- Godot: `scene.save` fails when Godot could not write the scene file, for example because it is locked.
+  Before, it reported success.
+- Video: films too long to keep every decoded frame can now be rendered and checked. The report
+  has a digest for every frame and keeps 16 of them as pictures, spread from the first to the last.
+- Windows: the video-only render, the one whose result is checked frame by frame, now starts and
+  can be read back with current FFmpeg versions. Before, it stopped while preparing its folders.
+- After the owner declines three questions of a session in a row, that session cannot open more for a
+  minute, and longer after every further refusal, up to 30 minutes. Work that needs no approval and
+  other sessions go on, and one approval ends it. See `docs/permissions.md`.
+- Pausing the agent, or using the keyboard or mouse, now also holds back the steps of recipes and
+  workflows that are already running, and an action that was just approved. Reads and driver
+  operations keep running during the wait. An action whose permission ended meanwhile is refused.
+- The permissions window can turn on negative rules ("never delete", "never run code", "never use
+  this application" and others) for commands whose effect Semwright knows. Nothing overrides them:
+  not a remembered rule, a permission or an approval. Clicks and typing in an application follow
+  the other rows of the window.
+- The permissions window lists programs without a driver that a project's operations reached
+  and can give each one its own rows: looking can be allowed, asked about or denied; changes can
+  only ask or be denied. See the permissions window (`docs/permissions.md`).
+- On Windows, **Permissions…** in the tray menu opens a window to review and change each
+  project's permissions: policy rows, remembered rules with their last use (unused for 30 days
+  is marked for review), suspend, resume and revoke, and changes that wait for confirmation.
+  Edits apply only on **Save**, and only real mouse clicks count. What is saved is what the
+  window showed: if the project changed meanwhile, it asks to look again. **Set up permissions** on the
+  first-run card opens it on the new project. See
+  the permissions window (`docs/permissions.md`).
+- On Windows, `pointer.click` is refused when the pointer is not where the same session left it, and
+  when it would need a question on the card, because the person's mouse moves the pointer. Use
+  `pointer.click_at`, which carries its position.
+- The approval card can keep a decision for a project. For an ordinary typed driver operation it
+  shows the exact rule that would be kept, with its guarantee label, and offers **Approve for
+  this task** (until the session ends) and **Remember for this project** (saved in the project's
+  policy). A new project asks once: **Start working** applies the starting policy, **Set up
+  permissions** saves it as a proposal to confirm first. Permissions documentation now states
+  what each guarantee label covers and that limits apply only to operations that go through
+  Semwright. See project permissions (`docs/permissions.md`).
+- CI: draft pull requests run a short set of checks, and the full set runs when a pull request is
+  marked ready. A new push cancels the checks of the previous one, and the patched Windows Node
+  runtime is built once on `main` and reused.
+- The audit no longer forgets a change because many other requests came after it. Records of
+  operations that may have changed something, or that a person was asked about, are kept for at
+  least 30 days in `kept-*.jsonl`, apart from the journal that rotates by size.
+  `semwright audit tail --changes` shows only those. If they ever fill 1 GiB, Semwright refuses
+  further changes until the owner moves them away; reading, stopping and giving up a permission
+  go on. Records now name the risk class of the operation.
+- Approval questions name the Blender object, material or light that a command changes. Before, a
+  command that works by reference showed only the encoded reference, so nobody could tell what it
+  was about to change.
+- A task can be given part of a document: some collections of a Blender file, some cells of a
+  LibreOffice spreadsheet, or a node of a Godot scene. With `semwright-mcp --part blender=Attic`, or
+  `permissions.part.use`, a change that reaches anything else asks the owner first and names it,
+  whatever the policy or an earlier permission would allow. So does a change that cannot be placed,
+  such as one through the application's window, a built-in `blender.*` command or an imported tool.
+  New read-only command `driver.blender.semantic.outside`. See `docs/permissions.md`.
 - Any app that ships an MCP server reached by URL can sit behind Semwright in one step:
   `semwright mcp connect <url>` adds it, shows its tools with a suggested risk for each, and with
   your consent grants Semwright permission to use it. `semwright mcp import` finds such servers in
@@ -17,9 +185,6 @@
   the tool's name, title, description, schemas and annotations, so a tool whose definition changes
   asks every time again. Server annotations only produce suggestions and never lower risk on their
   own.
-- Blender: asking for something that does not exist, such as a mistyped property, object or file name,
-  no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
-  every unsaved change in it was lost.
 - Blender: the shared data guard now covers every property, name and custom property that Blender
   keeps in shared data, also when an Object shows it as its own. Before, some of those changes reached
   the other objects without the refusal. `semantic.rename`, `semantic.custom.set` and
@@ -371,9 +536,6 @@
   change, and memory keeps the driver's own bound: private writable memory of each process on
   Linux, where shared memory and temporary files are not covered, and committed memory of the
   whole process tree on Windows.
-
-## 1.1.0
-
 - Install with one command from `https://semwright.com/install.sh` (Linux and macOS) or
   `https://semwright.com/install.ps1` (Windows). Both scripts are also release assets listed in
   `SHA256SUMS`.
