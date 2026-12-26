@@ -723,10 +723,10 @@ fn retain_original_host_custody_from_inputs(
             "native_input":from_internal(planned_input.json())?,
             "color_observation":from_internal(planned_report.json())?,
             "video":from_internal(planned_video.json())?,
-            "decoded_frame_count":bound.request.frames,
+            "decoded_frame_count":bound.retained_frame_count,
             "decoded_frame_prefix":format!("{}.decoded-",original.output_path),
             "decoded_frame_suffix":".png", "decoded_frame_index_width":6,
-            "frame_descriptors":"original_observation.frames"
+            "frame_descriptors":bound.retained_frame_descriptors
         },
         "final_video_commit_observed":false, "native_execution_retried":false
     });
@@ -915,6 +915,10 @@ struct BoundHostObservation {
     report: Vec<u8>,
     video_sha256: String,
     video_bytes: u64,
+    /// Decoded PNGs published beside the video, and the report field that
+    /// describes them: a long film keeps a sample of its frames.
+    retained_frame_count: u64,
+    retained_frame_descriptors: &'static str,
 }
 
 #[cfg(test)]
@@ -961,11 +965,18 @@ fn bind_host_native_observation_from_inputs(
     let video_bytes = doc["artifact"]["bytes"]
         .as_u64()
         .ok_or_else(host_render_protocol_error)?;
+    let (retained_frame_count, retained_frame_descriptors) = match doc["sampled_frames"].as_array()
+    {
+        Some(samples) => (samples.len() as u64, "original_observation.sampled_frames"),
+        None => (request.frames, "original_observation.frames"),
+    };
     Ok(BoundHostObservation {
         request,
         report,
         video_sha256,
         video_bytes,
+        retained_frame_count,
+        retained_frame_descriptors,
     })
 }
 
@@ -3198,6 +3209,10 @@ mod host_native_observation_tests {
     use serde_json::json;
 
     fn original_request_fixture() -> (PrivateDir, Root, Vec<u8>) {
+        original_request_fixture_with_frames(1)
+    }
+
+    fn original_request_fixture_with_frames(frames: u64) -> (PrivateDir, Root, Vec<u8>) {
         let directory = PrivateDir::new(std::path::Path::new("/tmp")).unwrap();
         let work = Root::open(directory.path(), true, true).unwrap();
         let xml = b"<mlt>one</mlt>";
@@ -3209,7 +3224,7 @@ mod host_native_observation_tests {
             "schema":"semwright.mlt-native-observation-request/1",
             "output_path":"fixture.mkv", "project_sha256":sha256(xml),
             "project_bytes":xml.len(), "width":16, "height":16,
-            "fps_num":30, "fps_den":1, "frames":1,
+            "fps_num":30, "fps_den":1, "frames":frames,
             "staged_sources":[{"root":"media","path":"source.bin",
                 "sha256":sha256(source),"bytes":source.len(),"staged_name":staged}]
         }))
@@ -3249,7 +3264,15 @@ mod host_native_observation_tests {
                 .clone(),
             );
         }
-        let raw = serde_json::to_vec(&json!({"streams":[stream],"frames":[frame],
+        let count = request.frames;
+        let frames = (0..count)
+            .map(|index| {
+                let mut frame = frame.clone();
+                frame["pts"] = json!((index * 1000 + 15) / 30);
+                frame
+            })
+            .collect::<Vec<_>>();
+        let raw = serde_json::to_vec(&json!({"streams":[stream],"frames":frames,
             "program_version":{"version":"fixture-only-no-native-execution"},
             "library_versions":[{"name":"libavcodec","major":60,"minor":31,"micro":102}]
         }))
@@ -3259,31 +3282,41 @@ mod host_native_observation_tests {
             &raw,
             16,
             16,
-            1,
+            count,
             30,
             1,
         )
         .unwrap();
+        let frame_rgba_sha256 = (0..count)
+            .map(|index| match png {
+                Some(png) => {
+                    color::inspect_decoded_png(png, index, 16, 16)
+                        .unwrap()
+                        .rgba_sha256
+                }
+                None => format!("{:064x}", index + 1),
+            })
+            .collect::<Vec<_>>();
         let samples = if let Some(png) = png {
             let actual = color::inspect_decoded_png(png, 0, 16, 16).unwrap();
             work.write_new("scratch", &actual.file, png).unwrap();
             vec![actual]
         } else {
-            vec![color::DecodedPng {
-                file: "decoded-000000.png".into(),
-                bytes: 100,
-                sha256: sha256(&[0u8; 100]),
-                rgba_sha256: "b".repeat(64),
-                alpha_min: 255,
-                alpha_max: 255,
-            }]
+            color::retained_frame_indices(16, 16, count)
+                .into_iter()
+                .map(|index| color::DecodedPng {
+                    file: format!("decoded-{index:06}.png"),
+                    bytes: 100,
+                    sha256: sha256(&[0u8; 100]),
+                    rgba_sha256: frame_rgba_sha256[index as usize].clone(),
+                    alpha_min: 255,
+                    alpha_max: 255,
+                })
+                .collect()
         };
         let retained_png_bytes: u64 = samples.iter().map(|frame| frame.bytes).sum();
-        let frame_rgba_sha256 = samples
-            .iter()
-            .map(|frame| frame.rgba_sha256.clone())
-            .collect::<Vec<_>>();
-        let rgba_roster_sha256 = color::rgba_roster_digest(&samples).unwrap();
+        let rgba_roster_sha256 =
+            color::rgba_sequence_digest(frame_rgba_sha256.iter().map(String::as_str)).unwrap();
         let observed = semwright_mlt_video::runtime::EncodedFramesObservation {
             video_sha256: "c".repeat(64),
             video_bytes: 256,
@@ -3602,6 +3635,34 @@ mod host_native_observation_tests {
             assert!(value.get(forbidden).is_none());
         }
         assert!(!output.exists("fixture.mkv").unwrap());
+    }
+    #[test]
+    fn host_custody_of_a_long_film_describes_its_sampled_frames() {
+        // 480 frames is the longest small film that keeps every decoded frame.
+        for (frames, count, descriptors) in [
+            (480, 480, "original_observation.frames"),
+            (481, 16, "original_observation.sampled_frames"),
+        ] {
+            let (_work_directory, work, request) = original_request_fixture_with_frames(frames);
+            let (report, descriptor) = complete_report_fixture(&work, &request);
+            let stdout = custody_terminal(&request, &descriptor);
+            let output_directory = PrivateDir::new(std::path::Path::new("/tmp")).unwrap();
+            let output = Root::open(output_directory.path(), true, true).unwrap();
+            let retained = retain_fixture_custody(&work, &output, &request, &stdout).unwrap();
+            let raw = output
+                .read(&retained.path, NATIVE_HOST_CUSTODY_LIMIT)
+                .unwrap();
+            let plan = serde_json::from_slice::<Value>(&raw).unwrap()["publication_plan"].clone();
+            assert_eq!(plan["decoded_frame_count"], count);
+            assert_eq!(plan["frame_descriptors"], descriptors);
+            // The named field exists in the report and describes each kept file.
+            let report: Value = serde_json::from_slice(&report).unwrap();
+            let field = descriptors.strip_prefix("original_observation.").unwrap();
+            let described = report[field].as_array().unwrap();
+            assert_eq!(described.len(), count);
+            assert!(described.iter().all(|frame| frame["file"].is_string()));
+            assert_eq!(report["frame_count"], frames);
+        }
     }
     #[test]
     fn host_custody_rejects_substituted_request_or_terminal_before_writes() {

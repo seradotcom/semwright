@@ -18,6 +18,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/long_film.rs"]
+mod long_film;
+
 fn digest(path: &Path) -> String {
     hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
 }
@@ -424,6 +427,35 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         status.success(),
         "failed to create the 1080p H.264 input fixture"
     );
+    let status = std::process::Command::new(bin.join("ffmpeg.exe"))
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000",
+            "-map",
+            "0:v",
+            "-frames:v",
+            "500",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(media.path().join("long-source.mkv"))
+        .args(["-map", "1:a", "-t", "20", "-ac", "2"])
+        .arg(media.path().join("long-sine.wav"))
+        .status()
+        .expect("run bundle ffmpeg");
+    assert!(status.success(), "failed to create the long input fixture");
     let executable = binary.path().join("semwright-mlt-video-driver.exe");
     std::fs::copy(
         PathBuf::from(env!("CARGO_BIN_EXE_semwright-mlt-video-driver")),
@@ -510,6 +542,27 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
     assert_eq!(lossless["media"]["height"], 90);
     assert!(output.path().join("windows-lossless.mkv").is_file());
 
+    let long = build(
+        &provider,
+        &caps,
+        (160, 90, 25),
+        ("long-source.mkv", "long-sine.wav"),
+        500,
+        "Long Main",
+    )
+    .await;
+    let long_film = render(
+        &provider,
+        &caps,
+        &long,
+        "lossless-video-only",
+        "windows-long.mkv",
+    )
+    .await;
+    assert_eq!(long_film["media"]["audio"], false);
+    assert_eq!(long_film["media"]["frames"], 500);
+    long_film::check(output.path(), "windows-long.mkv", 500);
+
     let full_hd = build(
         &provider,
         &caps,
@@ -537,7 +590,8 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         std::fs::write(
             evidence.join("windows-results.json"),
             serde_json::to_vec_pretty(
-                &json!({"doctor":doctor,"lossless":lossless,"delivery":delivery}),
+                &json!({"doctor":doctor,"lossless":lossless,"long_film":long_film,
+                    "delivery":delivery}),
             )
             .unwrap(),
         )
