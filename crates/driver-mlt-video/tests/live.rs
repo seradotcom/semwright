@@ -1242,6 +1242,8 @@ fn audio_live_command(
             "fixture-motion-frames",
             "fixture-caption-overlay",
             "fixture-caption-audio",
+            "fixture-caption-film-source",
+            "fixture-caption-film-master",
             "fixture-aac-tail-31ffv1",
             "fixture-aac-tail-distinct-stereo",
             "oracle-video-only-ffprobe",
