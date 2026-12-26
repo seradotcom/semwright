@@ -218,6 +218,10 @@ Semwright never deletes a copy: remove the ones you do not need. Once the folder
 copies are written until you do. The folder tells Git to ignore the copies and Godot not to import
 them.
 
+A command that makes a new file (a copy, a render or an export) is refused while the disk has less
+than 2 GB free, so that one task cannot fill it. That space is kept for saves over a file that exists
+and for these copies.
+
 There is no copy when Blender crashes, when it does not answer for five minutes, when the client asks
 to close it, when it is still working ten seconds after the owner stopped all work, or when the broker
 or the computer stops first. Save important work as you go.

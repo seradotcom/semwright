@@ -17,6 +17,9 @@ from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
 
+# New files stop here, so that a disk one task keeps filling still has room for everybody's saves.
+KEPT_FREE_BYTES = 2 << 30
+
 # Copies of work that nobody saved go here, inside the workspace. Semwright never deletes one, so it
 # writes no more of them once they take this much space.
 RECOVERY_FOLDER = "semwright-recovery"
@@ -94,6 +97,17 @@ class Workspace:
         if canonical_existing(current) != current:
             raise CommandError("PolicyDenied", "Workspace path has changed")
         return str(path)
+
+    def output(self, relative, suffix):
+        """`path` for a command that writes. A new file is refused on a disk that is almost full; a
+        save over a file is not."""
+        path = self.path(relative, suffix)
+        if not os.path.lexists(path):
+            # A sandbox or a network drive may not say how much is left.
+            with contextlib.suppress(OSError):
+                if shutil.disk_usage(os.path.dirname(path)).free < KEPT_FREE_BYTES:
+                    raise FileRefusal("disk_almost_full")
+        return path
 
 
 def object_info(obj):
@@ -256,6 +270,7 @@ class FileRefusal(CommandError):
             "exists": "The file exists and this command does not replace files it did not make",
             "not_written": "The file could not be written",
             "not_readable": "The file could not be read",
+            "disk_almost_full": "The disk has too little space left for another file",
         }[reason])
         self.file_refusal = reason
 
@@ -587,7 +602,7 @@ class Commands:
                     pass
 
     def save(self, args, own_versions=True):
-        target = self.workspace.path(args["path"], ".blend")
+        target = self.workspace.output(args["path"], ".blend")
 
         def check():
             reason = None if args.get("replace", False) else self.seen.refusal(target)
@@ -620,8 +635,10 @@ class Commands:
             raise CommandError("NotFound", "File does not exist; save_new creates it")
         return self.save({"path": args["path"]}, own_versions=False)
 
-    def save_new(self, args):
-        target = self.workspace.path(args["path"], ".blend")
+    def save_new(self, args, kept_space=False):
+        """`kept_space` lets this copy use the space that other new files leave free."""
+        place = self.workspace.path if kept_space else self.workspace.output
+        target = place(args["path"], ".blend")
         if os.path.lexists(target):
             raise FileRefusal("exists")
         with self.written_copy(target) as temporary:
@@ -639,7 +656,7 @@ class Commands:
         """One PNG of the scene. A picture this session rendered can be rendered again; any other
         file with that name stays as it is."""
         scene = self.bpy.context.scene
-        target = self.workspace.path(args["path"], ".png")
+        target = self.workspace.output(args["path"], ".png")
 
         def check():
             state = file_state(target)
@@ -692,7 +709,7 @@ class Commands:
         for name, text in ((".gitignore", "*\n"), (".gdignore", "")):
             with contextlib.suppress(FileExistsError), open(folder / name, "x") as marker:
                 marker.write(text)
-        return self.save_new(args)["path"]
+        return self.save_new(args, kept_space=True)["path"]
 
     def recovery_copies(self, path=None):
         """The copies in the recovery folder, newest first. With `path`, those of a file with that
@@ -711,7 +728,7 @@ class Commands:
     def export_glb(self, args):
         """One fixed exporter, a closed collection and a new atomic artifact."""
         bpy = self.bpy
-        target = self.workspace.path(args["path"], ".glb")
+        target = self.workspace.output(args["path"], ".glb")
         if os.path.lexists(target):
             raise FileRefusal("exists")
         collection = require_named(bpy.data.collections, args["collection"])
