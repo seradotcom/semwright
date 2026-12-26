@@ -2,11 +2,11 @@
 use semwright_types::{Error, ErrorCode, Result};
 use std::{fs::File, os::windows::io::AsRawHandle};
 use windows_sys::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
     System::{
         Console::{
-            FlushConsoleInputBuffer, GetConsoleMode, GetConsoleWindow, INPUT_RECORD, KEY_EVENT,
-            WriteConsoleW,
+            FlushConsoleInputBuffer, GetConsoleMode, GetConsoleWindow, GetStdHandle, INPUT_RECORD,
+            KEY_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WriteConsoleW,
         },
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
     },
@@ -20,6 +20,25 @@ pub struct ConsoleTerminal {
     input: File,
     output: File,
     read_input: ReadInput,
+}
+
+/// Keep this process's standard streams out of the programs it starts from now on.
+///
+/// A program started with pipes passes them on to its own children, whatever those get as standard
+/// streams. A child that outlives this process would hold them open, and whoever reads the output
+/// of this process would wait for that child too. `Stdio::inherit` still works: it hands over a
+/// copy.
+pub fn keep_standard_streams() {
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: the query has no pointer parameters. A handle that is there stays open for the
+        // life of the process, and only its inheritance flag changes.
+        unsafe {
+            let handle = GetStdHandle(stream);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 fn unavailable() -> Error {
