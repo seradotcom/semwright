@@ -530,6 +530,7 @@ These rules apply to commands whose effect Semwright knows. Clicks and typing in
 follow the rows above instead: pressing **Delete** inside a program, or sending a form on a web
 page, is not a delete or a publish for these rules. "Never use" an application that has a driver
 covers the commands of that driver; clicks in its window follow the rows for other applications.
+"Never use" a program without a driver covers looking, clicks and typing in its windows.
 "Never delete" refuses every command classed as destructive, which includes some that do not
 delete a file: `driver.blender.file.open`, for example, replaces what is open in Blender. Like
 every limit here, a negative rule covers only what goes through Semwright.

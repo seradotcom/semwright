@@ -612,6 +612,7 @@ impl Editor {
                 if self.draft.is_some() {
                     lines.push(line(LineKind::Heading, "Unsaved changes"));
                     lines.extend(change_lines(&confirmed.changes_to(&edited)));
+                    lines.extend(unchanged_rows(&confirmed, &edited));
                     let mut save = line(LineKind::Text, "");
                     save.buttons = vec![
                         button("Save changes", Action::Save),
@@ -784,6 +785,28 @@ fn change_lines(changes: &[Change]) -> Vec<Line> {
             )
         })
         .collect()
+}
+
+/// Applications whose rows were added or removed without changing what is allowed, which the
+/// list of changes leaves out. Without these lines the owner would save something unsaid.
+fn unchanged_rows(confirmed: &ProjectPolicy, edited: &ProjectPolicy) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut compare = |from: &ProjectPolicy, to: &ProjectPolicy, what: &str| {
+        for (app, access) in &to.apps {
+            let other = &from.other_apps;
+            if !from.apps.contains_key(app)
+                && (access.look, access.edit) == (other.look, other.edit)
+            {
+                lines.push(line(
+                    LineKind::Text,
+                    format!("{}: {what}; what it allows stays the same", app_name(app)),
+                ));
+            }
+        }
+    };
+    compare(confirmed, edited, "gets its own rows");
+    compare(edited, confirmed, "loses its own rows");
+    lines
 }
 
 /// The negative rules Semwright can enforce, always offered, in this order.
@@ -1403,6 +1426,37 @@ pub(crate) mod tests {
             panic!("confirmed policy expected");
         };
         assert_eq!(saved.effects[&Effect::ModifyFile], Setting::Allow);
+    }
+
+    #[test]
+    fn rows_added_or_removed_without_a_change_are_said() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let paint = "exe:c:/windows/paint.exe".to_string();
+        let mut editor = Editor::default();
+        editor.screen(&backend, NOW);
+        let screen = editor.press(&backend, &Action::AddProgram(paint.clone()), NOW);
+        let (index, _) = find(&screen, "Unsaved changes");
+        assert_eq!(
+            screen.lines[index + 1].text,
+            "paint.exe: gets its own rows; what it allows stays the same"
+        );
+        // A row that does change something is in the list of changes instead.
+        let deny = Action::Set(RowKey::Look(Some(paint.clone())), Setting::Deny);
+        let screen = editor.press(&backend, &deny, NOW);
+        assert!(
+            !screen
+                .lines
+                .iter()
+                .any(|l| l.text.contains("its own rows;"))
+        );
+        assert!(screen.lines[index + 1].text.contains("ask becomes deny"));
+
+        editor.press(&backend, &Action::Discard, NOW);
+        editor.press(&backend, &Action::AddProgram(paint.clone()), NOW);
+        editor.press(&backend, &Action::Save, NOW);
+        let screen = editor.press(&backend, &Action::RemoveProgram(paint), NOW);
+        find(&screen, "paint.exe: loses its own rows");
     }
 
     #[test]
