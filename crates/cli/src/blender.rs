@@ -402,6 +402,20 @@ pub fn plain_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// The real path of a folder, also of one that does not exist yet.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|known| {
+            let real = plain_path(&std::fs::canonicalize(known).ok()?);
+            Some(match path.strip_prefix(known) {
+                Ok(rest) if rest.as_os_str().is_empty() => real,
+                Ok(rest) => real.join(rest),
+                Err(_) => return None,
+            })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 fn utf8(path: &Path, what: &str) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
@@ -489,7 +503,7 @@ pub fn select_newest(installations: &[Installation]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-fn sorted_children(directory: &Path) -> Vec<PathBuf> {
+pub(crate) fn sorted_children(directory: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return vec![];
     };
@@ -629,7 +643,7 @@ fn candidate_locations(os: HostOs, env: &UserEnv) -> (Vec<(PathBuf, &'static str
     (out, searched)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -808,7 +822,7 @@ pub enum Existing {
     Different,
 }
 
-fn reject_link(path: &Path) -> Result<Option<std::fs::Metadata>> {
+pub(crate) fn reject_link(path: &Path) -> Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::new(
             ErrorCode::PermissionDenied,
@@ -857,7 +871,7 @@ pub fn compare_installed(target: &Path) -> Result<Existing> {
     })
 }
 
-fn timestamp() -> u64 {
+pub(crate) fn timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -870,7 +884,7 @@ fn backup_location(addons: &Path) -> PathBuf {
     parent.join(format!("{ADDON_MODULE}.semwright-backup-{}", timestamp()))
 }
 
-fn write_new_file(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn write_new_file(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1021,7 +1035,7 @@ fn addon_json_document(workspace: &str) -> Result<String> {
     Ok(serde_json::to_string(&json!({"version": 1, "workspace": workspace}))? + "\n")
 }
 
-fn read_small(path: &Path, max: u64) -> Result<Option<String>> {
+pub(crate) fn read_small(path: &Path, max: u64) -> Result<Option<String>> {
     let Some(metadata) = reject_link(path)? else {
         return Ok(None);
     };
@@ -1050,7 +1064,7 @@ fn read_small(path: &Path, max: u64) -> Result<Option<String>> {
 }
 
 /// Replace a small private file atomically (temporary file in the same directory + rename).
-fn replace_private_file(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn replace_private_file(path: &Path, content: &str) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::invalid("File has no parent directory"))?;
@@ -1189,16 +1203,16 @@ pub fn merge_broker_config(existing: Option<&str>, grant_path: &str) -> Result<O
             "Could not serialize the broker configuration",
         )
     })?;
-    let text = config_header(existing) + "\n" + &body;
+    let text = config_header(existing, PRESET_MARKER) + "\n" + &body;
     validate_policy(&text)?;
     Ok(Some(text))
 }
 
 const PRESET_MARKER: &str = "# blender-first-task preset (semwright blender setup): allows blender.observe and blender.modify and grants the Blender workspace. Destructive Blender actions still need approval.";
 
-/// Leading comment block of the existing file, plus the preset marker. Comments elsewhere
+/// Leading comment block of the existing file, plus the comment that names the preset. Comments elsewhere
 /// cannot be kept by a structural rewrite; the caller keeps a backup of the previous file.
-fn config_header(existing: Option<&str>) -> String {
+pub(crate) fn config_header(existing: Option<&str>, marker: &str) -> String {
     let mut header = String::new();
     match existing {
         Some(text) => {
@@ -1216,8 +1230,8 @@ fn config_header(existing: Option<&str>) -> String {
             "# Owner-controlled broker configuration; agents cannot expand this policy.\n",
         ),
     }
-    if !header.contains(PRESET_MARKER) {
-        header.push_str(PRESET_MARKER);
+    if !header.contains(marker) {
+        header.push_str(marker);
         header.push('\n');
     }
     header
@@ -1229,13 +1243,17 @@ struct PolicyOnly {
     policy: semwright_policy::PolicyConfig,
 }
 
-fn validate_policy(text: &str) -> Result<()> {
-    let parsed: PolicyOnly = toml::from_str(text)
-        .map_err(|_| Error::invalid("The merged broker policy does not match its schema"))?;
-    semwright_policy::Policy::new(parsed.policy).map(|_| ())
+fn parse_policy(text: &str) -> Result<semwright_policy::PolicyConfig> {
+    toml::from_str::<PolicyOnly>(text)
+        .map(|parsed| parsed.policy)
+        .map_err(|_| Error::invalid("The merged broker policy does not match its schema"))
 }
 
-fn overlaps(a: &Path, b: &Path) -> bool {
+pub(crate) fn validate_policy(text: &str) -> Result<()> {
+    semwright_policy::Policy::new(parse_policy(text)?).map(|_| ())
+}
+
+pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
@@ -1255,6 +1273,67 @@ pub fn create_config_parent(config_dir: &Path) -> Result<()> {
     semwright_platform_services::private_data_directory(parent)
 }
 
+/// The broker configuration with `workspace` granted, or `None` when it has that already. Refuses
+/// a workspace with which the broker would not start.
+fn plan_grant(
+    workspace: &Path,
+    config_dir: &Path,
+    endpoint_dir: &Path,
+    env: &UserEnv,
+    existing: Option<&str>,
+) -> Result<Option<String>> {
+    if workspace.parent().is_none() || env.home.as_deref().is_some_and(|home| workspace == home) {
+        return Err(Error::invalid(
+            "Choose a dedicated project folder for the Blender workspace, not a drive root or your home folder",
+        ));
+    }
+    let mut protected = vec![config_dir.to_path_buf(), endpoint_dir.to_path_buf()];
+    if let Ok(paths) = semwright_platform_services::paths() {
+        protected.extend([paths.config, paths.state, paths.runtime, paths.cache]);
+    }
+    if protected
+        .iter()
+        .any(|private| overlaps(workspace, &real_path(private)))
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyDenied,
+            "The Blender workspace overlaps Semwright configuration, runtime or state; choose a separate project folder",
+        ));
+    }
+    let merged = merge_broker_config(existing, &utf8(workspace, "The workspace path")?)?;
+    if let Some(text) = merged.as_deref().or(existing) {
+        refuse_opened_folder(text, &config_dir.join("daemon.toml"))?;
+    }
+    Ok(merged)
+}
+
+/// The broker does not start while a grant reaches a folder that `driver_only` reserves, such as
+/// a project connected with `semwright godot connect`.
+fn refuse_opened_folder(text: &str, config: &Path) -> Result<()> {
+    let policy = parse_policy(text)?;
+    let Some((open, reserved)) = policy.opened_driver_grant(|path| Ok(real_path(path)))? else {
+        return Ok(());
+    };
+    let message = if open.name == WORKSPACE_GRANT {
+        format!(
+            "The Blender workspace {} overlaps {}, which is reserved for an application driver (\"{}\" in {}). Choose a separate folder with --workspace",
+            open.path.display(),
+            reserved.path.display(),
+            reserved.name,
+            config.display()
+        )
+    } else {
+        format!(
+            "The grant \"{}\" ({}) in {} reaches {}, which is reserved for an application driver, so the broker does not start. Narrow or remove that grant first",
+            open.name,
+            open.path.display(),
+            config.display(),
+            reserved.path.display()
+        )
+    };
+    Err(Error::new(ErrorCode::PolicyDenied, message))
+}
+
 pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value> {
     let os = HostOs::current();
     let env = UserEnv::from_env();
@@ -1265,35 +1344,29 @@ pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value
         std::env::current_dir()?.join(workspace)
     };
     let workspace_existed = absolute.is_dir();
-    if !dry_run {
-        std::fs::create_dir_all(&absolute)?;
-    }
-    // Canonical form for the broker grant (the broker compares canonical paths exactly; on
-    // Windows it takes the plain drive form, never the verbatim `\\?\` form).
-    let canonical = if workspace_existed || !dry_run {
-        std::fs::canonicalize(&absolute)?
-    } else {
-        absolute.clone()
+    let config = config_dir.join("daemon.toml");
+    let existing = read_small(&config, MAX_BROKER_CONFIG)?;
+    // Everything that can refuse this folder comes before the first write. The path is in the
+    // canonical form of the broker grant (the broker compares canonical paths exactly; on Windows
+    // it takes the plain drive form, never the verbatim `\\?\` form).
+    let plan = |workspace: &Path| {
+        plan_grant(
+            workspace,
+            config_dir,
+            &endpoint_dir,
+            &env,
+            existing.as_deref(),
+        )
     };
-    let plain = plain_path(&canonical);
-    if plain.parent().is_none() || env.home.as_deref().is_some_and(|home| plain == home) {
-        return Err(Error::invalid(
-            "Choose a dedicated project folder for the Blender workspace, not a drive root or your home folder",
-        ));
-    }
-    let mut protected = vec![config_dir.to_path_buf(), endpoint_dir.clone()];
-    if let Ok(paths) = semwright_platform_services::paths() {
-        protected.extend([paths.config, paths.state, paths.runtime, paths.cache]);
-    }
-    for private in &protected {
-        let private = std::fs::canonicalize(private)
-            .map(|path| plain_path(&path))
-            .unwrap_or_else(|_| private.clone());
-        if overlaps(&plain, &private) {
-            return Err(Error::new(
-                ErrorCode::PolicyDenied,
-                "The Blender workspace overlaps Semwright configuration, runtime or state; choose a separate project folder",
-            ));
+    let mut plain = real_path(&absolute);
+    let mut merged = plan(&plain)?;
+    if !dry_run {
+        std::fs::create_dir_all(&plain)?;
+        // The system can give a new folder another name, for example without a final dot.
+        let created = plain_path(&std::fs::canonicalize(&plain)?);
+        if created != plain {
+            merged = plan(&created)?;
+            plain = created;
         }
     }
     let workspace_text = utf8(&plain, "The workspace path")?;
@@ -1329,9 +1402,6 @@ pub fn setup(workspace: &Path, config_dir: &Path, dry_run: bool) -> Result<Value
     };
 
     // Broker owner configuration.
-    let config = config_dir.join("daemon.toml");
-    let existing = read_small(&config, MAX_BROKER_CONFIG)?;
-    let merged = merge_broker_config(existing.as_deref(), &grant_text)?;
     let mut backup = None;
     let config_status = match (&merged, existing.is_some(), dry_run) {
         (None, _, _) => "kept-existing",
@@ -1562,7 +1632,7 @@ pub async fn run_local(
     Ok(true)
 }
 
-fn text_at(value: &Value, pointer: &str) -> String {
+pub(crate) fn text_at(value: &Value, pointer: &str) -> String {
     escape_terminal_text(
         value
             .pointer(pointer)
@@ -2307,6 +2377,70 @@ mod tests {
             version,
             error: None,
         }
+    }
+
+    #[test]
+    fn a_workspace_never_opens_a_folder_reserved_for_a_driver() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = plain_path(&temp.path().canonicalize().unwrap());
+        let (config_dir, game) = (base.join("owner"), base.join("games").join("game"));
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let config = config_dir.join("daemon.toml");
+        let write = |other: Option<&Path>| {
+            let mut table = toml::Table::new();
+            let grant = |name: &str, path: &Path| semwright_policy::FilesystemGrant {
+                name: name.into(),
+                path: path.to_path_buf(),
+                read: true,
+                write: true,
+            };
+            let policy = semwright_policy::PolicyConfig {
+                driver_only: ["connected".to_owned()].into(),
+                filesystem: std::iter::once(grant("connected", &game))
+                    .chain(other.map(|path| grant("other", path)))
+                    .collect(),
+                ..Default::default()
+            };
+            table.insert("policy".into(), toml::Value::try_from(policy).unwrap());
+            let _ = std::fs::remove_file(&config);
+            write_new_file(&config, table.to_string().as_bytes()).unwrap();
+            table.to_string()
+        };
+        let text = write(None);
+        for workspace in [
+            base.join("games"),
+            game.clone(),
+            game.join("models"),
+            game.join("new").join("models"),
+        ] {
+            for dry_run in [true, false] {
+                let existed = workspace.exists();
+                let error = setup(&workspace, &config_dir, dry_run).unwrap_err();
+                assert_eq!(error.code, ErrorCode::PolicyDenied);
+                for part in [
+                    workspace.to_str().unwrap(),
+                    game.to_str().unwrap(),
+                    "\"connected\"",
+                    "--workspace",
+                ] {
+                    assert!(error.message.contains(part), "{}", error.message);
+                }
+                // Nothing was written.
+                assert_eq!(workspace.exists(), existed);
+                assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+                assert_eq!(std::fs::read_dir(&config_dir).unwrap().count(), 1);
+            }
+        }
+        // A folder beside the game is fine, also when its name starts the same.
+        let beside = base.join("games").join("game-models");
+        let planned = setup(&beside, &config_dir, true).unwrap();
+        assert_eq!(planned["broker_config"]["status"], "would-update");
+        // A grant that was already wrong is named instead of the workspace.
+        write(Some(&base.join("games")));
+        let error = setup(&beside, &config_dir, true).unwrap_err();
+        assert!(error.message.contains("\"other\""), "{}", error.message);
+        assert!(!beside.exists());
     }
 
     #[test]

@@ -11,7 +11,9 @@ use rmcp::{
     },
     service::{ElicitationMode, RequestContext},
 };
-use semwright_protocol::{ApprovalQuestion, Client, ClientDecision, connect_persistent};
+use semwright_protocol::{
+    ApprovalQuestion, Client, ClientDecision, broker_control, connect_persistent,
+};
 use semwright_types::{
     Envelope, Error, ErrorCode, ExecuteRequest, JobSnapshot, JobState, Result, unique_id,
 };
@@ -82,7 +84,8 @@ impl Server {
                     return Err(error);
                 };
                 if !autostart.ensure_started(&self.socket).await? {
-                    return Err(error);
+                    // Asked again soon after a broker that did not start.
+                    return Err(autostart.stopped().await.unwrap_or(error));
                 }
                 let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
@@ -90,11 +93,15 @@ impl Server {
                     match self.connect_once().await {
                         Ok(client) => return Ok(client),
                         Err(retry) if Instant::now() >= deadline => {
+                            if let Some(stopped) = autostart.stopped().await {
+                                return Err(stopped);
+                            }
                             return Err(Error::new(
                                 retry.code,
                                 format!(
-                                    "Broker was started but did not answer in time ({}); see broker-autostart.log in the Semwright runtime directory",
-                                    retry.message
+                                    "Broker was started but did not answer in time ({}); see {}",
+                                    retry.message,
+                                    broker_control::log_path()?.display()
                                 ),
                             ));
                         }

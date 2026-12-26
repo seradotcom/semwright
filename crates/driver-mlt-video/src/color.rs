@@ -6,11 +6,13 @@ use serde_json::{Value, json};
 // One portable parser shared with applications. Linux Root/runtime and PNG
 // decoding remain in this crate; the opaque parsed type grants no authority.
 pub use semwright_video_domain::native_observation::{
-    CompleteObservation, DecodedPng, ENCODE_FILTER, Frame, MLT_DIRECT_AV_RECIPE,
+    COMPLETE_SCHEMA, CompleteObservation, DecodedPng, ENCODE_FILTER, FRAME_DIGEST_SOURCE,
+    FRAME_RETENTION, Frame, MAX_SIDE_DATA_FRAMES, MLT_DIRECT_AV_RECIPE,
     MLT_DIRECT_AV_SOURCE_POLICY, MLT_RECIPE, MLT_SOURCE_POLICY, ObservationBudget,
     ObservationProfile, PNG_DECODE_LIMIT, PNG_LIMIT, READBACK_FILTER, RECIPE, REPORT_LIMIT,
-    RETAINED_PNG_LIMIT, SOURCE_POLICY, clock_observation, observation_budget,
-    parse_complete_observation, readback_filter, rgba_roster_digest, validate_side_data_types,
+    RETAINED_PNG_LIMIT, SAMPLED_PNG_FRAMES, SOURCE_POLICY, clock_observation, observation_budget,
+    parse_complete_observation, readback_filter, retained_frame_indices, retains_every_frame,
+    rgba_roster_digest, rgba_sequence_digest, sampled_frame_indices, validate_side_data_types,
 };
 
 pub fn require_srgb_plan(plan: &serde_json::Map<String, Value>) -> Result<()> {
@@ -402,6 +404,11 @@ pub fn parse_probe(
     )
 }
 
+/// Up to 32 nodes per video frame record plus two AAC frame records of 12
+/// nodes each, and a fixed allowance for streams and library versions.
+pub fn probe_node_limit(count: u64) -> usize {
+    usize::try_from(count.saturating_mul(64).saturating_add(4_096)).unwrap_or(usize::MAX)
+}
 pub fn parse_probe_profile(
     profile: ObservationProfile,
     bytes: &[u8],
@@ -419,8 +426,15 @@ pub fn parse_probe_profile(
     {
         return Err(Error::limit("Complete frame observation bounds"));
     }
-    // Existing bounded duplicate-key JSON parser runs before serde extraction.
-    crate::json::parse(bytes)?;
+    // Existing duplicate-key JSON parser runs before serde extraction. A
+    // complete probe holds one record per decoded video and audio frame, so its
+    // closed budget follows the same per-frame bound as observation_budget.
+    observation_budget(width, height, count)?;
+    if retains_every_frame(width, height, count) {
+        crate::json::parse(bytes)?;
+    } else {
+        crate::json::parse_bounded(bytes, REPORT_LIMIT, probe_node_limit(count))?;
+    }
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| Error::invalid("Malformed complete ffprobe observation"))?;
     let streams = value
@@ -797,13 +811,14 @@ mod tests {
         assert!(parse_probe(&serde_json::to_vec(&v).unwrap(), 1920, 1080, 1, 30, 1).is_ok());
     }
     #[test]
-    fn film180_bound_fits_proposed_two_gib_without_raising_existing_limits() {
-        let b = observation_budget(1920, 1080, 180).unwrap();
-        assert_eq!(b.rgba_bytes_per_frame * 180, 1_492_992_000);
-        assert!(b.retained_png_bytes_upper_bound < RETAINED_PNG_LIMIT);
-        assert!(b.retained_png_bytes_upper_bound > crate::jobs::MAX_ARTIFACT_BYTES);
+    fn long_film_retains_bounded_samples_without_raising_existing_limits() {
+        let b = observation_budget(1920, 1080, 540).unwrap();
+        assert_eq!(b.rgba_bytes_per_frame * 540, 4_478_976_000);
+        assert_eq!(b.sampled_frames, SAMPLED_PNG_FRAMES);
+        assert!(b.retained_png_bytes_upper_bound < crate::jobs::MAX_ARTIFACT_BYTES);
         assert_eq!(crate::jobs::MAX_JOB_INPUT_BYTES, 1_073_741_824);
         assert_eq!(crate::jobs::MAX_ARTIFACT_BYTES, 1_073_741_824);
+        const { assert!(crate::runtime::FRAME_DIGEST_STREAM >= 8_128 * 128 + 4_096) };
         assert!(observation_budget(1920, 1080, 36_000).is_err());
     }
     #[test]
@@ -842,7 +857,11 @@ pub fn preflight_observation_output(
     if native {
         destinations.push(format!("{path}.native-input.mlt"));
     }
-    destinations.extend((0..count).map(|i| format!("{path}.decoded-{i:06}.png")));
+    destinations.extend(
+        retained_frame_indices(width, height, count)
+            .into_iter()
+            .map(|i| format!("{path}.decoded-{i:06}.png")),
+    );
     for destination in destinations {
         if output.exists(&destination)? {
             return Err(Error::new(
@@ -880,16 +899,174 @@ pub fn build_observation_report(
     let extended = profile.is_native_mlt();
     let direct_av = profile == ObservationProfile::MltH264AacMaster
         && source_binding["source_kind"].as_str() == Some("verified_ffv1_video_source_bytes");
-    if observed.frames.len() != observed.probe.frames.len()
-        || observed.frames.len() != observed.probe.frame_metadata.len()
+    let count = observed.frame_rgba_sha256.len();
+    if retains_every_frame(width, height, count as u64) {
+        return build_legacy_observation_report(
+            observed,
+            output_path,
+            source_binding,
+            native_input_sources,
+            width,
+            height,
+            fps_num,
+            fps_den,
+        );
+    }
+    if count != observed.probe.frames.len()
+        || count != observed.probe.frame_metadata.len()
         || native_input_sources.is_some() != extended
     {
         return Err(Error::invalid("Measured frame/source roster disagreement"));
     }
-    let budget = observation_budget(width, height, observed.frames.len() as u64)?;
-    let mut frame_records = Vec::with_capacity(observed.frames.len());
-    for (index, (decoded, clock)) in observed
+    let budget = observation_budget(width, height, count as u64)?;
+    let first = observed
+        .probe
         .frames
+        .first()
+        .ok_or_else(|| Error::invalid("Measured frame roster is empty"))?;
+    let chroma = if extended {
+        observed.probe.stream["chroma_location"].clone()
+    } else {
+        Value::Null
+    };
+    let invariants = json!({
+        "width":width,"height":height,"pixel_format":observed.probe.stream["pixel_format"],
+        "chroma_location":chroma,
+        "time_base_num":first.time_base_num,"time_base_den":first.time_base_den,
+        "color":first.color,"presentation":first.presentation,"alpha_min":255,"alpha_max":255,
+    });
+    let mut frame_records = Vec::with_capacity(count);
+    let mut side_data = Vec::new();
+    for (index, (digest, clock)) in observed
+        .frame_rgba_sha256
+        .iter()
+        .zip(&observed.probe.frames)
+        .enumerate()
+    {
+        // Invariants are stated once; any frame that differs is not silently
+        // folded into them.
+        if clock.index != index as u64
+            || clock.time_base_num != first.time_base_num
+            || clock.time_base_den != first.time_base_den
+            || clock.color != first.color
+            || clock.presentation != first.presentation
+        {
+            return Err(Error::new(
+                "Unsupported",
+                "Observed frame clock base, color or presentation changed within the stream",
+            ));
+        }
+        if extended {
+            let metadata = &observed.probe.frame_metadata[index];
+            if metadata["chroma_location"] != chroma {
+                return Err(Error::invalid("Observed frame chroma sampling changed"));
+            }
+            if metadata["side_data_types"]
+                .as_array()
+                .is_some_and(|types| !types.is_empty())
+            {
+                side_data.push(json!({"index":index,
+                    "side_data_types":metadata["side_data_types"]}));
+            }
+        }
+        frame_records.push(json!({
+            "index":clock.index,"pts":clock.pts,"duration":clock.duration,"rgba_sha256":digest,
+        }));
+    }
+    if side_data.len() > MAX_SIDE_DATA_FRAMES {
+        return Err(Error::limit("Observed frame side-data roster"));
+    }
+    let indices = sampled_frame_indices(count as u64);
+    if observed.samples.len() != indices.len() {
+        return Err(Error::invalid("Measured sample roster differs"));
+    }
+    let mut sampled = Vec::with_capacity(indices.len());
+    for (png, index) in observed.samples.iter().zip(indices) {
+        if png.file != format!("decoded-{index:06}.png")
+            || png.rgba_sha256 != observed.frame_rgba_sha256[index as usize]
+        {
+            return Err(Error::invalid("Measured sample does not match its frame"));
+        }
+        sampled.push(
+            json!({"index":index,"file":png.file,"png_sha256":png.sha256,
+            "png_bytes":png.bytes,"rgba_sha256":png.rgba_sha256}),
+        );
+    }
+    let filter = readback_filter(
+        profile,
+        observed.probe.stream["pixel_format"]
+            .as_str()
+            .ok_or_else(|| Error::invalid("Observed pixel format"))?,
+        observed.probe.stream["chroma_location"].as_str(),
+    )?;
+    let mut report = json!({
+        "schema":COMPLETE_SCHEMA,"observation_profile":profile.wire_name(),
+        "clock_scope":"decoded-video-frames",
+        "source_binding":source_binding,
+        "artifact":{"root":"output","path":output_path,"sha256":observed.video_sha256,"bytes":observed.video_bytes},
+        "source_policy":if direct_av {MLT_DIRECT_AV_SOURCE_POLICY}else if extended {MLT_SOURCE_POLICY}else{SOURCE_POLICY},
+        "color_recipe":if direct_av {MLT_DIRECT_AV_RECIPE}else if extended {MLT_RECIPE}else{RECIPE},
+        "encoder_filter":if extended {Value::Null}else{json!(ENCODE_FILTER)},
+        "decoder":{"name":"FFmpeg","version":observed.ffmpeg_version,"executable_sha256":observed.ffmpeg_sha256},
+        "probe":{"name":"ffprobe","version":observed.probe.ffprobe_version,
+            "executable_sha256":observed.ffprobe_sha256,"libraries":observed.probe.libraries},
+        "stream":observed.probe.stream,"video_streams":1,"audio_streams":profile.audio_streams(),
+        "canonical_fps_num":fps_num,"canonical_fps_den":fps_den,
+        "frame_count":count,"first_frame":0,"end_frame_exclusive":count,
+        "exact_clock":observed.probe.exact_clock,"clock_observation":observed.probe.clock_observation,
+        "frame_invariants":invariants,"frames":frame_records,"frame_side_data":side_data,
+        "sampled_frames":sampled,"frame_digest_source":FRAME_DIGEST_SOURCE,
+        "frame_retention":FRAME_RETENTION,"frame_path_prefix":format!("{output_path}."),
+        "rgba_conversion":"ffmpeg-explicit-bt709-limited-to-bt709-rgb-full-no-transfer-change",
+        "rgba_filter":filter,"rgba_transfer":"bt709-nonlinear","rgba_bytes_per_frame":budget.rgba_bytes_per_frame,
+        "rgba_sequence_sha256":observed.rgba_roster_sha256,
+        "rgba_sequence_algorithm":"motionwright.native-rgba-sequence/1-nul+index-u64be+rgba-sha256-bytes",
+        "retained_png_bytes":observed.retained_png_bytes,
+        "alpha_min":255,"alpha_max":255,"all_pixels_opaque":true,
+        "authority_scope":"observed data only; original Host/Store/provider-generation/job/source closure is required externally",
+    });
+    if let Some(sources) = native_input_sources {
+        report["native_input_sources"] = json!(
+            sources
+                .iter()
+                .map(|s| json!({
+                    "root":s.root,"path":s.path,"sha256":s.sha256,"bytes":s.bytes
+                }))
+                .collect::<Vec<_>>()
+        );
+        report["audio_stream"] = observed.probe.audio_stream.clone();
+    }
+    let bytes = serde_json::to_vec(&report)
+        .map_err(|_| Error::invalid("Complete observation serialization"))?;
+    parse_complete_observation(&bytes)?;
+    Ok(bytes)
+}
+
+/// The unchanged schema-1/2 report: every decoded frame retained as a PNG.
+fn build_legacy_observation_report(
+    observed: &crate::runtime::EncodedFramesObservation,
+    output_path: &str,
+    source_binding: Value,
+    native_input_sources: Option<&[crate::fs::Artifact]>,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+) -> Result<Vec<u8>> {
+    let profile = observed.probe.profile;
+    let extended = profile.is_native_mlt();
+    let direct_av = profile == ObservationProfile::MltH264AacMaster
+        && source_binding["source_kind"].as_str() == Some("verified_ffv1_video_source_bytes");
+    if observed.samples.len() != observed.probe.frames.len()
+        || observed.samples.len() != observed.probe.frame_metadata.len()
+        || native_input_sources.is_some() != extended
+    {
+        return Err(Error::invalid("Measured frame/source roster disagreement"));
+    }
+    let budget = observation_budget(width, height, observed.samples.len() as u64)?;
+    let mut frame_records = Vec::with_capacity(observed.samples.len());
+    for (index, (decoded, clock)) in observed
+        .samples
         .iter()
         .zip(&observed.probe.frames)
         .enumerate()
@@ -933,7 +1110,7 @@ pub fn build_observation_report(
             "executable_sha256":observed.ffprobe_sha256,"libraries":observed.probe.libraries},
         "stream":observed.probe.stream,"video_streams":1,"audio_streams":profile.audio_streams(),
         "canonical_fps_num":fps_num,"canonical_fps_den":fps_den,
-        "frame_count":observed.frames.len(),"first_frame":0,"end_frame_exclusive":observed.frames.len(),
+        "frame_count":observed.samples.len(),"first_frame":0,"end_frame_exclusive":observed.samples.len(),
         "exact_clock":observed.probe.exact_clock,"clock_observation":observed.probe.clock_observation,
         "frames":frame_records,"frame_path_prefix":format!("{output_path}."),
         "rgba_conversion":"ffmpeg-explicit-bt709-limited-to-bt709-rgb-full-no-transfer-change",
@@ -1031,22 +1208,43 @@ pub fn publish_complete_observation_checked<F: FnMut() -> Result<()>>(
         .map_err(|_| Error::invalid("Observation width"))?;
     let height = u32::try_from(uint(&report["stream"], "height")?)
         .map_err(|_| Error::invalid("Observation height"))?;
-    let frames = report["frames"]
-        .as_array()
-        .ok_or_else(|| Error::invalid("Complete observation frames"))?;
-    for (index, frame) in frames.iter().enumerate() {
+    // Schema 3 stages sample ordinal k as `sample-k.png` and publishes it as
+    // the frame-indexed `decoded-NNNNNN.png`; schema 1/2 retained every frame.
+    let (frames, staged_prefix) = match report["sampled_frames"].as_array() {
+        Some(samples) => (samples, "sample-"),
+        None => (
+            report["frames"]
+                .as_array()
+                .ok_or_else(|| Error::invalid("Complete observation frames"))?,
+            "decoded-",
+        ),
+    };
+    for (ordinal, frame) in frames.iter().enumerate() {
         check()?;
+        let index = frame["index"]
+            .as_u64()
+            .ok_or_else(|| Error::invalid("Observed frame index"))?;
         let basename = format!("decoded-{index:06}.png");
         if frame["file"].as_str() != Some(basename.as_str()) {
             return Err(Error::invalid("Observed frame path differs"));
         }
-        let png_bytes = work.read(&basename, PNG_LIMIT)?;
-        let actual = inspect_decoded_png(&png_bytes, index as u64, width, height)?;
+        let staged = if staged_prefix == "sample-" {
+            format!("sample-{ordinal:06}.png")
+        } else {
+            basename.clone()
+        };
+        let png_bytes = work.read(&staged, PNG_LIMIT)?;
+        let actual = inspect_decoded_png(&png_bytes, index, width, height)?;
         if frame["png_sha256"].as_str() != Some(actual.sha256.as_str())
             || frame["png_bytes"].as_u64() != Some(actual.bytes)
             || frame["rgba_sha256"].as_str() != Some(actual.rgba_sha256.as_str())
-            || frame["alpha_min"].as_u64() != Some(u64::from(actual.alpha_min))
-            || frame["alpha_max"].as_u64() != Some(u64::from(actual.alpha_max))
+            // Schema-3 sample records state opacity once, in frame_invariants.
+            || frame
+                .get("alpha_min")
+                .is_some_and(|v| v.as_u64() != Some(u64::from(actual.alpha_min)))
+            || frame
+                .get("alpha_max")
+                .is_some_and(|v| v.as_u64() != Some(u64::from(actual.alpha_max)))
         {
             return Err(Error::new(
                 "StaleReference",
