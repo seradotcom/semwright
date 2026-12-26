@@ -2,17 +2,113 @@
 
 ## Unreleased
 
+- Any app that ships an MCP server reached by URL can sit behind Semwright in one step:
+  `semwright mcp connect <url>` adds it, shows its tools with a suggested risk for each, and with
+  your consent grants Semwright permission to use it. `semwright mcp import` finds such servers in
+  the settings of Claude Desktop, Claude Code, Cursor, VS Code, Windsurf and Gemini CLI.
+- Remote MCP servers over Streamable HTTP: `https` anywhere, plain `http` only on this computer.
+  Bearer tokens live in their own owner-only file, are sent only to the configured origin (no
+  redirects are followed) and never appear in output. The broker connects in the background and
+  reconnects when the app restarts, so a closed app never blocks it. Semwright checks a remote
+  server's tool list right before each call, and sends nothing when the tool has changed.
+- Imported MCP tools can be reviewed per tool (`semwright mcp upstream review`). A tool reviewed as
+  `read_only` runs without an approval prompt; ordinary changes follow `confirm_mutations` like
+  driver operations; destructive and code-running tools still ask every time. A review is pinned to
+  the tool's name, title, description, schemas and annotations, so a tool whose definition changes
+  asks every time again. Server annotations only produce suggestions and never lower risk on their
+  own.
+- Blender: asking for something that does not exist, such as a mistyped property, object or file name,
+  no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
+  every unsaved change in it was lost.
+- Blender: the shared data guard now covers every property, name and custom property that Blender
+  keeps in shared data, also when an Object shows it as its own. Before, some of those changes reached
+  the other objects without the refusal. `semantic.rename`, `semantic.custom.set` and
+  `semantic.custom.remove` accept `allow_shared` like the other guarded commands. Data linked from
+  another .blend file is protected in the same cases.
+- Blender: generic property writes refuse the values that hold a mesh or curves together and the flags
+  that Blender only uses while it runs, and numbers of hair curves that Blender cannot use. A wrong
+  one could close Blender or leave a file that it cannot open.
+- Blender: a render no longer replaces a picture that this session did not render itself. It is
+  refused with a known outcome, like a save, an export or a new LibreOffice document whose name is
+  taken, and all of them now say so instead of a redacted `Conflict`.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
+- Godot 4.8 is certified on Linux next to 4.7.2.
+- `driver.godot.adoption.scan` and `driver.blender.adoption.scan` return large projects in pages
+  with `offset` and `next_offset`. A Blender file with thousands of datablocks failed when many
+  entries were requested, and entries past the limit could not be read. The default page is now
+  128 entries instead of 512.
+- Godot: edits to existing projects no longer get lost or land in the wrong place.
+  - `scene.open` fails when Godot could not open the scene. Before, it reported success and the
+    next edit went to the scene that was open before.
+  - Changes that Godot does not save, inside instanced scenes or to the structure of inherited
+    ones, are refused and name the scene to open instead.
+  - Renaming or moving a node updates the animation tracks and node paths stored in the scene.
+    Renaming, moving or removing a node is refused when it would break paths that cannot be
+    updated, such as those in scripts.
+  - Changing an animation, curve or navigation mesh kept in its own file writes that file.
+  - `scene.save` lists every file Godot wrote.
+  - These refusals reach the client through the broker with their message, the affected names as
+    `candidates` and a known outcome, like the shared-data refusal in Blender.
+  - Scenes with more than about 200 nodes are read whole. `scene.inspect` returned the first nodes
+    without saying that there were more, and a change a person made past them did not stop an edit
+    planned earlier. It now has `offset`, `limit` and `properties`, and returns `total` and
+    `next_offset`. A node with more values than a page comes alone, marked `truncated`.
+  - A scene made with Godot 3 is refused with that reason.
+  See [Adopting an existing project](docs/adoption.md#instanced-inherited-and-shared-data-in-godot).
 - Windows: when a configuration or data folder is refused because other accounts can change it,
   the error names that folder and says what kind of folder to choose.
+- Blender stays open for as long as the client that uses it is connected, and closes when that client
+  ends. Before, Semwright closed it, and lost the changes that were not saved, after 30 quiet
+  minutes, after an hour, or after five minutes of processor time, which a few renders can take. Up
+  to 16 clients can have their own Blender at once, and the same number their own LibreOffice; the
+  limit was two.
+- Blender: when a command is cancelled or takes too long, Blender finishes it and stays open with its
+  document. Before, one Blender that did not answer closed the Blender of every client. An answer
+  over 256 KiB no longer closes it either, and when Blender did close, the next answer says so.
+- Blender stays open with its document when it cannot read or write a file, for example a damaged
+  .blend, a read-only folder or a full disk. Before, a save that failed closed Blender, and lost the
+  work it was meant to keep.
+- A client can send any number of requests. Before, every one after the first 4,096 was refused, the
+  one to save as well. When the broker has no place for another client, it no longer ends a quiet
+  one that has an application open.
+- A permission given for the task ends when its client asks for nothing for 30 minutes, also when the
+  client stays open.
+- LibreOffice: asking for a sheet or cell that does not exist no longer makes LibreOffice start again.
+- Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
+  or animation data its own copy of the shared datablock it points to, and leaves the other users on
+  the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
+  several Objects without offering any way to change only one of them. The refusals now name it.
+- Blender: `blender.file.save` and `driver.blender.file.save` no longer replace a file that somebody
+  else saved after this session opened it. The save is refused before writing anything, says why
+  through the broker with a known outcome, and offers a new name, opening the file again or
+  `replace: true`. The same applies to an existing file that is not the one open in this session,
+  so a recipe that saves over one must open it first or pass `replace: true`. The scene is written to a temporary
+  file and the check is repeated right before it takes the place of the old one, which Blender's
+  `.blend1` backups still keep.
+- Godot and LibreOffice: a change refused because somebody else got there first now says so, with a
+  known outcome: the open scene changed since the session looked at it, the spreadsheet is open in
+  another program, or it is read-only. Before, they were a bare error with an uncertain outcome,
+  which also ended the session permission, so the owner was asked the same question again after
+  every collision.
 - Blender: when a write is refused because several objects share the data, the refusal now reaches
   the client through the broker with its message, the affected objects as `candidates` and a known
   outcome. Before, the driver host redacted it to a bare `Conflict` with an uncertain outcome, which
   also ended the session permission just given. All other driver error text is still redacted.
+- When a driver refuses a call because a reference is out of date, the error now says to look the
+  item up again and use the new reference. Before, it only said that the operation was rejected or
+  that the driver reported an error. The driver's own text is still redacted.
 - An approval no longer outlives a change to the project's rules. If the owner sets a rule to Deny
   while a question is open, a late approval is refused with that rule's reason. An operation that
   waited behind the question also follows the rules in force when it runs.
+- One answer can cover working in one application: looking at it, acting on its named controls and
+  typing into it, or only looking, until it closes or the session ends. It is available to
+  approval windows through `Approval::application` and `ApprovalAnswer::Application`, on
+  backends that report `app_run` (Windows). See
+  [One answer for an application](docs/permissions.md#one-answer-for-an-application).
+- An approval question now carries what it is about as the broker found it, never as the client
+  described it: the program behind the window or control, and the control's name
+  (`Approval::subject`).
 - Project permissions can have a row for an application without an integration. On Windows
   the broker names such an application by its program (package, or executable path) read from
   the process behind a window or UI element reference, so the owner can allow looking at one
@@ -20,23 +116,6 @@
   every time. `Backend::app_identity` and `Provider::app_identity` report the program; backends
   that cannot name it keep the earlier behavior. `permissions.check` names the program the same
   way as execution, and the program is read once per reference.
-- `filesystem.write` and `artifact.handoff` ask before replacing a file that already exists, also
-  when `confirm_mutations=false`. The question says that the current contents will be lost.
-  Creating a file and rewriting one the same session wrote stay as they were. An approval covers
-  only the contents that were there when it was asked: a file saved in the meantime is kept, and
-  one too large to compare (64 MiB) is not replaced. See
-  [Replacing a file that already exists](docs/permissions.md#replacing-a-file-that-already-exists).
-  Automation that overwrites files made elsewhere now needs an answer, or a new file name.
-- The audit no longer forgets a change because many other requests came after it. Records of
-  operations that may have changed something, or that a person was asked about, are kept for at
-  least 30 days in `kept-*.jsonl`, apart from the journal that rotates by size.
-  `semwright audit tail --changes` shows only those. If they ever fill 1 GiB, Semwright refuses
-  further changes until the owner moves them away; reading, stopping and giving up a permission
-  go on. Records now name the risk
-  class of the operation.
-- Approval questions name the Blender object, material or light that a command changes. Before, a
-  command that works by reference showed only the encoded reference, so nobody could tell what it
-  was about to change.
 - A project that keeps away from an application (look set to Deny, or a negative rule about it)
   now also refuses reads that could show it as part of the whole desktop: `ui.snapshot` and
   `ui.find` without an application, `ui.hit_test`, and screen reads without a window. Without
@@ -44,12 +123,26 @@
   the look setting for unlisted applications, where before they ran without a question. On Windows
   `ui.snapshot` honors `app` (`pid:N`), which it ignored, and a read limited to one process
   follows that program's row.
+- Godot on Windows: the driver validates projects, records movies (`movie.capture`) and exports packs
+  inside the Windows driver sandbox. Movie capture stays off until the owner sets `runner.display`
+  to `windows`. `windows_lpac` in a tool manifest accepts a third value, `window_creation`, which
+  lets that tool open a window; the `godot` tool needs it for movie capture. A full Windows build
+  with export templates has not been run in the sandbox yet.
 - Windows: one approval for an app's controls. **Approve for this session** on `ui.invoke`,
   `ui.toggle`, `ui.expand`, `ui.select` or `ui.set_value` lets those commands run on the same
   app's controls until it closes (pinned to that process run). Typing text, input, other apps,
   web pages and browsers, controls without a name, and controls named like Delete, Send, Pay
   or Run still ask. See
   [App permissions](docs/permissions.md#app-permissions-windows).
+- Blender: the first command of a session waits up to 60 seconds for Blender to start, and only then
+  does its own time begin. Before, the wait counted against the command, so a slow first start, which
+  is common on Windows, ended in a timeout and closed the Blender that was about to answer.
+- Blender and LibreOffice: the Host has up to 60 seconds to prepare the sandbox of a session. Before,
+  it had five, and a slow Windows computer needs more to give the sandbox access to every file of
+  the application, so the first command ended in a timeout and nothing opened.
+- Blender sessions run inside the Windows Driver Host sandbox, as they do on Linux: objects, Cycles
+  renders, images from the workspace and saving. Setup is in
+  [Blender on Windows](crates/driver-blender/README.md#windows).
 - Windows: a UI reference no longer goes stale because another application's windows changed.
   An approved action failed with `StaleReference` when anything on the desktop moved while the
   person read the question, including Semwright's own window. References still end when their
@@ -78,7 +171,9 @@
   it before it could be read.
 - The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
   look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
-  broker does not show it yet, and it has not been tested by a person at a real Mac. See
+  broker does not show it yet, and it has not been tested by a person at a real Mac. It comes with
+  a status icon to pause and stop agent work, and on Linux it follows dark mode, notices a person
+  on GNOME and can ask Wayland desktops for the stop shortcut. See
   [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
@@ -270,6 +365,12 @@
   A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
   operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
   other risk.
+- Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
+  reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
+  startup than the default limit, so they could not run before. Network and file access do not
+  change, and memory keeps the driver's own bound: private writable memory of each process on
+  Linux, where shared memory and temporary files are not covered, and committed memory of the
+  whole process tree on Windows.
 
 ## 1.1.0
 

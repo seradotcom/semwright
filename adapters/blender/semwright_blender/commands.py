@@ -1,10 +1,12 @@
 """Application-native commands. No eval, exec, arbitrary operators, or script arguments."""
+import contextlib
 import json
 import hashlib
 import struct
 import tempfile
 import os
 import secrets
+import shutil
 import stat
 from pathlib import Path
 
@@ -94,6 +96,28 @@ def object_info(obj):
                           if slot.material is not None]}
 
 
+def assign_material(obj, material):
+    """Put a material in the first slot of one Object, without repainting any other Object.
+
+    A slot normally stores its material in the Object data. When other Objects use that data, or it
+    is linked from another .blend file, the Object itself holds the material instead.
+    """
+    data = obj.data
+    linked = data.library is not None
+    shared = data.users - int(bool(data.use_fake_user)) > 1
+    if obj.library is not None or (linked and not len(data.materials)):
+        raise CommandError("PolicyDenied", "Semwright does not change data linked from another .blend file")
+    if not len(data.materials):
+        # Slots are counted in the Object data, so its other users get an empty slot and look the same.
+        data.materials.append(None)
+    slot = obj.material_slots[0]
+    if linked or shared:
+        slot.link = "OBJECT"
+    slot.material = material
+    if slot.material != material:
+        raise CommandError("BackendFailed", "Blender did not keep the assigned material")
+
+
 def file_digest(path):
     digest = hashlib.sha256()
     size = 0
@@ -104,12 +128,148 @@ def file_digest(path):
     return digest.hexdigest(), size
 
 
+def file_state(path):
+    """Size and write time of a file, or None. Saving a file again changes at least one of them."""
+    try:
+        meta = os.stat(path)
+    except OSError:
+        return None
+    return meta.st_mtime_ns, meta.st_size
+
+
+class SeenFiles:
+    """The state each .blend had when the open scene was read from it or saved to it.
+
+    Another person or program can save the same file while a scene is open here. Comparing this
+    state before a save keeps their work from being replaced unnoticed. Opening a file starts over:
+    the new scene holds nothing of the files seen before it, so it must not replace them either.
+    """
+
+    def __init__(self, bpy):
+        self.bpy = bpy
+        self.states = {}
+        self.written = {}
+        self.started = False
+        self.handlers = getattr(bpy.app, "handlers", None)
+        self.registered = []
+        self.start()
+        if self.handlers is None:
+            return
+        # A person can also open or save from Blender's own interface. The state is taken before
+        # the load, so a save that lands while Blender reads the file is noticed later.
+        pending = {}
+
+        def before_load(path, *_):
+            pending.clear()
+            if path:
+                pending[self.key(path)] = file_state(path)
+
+        def after_load(path, *_):
+            self.states = dict(pending)
+            pending.clear()
+
+        def after_save(path, *_):
+            if path:
+                self.note(path)
+
+        for name, handler in (("load_pre", before_load), ("load_post", after_load), ("save_post", after_save)):
+            handler = self.handlers.persistent(handler)
+            getattr(self.handlers, name).append(handler)
+            self.registered.append((name, handler))
+
+    def start(self):
+        """Note the file that is already open. Blender hides `bpy.data` while it enables an
+        add-on, so the first command tries again."""
+        if self.started:
+            return
+        path = getattr(self.bpy.data, "filepath", None)
+        if path is None:
+            return
+        self.started = True
+        if path and self.key(path) not in self.states:
+            self.note(path)
+
+    def forget(self, path):
+        self.states.pop(self.key(path), None)
+
+    @staticmethod
+    def key(path):
+        return os.path.normcase(os.path.realpath(path))
+
+    def note(self, path, state=None):
+        self.states[self.key(path)] = state or file_state(path)
+
+    def opened(self, path, state):
+        self.states = {self.key(path): state}
+
+    def wrote(self, path):
+        """Whether what is in `path` now is what this session put there."""
+        state = file_state(path)
+        return state is not None and self.written.get(self.key(path)) == state
+
+    def refusal(self, path):
+        """Why saving over `path` would replace work this session has not read, or None."""
+        state = file_state(path)
+        if state is None:
+            return None
+        known = self.states.get(self.key(path))
+        if known is None:
+            return "not_opened"
+        return None if known == state else "changed_on_disk"
+
+    def close(self):
+        for name, handler in self.registered:
+            installed = getattr(self.handlers, name)
+            if handler in installed:
+                installed.remove(handler)
+        self.registered.clear()
+
+
+class FileRefusal(CommandError):
+    """A file left as it was; `reason` is one of three fixed words."""
+
+    def __init__(self, reason):
+        super().__init__("Conflict", {
+            "changed_on_disk": "The file changed on disk after this session read it",
+            "not_opened": "The file exists and is not the one open in this session",
+            "exists": "The file exists and this command does not replace files it did not make",
+        }[reason])
+        self.file_refusal = reason
+
+
+def replace_with_backup(temporary, target, backups):
+    """Put a finished save in place, keeping the replaced version the way Blender does (.blend1)."""
+    if backups > 0 and os.path.lexists(target):
+        for number in range(backups, 1, -1):
+            if os.path.lexists(f"{target}{number - 1}"):
+                os.replace(f"{target}{number - 1}", f"{target}{number}")
+        os.replace(target, f"{target}1")
+    try:
+        os.replace(temporary, target)
+    except OSError:
+        if backups > 0 and not os.path.lexists(target) and os.path.lexists(f"{target}1"):
+            os.replace(f"{target}1", target)
+        raise
+
+
 def publish_new(temporary, target):
     """Move a finished file into place without ever replacing an existing one."""
     if os.name == "nt":
         os.rename(temporary, target)  # Windows rename refuses an existing target.
         return
-    os.link(temporary, target)  # link() refuses an existing target atomically.
+    try:
+        os.link(temporary, target)  # link() refuses an existing target atomically.
+    except FileExistsError:
+        raise
+    except OSError:
+        # Some drives, such as exFAT ones, have no hard links. "x" refuses an existing target too.
+        with open(temporary, "rb") as source, open(target, "xb") as copy:
+            try:
+                shutil.copyfileobj(source, copy)
+            except BaseException:
+                os.unlink(target)
+                raise
+        shutil.copystat(temporary, target)
     os.unlink(temporary)
 
 
@@ -206,12 +366,15 @@ class Commands:
     def __init__(self, bpy, workspace):
         self.bpy = bpy
         self.workspace = Workspace(workspace)
+        self.seen = SeenFiles(bpy)
+        self.rendered = {}  # The state of each picture this session rendered.
 
     def __call__(self, command, args):
         schema = SCHEMAS.get(command)
         if schema is None:
             raise CommandError("Unsupported", "Command is not in the Blender allowlist")
         validate(args, schema)
+        self.seen.start()
         bpy = self.bpy
         data = bpy.data
         scene = bpy.context.scene
@@ -304,10 +467,7 @@ class Commands:
             material = require_named(data.materials, args["material"])
             if not hasattr(obj.data, "materials"):
                 raise CommandError("Unsupported", "Object has no material slots")
-            if len(obj.data.materials):
-                obj.data.materials[0] = material
-            else:
-                obj.data.materials.append(material)
+            assign_material(obj, material)
             return {"changed": True}
         if command == "blender.render.settings":
             target_engine = render_engine_identifier(scene, args.get("engine", scene.render.engine))
@@ -334,31 +494,15 @@ class Commands:
                 selection = configure_cycles(bpy, scene, args.get("device", "GPU"), args.get("backend", "AUTO"))
             return {"changed": True, "engine": scene.render.engine, **selection}
         if command == "blender.render":
-            target = self.workspace.path(args["path"], ".png")
-            previous_path = scene.render.filepath
-            previous_format = scene.render.image_settings.file_format
-            try:
-                scene.render.filepath = target
-                scene.render.image_settings.file_format = "PNG"
-                result = bpy.ops.render.render(write_still=True)
-                if "FINISHED" not in result:
-                    raise CommandError("BackendFailed", "Render did not finish")
-                os.chmod(target, 0o600)
-                return {"changed": True, "path": args["path"], "format": "png"}
-            finally:
-                scene.render.filepath = previous_path
-                scene.render.image_settings.file_format = previous_format
+            return self.render(args)
         if command == "blender.export.glb":
             return self.export_glb(args)
         if command == "blender.file.save":
-            target = self.workspace.path(args["path"], ".blend")
-            result = bpy.ops.wm.save_as_mainfile(filepath=target, check_existing=False, copy=True)
-            if "FINISHED" not in result:
-                raise CommandError("BackendFailed", "Save did not finish")
-            os.chmod(target, 0o600)
-            return {"changed": True, "path": args["path"], "copy": True}
+            return self.save(args)
         if command == "blender.file.save_new":
             return self.save_new(args)
+        if command == "blender.file.save_current":
+            return self.save_current(args)
         if command == "blender.file.inspect":
             target = self.workspace.path(args["path"], ".blend", existing=True)
             digest, size = file_digest(target)
@@ -370,43 +514,132 @@ class Commands:
                     "objects": objects, "materials": materials}
         if command == "blender.file.open":
             target = self.workspace.path(args["path"], ".blend", existing=True)
+            state = file_state(target)
             # Opening user-provided .blend files must not authorize embedded Python/driver scripts.
-            result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=False, use_scripts=False)
+            # A save writes the windows that are open. Without its own, a file would lose its layout,
+            # and at the next save every text, image or mask that only one of its editors was using.
+            filepaths = getattr(getattr(bpy.context, "preferences", None), "filepaths", None)
+            windows = getattr(filepaths, "use_load_ui", True)
+            result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=windows, use_scripts=False)
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Open did not finish")
+            self.seen.opened(target, state)
             return {"changed": True, "path": args["path"], "use_scripts": False}
         raise CommandError("Unsupported", "Unimplemented host command")
 
-    def save_new(self, args):
-        target = self.workspace.path(args["path"], ".blend")
-        if os.path.lexists(target):
-            raise CommandError("Conflict", "File exists; save_new never replaces a file")
-        directory = os.path.dirname(target)
-        temporary = os.path.join(directory, f".semwright-save-{secrets.token_hex(8)}.blend")
+    @contextlib.contextmanager
+    def written_copy(self, target):
+        """The scene saved under a temporary name next to `target`, removed if it is still there."""
+        temporary = os.path.join(os.path.dirname(target), f".semwright-save-{secrets.token_hex(8)}.blend")
         try:
             result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Save did not finish")
             os.chmod(temporary, 0o600)
-            try:
-                publish_new(temporary, target)
-            except FileExistsError as error:
-                raise CommandError("Conflict", "File exists; save_new never replaces a file") from error
+            yield temporary
         finally:
             for leftover in (temporary, temporary + "1"):
                 try:
                     os.unlink(leftover)
                 except FileNotFoundError:
                     pass
-        digest, size = file_digest(target)
+            self.seen.forget(temporary)
+
+    def save(self, args, own_versions=True):
+        target = self.workspace.path(args["path"], ".blend")
+
+        def check():
+            reason = None if args.get("replace", False) else self.seen.refusal(target)
+            if reason:
+                raise FileRefusal(reason)
+
+        check()
+        filepaths = getattr(getattr(self.bpy.context, "preferences", None), "filepaths", None)
+        backups = getattr(filepaths, "save_version", 0)
+        if not own_versions:
+            # Without a question before each save, the version from before the work has to stay: also
+            # when Blender keeps none, and when two saves in a row would push it out. What this
+            # session wrote itself is not worth a place among them.
+            backups = 0 if self.seen.wrote(target) else max(1, backups)
+        with self.written_copy(target) as temporary:
+            # Writing a large scene takes a while; look again right before replacing the file.
+            check()
+            # Moving the file keeps this state. Reading it again afterwards could take a save that
+            # someone else makes in that moment for ours.
+            state = file_state(temporary)
+            replace_with_backup(temporary, target, backups)
+        self.seen.note(target, state)
+        self.seen.written[self.seen.key(target)] = state
+        return {"changed": True, "path": args["path"], "copy": True}
+
+    def save_current(self, args):
+        """Like `save`, but only over a file the scene came from, so nobody else's work is at stake."""
+        target = self.workspace.path(args["path"], ".blend")
+        if not os.path.lexists(target):
+            raise CommandError("NotFound", "File does not exist; save_new creates it")
+        return self.save({"path": args["path"]}, own_versions=False)
+
+    def save_new(self, args):
+        target = self.workspace.path(args["path"], ".blend")
+        if os.path.lexists(target):
+            raise FileRefusal("exists")
+        with self.written_copy(target) as temporary:
+            state = file_state(temporary)
+            digest, size = file_digest(temporary)
+            try:
+                publish_new(temporary, target)
+            except FileExistsError as error:
+                raise FileRefusal("exists") from error
+        self.seen.note(target, state)
+        self.seen.written[self.seen.key(target)] = state
         return {"changed": True, "path": args["path"], "copy": True, "bytes": size, "sha256": digest}
+
+    def render(self, args):
+        """One PNG of the scene. A picture this session rendered can be rendered again; any other
+        file with that name stays as it is."""
+        scene = self.bpy.context.scene
+        target = self.workspace.path(args["path"], ".png")
+
+        def check():
+            state = file_state(target)
+            if state is not None and state != self.rendered.get(target):
+                raise FileRefusal("exists")
+            return state
+
+        check()
+        temporary = os.path.join(os.path.dirname(target), f".semwright-render-{secrets.token_hex(8)}.png")
+        previous_path = scene.render.filepath
+        previous_format = scene.render.image_settings.file_format
+        try:
+            scene.render.filepath = temporary
+            scene.render.image_settings.file_format = "PNG"
+            result = self.bpy.ops.render.render(write_still=True)
+            if "FINISHED" not in result:
+                raise CommandError("BackendFailed", "Render did not finish")
+            os.chmod(temporary, 0o600)
+            state = file_state(temporary)
+            # A render takes a while; look again right before the picture takes its place.
+            if check():
+                os.replace(temporary, target)
+            else:
+                try:
+                    publish_new(temporary, target)
+                except FileExistsError as error:
+                    raise FileRefusal("exists") from error
+            self.rendered[target] = state
+            return {"changed": True, "path": args["path"], "format": "png"}
+        finally:
+            scene.render.filepath = previous_path
+            scene.render.image_settings.file_format = previous_format
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
 
     def export_glb(self, args):
         """One fixed exporter, a closed collection and a new atomic artifact."""
         bpy = self.bpy
         target = self.workspace.path(args["path"], ".glb")
         if os.path.lexists(target):
-            raise CommandError("Conflict", "Export target already exists")
+            raise FileRefusal("exists")
         collection = require_named(bpy.data.collections, args["collection"])
         objects = list(collection.all_objects)
         if not 1 <= len(objects) <= 2048:
@@ -478,7 +711,7 @@ class Commands:
             try:
                 os.link(temporary, target)
             except FileExistsError as error:
-                raise CommandError("Conflict", "Export target appeared during export; preserved") from error
+                raise FileRefusal("exists") from error
             return {"changed": True, "path": args["path"], "format": "glb",
                     "sha256": digest.hexdigest(), "bytes": size, "objects": len(objects)}
         finally:

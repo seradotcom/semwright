@@ -24,6 +24,9 @@ impl Drop for ProjectConfig {
     }
 }
 
+/// `runner.display` value that grants movie capture on Windows.
+pub const WINDOWS_DISPLAY: &str = "windows";
+
 fn valid_logical_name(value: &str) -> bool {
     canonical_slug(value) && !value.starts_with("semwright-internal-")
 }
@@ -308,13 +311,10 @@ impl Config {
                     .output_mount
                     .as_ref()
                     .is_some_and(|mount| !valid_logical_name(mount))
-                || runner.display.as_ref().is_some_and(|display| {
-                    display.len() > 32
-                        || !display.starts_with(':')
-                        || !display[1..]
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || b == b'.')
-                })
+                || runner
+                    .display
+                    .as_ref()
+                    .is_some_and(|display| !valid_display(display))
             {
                 return Err(Error::new(
                     ErrorCode::PermissionDenied,
@@ -324,6 +324,18 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// The display the owner lets Godot open for movie capture: an X11 display, or on Windows the
+/// literal `windows` for the signed-in desktop.
+fn valid_display(display: &str) -> bool {
+    if cfg!(windows) {
+        return display == WINDOWS_DISPLAY;
+    }
+    display.len() <= 32
+        && display
+            .strip_prefix(':')
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
 fn load_secret_mount(name: &str) -> Result<String> {

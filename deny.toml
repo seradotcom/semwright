@@ -21,6 +21,10 @@ name = "semwright-kicad-driver"
 [[licenses.exceptions]]
 allow = ["CDLA-Permissive-2.0"]
 name = "webpki-roots"
+
+[[licenses.exceptions]]
+allow = ["CDLA-Permissive-2.0"]
+name = "webpki-root-certs"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

@@ -26,13 +26,13 @@ impl SharedDataHint {
     fn text(self) -> &'static str {
         match self {
             Self::Copy => {
-                "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them."
+                "To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them."
             }
             Self::ObjectData => {
-                "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them."
+                "To change one Object only, give it its own copy with driver.blender.semantic.relation.single_user on the Object and property 'data', or pass allow_shared: true to change all of them."
             }
             Self::SlotLink => {
-                "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them."
+                "To give one Object its own material, call driver.blender.semantic.relation.single_user on this slot and property 'material', or set the slot's link to 'OBJECT' first. Pass allow_shared: true to change all of them."
             }
         }
     }
@@ -52,7 +52,7 @@ pub struct SharedDataRefusal {
     pub hint: SharedDataHint,
 }
 
-fn valid_name(value: &str) -> bool {
+pub(crate) fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= MAX_NAME_CHARS
 }
 
@@ -72,7 +72,7 @@ fn is_format_char(ch: char) -> bool {
     )
 }
 
-fn printable(value: &str) -> String {
+pub(crate) fn printable(value: &str) -> String {
     value
         .chars()
         .map(|ch| {
@@ -151,7 +151,7 @@ mod tests {
         assert!(error.outcome_known);
         assert!(
             error.message.starts_with(
-                "Material 'Wood' is shared by 2 objects (Chair.001, Chair?002). Copy it with"
+                "Material 'Wood' is shared by 2 objects (Chair.001, Chair?002). To change only one user"
             ),
             "{}",
             error.message

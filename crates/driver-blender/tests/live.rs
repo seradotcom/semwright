@@ -309,6 +309,86 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         "an unchanged file must produce an identical snapshot"
     );
 
+    // A mistaken name is an ordinary refusal: Blender stays open and keeps the unsaved work.
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.object.create",
+        json!({"name":"SemwrightUnsaved","primitive":"cube","location":[0,0,0]}),
+    )
+    .await
+    .unwrap();
+    let unsaved = json!({"root":"objects","query":"SemwrightUnsaved"});
+    let found = call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.semantic.objects",
+        unsaved.clone(),
+    )
+    .await
+    .unwrap();
+    let reference = found["items"][0]["ref"].clone();
+    // Blender reports a file it cannot read, and a folder it cannot write to, as an error of its own.
+    std::fs::write(workspace_path.join("damaged.blend"), b"BLENDER-v405 cut").unwrap();
+    let read_only = workspace_path.join("read-only");
+    std::fs::create_dir(&read_only).unwrap();
+    std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500)).unwrap();
+    for (name, args, code) in [
+        (
+            "driver.blender.semantic.property.set",
+            json!({"ref":reference,"property":"no_such_property","value":1}),
+            semwright_types::ErrorCode::NotFound,
+        ),
+        (
+            "driver.blender.object.transform",
+            json!({"name":"NoSuchObject","location":[1,0,0]}),
+            semwright_types::ErrorCode::NotFound,
+        ),
+        (
+            "driver.blender.file.open",
+            json!({"path":"no-such-file.blend"}),
+            semwright_types::ErrorCode::NotFound,
+        ),
+        (
+            "driver.blender.file.open",
+            json!({"path":"damaged.blend"}),
+            semwright_types::ErrorCode::BackendFailed,
+        ),
+        (
+            "driver.blender.file.save_new",
+            json!({"path":"read-only/scene.blend"}),
+            semwright_types::ErrorCode::BackendFailed,
+        ),
+    ] {
+        let error = call(provider.as_ref(), &capabilities, name, args)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{name}");
+        let kept = call(
+            provider.as_ref(),
+            &capabilities,
+            "driver.blender.semantic.objects",
+            unsaved.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kept["items"].as_array().unwrap().len(),
+            1,
+            "{name} lost unsaved work"
+        );
+    }
+    std::fs::remove_dir(&read_only).unwrap();
+    std::fs::remove_file(workspace_path.join("damaged.blend")).unwrap();
+    call(
+        provider.as_ref(),
+        &capabilities,
+        "driver.blender.object.delete",
+        json!({"name":"SemwrightUnsaved"}),
+    )
+    .await
+    .unwrap();
+
     for (root, name, kind) in [
         ("brushes", "SemwrightBrush", None),
         ("linestyles", "SemwrightLineStyle", None),
