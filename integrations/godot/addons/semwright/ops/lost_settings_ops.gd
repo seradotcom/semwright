@@ -17,12 +17,28 @@ static func guard(roots: Array) -> Dictionary:
             return as_error(lost)
     return {}
 
-# Every open scene that Godot saves by itself before it runs the project.
-static func unsaved_roots() -> Array:
-    # get_open_scene_roots() is new in Godot 4.5 and get_unsaved_scenes() in 4.7. Without them, more
-    # or fewer scenes than Godot saves are checked, but always the edited one.
-    if not EditorInterface.has_method("get_open_scene_roots"):
-        return [EditorInterface.get_edited_scene_root()].filter(func(root): return root != null)
+# The error response for the scenes that Godot saves by itself before it runs the project, or {}.
+static func guard_run() -> Dictionary:
+    if EditorInterface.has_method("get_open_scene_roots"):
+        return guard(_unsaved_roots())
+    # Godot 4.4 saves every open scene and only gives the root of the edited one. The others are
+    # checked as their files are, so one may be refused for an instance that a person removed in it.
+    var edited := EditorInterface.get_edited_scene_root()
+    var refused := guard([edited])
+    for path in EditorInterface.get_open_scenes():
+        if not refused.is_empty(): break
+        if (edited != null and path == edited.scene_file_path) or not FileAccess.file_exists(path): continue
+        var stored := ResourceLoader.load(path, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+        var copy := stored.instantiate(PackedScene.GEN_EDIT_STATE_MAIN) if stored != null else null
+        if copy == null: continue
+        copy.scene_file_path = path
+        refused = guard([copy])
+        copy.free()
+    return refused
+
+# get_open_scene_roots() is new in Godot 4.5 and get_unsaved_scenes() in 4.7. Without the second, every
+# open scene is checked.
+static func _unsaved_roots() -> Array:
     var roots: Array = EditorInterface.call("get_open_scene_roots").filter(func(root): return root != null)
     if not EditorInterface.has_method("get_unsaved_scenes"):
         return roots

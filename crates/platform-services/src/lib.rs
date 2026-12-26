@@ -13,7 +13,7 @@ pub use semwright_platform_linux_sys::filesystem::Root;
 #[cfg(target_os = "macos")]
 pub use semwright_platform_macos_sys::filesystem::Root;
 #[cfg(target_os = "windows")]
-pub use semwright_platform_windows_sys::console::ConsoleTerminal;
+pub use semwright_platform_windows_sys::console::{ConsoleTerminal, keep_standard_streams};
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::desktop::{
     CardContent, Desktop as DesktopSurface, DesktopEvent, Indicator, PanelButton, PanelLine,

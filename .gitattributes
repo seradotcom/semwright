@@ -7,6 +7,8 @@
 *.toml text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+*.gd text eol=lf
+*.cfg text eol=lf
 Cargo.lock text eol=lf
 
 # Preserve the recorded bytes of native MLT interoperability fixtures.

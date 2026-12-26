@@ -205,9 +205,9 @@ static func blend_space_inspect(ctx, args: Dictionary) -> Dictionary:
         var child: AnimationRootNode = space.get_blend_point_node(i)
         points.append({
             "index":i,
-            "name":str(space.get_blend_point_name(i)),
+            "name":_point_name(space, i),
             "position":space.get_blend_point_position(i) if space is AnimationNodeBlendSpace1D else _vec2(space.get_blend_point_position(i)),
-            "node":_node_data(child, _child_graph(str(args.get("graph", "")), str(space.get_blend_point_name(i)))),
+            "node":_node_data(child, _child_graph(str(args.get("graph", "")), _point_name(space, i))),
         })
     var data := {
         "graph":str(args.get("graph", "")),
@@ -270,21 +270,24 @@ static func blend_space_point_add(ctx, args: Dictionary) -> Dictionary:
     if space.get_blend_point_count() >= MAX_BLEND_POINTS:
         return ctx._error("invalid_argument", "blend-point limit reached")
     var name := str(args.get("name", ""))
-    if not _safe_name(name) or space.find_blend_point_by_name(StringName(name)) >= 0:
+    if not _safe_name(name) or _point_named(space, name) >= 0:
         return ctx._error("conflict", "invalid or duplicate blend-point name")
     var node = _new_root_node(str(args.get("kind", "")), args)
     if not (node is AnimationRootNode): return ctx._error("invalid_argument", "unsupported blend-point node kind")
     var index := int(args.get("index", -1))
     if index < -1 or index > space.get_blend_point_count():
         return ctx._error("invalid_argument", "blend-point insertion index is out of range")
+    var named := _names_blend_points(space)
+    var number: int = space.get_blend_point_count() if index < 0 else index
+    if not named and name != str(number):
+        return ctx._error("unsupported", "blend-point names need Godot 4.7; here a point is named by its number, so use %d" % number)
     var position = _blend_position(space, args.get("position"))
     if position == null: return ctx._error("invalid_argument", "blend-point position has wrong dimension")
     if bool(args.get("dry_run", false)):
         return ctx._mutation_result(false, [_child_graph(str(args.get("graph", "")), name)], "dry-run")
-    if space is AnimationNodeBlendSpace1D:
-        space.add_blend_point(node, float(position), index, StringName(name))
-    else:
-        space.add_blend_point(node, position, index, StringName(name))
+    var point: Array = [node, float(position) if space is AnimationNodeBlendSpace1D else position, index]
+    if named: point.append(StringName(name))
+    space.callv("add_blend_point", point)
     EditorInterface.mark_scene_as_unsaved()
     ctx._revision += 1
     return ctx._mutation_result(true, [_child_graph(str(args.get("graph", "")), name)], "Add AnimationTree blend point")
@@ -302,9 +305,11 @@ static func blend_space_point_configure(ctx, args: Dictionary) -> Dictionary:
         return ctx._error("not_found", "blend point not found")
     var name := str(args.get("name", ""))
     if not name.is_empty():
-        var existing: int = int(space.find_blend_point_by_name(StringName(name)))
+        var existing: int = _point_named(space, name)
         if not _safe_name(name) or (existing >= 0 and existing != index):
             return ctx._error("conflict", "invalid or duplicate blend-point name")
+        if existing < 0 and not _names_blend_points(space):
+            return ctx._error("unsupported", "renaming a blend point needs Godot 4.7")
     var position = null
     if args.has("position"):
         position = _blend_position(space, args["position"])
@@ -313,9 +318,9 @@ static func blend_space_point_configure(ctx, args: Dictionary) -> Dictionary:
     var error := _validate_node_config(node, args)
     if not error.is_empty(): return ctx._error("invalid_argument", error)
     if bool(args.get("dry_run", false)):
-        return ctx._mutation_result(false, [_child_graph(str(args.get("graph", "")), str(space.get_blend_point_name(index)))], "dry-run")
+        return ctx._mutation_result(false, [_child_graph(str(args.get("graph", "")), _point_name(space, index))], "dry-run")
     if position != null: space.set_blend_point_position(index, position)
-    if not name.is_empty(): space.set_blend_point_name(index, StringName(name))
+    if not name.is_empty() and _names_blend_points(space): space.call("set_blend_point_name", index, StringName(name))
     _apply_node_config(node, args)
     EditorInterface.mark_scene_as_unsaved()
     ctx._revision += 1
@@ -409,7 +414,7 @@ static func _resolve_graph(ctx, args: Dictionary) -> Dictionary:
                     return ctx._error("not_found", "animation blend-tree node not found")
                 current = current.get_node(StringName(segment))
             elif current is AnimationNodeBlendSpace1D or current is AnimationNodeBlendSpace2D:
-                var index: int = current.find_blend_point_by_name(StringName(segment))
+                var index: int = _point_named(current, segment)
                 if index < 0: return ctx._error("not_found", "animation blend point not found")
                 current = current.get_blend_point_node(index)
             else:
@@ -578,6 +583,19 @@ static func _connection_for(blend: AnimationNodeBlendTree, input_node: String, i
 
 static func _safe_name(name: String) -> bool:
     return not name.is_empty() and name.length() <= 96 and not name.contains("/") and not name.contains("..")
+
+# Blend points have names since Godot 4.7. Older editors address a point by its number.
+static func _names_blend_points(space) -> bool:
+    return space.has_method("set_blend_point_name")
+
+static func _point_name(space, index: int) -> String:
+    return str(space.call("get_blend_point_name", index)) if _names_blend_points(space) else str(index)
+
+static func _point_named(space, name: String) -> int:
+    if _names_blend_points(space):
+        return int(space.call("find_blend_point_by_name", StringName(name)))
+    var index := name.to_int()
+    return index if name == str(index) and index >= 0 and index < space.get_blend_point_count() else -1
 
 static func _child_graph(parent: String, child: String) -> String:
     return child if parent.is_empty() else parent + "/" + child

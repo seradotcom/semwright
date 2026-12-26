@@ -11,12 +11,15 @@ use rmcp::{
     },
     service::{ElicitationMode, RequestContext},
 };
-use semwright_protocol::{ApprovalQuestion, Client, ClientDecision, connect_persistent};
+use semwright_protocol::{
+    ApprovalQuestion, Client, ClientDecision, broker_control, connect_persistent,
+};
 use semwright_types::{
     Envelope, Error, ErrorCode, ExecuteRequest, JobSnapshot, JobState, Result, unique_id,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
@@ -50,6 +53,7 @@ pub struct Server {
     presence: Arc<OnceLock<()>>,
     tools: Arc<Vec<Tool>>,
     autostart: Option<Arc<autostart::Autostart>>,
+    parts: Arc<BTreeMap<String, BTreeSet<String>>>,
 }
 impl Server {
     pub fn new(socket: PathBuf, ticket: Option<PathBuf>) -> Result<Self> {
@@ -60,7 +64,36 @@ impl Server {
             presence: Arc::new(OnceLock::new()),
             tools: Arc::new(tools()?),
             autostart: None,
+            parts: Arc::default(),
         })
+    }
+    /// Keep every session of this server to these parts, by application. No request runs in a
+    /// session that did not take them.
+    pub fn with_parts(mut self, parts: BTreeMap<String, BTreeSet<String>>) -> Self {
+        self.parts = Arc::new(parts);
+        self
+    }
+    /// A new session has no part yet, so give it one before it is used.
+    async fn take_parts(&self, client: &mut Client) -> Result<()> {
+        for (app, inside) in self.parts.iter() {
+            let request = ExecuteRequest {
+                command: "permissions.part.use".into(),
+                args: json!({"app":app,"inside":inside}),
+                dry_run: false,
+                backend: None,
+            };
+            let answer = client.execute(unique_id(), request).await?;
+            if let Some(error) = answer.error {
+                return Err(Error::new(
+                    error.code,
+                    format!(
+                        "This server is limited to a part of {app} and could not set it: {}",
+                        error.message
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
     /// Start the owner's broker on demand (see [`autostart`]). Policy is unchanged.
     pub fn with_autostart(mut self, autostart: autostart::Autostart) -> Self {
@@ -82,7 +115,8 @@ impl Server {
                     return Err(error);
                 };
                 if !autostart.ensure_started(&self.socket).await? {
-                    return Err(error);
+                    // Asked again soon after a broker that did not start.
+                    return Err(autostart.stopped().await.unwrap_or(error));
                 }
                 let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
@@ -90,11 +124,15 @@ impl Server {
                     match self.connect_once().await {
                         Ok(client) => return Ok(client),
                         Err(retry) if Instant::now() >= deadline => {
+                            if let Some(stopped) = autostart.stopped().await {
+                                return Err(stopped);
+                            }
                             return Err(Error::new(
                                 retry.code,
                                 format!(
-                                    "Broker was started but did not answer in time ({}); see broker-autostart.log in the Semwright runtime directory",
-                                    retry.message
+                                    "Broker was started but did not answer in time ({}); see {}",
+                                    retry.message,
+                                    broker_control::log_path()?.display()
                                 ),
                             ));
                         }
@@ -107,7 +145,7 @@ impl Server {
     async fn connect_once(&self) -> Result<Client> {
         // Lock only the handshake, not a command or an approval wait.
         let mut ticket = self.session.lock().await;
-        let client = if let Some(session) = ticket.clone() {
+        let mut client = if let Some(session) = ticket.clone() {
             match Client::connect(&self.socket, Some(session)).await {
                 Ok(client) => client,
                 // A daemon restart invalidates the in-memory ticket. Recover
@@ -126,6 +164,9 @@ impl Server {
         } else {
             Client::connect(&self.socket, None).await?
         };
+        if ticket.as_ref() != Some(&client.session) {
+            self.take_parts(&mut client).await?;
+        }
         *ticket = Some(client.session.clone());
         self.presence.get_or_init(|| {
             tokio::spawn(stay_present(
