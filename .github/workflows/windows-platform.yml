@@ -24,4 +24,4 @@ jobs:
           node-version: 22
       - name: Time the first page load
         shell: bash
-        run: node scripts/ci/first-navigation-probe.mjs 'C:\Program Files\Google\Chrome\Application\chrome.exe' 30
+        run: node scripts/ci/first-navigation-probe.mjs 'C:\Program Files\Google\Chrome\Application\chrome.exe' 15

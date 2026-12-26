@@ -15,7 +15,7 @@ let hits = [];
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 const url = `http://127.0.0.1:${server.address().port}/`;
 
-async function round(extra) {
+async function round(first) {
   const profile = mkdtempSync(join(tmpdir(), "nav-"));
   mkdirSync(join(profile, "temp"));
   const log = join(profile, "net.json");
@@ -25,7 +25,7 @@ async function round(extra) {
     "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
     "--disable-component-update", "--disable-sync", "--disable-extensions", "--site-per-process",
     "--password-store=basic", "--disk-cache-size=33554432", "--headless=new", `--log-net-log=${log}`,
-    ...(process.platform === "linux" ? ["--no-sandbox"] : []), ...extra, "about:blank",
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []), "about:blank",
   ], { stdio: "ignore" });
   let endpoint;
   while (!endpoint) {
@@ -47,17 +47,21 @@ async function round(extra) {
     socket.send(JSON.stringify({ id: next, method, params, sessionId }));
   });
   const timed = async (...args) => { const t = Date.now(); const r = await call(...args); return [Date.now() - t, r]; };
+  let ready = null;
+  if (first === "cookies") [ready] = await timed("Storage.getCookies");
+  if (first === "pause") await sleep(8000);
   const [create, target] = await timed("Target.createTarget", { url: "about:blank" });
   const [attach, session] = await timed("Target.attachToTarget", { targetId: target.targetId, flatten: true });
   hits = [];
   const asked = Date.now();
   const [navigate, answer] = await timed("Page.navigate", { url }, session.sessionId);
   const reached = hits.length ? hits[0] - asked : null;
+  const [again] = await timed("Page.navigate", { url: `${url}again` }, session.sessionId);
   const exited = new Promise((done) => child.once("exit", done));
   call("Browser.close");
   await Promise.race([exited, sleep(10000)]);
   child.kill();
-  const result = { launch, create, attach, navigate, reached, error: answer.errorText };
+  const result = { launch, ready, create, attach, navigate, reached, again, error: answer.errorText };
   if (navigate > 2000) result.events = slowEvents(log);
   await sleep(200);
   try { rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); } catch {}
@@ -85,12 +89,14 @@ if (process.platform === "win32") {
 }
 const all = {};
 for (let i = 0; i < Number(rounds); i++) {
-  for (const mode of modes.length ? modes : ["default", "--no-proxy-server"]) {
-    const r = await round(mode === "default" ? [] : [mode]);
+  for (const mode of modes.length ? modes : ["default", "cookies", "pause"]) {
+    const r = await round(mode);
     const { events, ...line } = r;
     console.log(i, mode, JSON.stringify(line));
     for (const e of events ?? []) console.log("    ", e);
     (all[mode] ??= []).push(r.navigate);
+    (all[`${mode}, second page`] ??= []).push(r.again);
+    if (r.ready !== null) (all[`${mode}, ready check`] ??= []).push(r.ready);
   }
 }
 for (const [mode, times] of Object.entries(all)) {
