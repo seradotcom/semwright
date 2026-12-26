@@ -20,6 +20,10 @@ const APPS: [&str; 3] = ["blender", "godot", "libreoffice"];
 const BLENDER_OUTSIDE: &str = "driver.blender.semantic.outside";
 const GODOT_SESSIONS: &str = "driver.godot.session.list";
 const GODOT_PROJECT: &str = "driver.godot.project.inspect";
+/// Opens the question about a change outside the part. The part follows, as JSON strings.
+pub const PART_OUTSIDE: &str = "This changes something outside ";
+/// Opens the same question when nothing can tell what the change reaches.
+pub const PART_UNKNOWN: &str = "Semwright cannot tell whether this stays inside ";
 
 /// Whether a command changes a document through the program's own window, or ends the program.
 /// Moving a window or bringing it to the front changes nothing in it.
@@ -158,7 +162,7 @@ fn question(part: &BTreeSet<String>, answer: Option<&Outside>) -> Option<String>
     let part = quoted(part);
     let Some(answer) = answer.filter(|answer| answer.known) else {
         return Some(format!(
-            "Semwright cannot tell whether this stays inside {part}, the part this task was given."
+            "{PART_UNKNOWN}{part}, the part this task was given."
         ));
     };
     if answer.count == 0 && answer.outside.is_empty() {
@@ -182,7 +186,7 @@ fn question(part: &BTreeSet<String>, answer: Option<&Outside>) -> Option<String>
         named.push_str(&format!("; and {more} more"));
     }
     Some(format!(
-        "This changes something outside {part}, the part this task was given: {named}."
+        "{PART_OUTSIDE}{part}, the part this task was given: {named}."
     ))
 }
 
