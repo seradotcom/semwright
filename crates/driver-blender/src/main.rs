@@ -341,6 +341,15 @@ fn semantic_root_schema() -> Value {
     json!({"type":"string","enum":["actions","annotations","armatures","brushes","cache_files","cameras","collections","curves","fonts","grease_pencils","grease_pencils_v3","hair_curves","images","lattices","lights","lightprobes","linestyles","masks","materials","meshes","metaballs","movieclips","node_groups","objects","paint_curves","palettes","particles","pointclouds","scenes","shape_keys","sounds","speakers","textures","volumes","worlds"]})
 }
 
+/// Roots a state snapshot reads: the semantic roots, plus roots it compares by content only.
+fn state_root_schema() -> Value {
+    let mut schema = semantic_root_schema();
+    if let Some(roots) = schema["enum"].as_array_mut() {
+        roots.push(json!("texts"));
+    }
+    schema
+}
+
 fn semantic_value_schema() -> Value {
     // JSON Schema integer is a subset of number (e.g. 1.0 validates as both).
     // Use anyOf so ordinary Blender float/vector values are not rejected by
@@ -400,7 +409,7 @@ fn semantic_descriptor(
 fn semantic_state_capability(value: &Value) -> Capability {
     let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
     let name = json!({"type":"string","minLength":1,"maxLength":256});
-    let identity = json!({"type":"object","properties":{"root":semantic_root_schema(),"name":name.clone()},"required":["root","name"],"additionalProperties":false});
+    let identity = json!({"type":"object","properties":{"root":state_root_schema(),"name":name.clone()},"required":["root","name"],"additionalProperties":false});
     let target = json!({"anyOf":[{"type":"null"},{"const":"external"},identity.clone()]});
     let property_id =
         json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"});
@@ -411,22 +420,23 @@ fn semantic_state_capability(value: &Value) -> Capability {
             "detail":{"type":"array","maxItems":8,"items":identity.clone()}
         },"additionalProperties":false}),
         json!({"type":"object","properties":{
-            "schema":{"const":"blender-semantic-state/v1"},
+            "schema":{"const":"blender-semantic-state/v2"},
             "blender_version":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":99}},
             "generation":{"type":"integer","minimum":1},
             "complete":{"type":"boolean"},
             "ids":{"type":"array","maxItems":1024,"items":{"type":"object","properties":{
-                "root":semantic_root_schema(),"name":name.clone(),"rna_type":{"type":"string","maxLength":256},
+                "root":state_root_schema(),"name":name.clone(),"rna_type":{"type":"string","maxLength":256},
                 "values":digest.clone(),"relations":digest.clone(),"content":digest.clone(),"complete":{"type":"boolean"}
             },"required":["root","name","rna_type","values","relations","content","complete"],"additionalProperties":false}},
             "details":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
-                "root":semantic_root_schema(),"name":name,
+                "root":state_root_schema(),"name":name,
                 "properties":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":value.clone()},
                 "pointers":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"target":target,"writable":{"type":"boolean"}},"required":["target","writable"],"additionalProperties":false}},
                 "collections":{"type":"object","maxProperties":1024,"propertyNames":property_id.clone(),"additionalProperties":{"type":"object","properties":{"members":{"type":"array","maxItems":4096,"items":{"anyOf":[{"const":"external"},identity]}},"linkable":{"type":"boolean"}},"required":["members","linkable"],"additionalProperties":false}},
-                "content":{"type":"object","maxProperties":1025,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
-            },"required":["root","name","properties","pointers","collections","content"],"additionalProperties":false}}
-        },"required":["schema","blender_version","generation","complete","ids","details"],"additionalProperties":false}),
+                "content":{"type":"object","maxProperties":1028,"propertyNames":{"type":"string","minLength":1,"maxLength":256},"additionalProperties":digest}
+            },"required":["root","name","properties","pointers","collections","content"],"additionalProperties":false}},
+            "gaps":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":256}}
+        },"required":["schema","blender_version","generation","complete","ids","details","gaps"],"additionalProperties":false}),
         Risk::ReadOnly,
         Idempotency::ReadOnly,
     );
@@ -3240,13 +3250,15 @@ mod tests {
             .map(|index| json!({"root":"objects","name":format!("Cube{index}")}))
             .collect();
         assert!(!input.is_valid(&json!({ "detail": nine })));
-        assert!(!input.is_valid(&json!({"detail":[{"root":"texts","name":"script"}]})));
+        // Texts are compared by content, so their details can be read; layout data is never read.
+        assert!(input.is_valid(&json!({"detail":[{"root":"texts","name":"script"}]})));
+        assert!(!input.is_valid(&json!({"detail":[{"root":"screens","name":"Layout"}]})));
         assert!(!input.is_valid(&json!({"ref":"blender-rna/v1/objects/Q3ViZQ@1"})));
 
         // Fixture shaped like a real snapshot; values are illustrative, not observed.
         let digest = "a".repeat(64);
         let snapshot = json!({
-            "schema":"blender-semantic-state/v1",
+            "schema":"blender-semantic-state/v2",
             "blender_version":[4,5,14],
             "generation":3,
             "complete":true,
@@ -3257,10 +3269,22 @@ mod tests {
                 "pointers":{"parent":{"target":null,"writable":true},"data":{"target":{"root":"meshes","name":"Cube"},"writable":false},"library":{"target":"external","writable":false}},
                 "collections":{"users_collection":{"members":[{"root":"collections","name":"Collection"}],"linkable":false}},
                 "content":{"modifiers":digest,"material_slots":digest}
-            }]
+            }],
+            "gaps":[]
         });
         let output = jsonschema::validator_for(&capability.descriptor.output_schema).unwrap();
         assert!(output.is_valid(&snapshot));
+        let mut incomplete = snapshot.clone();
+        incomplete["complete"] = json!(false);
+        incomplete["gaps"] =
+            json!(["collection_items at meshes/Room.vertex_colors[0].data (16384)"]);
+        assert!(output.is_valid(&incomplete));
+        let mut unnamed = snapshot.clone();
+        unnamed.as_object_mut().unwrap().remove("gaps");
+        assert!(
+            !output.is_valid(&unnamed),
+            "a snapshot always says what it could not read"
+        );
         let mut with_ref = snapshot.clone();
         with_ref["ids"][0]["ref"] = json!("blender-rna/v1/objects/Q3ViZQ@3");
         assert!(
