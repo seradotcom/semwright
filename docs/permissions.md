@@ -55,12 +55,12 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
 
 - `--approval-dialog`: a broker-owned desktop window with the buttons **Approve once**,
   **Approve for this session** (only when a session permission is offered) and **Decline**.
-  Windows uses a task dialog, macOS `osascript`, and Linux `zenity` from `/usr/bin` in a
-  graphical session. Closing the window, Escape, or no answer within five minutes declines.
+  macOS uses `osascript`. Windows and Linux show each question as a card instead; see
+  [the approval card](#the-approval-card-windows-and-linux). When the card cannot start they use a
+  task dialog on Windows and `zenity` from `/usr/bin` on Linux. Closing the window, Escape, or no answer within five minutes declines.
   **Approve for this session** issues the narrowest permission, `session-command`. A broker
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
   (no graphical session, no `zenity`), the broker still starts, and every approval is refused.
-  On Windows the question appears as a card instead; see [the approval card](#the-approval-card-windows).
 - `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
   its terminal. This mode also offers `session-provider`.
 
@@ -77,13 +77,14 @@ The approval itself stays inside the broker process. Other broker I/O,
 including Semwright's own desktop input, is blocked while the question is open, so an agent
 cannot use Semwright to answer it. No `confirmed:true`, `--yes` or recipe input substitutes for
 this decision, and an MCP elicitation response can only decline. A tool outside Semwright that controls the same
-desktop could still press the window's buttons on macOS and Linux; use the console mode when that matters. A
+desktop could still press the window's buttons on macOS, and on Linux in a Wayland session or in
+the `zenity` window; use the console mode when that matters. A
 systemd user service has no approval console and returns `ConsentRequired`.
 
-### The approval card (Windows)
+### The approval card (Windows and Linux)
 
-On Windows, `--approval-dialog` shows each question as a card in the center of the primary
-screen. Drag it by any part that is not a button to move it; the next cards appear where you
+On Windows and Linux, `--approval-dialog` shows each question as a card in the center of the
+screen. This section describes Windows; [on Linux](#the-card-on-linux) lists what differs there. Drag it by any part that is not a button to move it; the next cards appear where you
 left it, until the broker restarts. The card never takes keyboard focus, so typing in another
 app is never interrupted and a keystroke can never answer it.
 
@@ -144,6 +145,35 @@ only real clicks. Use the console mode when that matters.
 
 If the card cannot start (for example Windows refuses the input hook), the broker falls back
 to the modal approval window.
+
+### The card on Linux
+
+The card, its queue, the five minutes and the stop work as on Windows, on X11 and on Wayland. What
+the desktop itself offers differs, and [the approval card on macOS and Linux](approval-surface.md)
+says what each one can guarantee.
+
+- **Real clicks.** On X11 only clicks from an input device answer. Wayland does not say where a
+  click came from, so there a different program that already controls the pointer could press a
+  button. Semwright's own input stays still while a question is open.
+- **Status icon.** Its menu has **Pause agent** and **Stop all agent work**, which act at once. Any
+  program in the session can choose a menu item, so **Resume agent** opens a card, and only its
+  **Resume** button ends the pause. GNOME shows such icons only with an extension.
+- **Stop shortcut.** Ctrl+Alt+Shift+S on X11. On Wayland the desktop asks the person once and may
+  give other keys. That needs xdg-desktop-portal 1.20 or later and a desktop with global shortcuts,
+  such as GNOME 48; without them there is no shortcut and the icon's menu is the way to stop. When
+  there is neither, the broker logs a warning. For the desktop to know who asks, the broker writes
+  `io.github.seradotcom.Semwright.desktop` in `~/.local/share/applications`. It does not appear in
+  menus, and can be deleted once Semwright is removed.
+- **Pause while you use the computer.** Works on X11, GNOME, and Wayland desktops that report idle
+  time. On Wayland the desktop does not say who made the input, so while an agent types or moves the
+  pointer, and for 0.6 seconds after, the person is not noticed.
+- **`pointer.click`** presses wherever the pointer is, so one that needs a question is refused
+  without asking, as on Windows. There is no `pointer.click_at` on Linux: use `ui.invoke` or a
+  driver.
+- **Not on Linux yet:** the card that asks how a new project starts, the permissions window, and the
+  program's icon on the card, which shows its initial instead.
+
+If the display is lost, the open question ends without an answer and later ones use `zenity`.
 
 ## Last-resort pixel route (Windows)
 

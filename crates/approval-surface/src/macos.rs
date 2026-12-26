@@ -14,6 +14,7 @@ use crate::{
     Appearance, CardContent, ClickProof, DesktopEvent, IconImage, Indicator, STOP_SHORTCUT,
     card::{Click, Point, Press},
     model::Model,
+    own_input::OwnInput,
     text::Fonts,
     tray::Status,
     tray_macos::Tray,
@@ -37,21 +38,13 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSObjectProtocol, NSProcessInfo, NSRect};
 use objc2_quartz_core::CATransaction;
 use semwright_types::{Error, Result};
-use std::{
-    cell::RefCell,
-    ffi::c_void,
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, ffi::c_void, sync::mpsc, time::Duration};
 
 type Events = Box<dyn Fn(DesktopEvent) + Send>;
 type Job = Box<dyn FnOnce(&mut Ui) + Send>;
 
 /// How often the system is asked when the person last used the keyboard or mouse.
 const ACTIVITY_INTERVAL: Duration = Duration::from_millis(250);
-/// Activity this soon after Semwright's own input is not taken for a person's.
-const OWN_INPUT_WINDOW: Duration = Duration::from_millis(600);
-
 /// The surface, used from any thread. The card itself lives on the main thread.
 pub struct Desktop {
     shortcut: bool,
@@ -226,10 +219,10 @@ impl Desktop {
         }));
     }
 
-    /// Semwright is about to send keyboard or mouse input of its own, which right after this is
-    /// not reported as a person's.
-    pub fn own_input(&self) {
-        self.send(Box::new(|ui| ui.own_input = Some(Instant::now())));
+    /// Semwright is about to send keyboard or mouse input of its own, or has just finished.
+    /// Activity in between and right after is not reported as a person's.
+    pub fn own_input(&self, active: bool) {
+        self.send(Box::new(move |ui| ui.own_input.set(active)));
     }
 }
 
@@ -244,7 +237,7 @@ pub(crate) struct Ui {
     scale: f64,
     /// The top-left corner where the person last dragged a card, with y going up.
     moved_to: Option<CGPoint>,
-    own_input: Option<Instant>,
+    own_input: OwnInput,
     /// Counts redraw timers, so only the newest one acts.
     timer: u64,
 }
@@ -291,7 +284,7 @@ impl Ui {
             view,
             scale: 1.0,
             moved_to: None,
-            own_input: None,
+            own_input: OwnInput::default(),
             timer: 0,
         }
     }
@@ -583,9 +576,7 @@ fn watch_activity() {
             CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, kind)
         })
         .fold(f64::INFINITY, f64::min);
-        let own = ui
-            .own_input
-            .is_some_and(|at| at.elapsed() < OWN_INPUT_WINDOW);
+        let own = ui.own_input.recent();
         let mouse = NSEvent::mouseLocation();
         let on_card = ui.model.visible() && holds(ui.panel.frame(), mouse);
         if since < ACTIVITY_INTERVAL.as_secs_f64() && !own && !on_card {

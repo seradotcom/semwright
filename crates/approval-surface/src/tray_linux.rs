@@ -293,7 +293,10 @@ impl Menu {
         // A panel can still show the menu from before a change, where the choice was the
         // opposite one.
         if item == self.0.toggle() {
-            self.0.card.send(Command::TogglePause);
+            self.0.card.send(match item {
+                RESUME => Command::Resume,
+                _ => Command::Pause,
+            });
         } else if item == STOP {
             self.0.card.send(Command::Stop);
         }

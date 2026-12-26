@@ -3717,6 +3717,7 @@ dependencies = [
  "libc",
  "proptest",
  "semwright-adapters",
+ "semwright-approval-surface",
  "semwright-backend-api",
  "semwright-backends",
  "semwright-core",
@@ -3741,6 +3742,8 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]

@@ -89,8 +89,9 @@ mod check {
                     }
                     Ok(DesktopEvent::Pressed { .. }) => {}
                     Ok(DesktopEvent::Stop) => println!("stop pressed"),
-                    Ok(DesktopEvent::TogglePause) => {
-                        paused = !paused;
+                    Ok(DesktopEvent::Closed) => return println!("the display was lost"),
+                    Ok(event @ (DesktopEvent::Pause | DesktopEvent::Resume)) => {
+                        paused = event == DesktopEvent::Pause;
                         println!("{}", if paused { "paused" } else { "resumed" });
                         status(paused, last - index + 1);
                     }
