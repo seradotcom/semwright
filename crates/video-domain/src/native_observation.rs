@@ -270,14 +270,67 @@ pub const PNG_DECODE_LIMIT: usize = 16 * 1024 * 1024;
 pub const MAX_JSON: usize = 1_048_576;
 pub const MAX_STAGED_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_VIDEO_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
-// New observation-specific limit, pending owner review. Does not raise existing
-// one-GiB staging or one-GiB artifact limits.
+// Upper bound for the decoded PNGs a complete observation retains. Since
+// schema 3 this covers only the sampled frames, never the whole film.
 pub const RETAINED_PNG_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+/// Complete observations decode and digest every frame but retain at most this
+/// many decoded PNGs: the first, the last and evenly spaced frames between.
+pub const SAMPLED_PNG_FRAMES: u64 = 16;
+/// Closed upper bound of one serialized schema-3 frame record.
+pub const FRAME_RECORD_BOUND: u64 = 192;
+/// Up to two serialized AAC frame records per video frame (>= 24 fps masters).
+pub const AUDIO_RECORD_BOUND: u64 = 320;
+/// Bound of the complete ffprobe JSON per video frame, including its audio.
+pub const PROBE_FRAME_BOUND: u64 = 1024;
+/// Frame-side-data records are sparse; real streams carry them on few frames.
+pub const MAX_SIDE_DATA_FRAMES: usize = 64;
+pub const COMPLETE_SCHEMA: &str = "semwright.complete-frame-observation/3";
+pub const FRAME_DIGEST_SOURCE: &str =
+    "ffmpeg-framehash-sha256-packed-rgba-rawvideo-same-filter-graph-as-sampled-png";
+pub const FRAME_RETENTION: &str = "sampled-decoded-png-first-last-evenly-spaced-v1";
+const STRUCTURE_NODE_LIMIT_V3: usize = 400_000;
+
+/// True when the closed schema-1/2 profile still fits: every decoded PNG is
+/// retained and the report stays within the one-MiB wire. Such observations
+/// keep that exact format; longer films use the sampled schema 3.
+pub fn retains_every_frame(width: u32, height: u32, count: u64) -> bool {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || count == 0 {
+        return false;
+    }
+    let row = u64::from(width) * 4 + 1;
+    let png = (row + row.div_ceil(4) + 64) * u64::from(height) + 65_536;
+    png.checked_mul(count)
+        .is_some_and(|retained| retained <= RETAINED_PNG_LIMIT)
+        && count * 2048 + 65_536 <= MAX_JSON as u64
+}
+
+/// Frames whose decoded PNG is retained: all of them when the schema-1/2
+/// profile fits, otherwise the schema-3 sample roster.
+pub fn retained_frame_indices(width: u32, height: u32, count: u64) -> Vec<u64> {
+    if retains_every_frame(width, height, count) {
+        (0..count).collect()
+    } else {
+        sampled_frame_indices(count)
+    }
+}
+
+/// Deterministic sample roster: strictly increasing, starts at frame 0 and
+/// ends at the last frame. Every frame is sampled when the film is short.
+pub fn sampled_frame_indices(count: u64) -> Vec<u64> {
+    let samples = count.min(SAMPLED_PNG_FRAMES);
+    if samples <= 1 {
+        return (0..samples).collect();
+    }
+    (0..samples)
+        .map(|i| i * (count - 1) / (samples - 1))
+        .collect()
+}
 
 #[derive(Debug)]
 pub struct ObservationBudget {
     pub rgba_bytes_per_frame: u64,
     pub png_bytes_upper_bound: u64,
+    pub sampled_frames: u64,
     pub retained_png_bytes_upper_bound: u64,
     pub peak_free_bytes: u64,
 }
@@ -299,15 +352,28 @@ pub fn observation_budget(width: u32, height: u32, count: u64) -> Result<Observa
     // use only Z_NO_FLUSH/Z_FINISH. No ICC/EXIF/other frame side data admitted.
     let row = u64::from(width) * 4 + 1;
     let png = (row + row.div_ceil(4) + 64) * u64::from(height) + 65_536;
+    let sampled = if retains_every_frame(width, height, count) {
+        count
+    } else {
+        count.min(SAMPLED_PNG_FRAMES)
+    };
     let retained = png
-        .checked_mul(count)
+        .checked_mul(sampled)
         .ok_or_else(|| Error::limit("PNG bound overflow"))?;
+    // Every frame is still decoded and digested; only its record, the complete
+    // probe and the bounded samples are retained.
+    let report = count * (FRAME_RECORD_BOUND + AUDIO_RECORD_BOUND)
+        + sampled * 512
+        + MAX_SIDE_DATA_FRAMES as u64 * 512
+        + 131_072;
+    let probe = count * PROBE_FRAME_BOUND + 65_536;
     if png > PNG_DECODE_LIMIT as u64
         || retained > RETAINED_PNG_LIMIT
-        || count * 2048 + 65_536 > MAX_JSON as u64
+        || report > REPORT_LIMIT as u64
+        || probe > REPORT_LIMIT as u64
     {
         return Err(Error::limit(
-            "Complete decoded PNG retention exceeds the closed profile",
+            "Complete frame observation exceeds the closed report or probe bound",
         ));
     }
     // Spool and published copy may coexist. Include one extra detection frame,
@@ -321,6 +387,7 @@ pub fn observation_budget(width: u32, height: u32, count: u64) -> Result<Observa
     Ok(ObservationBudget {
         rgba_bytes_per_frame: u64::from(width) * u64::from(height) * 4,
         png_bytes_upper_bound: png,
+        sampled_frames: sampled,
         retained_png_bytes_upper_bound: retained,
         peak_free_bytes: peak,
     })
@@ -411,10 +478,16 @@ pub struct DecodedPng {
     pub alpha_max: u8,
 }
 pub fn rgba_roster_digest(frames: &[DecodedPng]) -> Result<String> {
+    rgba_sequence_digest(frames.iter().map(|frame| frame.rgba_sha256.as_str()))
+}
+/// Same sequence algorithm for retained PNGs (schema 1/2) and for streamed
+/// per-frame digests (schema 3): NUL-terminated domain, then u64 index and the
+/// 32 raw digest bytes of every frame in decode order.
+pub fn rgba_sequence_digest<'a>(digests: impl IntoIterator<Item = &'a str>) -> Result<String> {
     let mut h = Sha256::new();
     h.update(b"motionwright.native-rgba-sequence/1\0");
-    for (index, frame) in frames.iter().enumerate() {
-        let raw = hex::decode(&frame.rgba_sha256).map_err(|_| Error::invalid("RGBA digest"))?;
+    for (index, digest) in digests.into_iter().enumerate() {
+        let raw = hex::decode(digest).map_err(|_| Error::invalid("RGBA digest"))?;
         if raw.len() != 32 {
             return Err(Error::invalid("RGBA digest length"));
         }
@@ -543,68 +616,258 @@ fn validate_presentation(v: &Value, stream: bool) -> Result<()> {
     }
     Ok(())
 }
+struct SampledContext<'a> {
+    width: u32,
+    height: u32,
+    pixel_format: &'a str,
+    chroma: Option<&'a str>,
+    time_base: (i64, i64),
+    fps: (u64, u64),
+    count: u64,
+    png_bound: u64,
+}
+
+/// Schema 3: every decoded frame has a clock record and an RGBA digest; the
+/// per-frame invariants are stated once and the decoded PNGs are a fixed
+/// sample whose RGBA digests must equal the streamed digests of those frames.
+fn sampled_frame_roster(
+    v: &Value,
+    profile: ObservationProfile,
+    ctx: &SampledContext<'_>,
+) -> Result<(Vec<Frame>, u64, bool, String)> {
+    let (tn, td) = ctx.time_base;
+    let (fpsn, fpsd) = ctx.fps;
+    if text(v, "frame_digest_source")? != FRAME_DIGEST_SOURCE
+        || text(v, "frame_retention")? != FRAME_RETENTION
+    {
+        return Err(Error::unsupported(
+            "Complete observation frame digest or retention differs",
+        ));
+    }
+    let invariants = &v["frame_invariants"];
+    closed(
+        invariants,
+        &[
+            "width",
+            "height",
+            "pixel_format",
+            "chroma_location",
+            "time_base_num",
+            "time_base_den",
+            "color",
+            "presentation",
+            "alpha_min",
+            "alpha_max",
+        ],
+    )?;
+    if uint(invariants, "width")? != u64::from(ctx.width)
+        || uint(invariants, "height")? != u64::from(ctx.height)
+        || text(invariants, "pixel_format")? != ctx.pixel_format
+        || optional_chroma(invariants)? != ctx.chroma
+        || uint(invariants, "time_base_num")? != tn as u64
+        || uint(invariants, "time_base_den")? != td as u64
+        || uint(invariants, "alpha_min")? != 255
+        || uint(invariants, "alpha_max")? != 255
+    {
+        return Err(Error::invalid(
+            "Observed frame geometry/clock/opacity invariants differ",
+        ));
+    }
+    expected_color(&invariants["color"])?;
+    validate_presentation(&invariants["presentation"], false)?;
+    let frames = v["frames"]
+        .as_array()
+        .filter(|a| a.len() as u64 == ctx.count)
+        .ok_or_else(|| Error::invalid("Incomplete observed frame roster"))?;
+    let mut clock_frames = Vec::with_capacity(frames.len());
+    let mut digests = Vec::with_capacity(frames.len());
+    let mut exact = true;
+    let mut previous = None;
+    for (index, f) in frames.iter().enumerate() {
+        closed(f, &["index", "pts", "duration", "rgba_sha256"])?;
+        let pts = f["pts"]
+            .as_i64()
+            .ok_or_else(|| Error::invalid("Actual integer PTS missing"))?;
+        if uint(f, "index")? != index as u64 || previous.is_some_and(|p| pts <= p) {
+            return Err(Error::invalid("Observed frame index or clock differs"));
+        }
+        previous = Some(pts);
+        let duration = f["duration"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| Error::invalid("Actual frame duration missing"))?;
+        digest_field(f, "rgba_sha256")?;
+        let numerator = i128::from(pts) * i128::from(tn) * i128::from(fpsn)
+            - (index as i128) * i128::from(fpsd) * i128::from(td);
+        let denominator = i128::from(td) * i128::from(fpsn);
+        exact &= numerator == 0;
+        clock_frames.push(Frame {
+            index: index as u64,
+            pts,
+            duration,
+            presentation: Value::Null,
+            time_base_num: tn,
+            time_base_den: td,
+            residual_num: numerator,
+            residual_den: denominator,
+            color: Value::Null,
+        });
+        digests.push(text(f, "rgba_sha256")?);
+    }
+    let side_data = v["frame_side_data"]
+        .as_array()
+        .filter(|a| a.len() <= MAX_SIDE_DATA_FRAMES)
+        .ok_or_else(|| Error::limit("Observed frame side-data roster"))?;
+    let mut previous = None;
+    for record in side_data {
+        closed(record, &["index", "side_data_types"])?;
+        let index = uint(record, "index")?;
+        if index >= ctx.count
+            || previous.is_some_and(|p| index <= p)
+            || record["side_data_types"]
+                .as_array()
+                .is_none_or(|types| types.is_empty())
+        {
+            return Err(Error::invalid("Observed frame side-data roster differs"));
+        }
+        validate_side_data_types(&record["side_data_types"], profile, false)?;
+        previous = Some(index);
+    }
+    let samples = v["sampled_frames"]
+        .as_array()
+        .ok_or_else(|| Error::invalid("Sampled frame roster missing"))?;
+    let expected = sampled_frame_indices(ctx.count);
+    if samples.len() != expected.len() {
+        return Err(Error::invalid("Sampled frame roster differs"));
+    }
+    let mut total = 0u64;
+    for (sample, index) in samples.iter().zip(expected) {
+        closed(
+            sample,
+            &["index", "file", "png_sha256", "png_bytes", "rgba_sha256"],
+        )?;
+        if uint(sample, "index")? != index
+            || text(sample, "file")? != format!("decoded-{index:06}.png")
+            || sample["rgba_sha256"].as_str() != Some(digests[index as usize])
+        {
+            return Err(Error::invalid(
+                "Sampled frame does not match its streamed frame digest",
+            ));
+        }
+        digest_field(sample, "png_sha256")?;
+        let bytes = uint(sample, "png_bytes")?;
+        if bytes <= 8 || bytes > ctx.png_bound || bytes > PNG_DECODE_LIMIT as u64 {
+            return Err(Error::limit(
+                "Retained PNG bytes outside complete-decoder bounds",
+            ));
+        }
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| Error::limit("Retained PNG sum"))?;
+    }
+    let roster = rgba_sequence_digest(digests)?;
+    Ok((clock_frames, total, exact, roster))
+}
+
+fn profile_from_wire(value: &Value) -> Result<ObservationProfile> {
+    match text(value, "observation_profile")? {
+        "motion-canvas-ffv1-rec709-v1" => Ok(ObservationProfile::MotionCanvasFfv1),
+        "mlt-ffv1-visual-rec709-v1" => Ok(ObservationProfile::MltVisualFfv1),
+        "mlt-h264-aac-master-rec709-v1" => Ok(ObservationProfile::MltH264AacMaster),
+        _ => Err(Error::unsupported("Unknown native observation profile")),
+    }
+}
+/// Parses schema 1/2 (every decoded PNG retained) and schema 3 (every frame
+/// digested while decoding, bounded PNG samples retained).
 pub fn parse_complete_observation(bytes: &[u8]) -> Result<CompleteObservation> {
-    if bytes.is_empty() || bytes.len() > MAX_JSON {
+    if bytes.is_empty() || bytes.len() > REPORT_LIMIT {
         return Err(Error::limit("Closed observation parser byte budget"));
     }
-    validate_closed_wire(bytes)?;
+    let sampled = validate_closed_wire(bytes)?;
+    if !sampled && bytes.len() > MAX_JSON {
+        return Err(Error::limit("Closed observation parser byte budget"));
+    }
     let v: Value = serde_json::from_slice(bytes).map_err(|_| Error::invalid("Observation JSON"))?;
-    validate_structure_budget(&v)?;
+    validate_structure_budget(
+        &v,
+        if sampled {
+            STRUCTURE_NODE_LIMIT_V3
+        } else {
+            16_384
+        },
+    )?;
     let profile = match text(&v, "schema")? {
         "semwright.mlt-complete-frame-observation/1" => ObservationProfile::MotionCanvasFfv1,
-        "semwright.mlt-complete-frame-observation/2" => match text(&v, "observation_profile")? {
-            "mlt-ffv1-visual-rec709-v1" => ObservationProfile::MltVisualFfv1,
-            "mlt-h264-aac-master-rec709-v1" => ObservationProfile::MltH264AacMaster,
-            _ => return Err(Error::unsupported("Unknown native observation profile")),
+        "semwright.mlt-complete-frame-observation/2" => match profile_from_wire(&v)? {
+            ObservationProfile::MotionCanvasFfv1 => {
+                return Err(Error::unsupported("Unknown native observation profile"));
+            }
+            profile => profile,
         },
+        COMPLETE_SCHEMA => profile_from_wire(&v)?,
         _ => return Err(Error::unsupported("Unknown observation schema")),
     };
     let extended = profile.is_native_mlt();
     let direct_av = profile == ObservationProfile::MltH264AacMaster
         && v["source_binding"]["source_kind"].as_str() == Some(MLT_DIRECT_AV_SOURCE_KIND);
-    closed_extended(
-        &v,
+    let sampled_fields: &[&str] = if sampled {
         &[
-            "schema",
-            "source_binding",
-            "artifact",
-            "source_policy",
-            "color_recipe",
-            "encoder_filter",
-            "decoder",
-            "probe",
-            "stream",
-            "video_streams",
-            "audio_streams",
-            "canonical_fps_num",
-            "canonical_fps_den",
-            "frame_count",
-            "first_frame",
-            "end_frame_exclusive",
-            "exact_clock",
-            "clock_observation",
-            "frames",
-            "frame_path_prefix",
-            "rgba_conversion",
-            "rgba_filter",
-            "rgba_transfer",
-            "rgba_bytes_per_frame",
-            "rgba_sequence_sha256",
-            "rgba_sequence_algorithm",
-            "retained_png_bytes",
-            "alpha_min",
-            "alpha_max",
-            "all_pixels_opaque",
-            "authority_scope",
-        ],
-        &[
+            "observation_profile",
+            "clock_scope",
+            "frame_invariants",
+            "frame_side_data",
+            "sampled_frames",
+            "frame_digest_source",
+            "frame_retention",
+        ]
+    } else {
+        &[]
+    };
+    let extended_fields: &[&str] = match (sampled, extended) {
+        (false, true) => &[
             "observation_profile",
             "native_input_sources",
             "audio_stream",
             "clock_scope",
         ],
-        extended,
-    )?;
+        (true, true) => &["native_input_sources", "audio_stream"],
+        (_, false) => &[],
+    };
+    let mut base_fields = vec![
+        "schema",
+        "source_binding",
+        "artifact",
+        "source_policy",
+        "color_recipe",
+        "encoder_filter",
+        "decoder",
+        "probe",
+        "stream",
+        "video_streams",
+        "audio_streams",
+        "canonical_fps_num",
+        "canonical_fps_den",
+        "frame_count",
+        "first_frame",
+        "end_frame_exclusive",
+        "exact_clock",
+        "clock_observation",
+        "frames",
+        "frame_path_prefix",
+        "rgba_conversion",
+        "rgba_filter",
+        "rgba_transfer",
+        "rgba_bytes_per_frame",
+        "rgba_sequence_sha256",
+        "rgba_sequence_algorithm",
+        "retained_png_bytes",
+        "alpha_min",
+        "alpha_max",
+        "all_pixels_opaque",
+        "authority_scope",
+    ];
+    base_fields.extend_from_slice(sampled_fields);
+    closed_extended(&v, &base_fields, extended_fields, true)?;
     if (!extended
         && (text(&v, "source_policy")? != SOURCE_POLICY
             || text(&v, "color_recipe")? != RECIPE
@@ -670,6 +933,11 @@ pub fn parse_complete_observation(bytes: &[u8]) -> Result<CompleteObservation> {
     }
     relative(source, "path")?;
     digest_field(source, "sha256")?;
+    if sampled && v["clock_scope"] != "decoded-video-frames" {
+        return Err(Error::invalid(
+            "Master clock scope must be explicit video-only",
+        ));
+    }
     if extended {
         if v["clock_scope"] != "decoded-video-frames" {
             return Err(Error::invalid(
@@ -840,114 +1108,134 @@ pub fn parse_complete_observation(bytes: &[u8]) -> Result<CompleteObservation> {
             ));
         }
     }
-    let frames = v["frames"]
-        .as_array()
-        .filter(|a| a.len() as u64 == count)
-        .ok_or_else(|| Error::invalid("Incomplete retained frame roster"))?;
-    let mut parsed_frames = Vec::with_capacity(frames.len());
-    let mut clock_frames = Vec::with_capacity(frames.len());
-    let mut actual_total = 0u64;
-    let mut exact = true;
-    let mut previous = None;
-    for (index, f) in frames.iter().enumerate() {
-        closed_extended(
-            f,
-            &[
-                "index",
-                "pts",
-                "duration",
-                "presentation",
-                "time_base_num",
-                "time_base_den",
-                "canonical_residual_num",
-                "canonical_residual_den",
-                "width",
-                "height",
-                "pixel_format",
-                "color",
-                "file",
-                "png_sha256",
-                "png_bytes",
-                "rgba_sha256",
-                "alpha_min",
-                "alpha_max",
-            ],
-            &["chroma_location", "side_data_types"],
-            extended,
-        )?;
-        let pts = f["pts"]
-            .as_i64()
-            .ok_or_else(|| Error::invalid("Actual integer PTS missing"))?;
-        if uint(f, "index")? != index as u64
-            || uint(f, "width")? != u64::from(width)
-            || uint(f, "height")? != u64::from(height)
-            || text(f, "pixel_format")? != pixel_format
-            || uint(f, "time_base_num")? != tn as u64
-            || uint(f, "time_base_den")? != td as u64
-            || text(f, "file")? != format!("decoded-{index:06}.png")
-            || uint(f, "alpha_min")? != 255
-            || uint(f, "alpha_max")? != 255
-            || previous.is_some_and(|p| pts <= p)
-        {
-            return Err(Error::invalid(
-                "Retained frame geometry/path/clock/opacity differs",
-            ));
-        }
-        previous = Some(pts);
-        let duration = f["duration"]
-            .as_i64()
-            .filter(|v| *v > 0)
-            .ok_or_else(|| Error::invalid("Actual frame duration missing"))?;
-        validate_presentation(&f["presentation"], false)?;
-        expected_color(&f["color"])?;
-        if extended {
-            if pixel_format != "yuv444p" && optional_chroma(f)? != chroma {
-                return Err(Error::invalid("Observed frame chroma sampling changed"));
+    let (clock_frames, actual_total, mut exact, roster) = if sampled {
+        sampled_frame_roster(
+            &v,
+            profile,
+            &SampledContext {
+                width,
+                height,
+                pixel_format,
+                chroma,
+                time_base: (tn, td),
+                fps: (fpsn, fpsd),
+                count,
+                png_bound: budget.png_bytes_upper_bound,
+            },
+        )?
+    } else {
+        let frames = v["frames"]
+            .as_array()
+            .filter(|a| a.len() as u64 == count)
+            .ok_or_else(|| Error::invalid("Incomplete retained frame roster"))?;
+        let mut parsed_frames = Vec::with_capacity(frames.len());
+        let mut clock_frames = Vec::with_capacity(frames.len());
+        let mut actual_total = 0u64;
+        let mut exact = true;
+        let mut previous = None;
+        for (index, f) in frames.iter().enumerate() {
+            closed_extended(
+                f,
+                &[
+                    "index",
+                    "pts",
+                    "duration",
+                    "presentation",
+                    "time_base_num",
+                    "time_base_den",
+                    "canonical_residual_num",
+                    "canonical_residual_den",
+                    "width",
+                    "height",
+                    "pixel_format",
+                    "color",
+                    "file",
+                    "png_sha256",
+                    "png_bytes",
+                    "rgba_sha256",
+                    "alpha_min",
+                    "alpha_max",
+                ],
+                &["chroma_location", "side_data_types"],
+                extended,
+            )?;
+            let pts = f["pts"]
+                .as_i64()
+                .ok_or_else(|| Error::invalid("Actual integer PTS missing"))?;
+            if uint(f, "index")? != index as u64
+                || uint(f, "width")? != u64::from(width)
+                || uint(f, "height")? != u64::from(height)
+                || text(f, "pixel_format")? != pixel_format
+                || uint(f, "time_base_num")? != tn as u64
+                || uint(f, "time_base_den")? != td as u64
+                || text(f, "file")? != format!("decoded-{index:06}.png")
+                || uint(f, "alpha_min")? != 255
+                || uint(f, "alpha_max")? != 255
+                || previous.is_some_and(|p| pts <= p)
+            {
+                return Err(Error::invalid(
+                    "Retained frame geometry/path/clock/opacity differs",
+                ));
             }
-            validate_side_data_types(&f["side_data_types"], profile, false)?;
+            previous = Some(pts);
+            let duration = f["duration"]
+                .as_i64()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| Error::invalid("Actual frame duration missing"))?;
+            validate_presentation(&f["presentation"], false)?;
+            expected_color(&f["color"])?;
+            if extended {
+                if pixel_format != "yuv444p" && optional_chroma(f)? != chroma {
+                    return Err(Error::invalid("Observed frame chroma sampling changed"));
+                }
+                validate_side_data_types(&f["side_data_types"], profile, false)?;
+            }
+            let numerator = i128::from(pts) * i128::from(tn) * i128::from(fpsn)
+                - (index as i128) * i128::from(fpsd) * i128::from(td);
+            let denominator = i128::from(td) * i128::from(fpsn);
+            if text(f, "canonical_residual_num")? != numerator.to_string()
+                || text(f, "canonical_residual_den")? != denominator.to_string()
+            {
+                return Err(Error::invalid(
+                    "Observed PTS residual was rounded or replaced",
+                ));
+            }
+            exact &= numerator == 0;
+            clock_frames.push(Frame {
+                index: index as u64,
+                pts,
+                duration,
+                presentation: f["presentation"].clone(),
+                time_base_num: tn,
+                time_base_den: td,
+                residual_num: numerator,
+                residual_den: denominator,
+                color: f["color"].clone(),
+            });
+            let bytes = uint(f, "png_bytes")?;
+            if bytes <= 8 || bytes > budget.png_bytes_upper_bound || bytes > PNG_DECODE_LIMIT as u64
+            {
+                return Err(Error::limit(
+                    "Retained PNG bytes outside complete-decoder bounds",
+                ));
+            }
+            digest_field(f, "png_sha256")?;
+            digest_field(f, "rgba_sha256")?;
+            actual_total = actual_total
+                .checked_add(bytes)
+                .ok_or_else(|| Error::limit("Retained PNG sum"))?;
+            parsed_frames.push(DecodedPng {
+                file: text(f, "file")?.into(),
+                bytes,
+                sha256: text(f, "png_sha256")?.into(),
+                rgba_sha256: text(f, "rgba_sha256")?.into(),
+                alpha_min: 255,
+                alpha_max: 255,
+            });
         }
-        let numerator = i128::from(pts) * i128::from(tn) * i128::from(fpsn)
-            - (index as i128) * i128::from(fpsd) * i128::from(td);
-        let denominator = i128::from(td) * i128::from(fpsn);
-        if text(f, "canonical_residual_num")? != numerator.to_string()
-            || text(f, "canonical_residual_den")? != denominator.to_string()
-        {
-            return Err(Error::invalid(
-                "Observed PTS residual was rounded or replaced",
-            ));
-        }
-        exact &= numerator == 0;
-        clock_frames.push(Frame {
-            index: index as u64,
-            pts,
-            duration,
-            presentation: f["presentation"].clone(),
-            time_base_num: tn,
-            time_base_den: td,
-            residual_num: numerator,
-            residual_den: denominator,
-            color: f["color"].clone(),
-        });
-        let bytes = uint(f, "png_bytes")?;
-        if bytes <= 8 || bytes > budget.png_bytes_upper_bound || bytes > PNG_DECODE_LIMIT as u64 {
-            return Err(Error::limit(
-                "Retained PNG bytes outside complete-decoder bounds",
-            ));
-        }
-        digest_field(f, "png_sha256")?;
-        digest_field(f, "rgba_sha256")?;
-        actual_total = actual_total
-            .checked_add(bytes)
-            .ok_or_else(|| Error::limit("Retained PNG sum"))?;
-        parsed_frames.push(DecodedPng {
-            file: text(f, "file")?.into(),
-            bytes,
-            sha256: text(f, "png_sha256")?.into(),
-            rgba_sha256: text(f, "rgba_sha256")?.into(),
-            alpha_min: 255,
-            alpha_max: 255,
-        });
-    }
+        let roster = rgba_roster_digest(&parsed_frames)?;
+        (clock_frames, actual_total, exact, roster)
+    };
     let actual_clock = clock_observation(&clock_frames, fpsn as u32, fpsd as u32)?;
     if v["clock_observation"] != actual_clock {
         return Err(Error::invalid(
@@ -958,7 +1246,7 @@ pub fn parse_complete_observation(bytes: &[u8]) -> Result<CompleteObservation> {
     if actual_total != uint(&v, "retained_png_bytes")?
         || actual_total > RETAINED_PNG_LIMIT
         || v["exact_clock"].as_bool() != Some(exact)
-        || text(&v, "rgba_sequence_sha256")? != rgba_roster_digest(&parsed_frames)?
+        || text(&v, "rgba_sequence_sha256")? != roster
     {
         return Err(Error::invalid(
             "Complete decoded aggregate or exact-clock claim differs",
@@ -1083,6 +1371,158 @@ mod complete_tests {
             v["rgba_filter"] = json!(READBACK_FILTER_LEFT);
         }
         v
+    }
+
+    /// Schema 3 of the same observation: streamed digests for every frame,
+    /// invariants stated once and the two frames retained as samples.
+    fn sampled_document(profile: ObservationProfile) -> Value {
+        let mut v = match profile {
+            ObservationProfile::MotionCanvasFfv1 => document(false),
+            ObservationProfile::MltVisualFfv1 => mlt_document(false, false),
+            ObservationProfile::MltH264AacMaster => mlt_document(true, false),
+        };
+        let extended = profile.is_native_mlt();
+        let frames = v["frames"].as_array().unwrap().clone();
+        let first = &frames[0];
+        v["schema"] = json!(COMPLETE_SCHEMA);
+        v["observation_profile"] = json!(profile.wire_name());
+        v["clock_scope"] = json!("decoded-video-frames");
+        v["frame_invariants"] = json!({
+            "width":first["width"],"height":first["height"],"pixel_format":first["pixel_format"],
+            "chroma_location":if extended {first["chroma_location"].clone()} else {Value::Null},
+            "time_base_num":first["time_base_num"],"time_base_den":first["time_base_den"],
+            "color":first["color"],"presentation":first["presentation"],
+            "alpha_min":255,"alpha_max":255});
+        v["frames"] = json!(
+            frames
+                .iter()
+                .map(|f| json!({"index":f["index"],"pts":f["pts"],
+            "duration":f["duration"],"rgba_sha256":f["rgba_sha256"]}))
+                .collect::<Vec<_>>()
+        );
+        v["sampled_frames"] = json!(
+            frames
+                .iter()
+                .map(|f| json!({"index":f["index"],"file":f["file"],
+            "png_sha256":f["png_sha256"],"png_bytes":f["png_bytes"],
+            "rgba_sha256":f["rgba_sha256"]}))
+                .collect::<Vec<_>>()
+        );
+        v["frame_side_data"] = json!([]);
+        v["frame_digest_source"] = json!(FRAME_DIGEST_SOURCE);
+        v["frame_retention"] = json!(FRAME_RETENTION);
+        v
+    }
+
+    #[test]
+    fn sampled_schema_parses_every_profile_with_bounded_samples() {
+        for profile in [
+            ObservationProfile::MotionCanvasFfv1,
+            ObservationProfile::MltVisualFfv1,
+            ObservationProfile::MltH264AacMaster,
+        ] {
+            let parsed = parse(&sampled_document(profile)).unwrap();
+            assert_eq!(parsed.profile(), profile);
+        }
+        let mut master = sampled_document(ObservationProfile::MltH264AacMaster);
+        master["frame_side_data"] = json!([{"index":0,
+            "side_data_types":["H.26[45] User Data Unregistered SEI message"]}]);
+        assert!(parse(&master).is_ok());
+    }
+
+    #[test]
+    fn sampled_schema_rejects_replaced_digests_rosters_and_invariants() {
+        let profile = ObservationProfile::MltVisualFfv1;
+        let reject = |change: &dyn Fn(&mut Value)| {
+            let mut v = sampled_document(profile);
+            change(&mut v);
+            assert!(parse(&v).is_err(), "{v}");
+        };
+        // A sample must carry the streamed digest of its own frame.
+        reject(&|v| v["sampled_frames"][1]["rgba_sha256"] = json!("9".repeat(64)));
+        reject(&|v| v["frames"][1]["rgba_sha256"] = json!("9".repeat(64)));
+        // The sample roster is fixed: no missing, reordered or renamed sample.
+        reject(&|v| {
+            v["sampled_frames"].as_array_mut().unwrap().pop();
+        });
+        reject(&|v| v["sampled_frames"][1]["index"] = json!(0));
+        reject(&|v| v["sampled_frames"][1]["file"] = json!("decoded-000009.png"));
+        reject(&|v| v["sampled_frames"][1]["png_bytes"] = json!(8));
+        // Every frame stays in the clock roster, in order.
+        reject(&|v| {
+            v["frames"].as_array_mut().unwrap().pop();
+        });
+        reject(&|v| v["frames"][1]["pts"] = json!(0));
+        reject(&|v| v["frames"][1]["index"] = json!(5));
+        reject(&|v| v["frames"][0]["png_sha256"] = json!("b".repeat(64)));
+        // Invariants bind the stream and the closed opacity/color profile.
+        reject(&|v| v["frame_invariants"]["pixel_format"] = json!("yuv420p"));
+        reject(&|v| v["frame_invariants"]["alpha_min"] = json!(0));
+        reject(&|v| v["frame_invariants"]["color"]["range"] = json!(2));
+        reject(&|v| v["frame_invariants"]["presentation"]["interlaced_frame"] = json!(1));
+        reject(&|v| v["frame_invariants"]["time_base_den"] = json!(1000));
+        // Side data is only the reviewed H.264 SEI and only on known frames.
+        reject(&|v| {
+            v["frame_side_data"] = json!([{"index":0,"side_data_types":["H.26[45] User Data Unregistered SEI message"]}])
+        });
+        reject(&|v| v["frame_side_data"] = json!([{"index":0,"side_data_types":[]}]));
+        // Closed provenance strings and aggregates.
+        reject(&|v| v["frame_digest_source"] = json!("png-decoder"));
+        reject(&|v| v["frame_retention"] = json!("all"));
+        reject(&|v| v["retained_png_bytes"] = json!(201));
+        reject(&|v| v["rgba_sequence_sha256"] = json!("9".repeat(64)));
+        reject(&|v| v["clock_scope"] = json!("container"));
+        reject(&|v| v["observation_profile"] = json!("motion-canvas-ffv1-rec709-v1"));
+        reject(&|v| v["unknown"] = json!(1));
+        reject(&|v| {
+            v.as_object_mut().unwrap().remove("frame_invariants");
+        });
+        // Legacy schema 2 never names the Motion Canvas profile.
+        let mut legacy = document(false);
+        legacy["schema"] = json!("semwright.mlt-complete-frame-observation/2");
+        legacy["observation_profile"] = json!("motion-canvas-ffv1-rec709-v1");
+        assert!(parse(&legacy).is_err());
+    }
+
+    fn long_sampled_document(count: u64) -> Vec<u8> {
+        let mut v = sampled_document(ObservationProfile::MltVisualFfv1);
+        let digests = (0..count)
+            .map(|i| format!("{:064x}", i + 1))
+            .collect::<Vec<_>>();
+        v["frames"] = json!(
+            (0..count)
+                .map(|i| json!({"index":i,"pts":i,"duration":1,
+            "rgba_sha256":digests[i as usize]}))
+                .collect::<Vec<_>>()
+        );
+        let indices = sampled_frame_indices(count);
+        v["sampled_frames"] = json!(
+            indices
+                .iter()
+                .map(|i| json!({"index":i,
+            "file":format!("decoded-{i:06}.png"),"png_sha256":"b".repeat(64),"png_bytes":100,
+            "rgba_sha256":digests[*i as usize]}))
+                .collect::<Vec<_>>()
+        );
+        v["retained_png_bytes"] = json!(100 * indices.len() as u64);
+        v["frame_count"] = json!(count);
+        v["end_frame_exclusive"] = json!(count);
+        v["rgba_sequence_sha256"] =
+            json!(rgba_sequence_digest(digests.iter().map(String::as_str)).unwrap());
+        v["clock_observation"]["endpoint_pts"] = json!(count);
+        v["clock_observation"]["canonical_endpoint_residual_num"] = json!("0");
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    #[test]
+    fn sampled_schema_parses_the_frame_ceiling_and_rejects_beyond_it() {
+        // The 1080p ceiling (about 4.5 minutes at 30 fps) exceeds the legacy
+        // 16,384-node wire; one frame more is outside the closed budget.
+        let bytes = long_sampled_document(8_128);
+        let parsed = parse_complete_observation(&bytes).unwrap();
+        assert_eq!(parsed.document()["frame_count"], 8_128);
+        assert!(parsed.is_opaque_rec709_ffv1_without_audio_exact_clock());
+        assert!(parse_complete_observation(&long_sampled_document(8_129)).is_err());
     }
 
     #[test]
@@ -1451,25 +1891,64 @@ mod complete_tests {
         assert!(parse(&v).is_ok());
     }
     #[test]
-    fn portable_complete_profile_keeps_film180_and_rejects_excess_retention() {
+    fn portable_complete_profile_retains_bounded_samples_for_long_films() {
+        // Films that fit the schema-1/2 profile keep every PNG and its budget.
         let budget = observation_budget(1920, 1080, 180).unwrap();
+        assert!(retains_every_frame(1920, 1080, 180));
         assert_eq!(budget.rgba_bytes_per_frame * 180, 1_492_992_000);
+        assert_eq!(budget.sampled_frames, 180);
         assert_eq!(budget.retained_png_bytes_upper_bound, 1_890_866_880);
         assert_eq!(budget.peak_free_bytes, 7_097_350_128);
+        assert!(retains_every_frame(1920, 1080, 204));
+        assert!(!retains_every_frame(1920, 1080, 205));
+        // Longer films retain the sample roster at a fixed disk peak.
+        let film = observation_budget(1920, 1080, 540).unwrap();
+        assert_eq!(film.png_bytes_upper_bound, 10_504_816);
+        assert_eq!(film.sampled_frames, SAMPLED_PNG_FRAMES);
+        assert_eq!(film.retained_png_bytes_upper_bound, 168_077_056);
+        assert_eq!(film.peak_free_bytes, 3_651_770_480);
+        let ceiling = observation_budget(1920, 1080, 8_128).unwrap();
+        assert_eq!(ceiling.peak_free_bytes, film.peak_free_bytes);
+        assert!(observation_budget(1920, 1080, 8_129).is_err());
         assert!(observation_budget(1920, 1080, 36_000).is_err());
         assert!(observation_budget(0, 1080, 180).is_err());
+        let short = observation_budget(32, 32, 3).unwrap();
+        assert_eq!(short.sampled_frames, 3);
+        assert_eq!(
+            short.retained_png_bytes_upper_bound,
+            3 * short.png_bytes_upper_bound
+        );
+    }
+    #[test]
+    fn sampled_roster_is_first_last_and_strictly_increasing() {
+        assert_eq!(sampled_frame_indices(1), vec![0]);
+        assert_eq!(sampled_frame_indices(3), vec![0, 1, 2]);
+        assert_eq!(sampled_frame_indices(16), (0..16).collect::<Vec<_>>());
+        for count in [17, 31, 540, 8_128, 36_000] {
+            let roster = sampled_frame_indices(count);
+            assert_eq!(roster.len() as u64, SAMPLED_PNG_FRAMES);
+            assert_eq!(roster[0], 0);
+            assert_eq!(*roster.last().unwrap(), count - 1);
+            assert!(roster.windows(2).all(|w| w[0] < w[1]));
+        }
+        assert_eq!(
+            sampled_frame_indices(540),
+            vec![
+                0, 35, 71, 107, 143, 179, 215, 251, 287, 323, 359, 395, 431, 467, 503, 539
+            ]
+        );
     }
     #[test]
     fn portable_wire_preserves_byte_structure_budgets() {
         assert!(parse_complete_observation(&[]).is_err());
         assert!(parse_complete_observation(&vec![b' '; MAX_JSON + 1]).is_err());
         let oversized = json!(vec![Value::Null; 16_384]);
-        assert!(validate_structure_budget(&oversized).is_err());
+        assert!(validate_structure_budget(&oversized, 16_384).is_err());
         let mut deep = Value::Null;
         for _ in 0..41 {
             deep = json!([deep]);
         }
-        assert!(validate_structure_budget(&deep).is_err());
+        assert!(validate_structure_budget(&deep, 16_384).is_err());
     }
     #[test]
     fn public_parser_preserves_quantized_pts_without_admission() {
@@ -1532,19 +2011,27 @@ fn valid_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn validate_closed_wire(bytes: &[u8]) -> Result<()> {
-    let _: wire::Document = serde_json::from_slice(bytes).map_err(|_| {
-        Error::invalid("Closed observation wire has duplicate, unknown or malformed fields")
-    })?;
-    Ok(())
+/// Returns true for the schema-3 sampled wire. Schema detection reads only the
+/// single `schema` key; the complete closed wire is then enforced.
+fn validate_closed_wire(bytes: &[u8]) -> Result<bool> {
+    let closed_error =
+        || Error::invalid("Closed observation wire has duplicate, unknown or malformed fields");
+    let schema: wire::SchemaOnly = serde_json::from_slice(bytes).map_err(|_| closed_error())?;
+    if schema.schema == COMPLETE_SCHEMA {
+        let _: wire::SampledDocument = serde_json::from_slice(bytes).map_err(|_| closed_error())?;
+        Ok(true)
+    } else {
+        let _: wire::Document = serde_json::from_slice(bytes).map_err(|_| closed_error())?;
+        Ok(false)
+    }
 }
 
-fn validate_structure_budget(value: &Value) -> Result<()> {
+fn validate_structure_budget(value: &Value, node_limit: usize) -> Result<()> {
     let mut pending = vec![(value, 0usize)];
     let mut nodes = 0usize;
     while let Some((value, depth)) = pending.pop() {
         nodes += 1;
-        if depth > 40 || nodes > 16_384 {
+        if depth > 40 || nodes > node_limit {
             return Err(Error::limit("Observation JSON structure budget"));
         }
         match value {
@@ -1599,6 +2086,91 @@ mod wire {
         alpha_max: u64,
         all_pixels_opaque: bool,
         authority_scope: String,
+    }
+    #[derive(Deserialize)]
+    pub(super) struct SchemaOnly {
+        pub(super) schema: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct SampledDocument {
+        observation_profile: String,
+        clock_scope: String,
+        native_input_sources: Option<Vec<Artifact>>,
+        audio_stream: Option<Audio>,
+        schema: String,
+        source_binding: SourceBinding,
+        artifact: Artifact,
+        source_policy: String,
+        color_recipe: String,
+        encoder_filter: Option<String>,
+        decoder: Decoder,
+        probe: Probe,
+        stream: Stream,
+        video_streams: u64,
+        audio_streams: u64,
+        canonical_fps_num: u64,
+        canonical_fps_den: u64,
+        frame_count: u64,
+        first_frame: u64,
+        end_frame_exclusive: u64,
+        exact_clock: bool,
+        clock_observation: Clock,
+        frame_invariants: FrameInvariants,
+        frames: Vec<SampledFrame>,
+        frame_side_data: Vec<FrameSideData>,
+        sampled_frames: Vec<SampledPng>,
+        frame_digest_source: String,
+        frame_retention: String,
+        frame_path_prefix: String,
+        rgba_conversion: String,
+        rgba_filter: String,
+        rgba_transfer: String,
+        rgba_bytes_per_frame: u64,
+        rgba_sequence_sha256: String,
+        rgba_sequence_algorithm: String,
+        retained_png_bytes: u64,
+        alpha_min: u64,
+        alpha_max: u64,
+        all_pixels_opaque: bool,
+        authority_scope: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FrameInvariants {
+        width: u64,
+        height: u64,
+        pixel_format: String,
+        chroma_location: Option<String>,
+        time_base_num: u64,
+        time_base_den: u64,
+        color: Color,
+        presentation: FramePresentation,
+        alpha_min: u64,
+        alpha_max: u64,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SampledFrame {
+        index: u64,
+        pts: i64,
+        duration: i64,
+        rgba_sha256: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FrameSideData {
+        index: u64,
+        side_data_types: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SampledPng {
+        index: u64,
+        file: String,
+        png_sha256: String,
+        png_bytes: u64,
+        rgba_sha256: String,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

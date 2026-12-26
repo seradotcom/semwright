@@ -150,6 +150,24 @@ impl Broker {
         } else {
             decision.combined
         };
+        // What a change reaches in the document is only known when it runs.
+        if combined == Decision::Allow
+            && let Ok(Some(_)) = self
+                .part_of(
+                    session,
+                    &capability.descriptor,
+                    &capability.metadata,
+                    reference.as_ref(),
+                    dynamic_provider.as_deref(),
+                )
+                .await
+        {
+            step.unresolved = Some(
+                "This task was given a part of the document; the owner is asked when the change reaches anything outside it"
+                    .into(),
+            );
+            return step;
+        }
         step.decision = Some(StepDecision {
             global: decision.global,
             project: decision.project,

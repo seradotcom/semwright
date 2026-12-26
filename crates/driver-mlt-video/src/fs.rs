@@ -137,8 +137,8 @@ impl Root {
                 ));
             }
             self.instance_identity()?;
-            dir.sync_all()?;
-            parent.sync_all()?;
+            sys::sync_directory(&dir)?;
+            sys::sync_directory(&parent)?;
             Ok(PrivateDir {
                 path,
                 retain_originals: true,

@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-187 built-in descriptors. A descriptor is not proof of live backend support.
+188 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -117,6 +117,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `permissions.check` | `desktop.observe` | read_only | 10000 ms | core |
 | `permissions.explain` | `desktop.observe` | read_only | 10000 ms | core |
 | `permissions.list` | `desktop.observe` | read_only | 10000 ms | core |
+| `permissions.part.use` | `desktop.observe` | read_only | 10000 ms | core |
 | `permissions.project.use` | `desktop.observe` | read_only | 330000 ms | core |
 | `permissions.revoke` | `desktop.observe` | mutating | 10000 ms | core |
 | `run.start` | `desktop.observe` | privilege_sensitive | 10000 ms | core |
@@ -3353,6 +3354,44 @@ Idempotency: `read_only`. Dry run: `false`.
   "properties": {},
   "required": [],
   "additionalProperties": false
+}
+```
+
+## `permissions.part.use`
+
+Keep this session to its part of an application's document for the rest of the session. A part is one or more places: collections of the open Blender file (Attic), cells of a spreadsheet (budget.ods#A1:B8) or a node of a Godot scene with everything below it (res://main.tscn#Shelf). A change that stays inside them runs as before; a change that reaches anything else asks the owner first, whatever the policy or an earlier permission would allow. In Blender, what this session made itself counts as inside. It never allows anything, and calling it again can only drop places.
+
+Idempotency: `idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "app",
+    "inside"
+  ],
+  "properties": {
+    "app": {
+      "type": "string",
+      "enum": [
+        "blender",
+        "godot",
+        "libreoffice"
+      ]
+    },
+    "inside": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      }
+    }
+  }
 }
 ```
 
