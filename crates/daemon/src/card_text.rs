@@ -16,7 +16,7 @@ use crate::project_card::{
 use semwright_core::{
     Approval, ApprovedAccess, REPLACE_NOTICE, UNSEEN_NOTICE, project_policy::ProjectIntro,
 };
-use semwright_policy::INTEGRATED_NOTICE;
+use semwright_policy::{INTEGRATED_NOTICE, SAVE_OVER_NOTICE};
 use semwright_types::Risk;
 use serde_json::{Map, Value};
 use std::{path::PathBuf, time::Duration};
@@ -54,7 +54,7 @@ fn name(text: &str) -> Option<String> {
     let mut out = String::new();
     let mut count = 0;
     let mut space = false;
-    for character in text.chars() {
+    for character in spelled_out(text).chars() {
         if character.is_whitespace() {
             space = !out.is_empty();
             continue;
@@ -82,6 +82,22 @@ fn name(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Many menus and buttons end in one ellipsis character; three dots say the same.
+fn spelled_out(text: &str) -> String {
+    text.replace('\u{2026}', "...")
+}
+
+/// Whether [`name`] left out or cut anything other than spaces, so the sentence cannot stand
+/// for the original.
+fn altered(text: &str) -> bool {
+    let letters = |text: &str| -> String {
+        text.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    };
+    letters(&spelled_out(text)) != letters(&name(text).unwrap_or_default())
+}
+
 /// The application a typed driver works in: `driver:blender` is Blender.
 fn driver_program(backend: &str) -> Option<String> {
     let id = name(backend.strip_prefix("driver:")?)?;
@@ -90,20 +106,18 @@ fn driver_program(backend: &str) -> Option<String> {
     Some(first.to_uppercase().chain(letters).collect())
 }
 
-/// What the broker says first when the request would replace a file the agent did not write,
-/// and the rest of the summary.
-fn replacement(summary: &str) -> (Option<String>, &str) {
-    let Some(rest) = summary.strip_prefix(REPLACE_NOTICE) else {
-        return (None, summary);
-    };
-    let rest = rest.trim_start();
-    match rest.strip_prefix(UNSEEN_NOTICE) {
-        Some(rest) => (
-            Some(format!("{REPLACE_NOTICE} {UNSEEN_NOTICE}")),
-            rest.trim_start(),
-        ),
-        None => (Some(REPLACE_NOTICE.into()), rest),
+/// What the broker says first when the request would write over a file, and the rest of the
+/// summary. The broker writes these notices, and only the very start of the summary counts.
+fn replacement(summary: &str) -> (Vec<&'static str>, &str) {
+    let mut notices = Vec::new();
+    let mut rest = summary;
+    for notice in [REPLACE_NOTICE, UNSEEN_NOTICE, SAVE_OVER_NOTICE] {
+        if let Some(after) = rest.strip_prefix(notice) {
+            notices.push(notice);
+            rest = after.trim_start();
+        }
     }
+    (notices, rest)
 }
 
 /// The arguments the broker put in the summary: the command name, then a JSON object.
@@ -151,11 +165,17 @@ fn sentence(approval: &Approval, program: Option<&str>, control: Option<&str>) -
         lead: lead.to_string(),
         complete,
     };
-    if let (Some(notice), _) = replacement(&approval.summary) {
+    let (notices, _) = replacement(&approval.summary);
+    if !notices.is_empty() {
         let file = file_name(arguments.as_ref(), "destination_path")
             .or_else(|| file_name(arguments.as_ref(), "path"))
             .map_or("a file".to_string(), |file| format!("\"{file}\""));
-        return say(format!("Replace {file}?"), &notice, false);
+        let action = if notices.contains(&REPLACE_NOTICE) {
+            "Replace"
+        } else {
+            "Save over"
+        };
+        return say(format!("{action} {file}?"), &notices.join(" "), false);
     }
     match approval.command.as_str() {
         "ui.find" | "ui.snapshot" => match program {
@@ -304,11 +324,11 @@ fn sentence(approval: &Approval, program: Option<&str>, control: Option<&str>) -
                 false,
             )
         }
-        "governed.blender.adopt" => say(
+        "governed.blender.adopt" | "governed.adopt" => say(
             format!(
                 "Replace {}?",
                 file_name(arguments.as_ref(), "replace")
-                    .map_or("a Blender file".to_string(), |file| format!("\"{file}\""))
+                    .map_or("a file".to_string(), |file| format!("\"{file}\""))
             ),
             "The agent changed a copy of this file and wants to put the copy in its place.",
             false,
@@ -342,6 +362,9 @@ fn details(approval: &Approval) -> String {
         escaped(&approval.backend),
         approval.risk
     );
+    for (label, original) in altered_names(approval) {
+        lines.push_str(&format!("\n{label}: {}", escaped(original)));
+    }
     if let Some(file) = subject_file(approval) {
         lines.push_str(&format!("\nProgram file: {}", escaped(&file)));
     }
@@ -349,8 +372,10 @@ fn details(approval: &Approval) -> String {
         Some(map) => {
             for (key, value) in map {
                 // The changes of an adopted plan are grouped by object: one line for each.
-                if approval.command == "governed.blender.adopt"
-                    && key == "typed"
+                if matches!(
+                    approval.command.as_str(),
+                    "governed.blender.adopt" | "governed.adopt"
+                ) && key == "typed"
                     && let Value::Object(changes) = &value
                 {
                     for (object, change) in changes {
@@ -372,6 +397,23 @@ fn details(approval: &Approval) -> String {
         None => lines.push_str(&format!("\n{}", escaped(&approval.summary))),
     }
     lines
+}
+
+/// The names the sentence had to shorten or clean, as the program wrote them.
+fn altered_names(approval: &Approval) -> impl Iterator<Item = (&'static str, &str)> {
+    let subject = approval.subject.as_ref();
+    [
+        (
+            "Program name",
+            subject.and_then(|subject| subject.program.as_deref()),
+        ),
+        (
+            "Control name",
+            subject.and_then(|subject| subject.control.as_deref()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(label, original)| Some((label, original.filter(|text| altered(text))?)))
 }
 
 fn subject_file(approval: &Approval) -> Option<String> {
@@ -458,7 +500,7 @@ pub fn approval_text(approval: &Approval, labels: &[&str]) -> CardText {
         warning: warning(approval.risk),
         notes,
         details,
-        details_open: !sentence.complete,
+        details_open: !sentence.complete || altered_names(approval).next().is_some(),
         program,
         executable: subject.executable,
         usual: !approval.risk.sensitive(),
@@ -618,6 +660,29 @@ mod tests {
         assert!(write.details_open);
         assert!(write.details.contains("\npath: \"notes/theirs.txt\""));
 
+        // The policy itself puts the other notice before a Blender save.
+        for command in ["driver.blender.file.save", "blender.file.save"] {
+            let save = text(
+                command,
+                Risk::Mutating,
+                json!({"path": "art/scene.blend", "replace": true}),
+                None,
+            );
+            assert_eq!(save.heading, "Save over \"scene.blend\"?");
+            assert_eq!(save.lead, SAVE_OVER_NOTICE);
+            assert!(save.details_open);
+            assert!(save.details.contains("\npath: \"art/scene.blend\""));
+            assert!(save.details.contains("\nreplace: true"));
+        }
+        // A request cannot write a notice of its own.
+        let claimed = text(
+            "filesystem.write",
+            Risk::Mutating,
+            json!({"path": REPLACE_NOTICE}),
+            None,
+        );
+        assert_eq!(claimed.heading, "Allow filesystem.write?");
+
         let copy = question(
             "artifact.handoff",
             &format!("{REPLACE_NOTICE} {UNSEEN_NOTICE}"),
@@ -660,27 +725,67 @@ mod tests {
         assert_eq!(raw.heading, "Change \"scene.blend\"?");
         assert!(raw.details_open && raw.details.contains("other"));
 
-        let adopt = text(
-            "governed.blender.adopt",
-            Risk::Destructive,
-            json!({
-                "replace": "art/scene.blend",
-                "typed_changes": 1,
-                "typed_listed": true,
-                "typed": {"objects/Cube": {"set": {"hide_render": true}}},
-                "opaque_changes": 1
-            }),
-            None,
-        );
-        assert_eq!(adopt.heading, "Replace \"scene.blend\"?");
-        assert_eq!(adopt.warning, Some("This may not be undone"));
-        assert!(adopt.details_open);
+        for command in ["governed.blender.adopt", "governed.adopt"] {
+            let adopt = text(
+                command,
+                Risk::Destructive,
+                json!({
+                    "replace": "art/scene.blend",
+                    "typed_changes": 1,
+                    "typed_listed": true,
+                    "typed": {"objects/Cube": {"set": {"hide_render": true}}},
+                    "opaque_changes": 1
+                }),
+                None,
+            );
+            assert_eq!(adopt.heading, "Replace \"scene.blend\"?");
+            assert_eq!(adopt.warning, Some("This may not be undone"));
+            assert!(adopt.details_open);
+            assert!(
+                adopt
+                    .details
+                    .contains("\nobjects/Cube: {\"set\":{\"hide_render\":true}}")
+            );
+            assert!(adopt.details.contains("\nopaque_changes: 1"));
+        }
+    }
+
+    #[test]
+    fn a_name_that_was_cut_or_cleaned_opens_the_details_with_the_original() {
+        let press = |program: &str, control: &str| {
+            text(
+                "ui.invoke",
+                Risk::Mutating,
+                json!({"ref": "ui:1"}),
+                Some(ApprovalSubject {
+                    program: Some(program.into()),
+                    executable: None,
+                    control: Some(control.into()),
+                }),
+            )
+        };
+        let long = "Save a copy of this document to the archive and delete the original";
+        let cut = press("Notepad", long);
+        assert!(!cut.heading.contains("delete") && cut.details_open);
+        assert!(cut.details.contains(&format!("\nControl name: {long}")));
+
+        let mixed = press("Notepad", "Save \u{5de}\u{5d7}\u{5e7}");
+        assert_eq!(mixed.heading, "Press \"Save\" in Notepad?");
+        assert!(mixed.details_open);
         assert!(
-            adopt
+            mixed
                 .details
-                .contains("\nobjects/Cube: {\"set\":{\"hide_render\":true}}")
+                .contains("\nControl name: Save \\u{5de}\\u{5d7}\\u{5e7}")
         );
-        assert!(adopt.details.contains("\nopaque_changes: 1"));
+
+        let program = press("Note\u{202e}pad", "Save");
+        assert!(program.details_open);
+        assert!(program.details.contains("\nProgram name: Note\\u{202e}pad"));
+
+        // Spaces and an ellipsis change nothing the person needs to know.
+        let plain = press("Notepad", " Save  As\u{2026}");
+        assert_eq!(plain.heading, "Press \"Save As...\" in Notepad?");
+        assert!(!plain.details_open && !plain.details.contains("Control name"));
     }
 
     #[test]
@@ -729,26 +834,22 @@ mod tests {
 
     #[test]
     fn an_application_question_says_what_a_yes_covers() {
-        let ask = |needs, typing_asks| {
-            approval_text(
-                &Approval {
-                    subject: notepad(Some("Save")),
-                    application: Some(semwright_core::ApplicationOffer { needs, typing_asks }),
-                    session: "s".into(),
-                    request_id: "r".into(),
-                    command: "ui.invoke".into(),
-                    summary: confirmation_summary("ui.invoke", &json!({"ref": "ui:1"})),
-                    backend: "windows-uia".into(),
-                    risk: Risk::Mutating,
-                    grant_offer: None,
-                    escalation: None,
-                    pairing: None,
-                    remember: None,
-                    shown: Default::default(),
-                },
-                &[],
-            )
+        let approval = |needs, typing_asks| Approval {
+            subject: notepad(Some("Save")),
+            application: Some(semwright_core::ApplicationOffer { needs, typing_asks }),
+            session: "s".into(),
+            request_id: "r".into(),
+            command: "ui.invoke".into(),
+            summary: confirmation_summary("ui.invoke", &json!({"ref": "ui:1"})),
+            backend: "windows-uia".into(),
+            risk: Risk::Mutating,
+            grant_offer: None,
+            escalation: None,
+            pairing: None,
+            remember: None,
+            shown: Default::default(),
         };
+        let ask = |needs, typing_asks| approval_text(&approval(needs, typing_asks), &[]);
         let shown = ask(ApprovedAccess::Work, false);
         assert_eq!(shown.heading, "Let the agent work in Notepad?");
         assert!(shown.lead.contains("type in it") && shown.notes.is_empty());
@@ -761,6 +862,12 @@ mod tests {
             assert!(shown.details.contains(told), "{told}");
         }
         assert!(shown.usual && !shown.details_open);
+        // The first step's own name is there in full when the sentence had to cut it.
+        let long = "Save a copy of this document to the archive and delete the original";
+        let mut question = approval(ApprovedAccess::Work, false);
+        question.subject = notepad(Some(long));
+        let cut = approval_text(&question, &[]);
+        assert!(!cut.details_open && cut.details.contains(long));
         let shown = ask(ApprovedAccess::Look, true);
         assert!(!shown.lead.contains("type in it") && !shown.lead.contains("press"));
         assert!(shown.details.contains("Pressing a button or typing here"));

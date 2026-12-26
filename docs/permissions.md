@@ -81,7 +81,8 @@ app is never interrupted and a keystroke can never answer it.
   high-contrast mode. It names the program, shows its icon and says what the agent wants to do,
   such as `Press "Save" in Notepad?`. **Details** holds the rest: the exact command and arguments,
   and what each longer-lasting choice keeps. It starts open whenever the sentence does not say
-  everything the request carries; a question about a whole application starts closed, and its
+  everything the request carries, or when a name had to be shortened or cleaned, and then it lists
+  the original name; a question about a whole application starts closed, and its
   details name the first step. Actions that delete, run code, show private information or change
   permissions carry a warning, and no button is highlighted. Program and control names come from
   the programs themselves, so they are shortened and stripped of characters that could restyle or
