@@ -9983,13 +9983,18 @@
   {
     "name": "blender.file.save",
     "version": "1.0",
-    "description": "Save the current scene under the owner-configured workspace.",
+    "description": "Save the current scene under the owner-configured workspace. Refuses with Conflict, writing nothing, when the file on disk is not the one this session last opened or saved. To update the file the scene came from, use file.save_current instead: it cannot replace anyone else's work, and in the driver's own Blender a permission for the task covers it.",
     "input_schema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
           "maxLength": 4096
+        },
+        "replace": {
+          "type": "boolean",
+          "default": false,
+          "description": "Replace the file even if it changed on disk or is not the one open in this session. Work saved there by someone else is lost."
         }
       },
       "required": [
@@ -10142,6 +10147,58 @@
     "timeout_ms": 30000,
     "dry_run": true,
     "interactive_consent": false,
+    "backends": [
+      "blender"
+    ]
+  },
+  {
+    "name": "blender.file.save_current",
+    "version": "1.0",
+    "description": "Save the scene to the file it was opened from or last saved to. Refused when somebody else changed that file since, or when the scene did not come from it; never replaces their work. The version from before this session's saves stays in .blend1.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "changed": {
+          "type": "boolean",
+          "const": true
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "copy": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "changed",
+        "path",
+        "copy"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "blender.modify"
+    ],
+    "risk": "destructive",
+    "idempotency": "destructive",
+    "timeout_ms": 30000,
+    "dry_run": true,
+    "interactive_consent": true,
     "backends": [
       "blender"
     ]

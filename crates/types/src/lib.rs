@@ -2,19 +2,23 @@
 pub mod app_identity;
 pub mod desktop;
 pub mod event;
+pub mod file_refusal;
 pub mod job;
 pub mod native_diagnostic;
 pub mod pairing;
 pub mod provider;
+pub mod scene_refusal;
 pub mod shared_data;
 pub use app_identity::AppIdentity;
 pub use desktop::{DesktopEffects, FocusEffect, desktop_effects};
 pub use event::{EventEnvelope, provider_event, semantic_ui_event};
+pub use file_refusal::FileRefusal;
 pub use job::{JobArtifact, JobProgress, JobSnapshot, JobState};
 pub use native_diagnostic::{NativeDiagnostic, NativeFailurePhase, NativeFailureReason};
 pub use pairing::{DeviceToken, PairingAnswer, PairingPrompt};
 pub use provider::{InvocationProvenance, ProviderIdentity, SourceKind};
 use regex::RegexBuilder;
+pub use scene_refusal::{SceneRefusal, SceneRefusalReason};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -72,6 +76,13 @@ pub struct Error {
     /// message from it and does not forward it to clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_data: Option<Box<SharedDataRefusal>>,
+    /// Typed reason a driver sends with a refused save. Handled like `shared_data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_refusal: Option<FileRefusal>,
+    /// Typed detail a driver sends when it refuses an edit the application would not keep. Handled
+    /// like `shared_data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_refusal: Option<Box<SceneRefusal>>,
     /// Present when an unattended run set this operation aside for the owner instead of
     /// asking anyone. The operation did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +121,8 @@ impl Error {
             progress: None,
             native_diagnostic: None,
             shared_data: None,
+            file_refusal: None,
+            scene_refusal: None,
             deferred: None,
         }
     }
