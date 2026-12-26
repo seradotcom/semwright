@@ -2624,8 +2624,8 @@ impl Runtime {
         })
     }
     fn discover(&mut self) -> Result<()> {
-        let inputs = PrivateDir::new(Path::new("/tmp"))?;
-        let work = PrivateDir::new(Path::new("/tmp"))?;
+        let inputs = PrivateDir::new(&crate::fs::scratch_base())?;
+        let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let cancel = AtomicBool::new(false);
         let result = run(
             &self.spec(
