@@ -588,7 +588,7 @@ jobs:
           test -f "$CHROME"
           pwsh -NoProfile -NonInteractive -Command "(Get-Item '$CHROME').VersionInfo.ProductVersion" | tee verification/platform-ci/windows-browser-version.log
           cargo test --locked -p semwright-adapters --test chromium_live --no-run
-          pwsh -NoProfile -NonInteractive -Command 'Write-VolumeCache (Get-Item $env:RUNNER_TEMP).PSDrive.Name'
+          pwsh -NoProfile -NonInteractive -Command "Write-VolumeCache -DriveLetter ${RUNNER_TEMP:0:1}"
           SEMWRIGHT_TEST_CHROMIUM="$CHROME" cargo test --locked -p semwright-adapters --test chromium_live real_chromium_ -- --ignored --nocapture --test-threads=1 2>&1 | tee verification/platform-ci/windows-chromium.log
       - name: Foreground Windows approval with private console fixtures
         run: |
