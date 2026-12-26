@@ -370,6 +370,9 @@ async fn run(args: Args) -> Result<()> {
         broker.configure_desktop_probe(Arc::new(
             semwright_platform_services::input_desktop_locked,
         ))?;
+        if let Some(safety) = &safety {
+            broker.configure_desktop_hold(safety.clone())?;
+        }
         broker.configure_project_graphs(
             &state.join("projects"),
             semwright_platform_services::current_user_principal()?,

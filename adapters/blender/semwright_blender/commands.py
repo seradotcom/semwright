@@ -5,15 +5,26 @@ import hashlib
 import struct
 import tempfile
 import os
+import re
 import secrets
 import shutil
 import stat
+import time
 from pathlib import Path
 
 from .validation import CommandError, ensure_nodes, validate
 from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
+
+# New files stop here, so that a disk one task keeps filling still has room for everybody's saves.
+KEPT_FREE_BYTES = 2 << 30
+
+# Copies of work that nobody saved go here, inside the workspace. Semwright never deletes one, so it
+# writes no more of them once they take this much space.
+RECOVERY_FOLDER = "semwright-recovery"
+RECOVERY_BYTES = 2 << 30
+RECOVERY_NAME = re.compile(r"(.+)-\d{8}-\d{6}Z-[0-9a-f]{4}\.blend", re.DOTALL)
 
 
 def canonical_existing(path):
@@ -86,6 +97,17 @@ class Workspace:
         if canonical_existing(current) != current:
             raise CommandError("PolicyDenied", "Workspace path has changed")
         return str(path)
+
+    def output(self, relative, suffix):
+        """`path` for a command that writes. A new file is refused on a disk that is almost full; a
+        save over a file is not."""
+        path = self.path(relative, suffix)
+        if not os.path.lexists(path):
+            # A sandbox or a network drive may not say how much is left.
+            with contextlib.suppress(OSError):
+                if shutil.disk_usage(os.path.dirname(path)).free < KEPT_FREE_BYTES:
+                    raise FileRefusal("disk_almost_full")
+        return path
 
 
 def object_info(obj):
@@ -248,6 +270,7 @@ class FileRefusal(CommandError):
             "exists": "The file exists and this command does not replace files it did not make",
             "not_written": "The file could not be written",
             "not_readable": "The file could not be read",
+            "disk_almost_full": "The disk has too little space left for another file",
         }[reason])
         self.file_refusal = reason
 
@@ -552,18 +575,24 @@ class Commands:
             return answer
         raise CommandError("Unsupported", "Unimplemented host command")
 
+    def write_copy(self, path):
+        """Write the scene to a file of our own. The open document keeps its name and its file."""
+        try:
+            result = self.bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False, copy=True)
+            if "FINISHED" not in result:
+                raise CommandError("BackendFailed", "Save did not finish")
+            os.chmod(path, 0o600)
+        except RuntimeError as error:
+            raise FileRefusal("not_written") from error
+        finally:
+            self.seen.forget(path)
+
     @contextlib.contextmanager
     def written_copy(self, target):
         """The scene saved under a temporary name next to `target`, removed if it is still there."""
         temporary = os.path.join(os.path.dirname(target), f".semwright-save-{secrets.token_hex(8)}.blend")
         try:
-            try:
-                result = self.bpy.ops.wm.save_as_mainfile(filepath=temporary, check_existing=False, copy=True)
-            except RuntimeError as error:
-                raise FileRefusal("not_written") from error
-            if "FINISHED" not in result:
-                raise CommandError("BackendFailed", "Save did not finish")
-            os.chmod(temporary, 0o600)
+            self.write_copy(temporary)
             yield temporary
         finally:
             for leftover in (temporary, temporary + "1"):
@@ -571,17 +600,17 @@ class Commands:
                     os.unlink(leftover)
                 except FileNotFoundError:
                     pass
-            self.seen.forget(temporary)
+
+    def check_replace(self, target, replace):
+        """Refuse a save over work that this session has not read, unless it may replace it."""
+        reason = None if replace else self.seen.refusal(target)
+        if reason:
+            raise FileRefusal(reason)
 
     def save(self, args, own_versions=True):
-        target = self.workspace.path(args["path"], ".blend")
-
-        def check():
-            reason = None if args.get("replace", False) else self.seen.refusal(target)
-            if reason:
-                raise FileRefusal(reason)
-
-        check()
+        target = self.workspace.output(args["path"], ".blend")
+        replace = args.get("replace", False)
+        self.check_replace(target, replace)
         filepaths = getattr(getattr(self.bpy.context, "preferences", None), "filepaths", None)
         backups = getattr(filepaths, "save_version", 0)
         if not own_versions:
@@ -591,7 +620,7 @@ class Commands:
             backups = 0 if self.seen.wrote(target) else max(1, backups)
         with self.written_copy(target) as temporary:
             # Writing a large scene takes a while; look again right before replacing the file.
-            check()
+            self.check_replace(target, replace)
             # Moving the file keeps this state. Reading it again afterwards could take a save that
             # someone else makes in that moment for ours.
             state = file_state(temporary)
@@ -607,8 +636,10 @@ class Commands:
             raise CommandError("NotFound", "File does not exist; save_new creates it")
         return self.save({"path": args["path"]}, own_versions=False)
 
-    def save_new(self, args):
-        target = self.workspace.path(args["path"], ".blend")
+    def save_new(self, args, kept_space=False):
+        """`kept_space` lets this copy use the space that other new files leave free."""
+        place = self.workspace.path if kept_space else self.workspace.output
+        target = place(args["path"], ".blend")
         if os.path.lexists(target):
             raise FileRefusal("exists")
         with self.written_copy(target) as temporary:
@@ -626,7 +657,7 @@ class Commands:
         """One PNG of the scene. A picture this session rendered can be rendered again; any other
         file with that name stays as it is."""
         scene = self.bpy.context.scene
-        target = self.workspace.path(args["path"], ".png")
+        target = self.workspace.output(args["path"], ".png")
 
         def check():
             state = file_state(target)
@@ -662,10 +693,56 @@ class Commands:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary)
 
+    def keep_unsaved(self, path):
+        """Save the open scene, which came from `path` if from any file, to the recovery folder."""
+        folder = self.workspace.root / RECOVERY_FOLDER
+        folder.mkdir(exist_ok=True)
+        stem = self.recovery_stem(path or "untitled.blend")
+        when = time.strftime("%Y%m%d-%H%M%SZ", time.gmtime())
+        args = {"path": f"{RECOVERY_FOLDER}/{stem}-{when}-{secrets.token_hex(2)}.blend"}
+        self.workspace.path(args["path"], ".blend")
+        if self.recovery_full():
+            raise CommandError("ResourceExhausted", "The recovery folder is full")
+        # The copies belong in no Git history, and Godot must not import them.
+        for name, text in ((".gitignore", "*\n"), (".gdignore", "")):
+            with contextlib.suppress(FileExistsError), open(folder / name, "x") as marker:
+                marker.write(text)
+        return self.save_new(args, kept_space=True)["path"]
+
+    @staticmethod
+    def recovery_stem(path):
+        """The start of the name of each copy of `path`. A copy of a copy starts like the first."""
+        name = Path(path).name
+        copied = RECOVERY_NAME.fullmatch(name)
+        stem = copied.group(1) if copied else Path(name).stem
+        return stem.encode()[:120].decode(errors="ignore")
+
+    def recovery_full(self):
+        """Whether the recovery folder takes no more copies."""
+        used = 0
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(self.workspace.root / RECOVERY_FOLDER):
+                used += entry.stat(follow_symlinks=False).st_size
+        return used >= RECOVERY_BYTES
+
+    def recovery_copies(self, path=None):
+        """The copies in the recovery folder, newest first. With `path`, those of a file with that
+        name that are newer than it."""
+        found = []
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(self.workspace.root / RECOVERY_FOLDER):
+                copied = RECOVERY_NAME.fullmatch(entry.name)
+                if copied and (path is None or copied.group(1) == self.recovery_stem(path)):
+                    found.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name))
+            if path is not None:
+                saved = os.stat(self.workspace.root / path).st_mtime_ns
+                found = [copy for copy in found if copy[0] > saved]
+        return [f"{RECOVERY_FOLDER}/{name}" for _, name in sorted(found, reverse=True)]
+
     def export_glb(self, args):
         """One fixed exporter, a closed collection and a new atomic artifact."""
         bpy = self.bpy
-        target = self.workspace.path(args["path"], ".glb")
+        target = self.workspace.output(args["path"], ".glb")
         if os.path.lexists(target):
             raise FileRefusal("exists")
         collection = require_named(bpy.data.collections, args["collection"])
