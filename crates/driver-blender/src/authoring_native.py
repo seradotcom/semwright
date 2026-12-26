@@ -60,6 +60,11 @@ def vec(value, count=3, maximum=1_000_000.0):
     return list(value)
 
 
+def slot_materials(obj):
+    """Every material a slot can show: a slot keeps its material in the data or in the Object itself."""
+    return [*obj.data.materials, *(slot.material for slot in obj.material_slots if slot.link == "OBJECT")]
+
+
 def close(a, b, tolerance=1e-5):
     return len(a) == len(b) and all(abs(x-y) <= tolerance * max(1.0, abs(x), abs(y)) for x, y in zip(a, b))
 
@@ -488,6 +493,10 @@ class AuthoringRuntime:
             value["camera"] = {"lens_mm": obj.data.lens, "clip_start": obj.data.clip_start, "clip_end": obj.data.clip_end}
         elif obj.type == "LIGHT":
             value["light"] = {"type": obj.data.type, "energy_watts": obj.data.energy, "size": getattr(obj.data, "size", None), "color": list(obj.data.color)}
+        held = [[index, self._material(slot.material)] for index, slot in enumerate(obj.material_slots) if slot.link == "OBJECT"]
+        if held:
+            # Only present when used, so the fingerprint of every other Object stays as it was.
+            value["object_materials"] = held
         return value
 
     def snapshot(self, island=None):
@@ -539,7 +548,7 @@ class AuthoringRuntime:
                 check(obj.data.library is None and obj.data.override_library is None, "linked data excluded", "PolicyDenied")
                 if obj.type == "MESH":
                     check(all(o.as_pointer() in pointers for o in self.bpy.data.objects if o.data == obj.data), "shared datablock has an external user", "PolicyDenied")
-                    for m in obj.data.materials:
+                    for m in slot_materials(obj):
                         check(m and m.get(ISLAND) == island and m.library is None, "foreign material dependency", "PolicyDenied")
                         check(uses_nodes(m) and all(n.bl_idname in {"ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial", "ShaderNodeTexImage", "ShaderNodeNormalMap", "ShaderNodeSeparateColor"} for n in m.node_tree.nodes), "material graph outside managed PBR profile", "PolicyDenied")
                         for node in m.node_tree.nodes:
@@ -555,7 +564,7 @@ class AuthoringRuntime:
                                 check(hashlib.sha256(verified.read_bytes()).hexdigest() == node.image.get("sw_sha256"), "texture changed after load", "StaleReference")
                         check(not m.animation_data or len(m.animation_data.drivers) == 0, "material driver excluded", "PolicyDenied")
             if obj.type == "CURVE":
-                for material in obj.data.materials:
+                for material in slot_materials(obj):
                     check(material and material.get(ISLAND) == island and material.library is None, "foreign curve material dependency", "PolicyDenied")
                     check(uses_nodes(material) and all(node.bl_idname in {"ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial", "ShaderNodeTexImage", "ShaderNodeNormalMap", "ShaderNodeSeparateColor"} for node in material.node_tree.nodes), "curve material graph outside managed PBR profile", "PolicyDenied")
                     for node in material.node_tree.nodes:
