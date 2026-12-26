@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -1629,6 +1629,31 @@ impl Drop for ChildGuard {
     }
 }
 /// Testable supervisor. Only Runtime builds production specs; no public capability accepts argv.
+/// Raw RGB pictures of one decoding pass, read one at a time.
+pub struct DecodedFrames {
+    file: File,
+    frames: Vec<u64>,
+    size: u64,
+    _work: PrivateDir,
+}
+
+impl DecodedFrames {
+    pub fn frame(&mut self, frame: u64) -> Result<Vec<u8>> {
+        let index = self
+            .frames
+            .binary_search(&frame)
+            .map_err(|_| Error::invalid("Caption frame was not decoded in this pass"))?;
+        let mut pixels = vec![
+            0;
+            usize::try_from(self.size)
+                .map_err(|_| Error::limit("Decoded RGB size overflow"))?
+        ];
+        self.file.seek(SeekFrom::Start(index as u64 * self.size))?;
+        self.file.read_exact(&mut pixels)?;
+        Ok(pixels)
+    }
+}
+
 pub fn run(spec: &ProcessSpec, cancel: &AtomicBool) -> Result<ProcessResult> {
     run_with_output_limits(spec, cancel, RETAIN_LOG, TOTAL_LOG)
 }
@@ -3518,32 +3543,42 @@ impl Runtime {
     /// Strict original decoded-frame readback using the same owner-pinned
     /// FFmpeg binary and confined runtime as FFV1 encoding / AV mux.
     /// No caller-provided filters, argv, absolute paths or output filename.
-    pub fn decoded_native_rgb_frame(
+    /// Decode the named frames of one staged file in a single pass. `frames` is ascending. The raw
+    /// pictures stay in a private directory that goes away with the returned value.
+    pub fn decoded_native_rgb_frames(
         &self,
         inputs: &Path,
         video: &str,
-        frame: u64,
+        frames: &[u64],
         width: u32,
         height: u32,
         cancel: &AtomicBool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<DecodedFrames> {
+        use crate::caption_pixels::{MAX_FRAMES, MAX_HEIGHT, MAX_WIDTH, frames_per_batch};
         crate::fs::validate_relative(video)?;
         if !matches!(video, "original.mkv" | "master.mp4")
-            || frame >= crate::caption_pixels::MAX_FRAMES
             || width == 0
-            || width > crate::caption_pixels::MAX_WIDTH
+            || width > MAX_WIDTH
             || height == 0
-            || height > crate::caption_pixels::MAX_HEIGHT
+            || height > MAX_HEIGHT
+            || frames.is_empty()
+            || frames.len() > frames_per_batch(width, height)
+            || frames.windows(2).any(|pair| pair[0] >= pair[1])
+            || frames.last().is_some_and(|frame| *frame >= MAX_FRAMES)
         {
             return Err(Error::invalid(
                 "Native caption frame decoder input is unsupported",
             ));
         }
-        let size = usize::try_from(u64::from(width) * u64::from(height) * 3)
-            .map_err(|_| Error::limit("Decoded RGB size overflow"))?;
+        let size = u64::from(width) * u64::from(height) * 3;
         let work = PrivateDir::new(&crate::fs::scratch_base())?;
         let frame_ref = self.input_path(inputs, video);
         let target = self.work_path(work.path(), "caption.rgb");
+        let select = frames
+            .iter()
+            .map(|frame| format!("eq(n\\,{frame})"))
+            .collect::<Vec<_>>()
+            .join("+");
         let args = vec![
             "-v".into(),
             "error".into(),
@@ -3554,11 +3589,11 @@ impl Runtime {
             "-sn".into(),
             "-dn".into(),
             "-vf".into(),
-            format!("select=eq(n\\,{frame})").into(),
+            format!("select={select}").into(),
             "-fps_mode:v".into(),
             "passthrough".into(),
             "-frames:v".into(),
-            "1".into(),
+            frames.len().to_string().into(),
             "-pix_fmt".into(),
             "rgb24".into(),
             "-f".into(),
@@ -3566,19 +3601,25 @@ impl Runtime {
             target.into_os_string(),
         ];
         run(
-            &self.spec("ffmpeg", args, inputs, work.path(), Duration::from_secs(25))?,
+            &self.spec("ffmpeg", args, inputs, work.path(), Duration::from_secs(60))?,
             cancel,
         )?
         .checked()?;
-        let output = crate::fs::Root::open(work.path(), true, false)?;
-        let frame = output.read("caption.rgb", size + 1)?;
-        if frame.len() != size {
+        let bytes = size * frames.len() as u64;
+        let file =
+            crate::fs::Root::open(work.path(), true, false)?.read_file("caption.rgb", bytes)?;
+        if file.metadata()?.len() != bytes {
             return Err(Error::new(
                 "Conflict",
                 "Decoded original media frame was absent or did not match output geometry",
             ));
         }
-        Ok(frame)
+        Ok(DecodedFrames {
+            file,
+            frames: frames.to_vec(),
+            size,
+            _work: work,
+        })
     }
 
     pub(crate) fn derive_audio(
