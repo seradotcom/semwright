@@ -1242,6 +1242,8 @@ fn audio_live_command(
             "fixture-motion-frames",
             "fixture-caption-overlay",
             "fixture-caption-audio",
+            "fixture-caption-film-source",
+            "fixture-caption-film-master",
             "fixture-aac-tail-31ffv1",
             "fixture-aac-tail-distinct-stereo",
             "oracle-video-only-ffprobe",
@@ -3666,6 +3668,64 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
         "failed to produce bounded synthetic stereo WAV"
     );
 
+    // The largest caption request: 96 cues in 900 frames at 30000/1001, each one
+    // five frames long. Both files are made here because only their check is under test.
+    let caption_film = output.path().join("caption-film.mkv");
+    let status = audio_live_command(
+        &audio_originals,
+        "fixture-caption-film-source",
+        Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x203050:s=320x180:r=30000/1001,drawbox=x=100:y=130:w=120:h=16:color=white:t=fill:enable='between(mod(n,9),2,6)'",
+                "-frames:v",
+                "900",
+                "-c:v",
+                "ffv1",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+            ])
+            .arg(&caption_film),
+    )?
+    .status;
+    assert!(status.success(), "failed to create the caption film source");
+    let caption_film_master = output.path().join("caption-film.mp4");
+    let status = audio_live_command(
+        &audio_originals,
+        "fixture-caption-film-master",
+        Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&caption_film)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo",
+                "-t",
+                "30.03",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "12",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&caption_film_master),
+    )?
+    .status;
+    assert!(status.success(), "failed to create the caption film master");
+
     // Two genuinely distinct left/right PCM signals, including the terminal
     // partial window. The old provider lost the right-channel AAC tail even
     // while the source right channel remained active. Original source media
@@ -4190,6 +4250,38 @@ async fn real_mlt_video_driver_runs_inside_sandbox() -> AudioLiveResult<()> {
             });
         }
         assert_eq!(digest(&master_mp4), original_master_sha);
+
+        let observed = call(
+            &audio_originals,
+            provider.as_ref(),
+            &capabilities,
+            "driver.mlt-video.av.caption_pixels.verify",
+            json!({
+                "source_path":"caption-film.mkv",
+                "source_sha256":digest(&caption_film),
+                "source_bytes":std::fs::metadata(&caption_film).unwrap().len(),
+                "master_path":"caption-film.mp4",
+                "master_sha256":digest(&caption_film_master),
+                "master_bytes":std::fs::metadata(&caption_film_master).unwrap().len(),
+                "width":320,"height":180,"fps_num":30000,"fps_den":1001,
+                "frame_count":900,
+                "cues":(0..96)
+                    .map(|cue| json!({"start_frame":cue * 9 + 2,"end_frame_exclusive":cue * 9 + 7}))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .await?;
+        assert_eq!(observed["status"], "PASS");
+        let sampled = observed["sampled_frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sample| sample["frame_index"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        let expected = (0..96)
+            .flat_map(|cue| [cue * 9 + 2, cue * 9 + 4, cue * 9 + 6])
+            .collect::<Vec<_>>();
+        assert_eq!(sampled, expected);
 
         let sync_digest = digest(&sync_source);
         let sync = call(
