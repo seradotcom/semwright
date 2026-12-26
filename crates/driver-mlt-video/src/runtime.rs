@@ -1628,7 +1628,6 @@ impl Drop for ChildGuard {
         }
     }
 }
-/// Testable supervisor. Only Runtime builds production specs; no public capability accepts argv.
 /// Raw RGB pictures of one decoding pass, read one at a time.
 pub struct DecodedFrames {
     file: File,
@@ -1654,6 +1653,7 @@ impl DecodedFrames {
     }
 }
 
+/// Testable supervisor. Only Runtime builds production specs; no public capability accepts argv.
 pub fn run(spec: &ProcessSpec, cancel: &AtomicBool) -> Result<ProcessResult> {
     run_with_output_limits(spec, cancel, RETAIN_LOG, TOTAL_LOG)
 }
