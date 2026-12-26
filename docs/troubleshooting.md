@@ -23,6 +23,12 @@
 | `The record of past changes is full` | `kept-*.jsonl` in the audit folder, 1 GiB in total | Move those files to your own archive; no restart is needed |
 | Audit cannot be written | Owner/mode, space and bounded rotation | Restore the audit sink before authorizing more work |
 
+On Unix, a missing broker socket or refused connection returns `Unavailable`
+(CLI exit code 5). This does not prove why the endpoint is unavailable: check
+the selected socket, daemon configuration and foreground broker diagnostics.
+An endpoint that fails the owner, type or mode checks remains `PermissionDenied`;
+do not bypass those checks.
+
 `doctor` reads runtime conditions, but the uncompiled source and compatibility matrix
 remain separate verification facts. Do not “fix” an unavailable feature by returning fake
 results. Review only redacted metadata in bug reports. Browser cookies, clipboard text,
