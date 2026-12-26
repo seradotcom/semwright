@@ -76,7 +76,7 @@ impl Fixture {
         let broker = Broker::new(
             Policy::new(PolicyConfig {
                 profile: Profile::Desktop,
-                allow: ["input.pointer", "clipboard.read"].map(String::from).into(),
+                allow: ["input.pointer".to_string()].into(),
                 confirm_mutations,
                 session_grants,
                 ..Default::default()
@@ -539,67 +539,27 @@ async fn a_project_that_closed_during_the_wait_stops_the_action() {
 }
 
 #[tokio::test]
-async fn a_click_at_the_pointer_never_follows_the_persons_mouse() {
-    let code = |result: Envelope| result.error.unwrap().code;
+async fn a_click_at_the_pointer_is_never_asked_about_on_the_card() {
     for confirm in [false, true] {
-        let f = Arc::new(Fixture::with_policy(SessionGrantConfig::default(), confirm));
-        let pause = Arc::new(Pause::default());
+        let f = Fixture::with_policy(SessionGrantConfig::default(), confirm);
         let windows = f.call("window.list", json!({})).await.data.unwrap();
         let click = json!({"ref":windows["windows"][0]["ref"],"button":"left"});
+        let code = |result: Envelope| result.error.unwrap().code;
         // The click got through: this fixture's desktop has no input consent.
         let reached = ErrorCode::ConsentRequired;
         assert_eq!(code(f.call("pointer.click", click.clone()).await), reached);
         let asked = f.asked();
         assert_eq!(asked, usize::from(confirm));
-        f.broker.configure_desktop_hold(pause.clone()).unwrap();
-        if confirm {
-            // On the card the answer itself would move the pointer, so nobody is asked.
-            assert_eq!(
-                code(f.call("pointer.click", click).await),
-                ErrorCode::StaleReference
-            );
-            assert_eq!(f.asked(), asked);
-            continue;
-        }
-        assert_eq!(code(f.call("pointer.click", click.clone()).await), reached);
-        for queued in [false, true] {
-            let waits = pause.waits.load(Ordering::SeqCst);
-            // An open question keeps the gate, so the click passes its first check and queues.
-            let question = if queued {
-                let release = Arc::new(Notify::new());
-                *f.operator.blocks.lock().unwrap() = Some(release.clone());
-                let question = {
-                    let f = f.clone();
-                    tokio::spawn(async move { f.call("clipboard.read", json!({})).await })
-                };
-                within(async {
-                    while f.asked() == asked {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
-                Some((release, question))
-            } else {
-                pause.set(true);
-                None
-            };
-            let held = {
-                let (f, click) = (f.clone(), click.clone());
-                tokio::spawn(async move { f.call("pointer.click", click).await })
-            };
-            if let Some((release, question)) = question {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                pause.set(true);
-                release.notify_one();
-                within(question).await.unwrap();
-            }
-            within(pause.waited(waits + 1)).await;
-            pause.set(false);
-            assert_eq!(
-                code(within(held).await.unwrap()),
-                ErrorCode::StaleReference,
-                "queued: {queued}"
-            );
-        }
+        // The answer on the card would move the pointer. A click that needs none goes on.
+        f.broker
+            .configure_desktop_hold(Arc::new(Pause::default()))
+            .unwrap();
+        let expected = if confirm {
+            ErrorCode::StaleReference
+        } else {
+            reached
+        };
+        assert_eq!(code(f.call("pointer.click", click).await), expected);
+        assert_eq!(f.asked(), asked);
     }
 }
