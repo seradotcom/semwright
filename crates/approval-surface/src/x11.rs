@@ -14,6 +14,7 @@ use crate::{
     card::{Click, Point, Press, Rect, centered, inside},
     linux::{Command, Events, Failure, Inbox, Outcome, Started},
     model::Model,
+    own_input::OwnInput,
 };
 use std::{
     os::fd::AsFd,
@@ -92,9 +93,6 @@ impl ServerClock {
     }
 }
 
-/// Activity this soon after Semwright's own input is not taken for a person's.
-const OWN_INPUT_WINDOW: Duration = Duration::from_millis(600);
-
 /// How the server wants pixels: 32 bits each, with these channel positions.
 #[derive(Clone, Copy)]
 struct PixelFormat {
@@ -127,7 +125,7 @@ pub(crate) struct Ui {
     pointer_on_card: bool,
     last_report: Option<Instant>,
     /// When Semwright last sent input of its own, for desktops that do not say whose it was.
-    own_input: Option<Instant>,
+    own_input: OwnInput,
 }
 
 /// Whether the X server runs inside a Wayland desktop. It says so with an extension since
@@ -282,7 +280,7 @@ impl Ui {
             unconfirmed: 0,
             pointer_on_card: false,
             last_report: None,
-            own_input: None,
+            own_input: OwnInput::default(),
         })
     }
 
@@ -290,7 +288,7 @@ impl Ui {
         self.started
     }
 
-    pub fn run(&mut self, mut inbox: Inbox) -> Outcome<()> {
+    pub fn run(&mut self, inbox: &mut Inbox) -> Outcome<()> {
         loop {
             while let Some(event) = self.connection.poll_for_event()? {
                 self.handle(event)?;
@@ -336,14 +334,13 @@ impl Ui {
                 return Ok(());
             }
             Command::Appearance(appearance) => self.model.set_appearance(appearance),
-            Command::OwnInput => {
-                self.own_input = Some(Instant::now());
+            Command::OwnInput(active) => {
+                self.own_input.set(active);
                 return Ok(());
             }
             // Only from desktops where this server does not see all input, nor who made it.
             Command::Activity => {
-                let own = self.own_input;
-                if !self.pointer_on_card && own.is_none_or(|at| at.elapsed() >= OWN_INPUT_WINDOW) {
+                if !self.pointer_on_card && !self.own_input.recent() {
                     (self.events)(DesktopEvent::PersonInput);
                 }
                 return Ok(());
@@ -352,8 +349,12 @@ impl Ui {
                 (self.events)(DesktopEvent::Stop);
                 return Ok(());
             }
-            Command::TogglePause => {
-                (self.events)(DesktopEvent::TogglePause);
+            Command::Pause => {
+                (self.events)(DesktopEvent::Pause);
+                return Ok(());
+            }
+            Command::Resume => {
+                (self.events)(DesktopEvent::Resume);
                 return Ok(());
             }
             Command::End => return Ok(()),

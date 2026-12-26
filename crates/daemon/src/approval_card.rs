@@ -7,7 +7,7 @@
 use crate::card_text::{CardText, approval_text, first_run_text};
 use crate::project_card::{FIRST_RUN_BUTTONS, first_run_choice};
 use crate::{
-    approval_dialog::{answer, buttons, choice_for_label},
+    approval_dialog::{RESUME, RESUME_HEADING, answer, buttons, choice_for_label},
     safety::Safety,
 };
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use semwright_types::{Error, ErrorCode, Result};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -39,15 +39,32 @@ pub trait CardSurface: Send + Sync {
 #[derive(Default)]
 pub struct Presses {
     pending: Mutex<Option<(u64, oneshot::Sender<usize>)>>,
+    /// The surface was lost, so nobody can press anything any more.
+    closed: AtomicBool,
 }
 
 impl Presses {
     fn expect(&self, id: u64) -> oneshot::Receiver<usize> {
         let (sender, receiver) = oneshot::channel();
         if let Ok(mut pending) = self.pending.lock() {
-            *pending = Some((id, sender));
+            // Checked under the lock, so a question never waits on a surface that is gone.
+            if !self.is_closed() {
+                *pending = Some((id, sender));
+            }
         }
         receiver
+    }
+
+    /// The surface was lost. The question it shows, and any later one, ends unanswered.
+    pub fn close(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            self.closed.store(true, Ordering::Release);
+            *pending = None;
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     fn forget(&self, id: u64) {
@@ -207,9 +224,11 @@ impl CardApprover {
             expires_in: Some(self.timeout),
             ..text
         };
-        self.surface
-            .show(id, &text, labels, self.queued.load(Ordering::Acquire));
-        on_shown();
+        if !self.presses.is_closed() {
+            self.surface
+                .show(id, &text, labels, self.queued.load(Ordering::Acquire));
+            on_shown();
+        }
         let outcome = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(cancelled()),
@@ -218,13 +237,50 @@ impl CardApprover {
                 ErrorCode::ConsentRequired,
                 "Approval expired before dispatch",
             )),
-            index = pressed => Ok(match index.ok().and_then(|index| labels.get(index)) {
-                Some(label) => Ended::Pressed(label),
-                None => Ended::Stopped,
-            }),
+            index = pressed => match index {
+                Ok(index) => Ok(match labels.get(index) {
+                    Some(label) => Ended::Pressed(label),
+                    None => Ended::Stopped,
+                }),
+                Err(_) => Err(Error::unavailable("The approval card closed before an answer")),
+            },
         };
         drop((shown, permit, counted));
         outcome
+    }
+}
+
+/// Button that keeps a pause.
+pub const STAY_PAUSED: &str = "Stay paused";
+
+impl CardApprover {
+    /// Ask whether to end the person's pause, and end it only when they press the button. For
+    /// surfaces whose menu any program can use: its "Resume" item then only opens this card.
+    pub async fn ask_to_resume(&self) -> Result<()> {
+        if !self.safety.status().paused_by_person {
+            return Ok(());
+        }
+        let text = CardText {
+            heading: RESUME_HEADING.into(),
+            lead: "It can use your windows, mouse and keyboard again, within its permissions."
+                .into(),
+            usual: true,
+            ..CardText::default()
+        };
+        let stop = self.safety.stop_token();
+        let ended = self
+            .ask(
+                text,
+                &[RESUME, STAY_PAUSED],
+                &CancellationToken::new(),
+                &stop,
+                || {},
+            )
+            .await?;
+        if matches!(ended, Ended::Pressed(RESUME)) {
+            self.safety.set_paused(false);
+        }
+        Ok(())
     }
 }
 
@@ -282,13 +338,283 @@ impl ProjectSetup for CardApprover {
     }
 }
 
+/// What the status icon shows: one of the surface's icons for idle, working, waiting and paused.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn indicator<I>(status: &crate::safety::Status, [idle, working, waiting, paused]: [I; 4]) -> I {
+    if status.approvals_waiting > 0 {
+        waiting
+    } else if status.holding() {
+        paused
+    } else if status.running > 0 {
+        working
+    } else {
+        idle
+    }
+}
+
+/// The Linux surface: card, status icon, stop shortcut and, where the desktop reports it, whether
+/// a person is using the computer. `docs/approval-surface.md` says what each desktop offers.
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use super::*;
+    use crate::approval_dialog::DesktopDialog;
+    use semwright_approval_surface::{CardContent, ClickProof, Desktop, DesktopEvent, Indicator};
+    use std::sync::{OnceLock, Weak};
+    use std::{fs, io, path::Path, path::PathBuf};
+
+    struct LinuxCard(Desktop);
+
+    impl CardSurface for LinuxCard {
+        fn show(&self, id: u64, text: &CardText, buttons: &[&'static str], waiting: usize) {
+            let content = CardContent {
+                heading: text.heading.clone(),
+                lead: text.lead.clone(),
+                warning: text.warning.map(Into::into),
+                notes: text.notes.clone(),
+                details: text.details.clone(),
+                details_open: text.details_open,
+                program: text.program.clone(),
+                executable: text.executable.clone(),
+                buttons: buttons.iter().map(|label| (*label).to_owned()).collect(),
+                primary: text.usual.then_some(0),
+                // Every question's last button is the one that says no.
+                decline: buttons.len().checked_sub(1),
+                expires_in: text.expires_in,
+            };
+            self.0.show_card(id, content, waiting);
+        }
+        fn set_waiting(&self, id: u64, waiting: usize) {
+            self.0.set_waiting(id, waiting);
+        }
+        fn hide(&self, id: u64) {
+            self.0.hide_card(id);
+        }
+    }
+
+    /// The card, and the system's own window for questions asked after the display was lost.
+    struct WithFallback {
+        card: Arc<CardApprover>,
+        presses: Arc<Presses>,
+    }
+
+    #[async_trait]
+    impl Approver for WithFallback {
+        async fn approve(
+            &self,
+            approval: Approval,
+            cancellation: CancellationToken,
+        ) -> Result<ApprovalAnswer> {
+            if !self.presses.is_closed() {
+                return self.card.approve(approval, cancellation).await;
+            }
+            DesktopDialog::validate()?;
+            DesktopDialog.approve(approval, cancellation).await
+        }
+    }
+
+    /// End the person's pause from the system's own window, once the card is gone.
+    async fn resume_without_card(safety: &Safety) -> Result<()> {
+        if !safety.status().paused_by_person {
+            return Ok(());
+        }
+        DesktopDialog::validate()?;
+        if DesktopDialog::ask_to_resume(&safety.stop_token()).await? {
+            safety.set_paused(false);
+        }
+        Ok(())
+    }
+
+    /// How often to check that the person still has a way to stop.
+    const CONTROLS_INTERVAL: Duration = Duration::from_secs(30);
+
+    /// The name Semwright's `.desktop` file has to have; the surface introduces itself with it.
+    const APPLICATION_FILE: &str = "io.github.seradotcom.Semwright.desktop";
+
+    /// Start the desktop surface and wire it to the safety controls. Must run inside the
+    /// broker's Tokio runtime.
+    pub fn start(safety: Arc<Safety>) -> Result<Arc<dyn Approver>> {
+        // First, because the desktop looks for it once, when the surface connects.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Some(folder) = applications_folder()
+            && let Err(error) = std::env::current_exe()
+                .and_then(|program| introduce(&folder.join(APPLICATION_FILE), &program))
+        {
+            tracing::warn!(%error, "could not register with the desktop; it may refuse the stop shortcut");
+        }
+        let presses = Arc::new(Presses::default());
+        let runtime = tokio::runtime::Handle::current();
+        let card: Arc<OnceLock<Weak<CardApprover>>> = Arc::new(OnceLock::new());
+        let events = {
+            let presses = presses.clone();
+            let safety = safety.clone();
+            let card = card.clone();
+            let asking = Arc::new(AtomicBool::new(false));
+            move |event| {
+                let _entered = runtime.enter();
+                match event {
+                    DesktopEvent::Pressed { card, button } => presses.pressed(card, button),
+                    DesktopEvent::Stop => safety.stop(),
+                    DesktopEvent::Pause => safety.set_paused(true),
+                    // Any program in the session can choose this item, so a card asks first.
+                    DesktopEvent::Resume => {
+                        if let Some(card) = card.get().and_then(Weak::upgrade)
+                            && !asking.swap(true, Ordering::AcqRel)
+                        {
+                            let asking = asking.clone();
+                            let (presses, safety) = (presses.clone(), safety.clone());
+                            tokio::spawn(async move {
+                                let asked = if presses.is_closed() {
+                                    resume_without_card(&safety).await
+                                } else {
+                                    card.ask_to_resume().await
+                                };
+                                if let Err(error) = asked {
+                                    tracing::info!(%error, "the agent stays paused");
+                                }
+                                asking.store(false, Ordering::Release);
+                            });
+                        }
+                    }
+                    DesktopEvent::PersonInput => safety.person_input(),
+                    DesktopEvent::Closed => {
+                        tracing::warn!(
+                            "the display was lost: approvals use the simple window, and agents no longer wait while a person uses the computer; restart the broker to have the card again"
+                        );
+                        presses.close();
+                    }
+                }
+            }
+        };
+        let surface = Arc::new(LinuxCard(Desktop::start(events)?));
+        if surface.0.click_proof() == ClickProof::None {
+            tracing::info!(
+                "this desktop does not say which program made a click; another program that controls the pointer could answer a card"
+            );
+        }
+        let own_input = Arc::downgrade(&surface);
+        safety.on_own_input(move |active| {
+            if let Some(surface) = own_input.upgrade() {
+                surface.0.own_input(active);
+            }
+        });
+        let mut status = safety.watch();
+        let shown = surface.clone();
+        tokio::spawn(async move {
+            loop {
+                let current = *status.borrow_and_update();
+                let icons = [
+                    Indicator::Idle,
+                    Indicator::Working,
+                    Indicator::Waiting,
+                    Indicator::Paused,
+                ];
+                shown.0.set_status(
+                    &current.summary(),
+                    indicator(&current, icons),
+                    current.paused_by_person,
+                );
+                if status.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(keep_controls(Arc::downgrade(&surface)));
+        let approver = Arc::new(CardApprover::new(surface, presses.clone(), safety));
+        let _ = card.set(Arc::downgrade(&approver));
+        Ok(Arc::new(WithFallback {
+            card: approver,
+            presses,
+        }))
+    }
+
+    /// Ask a Wayland desktop for the stop shortcut, again if it ends one the person had accepted,
+    /// and say so in the log when there is neither a shortcut nor a status icon to stop with.
+    async fn keep_controls(surface: Weak<LinuxCard>) {
+        let mut had_shortcut = true;
+        // The first look comes before the desktop has had time to answer.
+        let mut looks = 0u32;
+        let mut warned = false;
+        while let Some(surface) = surface.upgrade() {
+            let has_shortcut = surface.0.shortcut_registered();
+            if had_shortcut && !has_shortcut {
+                surface.0.request_shortcut();
+            }
+            had_shortcut = has_shortcut;
+            looks = looks.saturating_add(1);
+            let none = !has_shortcut && !surface.0.status_icon_placed();
+            if looks >= 2 && none && !warned {
+                tracing::warn!(
+                    "this desktop gives Semwright neither a stop shortcut nor a status icon; see docs/approval-surface.md"
+                );
+            }
+            warned = none && looks >= 2;
+            drop(surface);
+            tokio::time::sleep(CONTROLS_INTERVAL).await;
+        }
+    }
+
+    fn applications_folder() -> Option<PathBuf> {
+        let absolute = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        absolute("XDG_DATA_HOME")
+            .or_else(|| Some(absolute("HOME")?.join(".local/share")))
+            .map(|data| data.join("applications"))
+    }
+
+    /// Write the entry that tells the desktop who Semwright is. It stays out of the menus, and
+    /// the desktop ignores it once the program is gone.
+    fn introduce(file: &Path, program: &Path) -> io::Result<()> {
+        let program = program
+            .to_str()
+            .filter(|path| !path.contains(|c: char| c.is_control() || "\"\\`$%".contains(c)))
+            .ok_or_else(|| io::Error::other("the program's path cannot be written in it"))?;
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Semwright\nComment=Approval card and stop shortcut\nExec=\"{program}\"\nTryExec={program}\nNoDisplay=true\n"
+        );
+        if fs::read_to_string(file).is_ok_and(|current| current == entry) {
+            return Ok(());
+        }
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        // Replaced whole, never written through a link.
+        let new = file.with_extension(format!("new-{}", std::process::id()));
+        fs::write(&new, entry)?;
+        fs::rename(&new, file).inspect_err(|_| {
+            let _ = fs::remove_file(&new);
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_desktop_entry_follows_the_program() {
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("applications").join(APPLICATION_FILE);
+            introduce(&file, Path::new("/opt/one/semwrightd")).unwrap();
+            introduce(&file, Path::new("/opt/two words/semwrightd")).unwrap();
+            let entry = fs::read_to_string(&file).unwrap();
+            assert!(entry.contains("\nExec=\"/opt/two words/semwrightd\"\n"));
+            assert!(entry.contains("\nNoDisplay=true\n"));
+            assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+            for unsafe_path in ["/opt/a\nExec=b", "/opt/$(b)", "/opt/%f"] {
+                assert!(introduce(&file, Path::new(unsafe_path)).is_err());
+            }
+        }
+    }
+}
+
 /// The Windows surface: card, tray indicator, stop shortcut and real-input detection.
 #[cfg(target_os = "windows")]
 pub mod windows {
     use super::*;
     use crate::permissions_view::{LineKind, Screen};
     use crate::permissions_window::{PanelEvent, PanelSurface, PermissionsWindow};
-    use crate::safety::Status;
     use semwright_platform_services::{
         CardContent, DesktopEvent, DesktopSurface, Indicator, PanelButton, PanelLine, PanelStyle,
     };
@@ -361,18 +687,6 @@ pub mod windows {
         pub permissions: PermissionsWindow,
     }
 
-    fn indicator(status: &Status) -> Indicator {
-        if status.approvals_waiting > 0 {
-            Indicator::Waiting
-        } else if status.holding() {
-            Indicator::Paused
-        } else if status.running > 0 {
-            Indicator::Working
-        } else {
-            Indicator::Idle
-        }
-    }
-
     /// Start the desktop surface and wire it to the safety controls. Must run inside the
     /// broker's Tokio runtime.
     pub fn start(safety: Arc<Safety>) -> Result<Started> {
@@ -422,9 +736,15 @@ pub mod windows {
         tokio::spawn(async move {
             loop {
                 let current = *status.borrow_and_update();
+                let icons = [
+                    Indicator::Idle,
+                    Indicator::Working,
+                    Indicator::Waiting,
+                    Indicator::Paused,
+                ];
                 indicator_surface.0.set_status(
                     &current.summary(),
-                    indicator(&current),
+                    indicator(&current, icons),
                     current.paused_by_person,
                 );
                 if status.changed().await.is_err() {
@@ -759,6 +1079,52 @@ mod tests {
         safety.stop();
         let _ = (first.await, second.await);
         assert!(record.surfaces().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_resume_button_ends_a_pause() {
+        let (surface, presses, safety, approver) = setup(CARD_TIMEOUT);
+        // Without a pause there is nothing to ask.
+        approver.ask_to_resume().await.unwrap();
+        assert!(surface.lines().is_empty());
+        safety.set_paused(true);
+        for (card, button, paused) in [(1, 1, true), (2, 0, false)] {
+            let asked = {
+                let approver = approver.clone();
+                tokio::spawn(async move { approver.ask_to_resume().await })
+            };
+            settle().await;
+            assert!(safety.status().paused_by_person);
+            presses.pressed(card, button);
+            asked.await.unwrap().unwrap();
+            assert_eq!(safety.status().paused_by_person, paused);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_surface_ends_every_question_without_an_answer() {
+        let (surface, presses, _, approver) = setup(CARD_TIMEOUT);
+        let ask = |command| {
+            spawn(
+                &approver,
+                approval(command, false),
+                CancellationToken::new(),
+            )
+        };
+        let (shown, queued) = (ask("a.one"), ask("a.two"));
+        settle().await;
+        presses.close();
+        for question in [shown, queued, ask("a.three")] {
+            assert_eq!(
+                question.await.unwrap().unwrap_err().code,
+                ErrorCode::Unavailable
+            );
+        }
+        let lines = surface.lines();
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("show")).count(),
+            1
+        );
     }
 
     #[tokio::test]

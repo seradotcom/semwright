@@ -13,6 +13,7 @@ use crate::{
     card::{Click, Point, Press, Rect, centered, inside},
     linux::{Command, Events, Failure, Inbox, Outcome, Started},
     model::Model,
+    own_input::OwnInput,
 };
 use std::{
     fs::File,
@@ -63,9 +64,6 @@ const IDLE_AFTER: Duration = Duration::from_millis(250);
 const SHORT_PAUSE: Duration = Duration::from_millis(50);
 /// How often continued activity is reported.
 const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_millis(250);
-/// Activity this soon after Semwright's own input is not taken for a person's. Longer than
-/// [`IDLE_AFTER`], so the desktop has called the seat idle again unless someone else is active.
-const OWN_INPUT_WINDOW: Duration = Duration::from_millis(600);
 /// Room for a card when the desktop does not say how large the screen is.
 const UNKNOWN_SCREEN: (i32, i32) = (1024, 720);
 
@@ -153,6 +151,9 @@ struct State {
     /// How far the mouse moved. The pointer's position on the card cannot drag it: desktops
     /// disagree on what that position means while the card itself moves.
     travel: Option<ZwpRelativePointerV1>,
+    /// The mouse has reported how far it moved. Those that only know where they are, as in a
+    /// virtual machine or a nested desktop, never do, and drag the card by position.
+    travels: bool,
     screens: Vec<Screen>,
     events: Events,
     model: Model,
@@ -164,7 +165,7 @@ struct State {
     pointer_at: Option<(f64, f64)>,
     epoch: Instant,
     active: bool,
-    own_input: Option<Instant>,
+    own_input: OwnInput,
     last_report: Option<Instant>,
     failure: Option<Failure>,
     activity: Option<Activity>,
@@ -225,6 +226,7 @@ impl Ui {
             pointer: None,
             relative: globals.bind(&handle, 1..=1, ()).ok(),
             travel: None,
+            travels: false,
             screens: Vec::new(),
             events,
             model,
@@ -234,7 +236,7 @@ impl Ui {
             pointer_at: None,
             epoch: Instant::now(),
             active: false,
-            own_input: None,
+            own_input: OwnInput::default(),
             last_report: None,
             failure: None,
             activity,
@@ -267,7 +269,7 @@ impl Ui {
         }
     }
 
-    pub fn run(&mut self, mut inbox: Inbox) -> Outcome<()> {
+    pub fn run(&mut self, inbox: &mut Inbox) -> Outcome<()> {
         loop {
             loop {
                 match inbox.next() {
@@ -353,8 +355,8 @@ impl State {
                 return Ok(());
             }
             Command::Appearance(appearance) => self.model.set_appearance(appearance),
-            Command::OwnInput => {
-                self.own_input = Some(Instant::now());
+            Command::OwnInput(active) => {
+                self.own_input.set(active);
                 return Ok(());
             }
             Command::Activity => {
@@ -367,8 +369,12 @@ impl State {
                 (self.events)(DesktopEvent::Stop);
                 return Ok(());
             }
-            Command::TogglePause => {
-                (self.events)(DesktopEvent::TogglePause);
+            Command::Pause => {
+                (self.events)(DesktopEvent::Pause);
+                return Ok(());
+            }
+            Command::Resume => {
+                (self.events)(DesktopEvent::Resume);
                 return Ok(());
             }
             Command::End => return Ok(()),
@@ -526,13 +532,31 @@ impl State {
         let (Some(point), Some(card)) = (self.point(), self.model.card.as_mut()) else {
             return Ok(());
         };
-        if card.grip.is_some() {
+        if let Some(grip) = card.grip {
+            if !self.travels {
+                self.dragged_to(point, grip);
+            }
             return Ok(());
         }
         if card.hover(Some(point)) {
             self.redraw()?;
         }
         Ok(())
+    }
+
+    /// The mouse is at `point` of the card it holds by `grip`, and does not say how it moved.
+    /// Its position means nothing while a move is on its way, so those are left out; the next
+    /// one counts from where the card has come to rest.
+    fn dragged_to(&mut self, point: Point, grip: Point) {
+        let Some(shown) = self.shown.as_mut().filter(|shown| !shown.moving) else {
+            return;
+        };
+        shown.target = None;
+        let scale = f64::from(shown.scale);
+        self.travelled(
+            f64::from(point.x - grip.x) / scale,
+            f64::from(point.y - grip.y) / scale,
+        );
     }
 
     /// The mouse moved this far, in the desktop's units. Follow it while it holds the card.
@@ -621,10 +645,7 @@ impl State {
 
     /// Whether the seat is active for a reason other than Semwright's own input.
     fn person_active(&self) -> bool {
-        self.active
-            && self
-                .own_input
-                .is_none_or(|at| at.elapsed() >= OWN_INPUT_WINDOW)
+        self.active && !self.own_input.recent()
     }
 
     fn report_activity(&mut self) {
@@ -823,7 +844,10 @@ impl Dispatch<ZwpRelativePointerV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event
+            && (dx, dy) != (0.0, 0.0)
+        {
+            state.travels = true;
             state.travelled(dx, dy);
         }
     }

@@ -249,6 +249,8 @@ struct Pause {
     paused: AtomicBool,
     changed: Notify,
     waits: AtomicUsize,
+    /// Each start (`true`) and end of an agent's own input.
+    own_input: std::sync::Mutex<Vec<bool>>,
 }
 impl Pause {
     fn set(&self, paused: bool) {
@@ -263,6 +265,9 @@ impl Pause {
 }
 #[async_trait]
 impl DesktopHold for Pause {
+    fn own_input(&self, active: bool) {
+        self.own_input.lock().unwrap().push(active);
+    }
     fn clear(&self) -> bool {
         !self.paused.load(Ordering::SeqCst)
     }
@@ -551,9 +556,8 @@ async fn a_click_at_the_pointer_is_never_asked_about_on_the_card() {
         let asked = f.asked();
         assert_eq!(asked, usize::from(confirm));
         // The answer on the card would move the pointer. A click that needs none goes on.
-        f.broker
-            .configure_desktop_hold(Arc::new(Pause::default()))
-            .unwrap();
+        let hold = Arc::new(Pause::default());
+        f.broker.configure_desktop_hold(hold.clone()).unwrap();
         let expected = if confirm {
             ErrorCode::StaleReference
         } else {
@@ -561,5 +565,10 @@ async fn a_click_at_the_pointer_is_never_asked_about_on_the_card() {
         };
         assert_eq!(code(f.call("pointer.click", click).await), expected);
         assert_eq!(f.asked(), asked);
+        // The host hears of input when it is sent, so that it is not taken for the person's.
+        let told: &[bool] = if confirm { &[] } else { &[true, false] };
+        assert_eq!(*hold.own_input.lock().unwrap(), told);
+        f.act("ui.invoke", "Export").await;
+        assert_eq!(*hold.own_input.lock().unwrap(), told);
     }
 }

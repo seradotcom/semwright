@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use semwright_core::DesktopHold;
 use semwright_types::{Error, ErrorCode, Result};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -55,6 +55,7 @@ impl Status {
 }
 
 type StopHook = Box<dyn Fn() + Send + Sync>;
+type OwnInputHook = Box<dyn Fn(bool) + Send + Sync>;
 
 struct State {
     paused_by_person: bool,
@@ -69,6 +70,8 @@ pub struct Safety {
     state: Mutex<State>,
     status: watch::Sender<Status>,
     hooks: Mutex<Vec<StopHook>>,
+    /// Told when an agent's own keyboard or pointer input starts and ends.
+    own_input: OnceLock<OwnInputHook>,
     quiet: Duration,
 }
 
@@ -113,6 +116,7 @@ impl Safety {
             }),
             status: watch::channel(Status::default()).0,
             hooks: Mutex::new(Vec::new()),
+            own_input: OnceLock::new(),
             quiet,
         }
     }
@@ -181,6 +185,12 @@ impl Safety {
 
     pub fn set_paused(&self, paused: bool) {
         self.update(|state| state.paused_by_person = paused);
+    }
+
+    /// Run `hook` when an agent's own input starts (`true`) and ends. For a desktop surface that
+    /// cannot tell that input from the person's. Only the first hook counts.
+    pub fn on_own_input(&self, hook: impl Fn(bool) + Send + Sync + 'static) {
+        let _ = self.own_input.set(Box::new(hook));
     }
 
     pub fn toggle_paused(&self) {
@@ -287,6 +297,11 @@ impl DesktopHold for Safety {
     }
     async fn wait_until_clear(&self, cancellation: &CancellationToken) -> Result<()> {
         Safety::wait_until_clear(self, cancellation).await
+    }
+    fn own_input(&self, active: bool) {
+        if let Some(hook) = self.own_input.get() {
+            hook(active);
+        }
     }
 }
 

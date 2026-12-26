@@ -194,7 +194,8 @@ fn the_card_is_answered_and_dragged_without_taking_focus() {
     assert!(events.try_iter().any(|e| e == DesktopEvent::PersonInput));
     sleep(Duration::from_millis(900));
     let _ = events.try_iter().count();
-    desktop.own_input();
+    desktop.own_input(true);
+    desktop.own_input(false);
     pointer.go((30, 30));
     sleep(Duration::from_millis(900));
     assert_eq!(events.try_iter().collect::<Vec<_>>(), []);
