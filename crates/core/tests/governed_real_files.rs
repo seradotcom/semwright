@@ -177,7 +177,11 @@ async fn a_plan_can_be_proposed_on_real_files_without_an_adapter() {
 #[tokio::test]
 async fn a_missing_governed_folder_is_named() {
     let dir = tempfile::tempdir().unwrap();
-    let work = std::fs::canonicalize(dir.path()).unwrap().join("work");
+    // Roots are pinned by their real path: the temporary folder may sit behind a link.
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    #[cfg(windows)]
+    let base = std::path::PathBuf::from(base.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let work = base.join("work");
     std::fs::create_dir(&work).unwrap();
     std::fs::write(work.join("notes.txt"), "contents").unwrap();
     std::fs::create_dir(work.join("semwright-shadow")).unwrap();
