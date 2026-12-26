@@ -1223,7 +1223,7 @@ class AuthoringRuntime:
         collection, objects = self._closed(island)
         snapshot = self.snapshot(island)
         check(not snapshot["drift"], "external edits need reconciliation before save", "StaleReference")
-        destination = self.commands.workspace.path(relative, ".blend")
+        destination = self.commands.workspace.output(relative, ".blend")
         check(not os.path.lexists(destination), "save-as destination exists", "Conflict")
         handle, temporary = tempfile.mkstemp(prefix=".semwright-authoring-", suffix=".blend", dir=os.path.dirname(destination))
         os.close(handle)

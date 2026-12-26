@@ -1,7 +1,7 @@
 //! Peer-authenticated local IPC, resumable bounded sessions and request cancellation.
 use crate::approval_dialog::APPROVAL_TIMEOUT;
 use crate::client_questions::ClientQuestions;
-use crate::safety::{Safety, waits_for_person};
+use crate::safety::Safety;
 use semwright_core::Broker;
 use semwright_protocol::{ClientMessage, ServerMessage, read_frame, write_frame};
 #[cfg(unix)]
@@ -85,6 +85,8 @@ trait SessionOwner {
     fn revoke(&self, session: &str);
     /// The person stopped the work, but the client is still there: its applications stay open.
     fn stop(&self, session: &str);
+    /// The same for applications that are still working although their session is over.
+    fn stop_ending(&self);
     /// End the unattended run, which belongs to no session.
     fn end_run(&self);
     /// The task is over, its client is not: what the owner allowed for the task ends.
@@ -102,6 +104,9 @@ impl SessionOwner for Broker {
     }
     fn stop(&self, session: &str) {
         self.stop_session(session);
+    }
+    fn stop_ending(&self) {
+        self.stop_ending_applications();
     }
     fn end_run(&self) {
         if let Err(error) = self.end_unattended_run() {
@@ -563,29 +568,11 @@ where
                 let broker = broker.clone();
                 let session = session.clone();
                 let tx = tx.clone();
-                // Desktop-control requests wait while the person is using the computer or
-                // has paused agent work from the tray.
-                let hold = safety
-                    .as_ref()
-                    .filter(|_| !request.dry_run)
-                    .filter(|_| {
-                        broker.describe(&request.command).is_ok_and(|descriptor| {
-                            waits_for_person(&request.command, descriptor.risk)
-                        })
-                    })
-                    .cloned();
                 let counted = safety.as_ref().map(|safety| safety.running());
                 jobs.spawn(async move{let _permit=permit;let _running=running;let _route=route;let _counted=counted;
                     let deadline=token.clone();
                     let envelope=tokio::select!{
-                        result=async {
-                            if let Some(safety) = &hold
-                                && let Err(error) = safety.wait_until_clear(&token).await
-                            {
-                                return Envelope::finish(request_id.clone(), request.command.clone(), "core".into(), Duration::ZERO, request.dry_run, Err(error));
-                            }
-                            broker.execute(session,request_id.clone(),request.clone(),token).await
-                        }=>result,
+                        result=broker.execute(session,request_id.clone(),request.clone(),token)=>result,
                         _=tokio::time::sleep(REQUEST_LIFETIME)=>{deadline.cancel();Envelope::finish(request_id,request.command,"core".into(),REQUEST_LIFETIME,request.dry_run,Err(Error::new(ErrorCode::Timeout,"Broker request exceeded its longest lifetime").uncertain()))},
                     };
                     let _=tokio::time::timeout(Duration::from_secs(5),tx.send(ServerMessage::Result{envelope:Box::new(envelope)})).await;
@@ -770,6 +757,8 @@ fn register_stop<O: SessionOwner + Send + Sync + 'static>(
             for session in sessions.ids() {
                 owner.stop(&session);
             }
+            // Last, so it also finds the applications of a session that ends meanwhile.
+            owner.stop_ending();
         }
     });
 }
@@ -1066,6 +1055,7 @@ mod tests {
         // Ending a session would close its applications and lose what is not saved in them.
         assert!(owner.revoked.lock().unwrap().is_empty());
         assert_eq!(*owner.runs_ended.lock().unwrap(), 1);
+        assert_eq!(*owner.stops_ending.lock().unwrap(), 1);
     }
 
     #[derive(Default)]
@@ -1074,6 +1064,7 @@ mod tests {
         applications: Mutex<BTreeSet<String>>,
         revoked: Mutex<Vec<String>>,
         stopped: Mutex<Vec<String>>,
+        stops_ending: Mutex<usize>,
         runs_ended: Mutex<usize>,
         ended_tasks: Mutex<Vec<String>>,
     }
@@ -1089,6 +1080,9 @@ mod tests {
         }
         fn stop(&self, session: &str) {
             self.stopped.lock().unwrap().push(session.into());
+        }
+        fn stop_ending(&self) {
+            *self.stops_ending.lock().unwrap() += 1;
         }
         fn end_run(&self) {
             *self.runs_ended.lock().unwrap() += 1;
