@@ -456,6 +456,18 @@ impl Drop for ActiveCall {
 /// cannot tell.
 pub type DesktopProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
+/// `pointer.click` presses wherever the pointer is, so it cannot follow anything the person does
+/// with the mouse: using the computer while it waits, or answering its question.
+fn pointer_still_placed(request: &ExecuteRequest, moved: bool) -> Result<()> {
+    if moved && request.command == "pointer.click" {
+        return Err(Error::new(
+            ErrorCode::StaleReference,
+            "The click needs the person first, and their mouse moves the pointer; use pointer.click_at, which carries its position",
+        ));
+    }
+    Ok(())
+}
+
 /// A held place in the execution gate, given up when dropped.
 #[allow(dead_code)]
 enum ExecutionPass<'a> {
@@ -2331,7 +2343,9 @@ impl Broker {
         // the desktop waits instead of failing.
         let hold = self.desktop_hold(request, descriptor.risk);
         if let Some(hold) = &hold {
+            let waited = !hold.clear();
             hold.wait_until_clear(&cancellation).await?;
+            pointer_still_placed(request, waited)?;
         }
         let reference = if native_ref_capable {
             self.resolve_reference(session, &request.args)?
@@ -2858,6 +2872,8 @@ impl Broker {
                 audit.decision("allow_under_grant");
                 covered_by = Some(grant.clone());
             } else {
+                // The person answers with the mouse, so the pointer would end on the button.
+                pointer_still_placed(request, hold.is_some())?;
                 let escalation = match &authorization {
                     Authorization::Escalated {
                         grant,
@@ -3069,6 +3085,7 @@ impl Broker {
                         .await?,
                 );
             }
+            pointer_still_placed(request, waited)?;
             if waited {
                 // What allowed this operation may have ended during the wait. The provider's
                 // generation was checked with the gate; the rules, the reference and its focus
