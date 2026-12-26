@@ -416,6 +416,27 @@ async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
     let answer = must(&provider, &caps, still_opens, project).await;
     assert_eq!(answer["still_opens"], "yes");
 
+    // Nobody saved these changes, so the session leaves a copy of them when it ends.
+    provider.end_user_session("blender-windows-live");
+    let recovery = workspace.path().join("semwright-recovery");
+    let mut copies = Vec::new();
+    for _ in 0..600 {
+        copies = std::fs::read_dir(&recovery)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            // While it is written, the copy has another name.
+            .filter(|path| path.to_string_lossy().contains("windows-scene-"))
+            .collect();
+        if !copies.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let failures = native_failures(workspace.path());
+    assert_eq!(copies.len(), 1, "{copies:?}\n{failures}");
+    assert!(std::fs::read(&copies[0]).unwrap().starts_with(b"BLENDER"));
+
     if let Some(evidence) = std::env::var_os("SEMWRIGHT_TEST_BLENDER_EVIDENCE") {
         let evidence = PathBuf::from(evidence);
         std::fs::create_dir_all(&evidence).unwrap();

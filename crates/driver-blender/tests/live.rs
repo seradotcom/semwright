@@ -3637,22 +3637,29 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
         "a plan that no longer applies saves nothing"
     );
 
-    // A session that ends keeps a copy of its unsaved work, and none of what a plan replayed.
-    let plan = json!({"base":"effect-base.blend","target":"effect-target.blend"});
+    // A session that ends keeps a copy of its unsaved work, and none of what a plan replayed. A
+    // plan that could not open its file leaves the work as it was.
     let cube = json!({"name":"SemwrightUnsaved","primitive":"cube"});
-    for (session, command, args) in [
-        ("plans", "driver.blender.effect.plan", plan),
-        ("draws", "driver.blender.object.create", cube),
+    for (session, change, base) in [
+        ("plans", None, "effect-base.blend"),
+        ("draws", Some(cube), "mistyped.blend"),
     ] {
-        let context = Context {
-            session: session.into(),
-            request_id: semwright_types::unique_id(),
-            cancellation: CancellationToken::new(),
+        let run = async |command: &str, args: Value| {
+            let context = Context {
+                session: session.into(),
+                request_id: semwright_types::unique_id(),
+                cancellation: CancellationToken::new(),
+            };
+            let descriptor = &find(&capabilities, command).descriptor;
+            Provider::execute(provider.as_ref(), &context, descriptor, &args).await
         };
-        let descriptor = &find(&capabilities, command).descriptor;
-        Provider::execute(provider.as_ref(), &context, descriptor, &args)
-            .await
-            .unwrap();
+        let changed = change.is_some();
+        if let Some(cube) = change {
+            run("driver.blender.object.create", cube).await.unwrap();
+        }
+        let plan = json!({"base":base,"target":"effect-target.blend"});
+        let plan = run("driver.blender.effect.plan", plan).await;
+        assert_eq!(plan.is_err(), changed, "{plan:?}");
         provider.end_user_session(session);
     }
     let copies = || {
