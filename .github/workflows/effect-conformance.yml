@@ -1,4 +1,5 @@
 name: Effect conformance diagnostics
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   push:
     branches: [feat/effect-conformance]
@@ -9,6 +10,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/effect-conformance/**'
       - 'scripts/effects/**'
@@ -23,7 +25,7 @@ permissions:
   contents: read
 concurrency:
   group: effect-conformance-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -31,7 +33,7 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   selection:
-    if: github.event_name != 'pull_request' || github.head_ref != 'feat/effect-conformance'
+    if: ${{ github.event.pull_request.draft != true && (github.event_name != 'pull_request' || github.head_ref != 'feat/effect-conformance') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -54,6 +56,7 @@ jobs:
               print('matrix='+json.dumps({'runner':runners}),file=output)
           PY
   effect-contract:
+    if: ${{ github.event.pull_request.draft != true }}
     needs: selection
     strategy:
       fail-fast: false

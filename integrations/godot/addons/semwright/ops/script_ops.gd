@@ -25,10 +25,7 @@ static func write(ctx, args: Dictionary) -> Dictionary:
     elif FileAccess.file_exists(path) and expected.is_empty():
         return ctx._error("conflict", "overwriting an existing script requires expected_sha256")
     if bool(args.get("dry_run", false)): return ctx._mutation_result(false, [path], "dry-run")
-    var script = GDScript.new()
-    script.source_code = source
-    var parse = script.reload()
-    if parse != OK: return ctx._error("invalid_argument", "GDScript parser rejected source")
+    if not parses(path, source): return ctx._error("invalid_argument", "GDScript parser rejected source")
     var temp = path + ".semwright-tmp"
     var file = FileAccess.open(temp, FileAccess.WRITE)
     if file == null: return ctx._error("backend_failed", "failed to create script temp file")
@@ -41,6 +38,17 @@ static func write(ctx, args: Dictionary) -> Dictionary:
     EditorInterface.get_resource_filesystem().update_file(path)
     ctx._revision += 1
     return ctx._mutation_result(true, [path], "Write managed script")
+
+# Checks the source as the script of `path`. The compiled name of the same file keeps a class_name
+# from looking like a second class, and leaves the script that the editor has loaded alone.
+static func parses(path: String, source: String) -> bool:
+    var script := GDScript.new()
+    script.resource_path = path.get_basename() + ".gdc"
+    script.source_code = source
+    var parsed := script.reload() == OK
+    # Godot can keep the copy for a while; the next check needs the name again.
+    script.resource_path = ""
+    return parsed
 
 static func attach(ctx, args: Dictionary) -> Dictionary:
     var conflict = ctx._check_expect(args)

@@ -4,6 +4,7 @@
 //! rows of a project, its remembered rules with their state and last use, and any change that
 //! waits for the owner. Every change applies only through [`PermissionsBackend`], after a press
 //! that the surface proved to be a real click; agents and clients never reach these functions.
+use crate::project_card::{REMEMBER, shown, shown_folder};
 use semwright_core::Broker;
 use semwright_policy::{
     AppAccess, Change, Effect, Guarantee, INTEGRATED_NOTICE, Loaded, Never, ProjectPolicy, Rule,
@@ -21,8 +22,9 @@ pub trait PermissionsBackend: Send + Sync {
     fn load(&self, project: &str) -> Result<Loaded>;
     /// Why the project's working file is being ignored, when it is.
     fn working_problem(&self, project: &str) -> Option<String>;
-    /// Record `policy` as confirmed by the owner.
-    fn confirm(&self, policy: &ProjectPolicy) -> Result<()>;
+    /// Record `policy` as confirmed by the owner, who decided while looking at `seen`. Refused
+    /// when the project is no longer as shown; the check and the write are one step.
+    fn confirm(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<()>;
     fn suspend(&self, project: &str, rule: &str) -> Result<()>;
     fn revoke(&self, project: &str, rule: &str) -> Result<()>;
 }
@@ -38,8 +40,12 @@ impl PermissionsBackend for Broker {
     fn working_problem(&self, project: &str) -> Option<String> {
         self.projects()?.store().working_problem(project)
     }
-    fn confirm(&self, policy: &ProjectPolicy) -> Result<()> {
-        projects(self)?.confirm(policy)
+    fn confirm(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<()> {
+        if self.confirm_project_policy(seen, policy)? {
+            Ok(())
+        } else {
+            Err(changed())
+        }
     }
     fn suspend(&self, project: &str, rule: &str) -> Result<()> {
         self.suspend_project_rule(project, rule, "Suspended by the owner")
@@ -75,8 +81,8 @@ impl PermissionsBackend for WeakBroker {
     fn working_problem(&self, project: &str) -> Option<String> {
         self.broker().ok()?.working_problem(project)
     }
-    fn confirm(&self, policy: &ProjectPolicy) -> Result<()> {
-        PermissionsBackend::confirm(self.broker()?.as_ref(), policy)
+    fn confirm(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<()> {
+        PermissionsBackend::confirm(self.broker()?.as_ref(), seen, policy)
     }
     fn suspend(&self, project: &str, rule: &str) -> Result<()> {
         PermissionsBackend::suspend(self.broker()?.as_ref(), project, rule)
@@ -347,7 +353,7 @@ fn rule_lines(rule: &Rule, now: u64) -> Vec<Line> {
     };
     let mut meta = format!("{state} · {used} · {}", Guarantee::TypedOperation.label());
     if let Some(reason) = &rule.stopped_because {
-        meta.push_str(&format!(" · {reason}"));
+        meta.push_str(&format!(" · {}", shown(reason)));
     }
     if rule.state == RuleState::Active && needs_review(rule, now) {
         meta.push_str(&format!(
@@ -355,15 +361,18 @@ fn rule_lines(rule: &Rule, now: u64) -> Vec<Line> {
         ));
     }
     let mut buttons = Vec::new();
-    if rule.state == RuleState::Active {
-        buttons.push(button("Suspend", Action::Suspend(rule.id.clone())));
-    } else {
-        buttons.push(button("Resume", Action::Resume(rule.id.clone())));
+    match rule.state {
+        RuleState::Active => buttons.push(button("Suspend", Action::Suspend(rule.id.clone()))),
+        RuleState::Suspended => buttons.push(button("Resume", Action::Resume(rule.id.clone()))),
+        // It is written for the earlier version of the integration, so it cannot work again.
+        RuleState::Review => meta.push_str(&format!(
+            ". To allow this again, choose \"{REMEMBER}\" the next time Semwright asks, and revoke this rule"
+        )),
     }
     buttons.push(button("Revoke", Action::Revoke(rule.id.clone())));
     vec![
         Line {
-            text: rule.describe(),
+            text: shown(&rule.describe()),
             kind: LineKind::Text,
             buttons,
         },
@@ -399,6 +408,8 @@ pub struct Editor {
     pub index: usize,
     /// Row edits not saved yet, on top of the confirmed policy they started from.
     pub draft: Option<(ProjectPolicy, ProjectPolicy)>,
+    /// The project as the window shows it now. A press decides about this and nothing newer.
+    pub seen: Option<Loaded>,
     /// The result of the last action, shown at the top.
     pub message: Option<String>,
 }
@@ -419,7 +430,7 @@ impl Editor {
         }
         let mut lines = Vec::new();
         if let Some(message) = &self.message {
-            lines.push(line(LineKind::Note, message.clone()));
+            lines.push(line(LineKind::Note, shown(message)));
         }
         let Some(project) = self.project().map(str::to_string) else {
             lines.push(line(
@@ -443,12 +454,16 @@ impl Editor {
             ];
         }
         lines.push(switcher);
+        self.seen = None;
         let loaded = match backend.load(&project) {
             Ok(loaded) => loaded,
             Err(error) => {
                 lines.push(line(
                     LineKind::Text,
-                    format!("The policy of {project} cannot be read: {error}"),
+                    format!(
+                        "The policy of {project} cannot be read: {}",
+                        shown(&error.to_string())
+                    ),
                 ));
                 return Screen {
                     title: format!("Semwright permissions: {project}"),
@@ -459,9 +474,10 @@ impl Editor {
         if let Some(problem) = backend.working_problem(&project) {
             lines.push(line(
                 LineKind::Note,
-                format!("The edited policy file is ignored: {problem}"),
+                format!("The edited policy file is ignored: {}", shown(&problem)),
             ));
         }
+        self.seen = Some(loaded.clone());
         let title;
         match loaded {
             Loaded::Missing => {
@@ -473,7 +489,7 @@ impl Editor {
                 proposed,
                 changes,
             } => {
-                title = format!("Semwright permissions: {}", proposed.name);
+                title = format!("Semwright permissions: {}", shown(&proposed.name));
                 lines.push(line(LineKind::Heading, "Changes waiting for you"));
                 lines.push(line(
                     LineKind::Text,
@@ -492,9 +508,9 @@ impl Editor {
                 lines.extend(policy_lines(&proposed, now, false));
             }
             Loaded::Confirmed(confirmed) => {
-                title = format!("Semwright permissions: {}", confirmed.name);
-                let shown = match &self.draft {
-                    Some((base, draft)) if base.id == confirmed.id && *base == *confirmed => {
+                title = format!("Semwright permissions: {}", shown(&confirmed.name));
+                let edited = match &self.draft {
+                    Some((base, draft)) if base.digest().ok() == confirmed.digest().ok() => {
                         draft.clone()
                     }
                     _ => {
@@ -505,7 +521,10 @@ impl Editor {
                 if let Some(reason) = &confirmed.held {
                     lines.push(line(
                         LineKind::Heading,
-                        format!("On hold: {reason}. Every operation asks until you confirm the policy again."),
+                        format!(
+                            "On hold: {}. Every operation asks until you confirm the policy again.",
+                            shown(reason)
+                        ),
                     ));
                     let mut again = line(LineKind::Text, "");
                     again.buttons = vec![button("Confirm again", Action::Save)];
@@ -513,7 +532,7 @@ impl Editor {
                 }
                 if self.draft.is_some() {
                     lines.push(line(LineKind::Heading, "Unsaved changes"));
-                    lines.extend(change_lines(&confirmed.changes_to(&shown)));
+                    lines.extend(change_lines(&confirmed.changes_to(&edited)));
                     let mut save = line(LineKind::Text, "");
                     save.buttons = vec![
                         button("Save changes", Action::Save),
@@ -521,7 +540,7 @@ impl Editor {
                     ];
                     lines.push(save);
                 }
-                lines.extend(policy_lines(&shown, now, true));
+                lines.extend(policy_lines(&edited, now, true));
             }
         }
         lines.push(line(LineKind::Heading, "Outside Semwright"));
@@ -557,12 +576,12 @@ impl Editor {
             .project()
             .map(str::to_string)
             .ok_or_else(|| Error::invalid("No project is shown"))?;
-        let loaded = backend.load(&project)?;
-        match (action, loaded) {
+        let seen = self.seen.clone().ok_or_else(changed)?;
+        match (action, seen.clone()) {
             (Action::Set(key, setting), Loaded::Confirmed(confirmed)) => {
                 let mut draft = match self.draft.take() {
-                    Some((base, draft)) if base == *confirmed => draft,
-                    _ => (*confirmed).clone(),
+                    Some((_, draft)) => draft,
+                    None => (*confirmed).clone(),
                 };
                 set_row(&mut draft, key, *setting)?;
                 if draft != *confirmed {
@@ -585,16 +604,16 @@ impl Editor {
             }
             (Action::Save, Loaded::Confirmed(confirmed)) => {
                 let mut policy = match self.draft.take() {
-                    Some((base, draft)) if base == *confirmed => draft,
-                    _ => (*confirmed).clone(),
+                    Some((_, draft)) => draft,
+                    None => (*confirmed).clone(),
                 };
                 policy.held = None;
-                backend.confirm(&policy)?;
+                backend.confirm(&seen, &policy)?;
                 self.message = Some("Saved.".into());
             }
             (Action::Discard, _) => self.draft = None,
             (Action::ConfirmPending, Loaded::Pending { proposed, .. }) => {
-                backend.confirm(&proposed)?;
+                backend.confirm(&seen, &proposed)?;
                 self.message = Some("Confirmed.".into());
             }
             (
@@ -604,7 +623,7 @@ impl Editor {
                     ..
                 },
             ) => {
-                backend.confirm(&active)?;
+                backend.confirm(&seen, &active)?;
                 self.message = Some("Kept the current policy.".into());
             }
             (Action::Suspend(rule), Loaded::Confirmed(_)) => {
@@ -622,19 +641,36 @@ impl Editor {
                     .iter_mut()
                     .find(|entry| entry.id == *rule)
                     .ok_or_else(|| Error::invalid("That rule no longer exists"))?;
+                if entry.state == RuleState::Review {
+                    return Err(changed());
+                }
                 entry.state = RuleState::Active;
                 entry.stopped_because = None;
-                backend.confirm(&policy)?;
-                self.message = Some("Rule resumed.".into());
+                backend.confirm(&seen, &policy)?;
+                // Its program or folder may still be a different one.
+                let resumed = matches!(backend.load(&project)?, Loaded::Confirmed(now) if now
+                    .rules
+                    .iter()
+                    .any(|entry| entry.id == *rule && entry.state == RuleState::Active));
+                self.message = Some(
+                    if resumed {
+                        "Rule resumed."
+                    } else {
+                        "The rule stopped again: what it depends on is still different. See the reason next to it."
+                    }
+                    .into(),
+                );
             }
             _ => {
-                return Err(Error::invalid(
-                    "The policy changed while the window was open; look again",
-                ));
+                return Err(changed());
             }
         }
         Ok(())
     }
+}
+
+fn changed() -> Error {
+    Error::invalid("The policy changed while the window was open; look again")
 }
 
 fn change_lines(changes: &[Change]) -> Vec<Line> {
@@ -644,9 +680,9 @@ fn change_lines(changes: &[Change]) -> Vec<Line> {
             line(
                 LineKind::Text,
                 if change.widens {
-                    format!("Adds authority: {}", change.text)
+                    format!("Adds authority: {}", shown(&change.text))
                 } else {
-                    change.text.clone()
+                    shown(&change.text)
                 },
             )
         })
@@ -728,7 +764,10 @@ fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
 
 fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
     let mut lines = vec![
-        line(LineKind::Note, format!("Folder: {}", policy.root)),
+        line(
+            LineKind::Note,
+            format!("Folder: {}", shown_folder(&policy.root)),
+        ),
         line(LineKind::Note, summary(policy, now)),
         line(LineKind::Heading, "Applications"),
     ];
@@ -736,12 +775,12 @@ fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool) -> Vec<Line> {
         lines.push(row(
             policy,
             RowKey::Look(Some(app.clone())),
-            &format!("{app}: look"),
+            &format!("{}: look", shown(app)),
         ));
         lines.push(row(
             policy,
             RowKey::Edit(Some(app.clone())),
-            &format!("{app}: change"),
+            &format!("{}: change", shown(app)),
         ));
     }
     lines.push(row(policy, RowKey::Look(None), "Other applications: look"));
@@ -791,6 +830,8 @@ pub(crate) mod tests {
     pub(crate) struct StoreBackend {
         store: ProjectStore,
         calls: Mutex<Vec<String>>,
+        /// What the broker would check a saved policy against.
+        conditions: Mutex<Option<semwright_policy::Conditions>>,
     }
 
     impl PermissionsBackend for StoreBackend {
@@ -803,9 +844,18 @@ pub(crate) mod tests {
         fn working_problem(&self, project: &str) -> Option<String> {
             self.store.working_problem(project)
         }
-        fn confirm(&self, policy: &ProjectPolicy) -> Result<()> {
+        fn confirm(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<()> {
+            if !self.store.load(&policy.id)?.same_as(seen)? {
+                return Err(changed());
+            }
             self.calls.lock().unwrap().push("confirm".into());
-            self.store.confirm(policy)
+            self.store.confirm(policy)?;
+            if let Some(conditions) = self.conditions.lock().unwrap().as_ref() {
+                let mut policy = policy.clone();
+                policy.revalidate(conditions);
+                self.store.save_narrowing(&policy)?;
+            }
+            Ok(())
         }
         fn suspend(&self, project: &str, rule: &str) -> Result<()> {
             self.calls.lock().unwrap().push(format!("suspend {rule}"));
@@ -835,6 +885,7 @@ pub(crate) mod tests {
             let backend = StoreBackend {
                 store,
                 calls: Mutex::default(),
+                conditions: Mutex::default(),
             };
             (std::sync::Arc::new(backend), dir)
         }
@@ -888,6 +939,7 @@ pub(crate) mod tests {
         StoreBackend {
             store,
             calls: Mutex::default(),
+            conditions: Mutex::default(),
         }
     }
 
@@ -1089,5 +1141,129 @@ pub(crate) mod tests {
             backend.load("film").unwrap(),
             Loaded::Confirmed(_)
         ));
+    }
+
+    #[test]
+    fn only_the_proposal_on_screen_can_be_confirmed() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut proposed =
+            ProjectPolicy::start_working("film", "Film", "/film", Vec::new()).unwrap();
+        backend.store.propose(&proposed).unwrap();
+        let mut editor = Editor::default();
+        editor.screen(&backend, NOW);
+        // Another program edits the file between the look and the press.
+        proposed.effects.insert(Effect::ModifyFile, Setting::Allow);
+        backend.store.propose(&proposed).unwrap();
+        let screen = editor.press(&backend, &Action::ConfirmPending, NOW);
+        assert!(find(&screen, "look again").1.kind == LineKind::Note);
+        assert!(matches!(
+            backend.load("film").unwrap(),
+            Loaded::Pending { active: None, .. }
+        ));
+        // The new text is on screen now, so it can be confirmed.
+        editor.press(&backend, &Action::ConfirmPending, NOW);
+        assert_eq!(
+            backend.confirmed("film").unwrap().effects[&Effect::ModifyFile],
+            Setting::Allow
+        );
+    }
+
+    #[test]
+    fn an_edit_is_not_saved_over_a_change_it_did_not_show() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut editor = Editor::default();
+        editor.screen(&backend, NOW);
+        let edit = Action::Set(RowKey::Effect(Effect::ModifyFile), Setting::Allow);
+        editor.press(&backend, &edit, NOW);
+        // A use counted meanwhile is not a change, and the draft stays.
+        let mut used = backend.confirmed("robot").unwrap();
+        used.rules[0].uses += 1;
+        backend.store.save_narrowing(&used).unwrap();
+        find(&editor.screen(&backend, NOW), "Unsaved changes");
+        // The rule is revoked elsewhere before the owner saves: it must not come back.
+        backend.revoke("robot", "r1").unwrap();
+        let screen = editor.press(&backend, &Action::Save, NOW);
+        find(&screen, "look again");
+        let kept = backend.confirmed("robot").unwrap();
+        assert!(kept.rules.is_empty());
+        assert_eq!(kept.effects[&Effect::ModifyFile], Setting::Ask);
+    }
+
+    #[test]
+    fn a_rule_stopped_by_an_update_is_not_offered_to_resume() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut policy = backend.confirmed("robot").unwrap();
+        policy.rules[0].state = RuleState::Review;
+        policy.rules[0].stopped_because = Some("The integration was updated".into());
+        backend.store.confirm(&policy).unwrap();
+        let mut editor = Editor::default();
+        let screen = editor.screen(&backend, NOW);
+        let (index, rule) = find(&screen, "driver.blender.export.gltf");
+        let labels: Vec<_> = rule.buttons.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Revoke"]);
+        assert!(screen.lines[index + 1].text.contains(REMEMBER));
+        editor.press(&backend, &Action::Resume("r1".into()), NOW);
+        assert_eq!(backend.confirmed("robot").unwrap(), policy);
+    }
+
+    #[test]
+    fn a_rule_whose_program_is_still_another_one_does_not_claim_to_resume() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut policy = backend.confirmed("robot").unwrap();
+        policy.tie_to_program("blender", "exe:/apps/blender".into());
+        backend.store.confirm(&policy).unwrap();
+        backend.suspend("robot", "r1").unwrap();
+        *backend.conditions.lock().unwrap() = Some(semwright_policy::Conditions {
+            root: policy.root.clone(),
+            executables: [("blender".to_string(), "exe:/other/blender".to_string())].into(),
+            provider_versions: Default::default(),
+        });
+        let mut editor = Editor::default();
+        editor.screen(&backend, NOW);
+        let resume = Action::Resume("r1".into());
+        find(&editor.press(&backend, &resume, NOW), "stopped again");
+        *backend.conditions.lock().unwrap() = None;
+        find(&editor.press(&backend, &resume, NOW), "Rule resumed.");
+    }
+
+    #[test]
+    fn the_window_shows_hidden_characters_as_codes() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let proposed = ProjectPolicy::start_working(
+            "film",
+            "Film\u{202e}",
+            "/film\u{200b}",
+            vec!["app\u{2066}".into()],
+        )
+        .unwrap();
+        backend.store.propose(&proposed).unwrap();
+        let mut held = backend.confirmed("robot").unwrap();
+        held.held = Some("moved\u{202e}".into());
+        backend.store.confirm(&held).unwrap();
+        backend
+            .store
+            .save_narrowing(&{
+                held.suspend("r1", "stopped\u{202e}").unwrap();
+                held
+            })
+            .unwrap();
+        let mut editor = Editor {
+            index: 1,
+            ..Default::default()
+        };
+        let screen = editor.screen(&backend, NOW);
+        find(&screen, r"On hold: moved\u{202e}.");
+        find(&screen, r"stopped\u{202e}");
+        let screen = Editor::default().screen(&backend, NOW);
+        assert_eq!(screen.title, r"Semwright permissions: Film\u{202e}");
+        find(&screen, r"Folder: /film\u{200b}");
+        for line in &screen.lines {
+            assert!(!line.text.contains(['\u{202e}', '\u{200b}', '\u{2066}']));
+        }
     }
 }

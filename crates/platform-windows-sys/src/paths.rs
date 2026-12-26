@@ -471,6 +471,11 @@ mod tests {
         assert_eq!(acl(&state), before, "existing ACL must remain unchanged");
         let error = result.expect_err("insecure child must be refused");
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(
+            error.message.contains(&state.display().to_string()),
+            "the refused folder is named: {}",
+            error.message
+        );
         assert!(!root.join("runtime").exists());
         assert!(!root.join("config").exists());
         assert!(!root.join("cache").exists());

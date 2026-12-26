@@ -33,6 +33,36 @@ pub enum Loaded {
     },
 }
 
+impl Loaded {
+    /// Whether both carry the same authority and wait for the same decision. Usage counters
+    /// do not count: work that goes on while the owner reads changes them.
+    pub fn same_as(&self, other: &Self) -> Result<bool> {
+        let digests = |loaded: &Self| -> Result<(Option<String>, Option<String>)> {
+            let digest = |policy: &ProjectPolicy| policy.digest();
+            Ok(match loaded {
+                Self::Missing => (None, None),
+                Self::Confirmed(policy) => (Some(digest(policy)?), None),
+                Self::Pending {
+                    active, proposed, ..
+                } => (
+                    active.as_deref().map(digest).transpose()?,
+                    Some(digest(proposed)?),
+                ),
+            })
+        };
+        Ok(digests(self)? == digests(other)?)
+    }
+
+    /// The policy in force.
+    pub fn active(&self) -> Option<&ProjectPolicy> {
+        match self {
+            Self::Missing => None,
+            Self::Confirmed(policy) => Some(policy),
+            Self::Pending { active, .. } => active.as_deref(),
+        }
+    }
+}
+
 /// Directory of project policies. The caller chooses a directory outside every filesystem root
 /// granted to agents.
 #[derive(Debug, Clone)]
@@ -93,7 +123,14 @@ impl ProjectStore {
         }
         #[cfg(windows)]
         let bytes = if authority {
-            semwright_platform_services::read_owner_private_data_file(path, MAX_POLICY_BYTES)?
+            // A client can see this error, so it does not carry the local path.
+            semwright_platform_services::read_owner_private_data_file(path, MAX_POLICY_BYTES)
+                .map_err(|error| {
+                    Error::new(
+                        error.code,
+                        "The confirmed project policy, or a folder above it, can be read or changed by other accounts, or could not be read",
+                    )
+                })?
         } else {
             fs::read(path)?
         };

@@ -508,7 +508,7 @@ fn specs() -> Vec<Spec> {
         ),
         spec(
             "scene.inspect",
-            "Inspect the current scene graph",
+            "Read the current scene in pages: total counts its nodes and next_offset continues where a page ended. A node marked truncated holds more values than a page. properties false lists only paths, classes and groups, which suits a large scene",
             "scene",
             "scene",
             Route::Plugin,
@@ -517,7 +517,7 @@ fn specs() -> Vec<Spec> {
             15_000,
             false,
             false,
-            session_in,
+            scene_inspect_in,
             scene_out,
         ),
         spec(
@@ -546,7 +546,7 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             path_mutation_in,
-            mutation_out,
+            mutation_lost_out,
         ),
         spec(
             "scene.save",
@@ -560,6 +560,20 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             scene_save_in,
+            mutation_out,
+        ),
+        spec(
+            "scene.save.drop_lost",
+            "Save the current scene and lose the settings that scene.save refused to erase",
+            "scene",
+            "scene",
+            Route::Plugin,
+            Destructive,
+            NonIdempotent,
+            15_000,
+            true,
+            true,
+            scene_save_drop_lost_in,
             mutation_out,
         ),
         spec(
@@ -658,7 +672,7 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             mutation_in,
-            mutation_out,
+            mutation_lost_out,
         ),
         spec(
             "scene.instantiate",
@@ -2310,7 +2324,7 @@ fn specs() -> Vec<Spec> {
             true,
             true,
             path_mutation_in,
-            mutation_out,
+            mutation_lost_out,
         ),
         spec(
             "asset.import.inspect",
@@ -3155,6 +3169,23 @@ fn empty() -> Value {
 fn session_in() -> Value {
     object(Map::from_iter([session_prop()]), &["session"])
 }
+fn scene_inspect_in() -> Value {
+    object(
+        Map::from_iter([
+            session_prop(),
+            (
+                "offset".into(),
+                json!({"type":"integer","minimum":0,"maximum":1000000}),
+            ),
+            (
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":1000}),
+            ),
+            ("properties".into(), boolean()),
+        ]),
+        &["session"],
+    )
+}
 fn mutation_in() -> Value {
     object(
         Map::from_iter([session_prop(), expect_prop(), dry_prop()]),
@@ -3170,6 +3201,20 @@ fn scene_save_in() -> Value {
             ("save_external_resources".into(), boolean()),
         ]),
         &["session", "expect", "dry_run"],
+    )
+}
+fn scene_save_drop_lost_in() -> Value {
+    object(
+        Map::from_iter([
+            session_prop(),
+            expect_prop(),
+            dry_prop(),
+            (
+                "count".into(),
+                json!({"type":"integer","minimum":1,"maximum":65536,"description":"How many entries scene.save reported as lost. A node that is gone is one entry, however many settings the scene has for it. A property that is gone from a node that is still there is one entry too. The save is refused when the number is different."}),
+            ),
+        ]),
+        &["session", "expect", "dry_run", "count"],
     )
 }
 fn path_mutation_in() -> Value {
@@ -3541,10 +3586,12 @@ fn files_out() -> Value {
 }
 fn scene_out() -> Value {
     read_out(
-        json!({"type":"object","additionalProperties":false,"required":["scene","scene_ref","nodes"],"properties":{
+        json!({"type":"object","additionalProperties":false,"required":["scene","scene_ref","total","next_offset","nodes"],"properties":{
             "scene":{"type":"string"},
+            "total":{"type":"integer","minimum":0},
+            "next_offset":{"type":["integer","null"],"minimum":1},
             "scene_ref":{"anyOf":[{"type":"null"},godot_ref_schema()]},
-            "nodes":{"type":"array","maxItems":4000,"items":{"type":"object"}}
+            "nodes":{"type":"array","maxItems":1000,"items":{"type":"object"}}
         }}),
     )
 }
@@ -3598,6 +3645,27 @@ fn mutation_out() -> Value {
         ]),
         &["applied", "stamp", "affected", "undo"],
     )
+}
+/// A mutation that also says when the open scene keeps settings for nodes that the scenes and models
+/// it uses no longer have. Saving the scene is refused then.
+fn mutation_lost_out() -> Value {
+    let mut output = mutation_out();
+    output["properties"]["lost_settings"] = object(
+        Map::from_iter([
+            ("subject".into(), string(256)),
+            ("file".into(), string(256)),
+            (
+                "names".into(),
+                json!({"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}}),
+            ),
+            (
+                "count".into(),
+                json!({"type":"integer","minimum":1,"maximum":65536}),
+            ),
+        ]),
+        &["subject", "names", "count"],
+    );
+    output
 }
 fn diff_out() -> Value {
     object(

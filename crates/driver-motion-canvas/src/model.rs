@@ -1,5 +1,6 @@
 //! Version 1: declarative data, never executable application source.
 use schemars::JsonSchema;
+pub use semwright_motion_authoring::{CubicBezier, PixelEffect, PixelParameter, Spring};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -419,6 +420,9 @@ pub struct Properties {
     pub zoom: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<FilterSpec>,
+    /// Ordered first-party effects over this node and its children.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pixel_effects: Vec<PixelEffect>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub semantic: BTreeMap<String, SemanticValue>,
 }
@@ -577,8 +581,16 @@ pub enum AnimatedProperty {
     CameraFocus,
     Counter,
     Semantic(String),
+    PixelEffect(PixelEffectTarget),
 }
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+/// One parameter of an effect declared in the target's `pixel_effects`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct PixelEffectTarget {
+    pub effect: String,
+    pub parameter: PixelParameter,
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Easing {
     Linear,
@@ -615,8 +627,13 @@ pub enum Easing {
     EaseInElastic,
     EaseOutElastic,
     EaseInOutElastic,
+    /// Custom speed curve, such as one drawn in a curve editor.
+    CubicBezier(CubicBezier),
+    /// Damped spring that settles exactly at the end of the animation.
+    Spring(Spring),
 }
 impl Easing {
+    /// Every named upstream easing; custom curves carry their own data.
     pub const ALL: [Self; 33] = [
         Self::Linear,
         Self::Sin,

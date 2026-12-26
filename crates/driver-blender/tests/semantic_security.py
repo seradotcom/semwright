@@ -218,6 +218,15 @@ def main():
     assert object_data["writable"] is False
     assert semantic._property_status(Prop("user", "POINTER"))[0] == "runtime_owned"
     assert semantic._property_status(Prop("id_data", "POINTER"))[0] == "runtime_owned"
+    # A mesh marked as runtime data is left out of the saved file.
+    for flag in ("is_runtime_data", "tag", "use_extra_user"):
+        assert semantic._property_status(Prop(flag, "BOOLEAN"))[0] == "runtime_owned"
+        try:
+            semantic._coerce(True, Prop(flag, "BOOLEAN"))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"runtime flag {flag} accepted")
     assert semantic._property_status(Prop("items", "COLLECTION", readonly=True))[0] == "relation"
     assert semantic._property_status(Prop("cache", "STRING", subtype="FILE_PATH"))[0] == "unsupported_by_design"
 
