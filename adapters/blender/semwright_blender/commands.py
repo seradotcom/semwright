@@ -149,6 +149,8 @@ class SeenFiles:
         self.bpy = bpy
         self.states = {}
         self.written = {}
+        # Whether the last file Blender was asked to open is the open one now; None: it did not say.
+        self.loaded = None
         self.started = False
         self.handlers = getattr(bpy.app, "handlers", None)
         self.registered = []
@@ -165,14 +167,19 @@ class SeenFiles:
                 pending[self.key(path)] = file_state(path)
 
         def after_load(path, *_):
+            self.loaded = True
             self.states = dict(pending)
             pending.clear()
+
+        def load_failed(path, *_):
+            self.loaded = False
 
         def after_save(path, *_):
             if path:
                 self.note(path)
 
-        for name, handler in (("load_pre", before_load), ("load_post", after_load), ("save_post", after_save)):
+        for name, handler in (("load_pre", before_load), ("load_post", after_load),
+                              ("load_post_fail", load_failed), ("save_post", after_save)):
             handler = self.handlers.persistent(handler)
             getattr(self.handlers, name).append(handler)
             self.registered.append((name, handler))
@@ -223,6 +230,12 @@ class SeenFiles:
             if handler in installed:
                 installed.remove(handler)
         self.registered.clear()
+
+
+OPENED_WITH_PROBLEMS = (
+    "The file is open, but Blender reported problems reading it. Something in it, or in a file it "
+    "links to, may be missing or damaged. Look at what is there before saving over it, and tell the user"
+)
 
 
 class FileRefusal(CommandError):
@@ -522,16 +535,21 @@ class Commands:
             # and at the next save every text, image or mask that only one of its editors was using.
             filepaths = getattr(getattr(bpy.context, "preferences", None), "filepaths", None)
             windows = getattr(filepaths, "use_load_ui", True)
+            answer = {"changed": True, "path": args["path"], "use_scripts": False}
+            self.seen.loaded = None
             try:
-                result = bpy.ops.wm.open_mainfile(
-                    filepath=target, load_ui=windows, use_scripts=False
-                )
-            except RuntimeError as error:  # Blender keeps the document it had.
-                raise FileRefusal("not_readable") from error
-            if "FINISHED" not in result:
+                result = bpy.ops.wm.open_mainfile(filepath=target, load_ui=windows, use_scripts=False)
+                opened = "FINISHED" in result
+            except RuntimeError as error:
+                # Blender raises this for any problem it reports, also when it did open the file.
+                if self.seen.loaded is False:
+                    raise FileRefusal("not_readable") from error
+                opened = self.seen.loaded
+                answer["warning"] = OPENED_WITH_PROBLEMS
+            if not opened:
                 raise CommandError("BackendFailed", "Open did not finish")
             self.seen.opened(target, state)
-            return {"changed": True, "path": args["path"], "use_scripts": False}
+            return answer
         raise CommandError("Unsupported", "Unimplemented host command")
 
     @contextlib.contextmanager
