@@ -498,6 +498,19 @@ impl Unattended {
         run.operations += 1;
         Admission::Counted
     }
+    /// Whether an operation admitted earlier may still run: an unattended run that ended in
+    /// the meantime holds changes until the owner closes it.
+    pub(crate) fn still_open(&mut self, now: Instant, wall: SystemTime) -> Result<()> {
+        let Some(run) = self.run.as_mut() else {
+            return Ok(());
+        };
+        run.check_deadline(now, wall);
+        if run.state == State::Active {
+            Ok(())
+        } else {
+            Err(run.ended_error())
+        }
+    }
     /// Set aside an operation that would ask a person, or let it ask when no run is active.
     pub(crate) fn question(
         &mut self,
