@@ -13,6 +13,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 POSIX = os.name != "nt"
@@ -29,7 +30,7 @@ from semwright_blender.host import (Server, Job, MAX_FRAME, read_frame, write_fr
                                     client_proof, endpoint_directory, endpoint_directory_warning, server_proof)
 import semwright_blender.host as bridge_host
 from semwright_blender.validation import CommandError, validate
-from semwright_blender.commands import Commands, Workspace, SCHEMAS
+from semwright_blender.commands import Commands, FileRefusal, Workspace, SCHEMAS
 
 class FramingTests(unittest.TestCase):
     def frame(self, raw):
@@ -249,6 +250,8 @@ class HostTests(unittest.TestCase):
             raise RuntimeError("SECRET must not escape via traceback")
         if command == "denied":
             raise CommandError("PolicyDenied", "SECRET details")
+        if command == "changed":
+            raise FileRefusal("changed_on_disk")
         return {"echo": args}
 
     def client(self, command="echo", args=None, identifier="a" * 32):
@@ -298,6 +301,13 @@ class HostTests(unittest.TestCase):
             result = read_frame(client)
         self.assertEqual(result["error"], {"code": "BackendFailed"})
         self.assertNotIn("SECRET", json.dumps(result))
+
+    def test_a_refused_save_sends_only_its_fixed_reason(self):
+        with self.client("changed") as client:
+            self.wait_queue()
+            self.server.drain()
+            result = read_frame(client)
+        self.assertEqual(result["error"], {"code": "Conflict", "file": "changed_on_disk"})
 
     def test_declared_error_payload_redacted(self):
         with self.client("denied") as client:
@@ -518,8 +528,39 @@ class Items:
         self.values[value.name] = value
 
 
+def object_data(users=1, library=None):
+    return types.SimpleNamespace(materials=[], users=users, use_fake_user=False, library=library)
+
+
+class Slot:
+    """A material slot: the material lives in the Object data, or in the Object itself."""
+    def __init__(self, obj, index):
+        self.obj, self.index, self.link, self.held = obj, index, "DATA", None
+
+    @property
+    def material(self):
+        return self.held if self.link == "OBJECT" else self.obj.data.materials[self.index]
+
+    @material.setter
+    def material(self, value):
+        if self.link == "OBJECT":
+            self.held = value
+        elif self.obj.data.library is not None:
+            raise AttributeError("Attribute is read-only")
+        else:
+            self.obj.data.materials[self.index] = value
+
+
+class MockObject(types.SimpleNamespace):
+    @property
+    def material_slots(self):
+        while len(self.slots) < len(self.data.materials):
+            self.slots.append(Slot(self, len(self.slots)))
+        return self.slots
+
+
 def object_factory(name):
-    return types.SimpleNamespace(name=name, type="EMPTY", location=[0, 0, 0], rotation_euler=[0, 0, 0], scale=[1, 1, 1], users_collection=[], material_slots=[], data=types.SimpleNamespace(materials=[]), select_set=lambda value: None)
+    return MockObject(name=name, type="EMPTY", location=[0, 0, 0], rotation_euler=[0, 0, 0], scale=[1, 1, 1], users_collection=[], slots=[], data=object_data(), library=None, select_set=lambda value: None)
 
 
 def rna(**properties):
@@ -707,6 +748,43 @@ class DispatcherTests(unittest.TestCase):
         self.commands("blender.material.assign", {"object": "a", "material": "m"})
         self.assertEqual(self.bpy.data.objects.get("a").data.materials[0].name, "m")
 
+    def test_material_assignment_changes_one_object_only(self):
+        self.commands("blender.material.create", {"name": "wood"})
+        self.commands("blender.material.create", {"name": "red"})
+        wood, red = (self.bpy.data.materials.get(name) for name in ("wood", "red"))
+        for materials, library in (([wood], None), ([], None), ([wood], "library.blend")):
+            with self.subTest(materials=len(materials), library=library):
+                first, second = object_factory("first"), object_factory("second")
+                first.data = second.data = object_data(users=2, library=library)
+                first.data.materials.extend(materials)
+                self.bpy.data.objects.values.update(first=first, second=second)
+                self.commands("blender.material.assign", {"object": "first", "material": "red"})
+                self.assertIs(first.material_slots[0].material, red)
+                self.assertIs(second.material_slots[0].material, wood if materials else None)
+                self.assertEqual(first.data.materials, materials or [None])
+
+    def test_material_assignment_reaches_a_slot_the_object_holds(self):
+        obj = self.bpy.data.objects.new("a")
+        self.commands("blender.material.create", {"name": "wood"})
+        self.commands("blender.material.create", {"name": "red"})
+        obj.data.materials.append(self.bpy.data.materials.get("wood"))
+        obj.material_slots[0].link = "OBJECT"
+        self.commands("blender.material.assign", {"object": "a", "material": "red"})
+        self.assertEqual(obj.material_slots[0].material.name, "red")
+        self.assertEqual(obj.data.materials[0].name, "wood")
+
+    def test_material_assignment_never_changes_linked_data(self):
+        self.commands("blender.material.create", {"name": "red"})
+        linked_object, linked_data = object_factory("object"), object_factory("data")
+        linked_object.library = "library.blend"
+        linked_data.data = object_data(library="library.blend")
+        self.bpy.data.objects.values.update(object=linked_object, data=linked_data)
+        for name in ("object", "data"):
+            with self.subTest(name), self.assertRaises(CommandError) as caught:
+                self.commands("blender.material.assign", {"object": name, "material": "red"})
+            self.assertEqual(caught.exception.code, "PolicyDenied")
+            self.assertEqual(self.bpy.data.objects.get(name).data.materials, [])
+
     def test_material_creation_enables_nodes_on_blender4(self):
         self.commands("blender.material.create", {"name": "m"})
         self.assertTrue(self.bpy.data.materials.get("m").use_nodes)
@@ -756,6 +834,14 @@ class DispatcherTests(unittest.TestCase):
         self.bpy.ops.wm = types.SimpleNamespace(open_mainfile=lambda **kwargs: calls.append(kwargs) or {"FINISHED"})
         self.commands("blender.file.open", {"path": "safe.blend"})
         self.assertIs(calls[0]["use_scripts"], False)
+        self.assertIs(calls[0]["load_ui"], True)
+
+    def test_open_leaves_the_windows_alone_when_the_person_chose_that_in_blender(self):
+        (Path(self.temp.name) / "safe.blend").write_bytes(b"fixture")
+        calls = []
+        self.bpy.ops.wm = types.SimpleNamespace(open_mainfile=lambda **kwargs: calls.append(kwargs) or {"FINISHED"})
+        self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(use_load_ui=False))
+        self.commands("blender.file.open", {"path": "safe.blend"})
         self.assertIs(calls[0]["load_ui"], False)
 
     def test_save_is_copy_and_private(self):
@@ -796,6 +882,7 @@ class DispatcherTests(unittest.TestCase):
         with self.assertRaises(CommandError) as caught:
             self.commands("blender.file.save_new", {"path": "task.blend"})
         self.assertEqual(caught.exception.code, "Conflict")
+        self.assertEqual(caught.exception.file_refusal, "exists")
         self.assertEqual(calls, [])
         self.assertEqual((self.root / "task.blend").read_bytes(), b"keep")
 
@@ -810,6 +897,249 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "Conflict")
         self.assertEqual((self.root / "task.blend").read_bytes(), b"other writer")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["task.blend"])
+
+    def test_render_replaces_only_its_own_pictures(self):
+        render, during = self.bpy.context.scene.render, []
+
+        def write(write_still):
+            self.assertTrue(write_still)
+            Path(render.filepath).write_bytes(b"picture %d" % len(during))
+            for step in during:
+                step()
+            return {"FINISHED"}
+        self.bpy.ops.render = types.SimpleNamespace(render=write)
+
+        def refused(name):
+            with self.assertRaises(CommandError) as caught:
+                self.commands("blender.render", {"path": name})
+            self.assertEqual((caught.exception.code, caught.exception.file_refusal), ("Conflict", "exists"))
+
+        photo, ours = self.root / "photo.png", self.root / "ours.png"
+        photo.write_bytes(b"the client's photo")
+        refused("photo.png")
+        self.commands("blender.render", {"path": "ours.png"})
+        self.commands("blender.render", {"path": "ours.png"})
+        self.assertEqual(ours.read_bytes(), b"picture 0")
+        # Someone puts another picture there, before or while the next one is rendered.
+        ours.write_bytes(b"retouched by hand")
+        refused("ours.png")
+        during.append(lambda: (self.root / "late.png").write_bytes(b"arrived first"))
+        refused("late.png")
+        self.assertEqual(photo.read_bytes(), b"the client's photo")
+        self.assertEqual(ours.read_bytes(), b"retouched by hand")
+        self.assertEqual((self.root / "late.png").read_bytes(), b"arrived first")
+        self.assertEqual(render.filepath, "")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["late.png", "ours.png", "photo.png"])
+        # Our picture was deleted, and another one arrives right after the last look.
+        during.clear()
+        ours.unlink()
+        module = sys.modules[Commands.__module__]
+        real = module.publish_new
+        def after_another(temporary, target):
+            ours.write_bytes(b"arrived last")
+            real(temporary, target)
+        with mock.patch.object(module, "publish_new", after_another):
+            refused("ours.png")
+        self.assertEqual(ours.read_bytes(), b"arrived last")
+
+    @unittest.skipIf(os.name == "nt", "Windows renames the file instead")
+    def test_a_drive_without_hard_links_keeps_the_picture(self):
+        render = self.bpy.context.scene.render
+        def write(write_still):
+            Path(render.filepath).write_bytes(b"picture")
+            os.utime(render.filepath, (1, 1))
+            return {"FINISHED"}
+        self.bpy.ops.render = types.SimpleNamespace(render=write)
+        with mock.patch("os.link", side_effect=PermissionError("no hard links")):
+            for _ in range(2):  # The second one replaces our own picture.
+                self.commands("blender.render", {"path": "ours.png"})
+            module = sys.modules[Commands.__module__]
+            (self.root / "new.png").write_bytes(b"new")
+            (self.root / "taken.png").write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                module.publish_new(str(self.root / "new.png"), str(self.root / "taken.png"))
+        self.assertEqual((self.root / "taken.png").read_bytes(), b"keep")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["new.png", "ours.png", "taken.png"])
+
+    def writer(self, before_finish=None):
+        """A fake Blender whose saves write a new version; `before_finish` runs during the write."""
+        versions = iter(range(100))
+        def save(**kwargs):
+            Path(kwargs["filepath"]).write_bytes(b"ours %d" % next(versions))
+            if before_finish:
+                before_finish()
+            return {"FINISHED"}
+        self.bpy.ops.wm = types.SimpleNamespace(save_as_mainfile=save, open_mainfile=lambda **_: {"FINISHED"})
+
+    def other_person_saves(self, name="scene.blend"):
+        """Blender writes a new file and renames it over the old one."""
+        (self.root / "other.tmp").write_bytes(b"someone else's work")
+        os.replace(self.root / "other.tmp", self.root / name)
+
+    def refused(self, args):
+        with self.assertRaises(CommandError) as caught:
+            self.commands("blender.file.save", args)
+        self.assertEqual(caught.exception.code, "Conflict")
+        return caught.exception.file_refusal
+
+    def test_save_refuses_a_file_someone_else_changed(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.assertEqual(scene.read_bytes(), b"ours 1")
+        self.other_person_saves()
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
+        self.assertEqual(self.refused({"path": "scene.blend", "replace": False}), "changed_on_disk")
+        self.assertEqual(scene.read_bytes(), b"someone else's work")
+        # Reading their version, or an explicit replace, makes the next save possible.
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.other_person_saves()
+        self.commands("blender.file.save", {"path": "scene.blend", "replace": True})
+        self.assertTrue(scene.read_bytes().startswith(b"ours"))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["scene.blend"])
+
+    def test_save_notices_a_change_that_lands_while_it_writes(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.writer(before_finish=self.other_person_saves)
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
+        self.assertEqual(scene.read_bytes(), b"someone else's work")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["scene.blend"])
+
+    def test_a_change_right_after_a_save_is_not_taken_for_ours(self):
+        """Someone else's save can land between our file reaching its place and us noting it."""
+        scene = self.root / "scene.blend"
+        self.writer()
+        module = sys.modules[Commands.__module__]
+        for command, path, publish in (("blender.file.save_new", "new.blend", "publish_new"),
+                                       ("blender.file.save", "scene.blend", "replace_with_backup")):
+            real = getattr(module, publish)
+            def then_other_person_saves(*args, real=real, path=path):
+                real(*args)
+                self.other_person_saves(path)
+            with mock.patch.object(module, publish, then_other_person_saves):
+                self.commands(command, {"path": path})
+            self.assertEqual(self.refused({"path": path}), "changed_on_disk", command)
+            self.assertEqual((self.root / path).read_bytes(), b"someone else's work")
+        self.assertTrue(scene.exists())
+
+    def test_save_refuses_a_file_this_session_never_opened(self):
+        (self.root / "scene.blend").write_bytes(b"keep")
+        self.writer()
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.assertEqual((self.root / "scene.blend").read_bytes(), b"keep")
+        self.commands("blender.file.save_new", {"path": "mine.blend"})
+        self.commands("blender.file.save", {"path": "mine.blend"})
+
+    def test_save_refuses_a_file_that_is_no_longer_the_open_one(self):
+        """Opening another file must not leave the way free to put it over the one open before."""
+        for name in ("scene.blend", "other.blend"):
+            (self.root / name).write_bytes(b"keep")
+        hooks = types.SimpleNamespace(load_pre=[], load_post=[], save_post=[], persistent=lambda function: function)
+        self.bpy.app.handlers = hooks
+        self.commands = Commands(self.bpy, self.temp.name)
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.open", {"path": "other.blend"})
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        for hook in (hooks.load_pre, hooks.load_post):  # the user starts an empty scene
+            hook[0]("", None)
+        self.assertEqual(self.refused({"path": "scene.blend"}), "not_opened")
+        self.assertEqual((self.root / "scene.blend").read_bytes(), b"keep")
+        # A scene that was saved under two names is still both of them.
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.commands("blender.file.save_new", {"path": "copy.blend"})
+        self.commands("blender.file.save", {"path": "copy.blend"})
+        self.commands("blender.file.save", {"path": "scene.blend"})
+
+    def test_save_current_only_updates_the_file_the_scene_came_from(self):
+        for name in ("scene.blend", "other.blend"):
+            (self.root / name).write_bytes(b"keep")
+        self.writer()
+        def refused(path):
+            with self.assertRaises(CommandError) as caught:
+                self.commands("blender.file.save_current", {"path": path})
+            return caught.exception.code, getattr(caught.exception, "file_refusal", None)
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        self.assertEqual(self.commands("blender.file.save_current", {"path": "scene.blend"}),
+                         {"changed": True, "path": "scene.blend", "copy": True})
+        self.assertEqual(refused("other.blend"), ("Conflict", "not_opened"))
+        self.assertEqual(refused("new.blend"), ("NotFound", None))
+        self.other_person_saves()
+        self.assertEqual(refused("scene.blend"), ("Conflict", "changed_on_disk"))
+        # There is no way to insist: that takes the command that always asks.
+        with self.assertRaises(CommandError):
+            self.commands("blender.file.save_current", {"path": "scene.blend", "replace": True})
+        self.assertEqual((self.root / "scene.blend").read_bytes(), b"someone else's work")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["other.blend", "scene.blend", "scene.blend1"])
+        self.assertEqual((self.root / "scene.blend1").read_bytes(), b"keep")
+
+    def test_saving_again_keeps_the_version_from_before_the_work(self):
+        # Blender keeps no version at all when its preference is 0; there is nobody to ask then.
+        for kept in (0, 1):
+            with self.subTest(save_version=kept):
+                self.bpy.context.preferences = types.SimpleNamespace(
+                    filepaths=types.SimpleNamespace(save_version=kept))
+                name = f"scene{kept}.blend"
+                (self.root / name).write_bytes(b"before")
+                self.writer()
+                save = lambda: self.commands("blender.file.save_current", {"path": name})
+                versions = lambda: {p.name: p.read_bytes() for p in self.root.iterdir() if p.name.startswith(name)}
+                self.commands("blender.file.open", {"path": name})
+                for _ in range(3):
+                    save()
+                # Opening its own work again does not make it somebody else's.
+                self.commands("blender.file.open", {"path": name})
+                save()
+                self.assertEqual(versions(), {name: b"ours 3", f"{name}1": b"before"})
+                # Somebody else's save in between is a version worth keeping.
+                self.other_person_saves(name)
+                self.commands("blender.file.open", {"path": name})
+                save()
+                save()
+                self.assertEqual(versions(), {name: b"ours 5", f"{name}1": b"someone else's work"})
+
+    def test_save_keeps_the_previous_versions_like_blender(self):
+        self.bpy.context.preferences = types.SimpleNamespace(filepaths=types.SimpleNamespace(save_version=2))
+        self.writer()
+        for _ in range(4):
+            self.commands("blender.file.save", {"path": "scene.blend"})
+        contents = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        self.assertEqual(contents, {"scene.blend": b"ours 3", "scene.blend1": b"ours 2", "scene.blend2": b"ours 1"})
+
+    def test_files_opened_or_saved_from_the_interface_count_as_seen(self):
+        hooks = types.SimpleNamespace(load_pre=[], load_post=[], save_post=[], persistent=lambda function: function)
+        self.bpy.app.handlers = hooks
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.commands = Commands(self.bpy, self.temp.name)
+        self.writer()
+        hooks.load_pre[0](str(scene), None)
+        self.other_person_saves()  # lands while Blender reads the file
+        hooks.load_post[0](str(scene), None)
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
+        hooks.save_post[0](str(scene), None)  # the user saved it from Blender
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.commands.seen.close()
+        self.assertEqual((hooks.load_pre, hooks.load_post, hooks.save_post), ([], [], []))
+
+    def test_the_file_open_at_startup_counts_as_seen(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        # Blender hides bpy.data while it enables an add-on; the first command notes the file.
+        self.commands("blender.status", {})
+        self.bpy.data.filepath = str(scene)
+        self.commands("blender.status", {})
+        self.writer()
+        self.commands("blender.file.save", {"path": "scene.blend"})
+        self.other_person_saves()
+        self.assertEqual(self.refused({"path": "scene.blend"}), "changed_on_disk")
 
     def test_inspect_lists_names_without_opening(self):
         (self.root / "task.blend").write_bytes(b"BLENDER-fixture")
@@ -832,8 +1162,7 @@ class DispatcherTests(unittest.TestCase):
 
     def test_object_reports_material_slots(self):
         obj = self.bpy.data.objects.new("a")
-        obj.material_slots = [types.SimpleNamespace(material=types.SimpleNamespace(name="m")),
-                              types.SimpleNamespace(material=None)]
+        obj.data.materials = [types.SimpleNamespace(name="m"), None]
         self.assertEqual(self.commands("blender.object.get", {"name": "a"})["object"]["materials"], ["m"])
 
     def test_render_restores_settings(self):

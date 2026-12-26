@@ -1,6 +1,7 @@
 //! The single authorization and execution authority used by every frontend.
 pub mod audit;
 mod catalog;
+mod declines;
 pub mod governed;
 mod jobs;
 mod project_graph;
@@ -25,11 +26,12 @@ use semwright_backend_api::{Backend, Context};
 use semwright_plugin_host::Host;
 use semwright_plugin_sdk::Manifest;
 use semwright_policy::{
-    Authorization, Decision, GrantRequest, GrantStore, MAX_APPROVAL_SUMMARY_CHARS, Policy,
-    WINDOW_CAPTURE, argument_items, confirmation_summary, control_caution, displayed_summary_len,
-    is_ui_action, is_window_view, reject_reserved_arguments,
+    AppAuthorization, AppOffer, AppRequest, Authorization, Decision, GrantRequest, GrantStore,
+    MAX_APPROVAL_SUMMARY_CHARS, Policy, WINDOW_CAPTURE, app_access, argument_items,
+    confirmation_summary, control_caution, displayed_summary_len, is_ui_action, is_window_view,
+    reject_reserved_arguments,
 };
-pub use semwright_policy::{GrantOffer, GrantScope};
+pub use semwright_policy::{AppOffer as ApplicationOffer, ApprovedAccess, GrantOffer, GrantScope};
 use semwright_recipes::{Executor, Recipe};
 use semwright_registry::Registry;
 use semwright_types::*;
@@ -76,6 +78,8 @@ impl ApprovalShown {
             Ok(ApprovalAnswer::Session(_)) => "approved_for_session",
             Ok(ApprovalAnswer::Task) => "approved_for_task",
             Ok(ApprovalAnswer::Remember) => "approved_and_remembered",
+            Ok(ApprovalAnswer::Application(ApprovedAccess::Work)) => "approved_for_application",
+            Ok(ApprovalAnswer::Application(ApprovedAccess::Look)) => "approved_look_only",
             Ok(ApprovalAnswer::Declined) => "declined",
             Err(_) if shown.is_empty() => "not_shown",
             Err(error) if error.code == ErrorCode::ConsentRequired => "expired",
@@ -87,6 +91,47 @@ impl ApprovalShown {
             answer: answer.into(),
         }
     }
+}
+/// Why a change is refused in an application the owner only lets the session look at.
+const LOOK_ONLY: &str = "The owner lets this session only look at this application until it closes or the session ends; do not ask again";
+
+/// The running application behind an operation; see [`Broker::app_scope`].
+struct AppScope {
+    process: String,
+    needs: ApprovedAccess,
+    caution: Option<&'static str>,
+    typing_asks: bool,
+}
+/// A window capture hands its image to the agent unless the caller opts out; text recognition
+/// never does.
+fn discloses_image(request: &ExecuteRequest) -> bool {
+    request.command == WINDOW_CAPTURE
+        && request.args.get("include_image").and_then(Value::as_bool) != Some(false)
+}
+/// The file name of an executable without its folder or the `.exe` ending.
+fn program_name(executable: &str) -> String {
+    let file = executable
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(executable);
+    match file.len().checked_sub(4).map(|end| (end, file.get(end..))) {
+        Some((end, Some(ending))) if end > 0 && ending.eq_ignore_ascii_case(".exe") => &file[..end],
+        _ => file,
+    }
+    .to_string()
+}
+/// What an operation acts on, as the broker found it. Nothing here comes from the client's
+/// arguments, so an agent cannot make a question name another program. The strings still come
+/// from other programs: show them quoted, cleaned and shortened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalSubject {
+    /// Short name of the program: the application a driver was installed for, or the name of
+    /// the executable that owns the window or control.
+    pub program: Option<String>,
+    /// Full path of that executable, only to show its icon.
+    pub executable: Option<PathBuf>,
+    /// Accessible name of the control a `ui.*` operation acts on.
+    pub control: Option<String>,
 }
 #[derive(Clone)]
 pub struct Approval {
@@ -107,8 +152,54 @@ pub struct Approval {
     /// Present when the owner may keep this answer for the task or remember it for the
     /// project. The rule shown is the rule that would be kept.
     pub remember: Option<project_policy::RememberOffer>,
+    /// Present when one answer can cover working in this application for the session.
+    pub application: Option<AppOffer>,
+    /// The program and control the operation acts on. `None` when the broker cannot tell.
+    pub subject: Option<ApprovalSubject>,
     /// Filled by the approver with the surfaces it showed the question on.
     pub shown: ApprovalShown,
+}
+/// Opens the question about a write that would replace a file the agent did not write.
+const REPLACE_NOTICE: &str =
+    "This replaces a file that already exists. Its current contents will be lost.";
+/// Follows [`REPLACE_NOTICE`] when nothing can tell whether the file changes meanwhile.
+const UNSEEN_NOTICE: &str = "Semwright may not read this folder, so changes saved there before you answer will be lost too.";
+/// Builtin commands that can only stop something or give up authority. They run also when the
+/// record of changes is full: refusing them would leave more going on, not less.
+const STOPPING_COMMANDS: [&str; 8] = [
+    "browser.page.stop",
+    "permissions.revoke",
+    "portal.restore.clear",
+    "portal.stop",
+    "providers.release_bound",
+    "run.stop",
+    "screen.stream.stop",
+    "workflow.record.stop",
+];
+/// Lets one exact file copy replace its destination while it is held.
+struct ApprovedHandoff<'a> {
+    broker: &'a Broker,
+    entry: (String, Value),
+}
+impl<'a> ApprovedHandoff<'a> {
+    fn new(broker: &'a Broker, session: &str, args: Value) -> Result<Self> {
+        let entry = (session.to_owned(), args);
+        broker
+            .approved_handoffs
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Approved handoff lock poisoned"))?
+            .push(entry.clone());
+        Ok(Self { broker, entry })
+    }
+}
+impl Drop for ApprovedHandoff<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut approved) = self.broker.approved_handoffs.lock()
+            && let Some(index) = approved.iter().position(|entry| *entry == self.entry)
+        {
+            approved.remove(index);
+        }
+    }
 }
 /// The name under which plugin pairing questions are asked and audited. It is not a command
 /// in any catalog, so no agent can invoke or answer it.
@@ -131,6 +222,11 @@ pub enum ApprovalAnswer {
     /// surface the owner acts on may answer this. Counts as once unless the request carried
     /// a remember offer.
     Remember,
+    /// Work in this application, or only look at it, until it closes or the session ends. With
+    /// [`ApprovedAccess::Look`], an operation that changes something is refused, and so are later
+    /// ones in that application. Counts as declined unless the request carried an application
+    /// offer.
+    Application(ApprovedAccess),
 }
 impl From<bool> for ApprovalAnswer {
     fn from(approved: bool) -> Self {
@@ -246,6 +342,36 @@ pub fn approval_instructions(challenge: &str, offer: Option<&GrantOffer>) -> Vec
     }
     lines
 }
+/// A project denial explains itself; a global one keeps its own reason.
+fn denied_by_rules(decision: &project_policy::ProjectDecision, reason: &str) -> Error {
+    let message = match (&decision.global, &decision.project) {
+        (Decision::Deny(_), _) | (_, None) => reason.to_string(),
+        (_, Some(outcome)) => outcome.reason.clone(),
+    };
+    Error::new(ErrorCode::PolicyDenied, message)
+}
+/// Whether an operation that already passed its rules may still run under the rules as they are
+/// now. `asked` says that the earlier rules already asked about it, for the same program. A
+/// refusal is audited with the rule that caused it, not the earlier one.
+fn still_allowed(
+    audit: &mut audit::Scope,
+    decision: &project_policy::ProjectDecision,
+    asked: bool,
+) -> Result<()> {
+    let refusal = match &decision.combined {
+        Decision::Deny(reason) => denied_by_rules(decision, reason),
+        Decision::RequireConfirmation if !asked => Error::new(
+            ErrorCode::ConsentRequired,
+            "The program this is about, or its rule, changed while this waited; nothing ran. Ask again",
+        ),
+        _ => return Ok(()),
+    };
+    audit.decision("deny");
+    if let Some(trace) = decision.trace() {
+        audit.project(trace);
+    }
+    Err(refusal)
+}
 pub struct NoApprover;
 #[async_trait]
 impl Approver for NoApprover {
@@ -340,6 +466,8 @@ pub struct Broker {
     audit: Arc<audit::Audit>,
     approver: Arc<dyn Approver>,
     grants: StdMutex<GrantStore>,
+    /// How often the owner has just said no to each session.
+    declines: StdMutex<declines::Declines>,
     plugins: Option<Arc<Host>>,
     execution_gate: RwLock<()>,
     pairing_questions: Arc<tokio::sync::Semaphore>,
@@ -357,6 +485,8 @@ pub struct Broker {
     /// the owner about new projects.
     first_run_questions: StdMutex<BTreeMap<String, usize>>,
     governed_blender: StdRwLock<Option<Arc<governed::GovernedBlender>>>,
+    /// The exact file copies the owner approved by adopting a governed plan, by session.
+    approved_handoffs: StdMutex<Vec<(String, Value)>>,
     unattended: StdMutex<unattended::Unattended>,
     /// Reports whether the interactive input desktop is locked; `None` where unknown.
     desktop_locked: StdRwLock<Option<DesktopProbe>>,
@@ -404,6 +534,7 @@ impl Broker {
             registry: StdRwLock::new(catalog),
             policy,
             grants,
+            declines: StdMutex::default(),
             references: StdMutex::new(RefStore::new(Duration::from_secs(60), 65536)),
             active_calls: StdMutex::new(ActiveCallRegistry::default()),
             #[cfg(all(test, target_os = "linux"))]
@@ -427,6 +558,7 @@ impl Broker {
             project_setup: StdRwLock::new(None),
             first_run_questions: StdMutex::new(BTreeMap::new()),
             governed_blender: StdRwLock::new(None),
+            approved_handoffs: StdMutex::default(),
             unattended: StdMutex::new(unattended::Unattended::default()),
             desktop_locked: StdRwLock::new(None),
             events: StdMutex::new(Events {
@@ -455,6 +587,29 @@ impl Broker {
         match self.jobs.lock() {
             Ok(jobs) => jobs.has_live(session),
             Err(_) => true,
+        }
+    }
+    /// Whether an application, such as Blender with an open file, stays open for `session`.
+    pub fn session_has_open_application(&self, session: &str) -> bool {
+        match self.registry.read() {
+            Ok(catalog) => catalog.providers.values().any(|lease| {
+                lease
+                    .host_driver
+                    .as_ref()
+                    .is_some_and(|driver| driver.has_open_application(session))
+            }),
+            Err(_) => true,
+        }
+    }
+    /// `session` asked for nothing for a long time, although its client is still there. Rules the
+    /// owner allowed for the task end, and so does the answer for one application; its open
+    /// applications and its project stay.
+    pub fn end_session_task(&self, session: &str) {
+        if let Some(projects) = self.projects() {
+            projects.end_task(session);
+        }
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.end_task(session);
         }
     }
     /// Trusted host initialization: keep project permission policies in `directory`, which
@@ -549,14 +704,15 @@ impl Broker {
     /// that program has no driver: its package or executable path, read by the platform
     /// backend from the running process. `None` when the session works in no project, the
     /// command belongs to a driver, or the backend cannot name the program; the operation
-    /// then falls under the row for applications that are not listed.
+    /// then falls under the row for applications that are not listed. A read without a
+    /// reference that names one application in its arguments is about that program too.
     pub async fn project_application(
         &self,
         session: &str,
         metadata: &semwright_registry::Metadata,
+        request: &ExecuteRequest,
         reference: Option<&Reference>,
     ) -> Option<String> {
-        let reference = reference?;
         if metadata.source != SourceKind::Builtin
             || metadata.untrusted_metadata
             || metadata.app.is_some()
@@ -565,7 +721,18 @@ impl Broker {
         }
         let projects = self.projects()?;
         projects.active(session)?;
+        let Some(reference) = reference else {
+            return self
+                .named_identity(request, self.application(request, None, metadata)?)
+                .await
+                .and_then(|identity| projects.program_app(&identity));
+        };
         let backend = self.provider(&reference.backend)?;
+        let generation = backend.generation;
+        if let Some(app) = projects.named_target(&reference.backend, generation, &reference.target)
+        {
+            return Some(app);
+        }
         let identity = tokio::time::timeout(
             Duration::from_secs(3),
             backend.app_identity(&reference.target),
@@ -573,7 +740,43 @@ impl Broker {
         .await
         .ok()?
         .ok()??;
-        projects.program_app(&identity)
+        let app = projects.program_app(&identity)?;
+        projects.name_target(&reference.backend, generation, &reference.target, &app);
+        Some(app)
+    }
+    /// The backends that may run a UI read that names its application instead of a reference.
+    fn ui_read_backends(&self, request: &ExecuteRequest) -> Vec<(String, Arc<ProviderLease>)> {
+        if !matches!(request.command.as_str(), "ui.snapshot" | "ui.find") {
+            return Vec::new();
+        }
+        let names = match &request.backend {
+            Some(backend) => vec![backend.clone()],
+            None if self.fake => vec!["fake".into()],
+            None => self
+                .describe("ui.snapshot")
+                .map(|descriptor| descriptor.backends)
+                .unwrap_or_default(),
+        };
+        names
+            .into_iter()
+            .filter_map(|name| self.provider(&name).map(|backend| (name, backend)))
+            .collect()
+    }
+    /// The program an `app` argument of a UI read stands for on the backend that runs it. It is
+    /// read every time: unlike a reference, a process id can pass to another program.
+    async fn named_identity(
+        &self,
+        request: &ExecuteRequest,
+        app: &str,
+    ) -> Option<semwright_types::AppIdentity> {
+        for (_, backend) in self.ui_read_backends(request) {
+            if let Ok(Ok(Some(identity))) =
+                tokio::time::timeout(Duration::from_secs(3), backend.app_named(app)).await
+            {
+                return Some(identity);
+            }
+        }
+        None
     }
     /// Check a project's confirmed policy against the folder and the integrations present now,
     /// before a session starts working under it. A moved folder puts the policy on hold and
@@ -747,15 +950,47 @@ impl Broker {
         );
         match choice {
             FirstRun::StartWorking => {
-                projects.confirm(&policy)?;
+                if !projects.start(&policy, true)? {
+                    self.first_run_kept(project);
+                }
+                // The session works under the policy the project has, whichever answer saved
+                // it. A proposal still waits for the owner, and binding reports it as such.
                 projects.bind(session, project, task_limit)
             }
             FirstRun::SetUp => {
-                projects.propose(&policy)?;
+                if !projects.start(&policy, false)? {
+                    self.first_run_kept(project);
+                }
                 Ok(Bound::NeedsSetup)
             }
             FirstRun::Declined => Ok(Bound::NeedsSetup),
         }
+    }
+    /// Save `policy` for the owner, who decided on a Semwright surface that showed `seen`, as
+    /// [`project_policy::ProjectPolicies::confirm_seen`], then check it against the folder and
+    /// the programs present now. What does not hold any more stops at once, so the surface can
+    /// say so instead of reporting a rule or a policy as working again.
+    pub fn confirm_project_policy(
+        &self,
+        seen: &semwright_policy::Loaded,
+        policy: &semwright_policy::ProjectPolicy,
+    ) -> Result<bool> {
+        let projects = self
+            .projects()
+            .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?;
+        let saved = projects.confirm_seen(seen, policy)?;
+        if saved {
+            self.revalidate_project(&projects, &policy.id);
+        }
+        Ok(saved)
+    }
+    /// The owner answered a first-run question, but by then the project had a policy or a
+    /// proposal, and that one was kept.
+    fn first_run_kept(&self, project: &str) {
+        self.event(
+            self.core_event("project_first_run_kept_existing")
+                .with_attribute("project", json!(project)),
+        );
     }
     /// Remove a remembered rule of a project for good.
     pub fn revoke_project_rule(&self, project: &str, rule: &str) -> Result<()> {
@@ -770,20 +1005,54 @@ impl Broker {
             .ok_or_else(|| Error::unavailable("Project permissions are not configured"))?
             .suspend_rule(project, rule, reason)
     }
+    /// The session is over: undo everything it holds and close the applications only it used.
     pub fn revoke_session(&self, session: &str) {
-        let pending = {
-            let mut active = self
-                .active_calls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A revoked session cannot submit again, so its request IDs need no fence.
-            active.request_ids.remove(session);
-            active.calls.remove(session).unwrap_or_default()
-        };
+        self.release_session(session);
+        // A session that is over cannot submit again, so its request IDs need no fence.
+        self.active_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .request_ids
+            .remove(session);
+        // What holds a session back outlives a stop: how often its owner was asked, or it could ask
+        // again at once, and its project with the limit it works under.
         self.first_run_questions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(session);
+        if let Ok(mut declines) = self.declines.lock() {
+            declines.revoke_session(session);
+        }
+        if let Some(projects) = self.projects() {
+            projects.revoke_session(session);
+        }
+        self.for_each_driver(|driver| driver.end_user_session(session));
+    }
+    /// The person stopped the work: cancel what the session runs and take back everything it was
+    /// allowed, never what holds it back. Its client is still there, so its applications stay open
+    /// with what is not saved in them. One that is still running a command gets a few seconds to
+    /// finish, then it closes.
+    pub fn stop_session(&self, session: &str) {
+        self.release_session(session);
+        self.for_each_driver(|driver| driver.stop_user_session(session));
+    }
+    fn for_each_driver(&self, act: impl Fn(&semwright_driver_host::DriverProvider)) {
+        if let Ok(catalog) = self.registry.read() {
+            for lease in catalog.providers.values() {
+                lease.host_driver.iter().for_each(|driver| act(driver));
+            }
+        }
+    }
+    /// Cancel what the session runs and take back what it holds. This leaves its applications to
+    /// the caller, who tells the drivers after this, when all its commands are cancelled.
+    fn release_session(&self, session: &str) {
+        let pending = self
+            .active_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .calls
+            .remove(session)
+            .unwrap_or_default();
         for cancellation in pending.into_values() {
             cancellation.cancel();
         }
@@ -811,11 +1080,48 @@ impl Broker {
             project_graphs.revoke_session(session);
         }
         if let Some(projects) = self.projects() {
-            projects.revoke_session(session);
+            projects.end_task(session);
         }
         if let Some(governed) = self.governed() {
             governed.revoke_session(session);
         }
+    }
+    /// Put one question to the owner, unless they have just said no to this session several
+    /// times in a row. Call it while holding the execution gate, so that requests waiting
+    /// behind an open question see its answer.
+    async fn ask_owner(
+        &self,
+        approval: Approval,
+        cancellation: &CancellationToken,
+        audit: &mut audit::Scope,
+    ) -> Result<ApprovalAnswer> {
+        let declines = || {
+            self.declines
+                .lock()
+                .map_err(|_| Error::new(ErrorCode::Internal, "Decline lock poisoned"))
+        };
+        let session = approval.session.clone();
+        if let Err(error) = declines()?.may_ask(&session, Instant::now()) {
+            audit.decision("deny");
+            return Err(error);
+        }
+        let shown = approval.shown.clone();
+        let answer = self.approver.approve(approval, cancellation.clone()).await;
+        audit.approval(shown.trace(&answer));
+        match answer {
+            Ok(ApprovalAnswer::Declined) => {
+                if let Some(rest) = declines()?.declined(&session, Instant::now()) {
+                    self.event(
+                        self.core_event("approval_questions_rest")
+                            .with_attribute("seconds", json!(rest.as_secs())),
+                    );
+                }
+            }
+            Ok(_) => declines()?.approved(&session),
+            // Nobody answered, so nobody said no.
+            Err(_) => {}
+        }
+        answer
     }
     /// Remember approved plugins in `path`, so each is approved once rather than after every
     /// restart. Trusted host initialization; never reachable from a command.
@@ -892,6 +1198,15 @@ impl Broker {
             );
         }
         Ok(output)
+    }
+    /// End the active unattended run, if there is one, because the person at the computer
+    /// stopped all work. Changes then stay refused until the owner closes the run, and its
+    /// report is kept.
+    pub fn end_unattended_run(&self) -> Result<()> {
+        if self.runs()?.active() {
+            self.run_command("run.stop", &json!({}))?;
+        }
+        Ok(())
     }
     pub fn configure_governed_blender(
         &self,
@@ -1267,6 +1582,128 @@ impl Broker {
     fn resolve_reference(&self, session: &str, args: &Value) -> Result<Option<Reference>> {
         self.resolve_reference_field(session, args, "ref")
     }
+    /// The program and control a question is about, read from the backend while the question is
+    /// prepared. A failure only leaves the question without that name.
+    async fn approval_subject(
+        &self,
+        metadata: &semwright_registry::Metadata,
+        request: &ExecuteRequest,
+        reference: Option<&Reference>,
+    ) -> Option<ApprovalSubject> {
+        if metadata.source != SourceKind::Builtin || metadata.untrusted_metadata {
+            // A driver works in the application its manifest names; what an imported tool says
+            // about itself is not something the broker found.
+            let program = (metadata.source == SourceKind::Driver)
+                .then(|| metadata.app.clone())
+                .flatten()?;
+            return Some(ApprovalSubject {
+                program: Some(program),
+                ..ApprovalSubject::default()
+            });
+        }
+        let limit = Duration::from_secs(3);
+        let mut control = None;
+        let identity = match reference {
+            Some(reference) => {
+                let backend = self.provider(&reference.backend)?;
+                if request.command.starts_with("ui.") && reference.target.kind == "ui" {
+                    control =
+                        tokio::time::timeout(limit, backend.ui_action_target(&reference.target))
+                            .await
+                            .ok()
+                            .and_then(|target| target.ok().flatten())
+                            .map(|target| target.name)
+                            .filter(|name| !name.trim().is_empty());
+                }
+                tokio::time::timeout(limit, backend.app_identity(&reference.target))
+                    .await
+                    .ok()
+                    .and_then(|identity| identity.ok().flatten())
+            }
+            None => match self.application(request, None, metadata) {
+                Some(app) => self.named_identity(request, app).await,
+                None => None,
+            },
+        };
+        let subject = ApprovalSubject {
+            program: identity
+                .as_ref()
+                .map(|identity| program_name(&identity.executable)),
+            executable: identity.map(|identity| identity.executable.into()),
+            control,
+        };
+        (subject != ApprovalSubject::default()).then_some(subject)
+    }
+    /// The running application an operation works in and what it needs there, when one answer
+    /// for that application may cover it.
+    async fn app_scope(
+        &self,
+        metadata: &semwright_registry::Metadata,
+        request: &ExecuteRequest,
+        reference: Option<&Reference>,
+        control: Option<&(String, semwright_backend_api::UiActionTarget)>,
+    ) -> Option<AppScope> {
+        if metadata.source != SourceKind::Builtin || metadata.untrusted_metadata {
+            return None;
+        }
+        let needs = app_access(&request.command, discloses_image(request))?;
+        let limit = Duration::from_secs(3);
+        let (backend, run) = match reference {
+            Some(reference) => {
+                // Web content, or a control its backend cannot describe.
+                if reference.target.kind == "ui" && control.is_none() {
+                    return None;
+                }
+                let backend = self.provider(&reference.backend)?;
+                let run = tokio::time::timeout(limit, backend.app_run(&reference.target.app))
+                    .await
+                    .ok()?
+                    .ok()??;
+                (reference.backend.clone(), run)
+            }
+            None => {
+                let app = self.application(request, None, metadata)?;
+                let mut found = None;
+                for (name, backend) in self.ui_read_backends(request) {
+                    if let Ok(Ok(Some(run))) =
+                        tokio::time::timeout(limit, backend.app_run(app)).await
+                    {
+                        found = Some((name, run));
+                        break;
+                    }
+                }
+                found?
+            }
+        };
+        if run.shared
+            || run.process.is_empty()
+            || control.is_some_and(|(_, target)| target.process != run.process)
+        {
+            return None;
+        }
+        let caution = match needs {
+            ApprovedAccess::Look => None,
+            ApprovedAccess::Work
+                if run.runs_input
+                    && matches!(
+                        request.command.as_str(),
+                        "ui.set_text" | "ui.set_value" | "ui.invoke"
+                    ) =>
+            {
+                Some("what is typed or opened in this program can run")
+            }
+            ApprovedAccess::Work => control
+                .map_or(Some("the control is unknown"), |(_, target)| {
+                    control_caution(&target.name)
+                }),
+        };
+        Some(AppScope {
+            process: format!("{backend}:proc:{}", run.process),
+            needs,
+            caution,
+            typing_asks: run.runs_input,
+        })
+    }
     /// The app run and control name behind a UI reference, from the backend that issued it.
     /// Any failure leaves the operation without a pinned target, so it is asked about on its
     /// own instead of running under a permission.
@@ -1290,6 +1727,36 @@ impl Broker {
         // content asks once per operation.
         (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
             .then(|| (reference.backend.clone(), target))
+    }
+    /// The file `request` would replace if it ran now. A backend that cannot answer in time
+    /// fails the request, because running it unasked could lose a file.
+    async fn existing_file(
+        &self,
+        provider: &ProviderLease,
+        context: &Context,
+        request: &ExecuteRequest,
+    ) -> Result<Option<semwright_backend_api::ExistingFile>> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.existing_file(context, &request.command, &request.args),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Timeout,
+                "Checking whether the file already exists timed out; nothing was written",
+            )
+        })?
+    }
+    /// Whether the owner already approved this exact copy over an existing file, by adopting the
+    /// plan it belongs to.
+    fn handoff_is_approved(&self, session: &str, request: &ExecuteRequest) -> bool {
+        request.command == governed::HANDOFF
+            && self.approved_handoffs.lock().is_ok_and(|approved| {
+                approved
+                    .iter()
+                    .any(|(owner, args)| owner == session && *args == request.args)
+            })
     }
     fn application<'a>(
         &self,
@@ -1591,8 +2058,21 @@ impl Broker {
             .as_ref()
             .ok()
             .map(|invocation| invocation.capability.provenance());
+        // A dry run changes nothing, whatever its command could do.
+        let risk = descriptor.as_ref().ok().map(|invocation| {
+            if request.dry_run {
+                Risk::ReadOnly
+            } else {
+                invocation.capability.descriptor.risk
+            }
+        });
+        let only_stops = descriptor.as_ref().is_ok_and(|invocation| {
+            invocation.capability.metadata.source == SourceKind::Builtin
+                && STOPPING_COMMANDS.contains(&safe_name.as_str())
+        });
         let mut audit = match self.audit.begin_with_parent_provenance(
             &safe_name,
+            risk,
             &id,
             &session,
             provenance,
@@ -1618,18 +2098,26 @@ impl Broker {
                 .with_attribute("request_id", json!(id)),
         );
         let mut selected = "unselected".to_owned();
-        let result = self
-            .perform(
-                &session,
-                &id,
-                &request,
-                descriptor,
-                cancellation,
-                bound,
-                &mut selected,
-                &mut audit,
-            )
-            .await;
+        let room = match risk {
+            Some(risk) if !only_stops => self.audit.require_room(risk),
+            _ => Ok(()),
+        };
+        let result = match room {
+            Ok(()) => {
+                self.perform(
+                    &session,
+                    &id,
+                    &request,
+                    descriptor,
+                    cancellation,
+                    bound,
+                    &mut selected,
+                    &mut audit,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         if let Some(grant) = audit.grant_id()
             && let Ok(mut grants) = self.grants.lock()
             && let Some(reason) = grants.record_outcome(
@@ -1800,19 +2288,23 @@ impl Broker {
             return Ok(output);
         }
         let program = self
-            .project_application(session, &capability.metadata, reference.as_ref())
+            .project_application(session, &capability.metadata, request, reference.as_ref())
             .await;
-        let decision = self.decide_as(
-            session,
-            descriptor,
-            &capability.metadata,
-            &request.args,
-            self.application(request, reference.as_ref(), &capability.metadata),
-            program.as_deref(),
-            dynamic_provider
-                .as_ref()
-                .map(|provider| provider.identity.id.as_str()),
-        );
+        let rule_provider = dynamic_provider
+            .as_ref()
+            .map(|provider| provider.identity.id.clone());
+        let decide = |reference: Option<&Reference>, program: Option<&str>| {
+            self.decide_as(
+                session,
+                descriptor,
+                &capability.metadata,
+                &request.args,
+                self.application(request, reference, &capability.metadata),
+                program,
+                rule_provider.as_deref(),
+            )
+        };
+        let decision = decide(reference.as_ref(), program.as_deref());
         if let Some(trace) = decision.trace() {
             audit.project(trace);
         }
@@ -1821,12 +2313,7 @@ impl Broker {
             Decision::RequireConfirmation => true,
             Decision::Deny(reason) => {
                 audit.decision("deny");
-                // A project denial explains itself; a global one keeps its own reason.
-                let message = match (&decision.global, &decision.project) {
-                    (Decision::Deny(_), _) | (_, None) => (*reason).to_string(),
-                    (_, Some(outcome)) => outcome.reason.clone(),
-                };
-                return Err(Error::new(ErrorCode::PolicyDenied, message));
+                return Err(denied_by_rules(&decision, reason));
             }
         };
         // The project policy removed a question the global policy would have asked.
@@ -1843,6 +2330,7 @@ impl Broker {
             });
         // Stopping an unattended run only removes what the run allowed, so it never waits for
         // a person, even under `confirm_mutations`.
+        let rules_asked = needs_confirmation;
         let needs_confirmation = needs_confirmation && request.command != "run.stop";
         audit.decision(if needs_confirmation {
             "require_confirmation"
@@ -1949,10 +2437,8 @@ impl Broker {
                         }
                         // Same rule as every prompt: broker I/O waits while the operator decides.
                         let prompt_gate = tokio::select! {biased; _ = cancellation.cancelled()=>return Err(Error::new(ErrorCode::Cancelled,"Cancelled while queued")), guard=self.execution_gate.write()=>guard};
-                        let shown = ApprovalShown::default();
                         let approved = self
-                            .approver
-                            .approve(
+                            .ask_owner(
                                 Approval {
                                     session: session.to_owned(),
                                     request_id: request_id.to_owned(),
@@ -1966,13 +2452,15 @@ impl Broker {
                                     escalation: None,
                                     pairing: None,
                                     remember: None,
-                                    shown: shown.clone(),
+                                    application: None,
+                                    subject: None,
+                                    shown: ApprovalShown::default(),
                                 },
-                                cancellation.clone(),
+                                &cancellation,
+                                audit,
                             )
                             .await;
                         drop(prompt_gate);
-                        audit.approval(shown.trace(&approved));
                         // Adoption replaces the user's file, so only the operator may approve it.
                         if approved? == ApprovalAnswer::Declined {
                             return Err(Error::new(
@@ -1981,10 +2469,21 @@ impl Broker {
                             ));
                         }
                         audit.decision("allow_after_confirmation");
+                        still_allowed(
+                            audit,
+                            &decide(reference.as_ref(), program.as_deref()),
+                            true,
+                        )?;
                     }
-                    governed
+                    // The person just agreed to replace this file with these contents, so the
+                    // copy that does it is not asked about again.
+                    let handoff = governed.adoption_handoff(session, &request.args)?;
+                    let approved = ApprovedHandoff::new(self, session, handoff)?;
+                    let adopted = governed
                         .adopt(&executor, session, &request.args, cancellation)
-                        .await?
+                        .await;
+                    drop(approved);
+                    adopted?
                 }
                 "governed.blender.discard" => governed.discard(session, &request.args)?,
                 _ => {
@@ -2141,6 +2640,30 @@ impl Broker {
         if let Some(bound) = &bound {
             self.check_bound_provider(session, bound, selected_provider.as_ref())?;
         }
+        // Creating a file and losing one are different decisions, and only the disk tells them
+        // apart. Looked up while the gate keeps every other operation of this broker out.
+        let existing = match &selected_provider {
+            Some(provider) if descriptor.risk.mutates() => {
+                let context = Context {
+                    session: session.into(),
+                    request_id: request_id.into(),
+                    cancellation: cancellation.child_token(),
+                };
+                self.existing_file(provider, &context, request).await?
+            }
+            _ => None,
+        };
+        let replaces = existing.as_ref().is_some_and(|file| !file.own);
+        let needs_confirmation =
+            needs_confirmation || (replaces && !self.handoff_is_approved(session, request));
+        let asked_risk = if replaces {
+            Risk::Destructive
+        } else {
+            descriptor.risk
+        };
+        if needs_confirmation {
+            audit.decision("require_confirmation");
+        }
         if request.dry_run {
             if !descriptor.dry_run {
                 return Err(Error::new(
@@ -2183,7 +2706,7 @@ impl Broker {
                 });
             let ui_action = match reference.as_ref() {
                 Some(reference)
-                    if is_ui_action(&request.command) && reference.target.kind == "ui" =>
+                    if request.command.starts_with("ui.") && reference.target.kind == "ui" =>
                 {
                     self.ui_action_target(reference).await
                 }
@@ -2191,6 +2714,7 @@ impl Broker {
             };
             let ui_action_target = ui_action
                 .as_ref()
+                .filter(|_| is_ui_action(&request.command))
                 .map(|(backend, target)| format!("{backend}:proc:{}", target.process));
             let pinned_target = window_capture_target
                 .as_deref()
@@ -2214,8 +2738,7 @@ impl Broker {
                 target: pinned_target,
                 // A window capture hands its image to the agent unless the caller opts out;
                 // text recognition never does.
-                discloses: request.command == WINDOW_CAPTURE
-                    && request.args.get("include_image").and_then(Value::as_bool) != Some(false),
+                discloses: discloses_image(request),
                 caution: ui_action
                     .as_ref()
                     .and_then(|(_, target)| control_caution(&target.name)),
@@ -2225,9 +2748,53 @@ impl Broker {
                     .lock()
                     .map_err(|_| Error::new(ErrorCode::Internal, "Grant lock poisoned"))
             };
-            let authorization = match &grant_request {
-                Some(grant_request) => grant_lock()?.authorize(grant_request, Instant::now()),
-                None => Authorization::NotCovered,
+            // One answer for the application comes before the narrower permissions. It never
+            // reaches an effect the project asks about, whatever row the question came from.
+            let plain = !project_question
+                && decision
+                    .resolved
+                    .as_ref()
+                    .is_none_or(|resolved| resolved.effects.is_empty());
+            let app_scope = if plain && grant_lock()?.offers_apps() {
+                self.app_scope(
+                    &capability.metadata,
+                    request,
+                    reference.as_ref(),
+                    ui_action.as_ref(),
+                )
+                .await
+            } else {
+                None
+            };
+            let app_request = app_scope.as_ref().map(|scope| AppRequest {
+                session,
+                process: &scope.process,
+                needs: scope.needs,
+                caution: scope.caution,
+            });
+            let app_authorization = match &app_request {
+                Some(app_request) => grant_lock()?.authorize_app(app_request, Instant::now()),
+                None => AppAuthorization::NotCovered,
+            };
+            let authorization = match app_authorization {
+                AppAuthorization::Covered(permission) => Authorization::Covered(permission),
+                AppAuthorization::LookOnly => {
+                    audit.decision("deny");
+                    return Err(Error::new(ErrorCode::PolicyDenied, LOOK_ONLY));
+                }
+                AppAuthorization::Escalated {
+                    permission,
+                    reason,
+                    ended,
+                } => Authorization::Escalated {
+                    grant: permission,
+                    reason,
+                    ended,
+                },
+                AppAuthorization::NotCovered => match &grant_request {
+                    Some(grant_request) => grant_lock()?.authorize(grant_request, Instant::now()),
+                    None => Authorization::NotCovered,
+                },
             };
             if let Authorization::Covered(grant) = &authorization {
                 audit.grant(grant);
@@ -2253,6 +2820,22 @@ impl Broker {
                 let summary = if request.command == "plugin.install" {
                     let m = &request.args["manifest"];
                     json!({"plugin":m["name"],"sha256":m["sha256"],"executable":m["executable"],"mounts":m["mounts"],"network":m["network"]}).to_string()
+                } else if request.command == "run.start" {
+                    format!(
+                        "{} {}",
+                        unattended::START_NOTICE,
+                        confirmation_summary(&request.command, &request.args)
+                    )
+                } else if let Some(file) = existing.as_ref().filter(|file| !file.own) {
+                    let unseen = if file.unseen {
+                        format!(" {UNSEEN_NOTICE}")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{REPLACE_NOTICE}{unseen} {}",
+                        confirmation_summary(&request.command, &request.args)
+                    )
                 } else {
                     confirmation_summary(&request.command, &request.args)
                 };
@@ -2270,7 +2853,7 @@ impl Broker {
                         session,
                         request_id,
                         &request.command,
-                        descriptor.risk,
+                        asked_risk,
                         "approval_required",
                         &summary,
                         std::time::SystemTime::now(),
@@ -2284,34 +2867,57 @@ impl Broker {
                     None => None,
                 };
                 let offered = grant_offer.is_some();
-                let shown = ApprovalShown::default();
+                // A control that asks on its own is not the moment to ask for the application.
+                let app_offer = app_scope
+                    .as_ref()
+                    .filter(|scope| scope.caution.is_none())
+                    .map(|scope| AppOffer {
+                        needs: scope.needs,
+                        typing_asks: scope.typing_asks,
+                    });
+                let subject = self
+                    .approval_subject(&capability.metadata, request, reference.as_ref())
+                    .await;
+                // A rule kept now would not answer the next replacement, so none is offered.
+                let remember = if replaces {
+                    None
+                } else {
+                    decision.remember.clone()
+                };
                 let answer = self
-                    .approver
-                    .approve(
+                    .ask_owner(
                         Approval {
                             session: session.to_owned(),
                             request_id: request_id.to_owned(),
                             command: request.command.clone(),
                             summary,
                             backend: selected.clone(),
-                            risk: descriptor.risk,
+                            risk: asked_risk,
                             grant_offer,
                             escalation,
                             pairing: None,
-                            remember: decision.remember.clone(),
-                            shown: shown.clone(),
+                            remember: remember.clone(),
+                            application: app_offer.clone(),
+                            subject,
+                            shown: ApprovalShown::default(),
                         },
-                        cancellation.clone(),
+                        &cancellation,
+                        audit,
                     )
-                    .await;
-                audit.approval(shown.trace(&answer));
-                let answer = answer?;
+                    .await?;
+                if answer != ApprovalAnswer::Declined {
+                    // Before anything lasting is kept from the answer.
+                    still_allowed(
+                        audit,
+                        &decide(reference.as_ref(), program.as_deref()),
+                        rules_asked,
+                    )?;
+                }
                 match answer {
                     ApprovalAnswer::Task | ApprovalAnswer::Remember => {
                         // The rule kept is the one the broker offered, never one that came
                         // back with the answer. Failing to keep it leaves this approval once.
-                        if let (Some(offer), Some(projects)) = (&decision.remember, self.projects())
-                        {
+                        if let (Some(offer), Some(projects)) = (&remember, self.projects()) {
                             let saved = answer == ApprovalAnswer::Remember;
                             let kept = if saved {
                                 projects.remember(&offer.project, offer.rule.clone())
@@ -2343,6 +2949,34 @@ impl Broker {
                         ));
                     }
                     ApprovalAnswer::Once => {}
+                    ApprovalAnswer::Application(access) => {
+                        let (Some(_), Some(app_request)) = (&app_offer, &app_request) else {
+                            return Err(Error::new(
+                                ErrorCode::PolicyDenied,
+                                "Operator declined or approval expired",
+                            ));
+                        };
+                        if let Some(permission) =
+                            grant_lock()?.issue_app(app_request, access, Instant::now())
+                        {
+                            audit.grant(&permission);
+                            self.event(
+                                self.core_event("approval_grant_issued")
+                                    .with_attribute("grant", json!(permission))
+                                    .with_attribute(
+                                        "scope",
+                                        json!(match access {
+                                            ApprovedAccess::Look => "application_look",
+                                            ApprovedAccess::Work => "application_work",
+                                        }),
+                                    )
+                                    .with_attribute("risk", json!(descriptor.risk)),
+                            );
+                        }
+                        if access < app_request.needs {
+                            return Err(Error::new(ErrorCode::PolicyDenied, LOOK_ONLY));
+                        }
+                    }
                     ApprovalAnswer::Session(scope) => {
                         if offered
                             && let Some(grant_request) = &grant_request
@@ -2381,6 +3015,19 @@ impl Broker {
             &request.args,
             self.application(request, reference.as_ref(), &capability.metadata),
         )?;
+        // The owner can change the project's rules while a question is open or while this
+        // operation waits behind one. An answer given for the earlier rules does not outlive
+        // a rule that now refuses the operation.
+        // The program is read again too: a process id named in the arguments can have passed to
+        // another program meanwhile, and an answer about one program does not cover another.
+        let program_now = self
+            .project_application(session, &capability.metadata, request, reference.as_ref())
+            .await;
+        still_allowed(
+            audit,
+            &decide(reference.as_ref(), program_now.as_deref()),
+            rules_asked && program_now == program,
+        )?;
         let context = Context {
             session: session.into(),
             request_id: request_id.into(),
@@ -2400,6 +3047,9 @@ impl Broker {
             .map(native_reads::NativeReadAdmission::closing)
             .unwrap_or_default();
         let mut args = request.args.clone();
+        if let Some(file) = &existing {
+            args["_replace"] = json!(file.fingerprint);
+        }
         let is_input =
             request.command.starts_with("input.") || request.command.starts_with("pointer.");
         if let Some(reference) = &reference {
@@ -2784,7 +3434,13 @@ impl Broker {
             }
             "commands.describe" => Ok(json!({"command":self.describe(arg_str(args,"name")?)?})),
             "audit.tail" => {
-                Ok(json!({"events":self.audit.tail(args["limit"].as_u64().unwrap_or(30)as usize)?}))
+                let limit = args["limit"].as_u64().unwrap_or(30) as usize;
+                let events = if args["changes"].as_bool() == Some(true) {
+                    self.audit.changes(limit)?
+                } else {
+                    self.audit.tail(limit)?
+                };
+                Ok(json!({"events":events}))
             }
             "workflow.record.start" => self.workflow_record_start(
                 session,
@@ -3000,6 +3656,10 @@ impl Broker {
         let _ = tokio::time::timeout(Duration::from_secs(3), self.provider_tasks.wait()).await;
         for backend in self.providers() {
             let _ = tokio::time::timeout(Duration::from_secs(5), backend.shutdown()).await;
+        }
+        // Operations have drained: write what an active run collected since its last report.
+        if let Ok(mut runs) = self.runs() {
+            runs.flush();
         }
     }
 }

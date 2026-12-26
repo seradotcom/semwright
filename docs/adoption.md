@@ -22,13 +22,16 @@ then code, then semantic. Each entry lists the typed operations that apply to it
 typed controls (`controls`). Controls are the parameters a professional already exposes on
 purpose, which makes them the natural handles for an agent.
 
+A large project comes in pages. `summary` always counts the whole project, `next_offset` says where
+the next page starts, and passing it back as `offset` continues the scan.
+
 ## Godot
 
 `driver.godot.adoption.scan` takes the paired project's logical name and reads the project
 folder directly. The editor does not need to be open.
 
 ```json
-{"project": "harbor", "max_entries": 512}
+{"project": "harbor", "offset": 0, "max_entries": 128}
 ```
 
 | What it finds | Coverage | Notes |
@@ -65,6 +68,54 @@ regenerated with `scripts/godot/gen_adoption_classes.py`.
   `node.remove` on any subtree that contains one. A contract test loads a real GDExtension to
   prove it (`integrations/godot/tests/adoption_contract.gd`).
 
+### Instanced, inherited and shared data in Godot
+
+A Godot editor accepts some changes that it then leaves out of the saved scene. Semwright checks
+for them before the change, so an operation that reports success is one that survives a save.
+
+- **Opening a scene.** If Godot cannot open it, `scene.open` fails and names the missing files, or
+  says that the project needs the .NET edition of Godot. The scene that was open stays open.
+- **Nodes inside an instanced scene** are refused unless a person turned on Editable Children for
+  that instance. The refusal names the scene to open instead. The instance itself can be changed,
+  moved or removed. With Editable Children on, properties can change but nodes can only be
+  removed, renamed or moved in their own scene.
+- **Nodes inherited from a base scene** can change their properties. They are removed, renamed or
+  moved in the base scene.
+- **Paths to a node.** `node.rename` and `node.reparent` update the animation tracks and node paths
+  stored in the scene, and list the nodes they updated in `affected`. Paths written in a script, or
+  in an animation kept in another file, are not rewritten: the operation is refused and names them.
+  Once `script.write` has put the new path in the script, the same operation goes through. A node
+  named through another one is found too, as in `box.get_node("Title")` when `box` is set to a node.
+  `node.remove` is refused while something in the scene still points at the node.
+- **Resources kept in their own file**, such as an animation library or a navigation mesh, are
+  written to that file as part of the change, which affects every scene that uses it. Resources
+  that belong to an add-on or to an imported model are refused.
+- **`scene.save`** lists in `affected` every other file Godot wrote with the scene. It fails when Godot
+  could not write the scene, for example because the file is locked. Godot itself says so only to
+  the person at the editor.
+- **Settings for nodes that are gone.** A scene can change nodes of a scene or model it inherits or
+  instances. When that file changes and a node is gone, for example after a model is exported again
+  with other settings, Godot erases what the scene had changed on it the next time it saves the
+  scene. `scene.save` is refused instead, and so is `editor.run.start`, because Godot saves the open
+  scenes before it runs the project. The refusal names the nodes and the file that no longer has
+  them, and the scene file keeps its settings. `scene.open`, `scene.reload` and `asset.reimport`
+  report the same in `lost_settings`. Bring the nodes back to keep the settings, or lose them with
+  `scene.save.drop_lost`, which takes the `count` that was reported and always needs approval. It
+  counts entries: a node that is gone is one, however many settings the scene has for it, and so is
+  a property that is gone from a node that is still there. Godot follows a renamed node by its id,
+  so a scene saved since Godot 4.6 loses nothing then. A save that a person makes in the editor is
+  not checked.
+
+Large scenes are read in pages too: `scene.inspect` reports `total` and `next_offset`, and
+`properties: false` lists only paths, classes and groups. A single node with more values than a page
+holds comes alone, with `truncated: true`. The stamp an edit carries covers the stored properties of
+every node, so an edit planned before a person changed one of them, or added, moved or removed a
+node, is refused. A resource counts by its class and path only: a change inside one, such as the
+colour of a material stored in the scene, does not end the stamp.
+
+`integrations/godot/tests/persistence_contract.gd` and `lost_settings_contract.gd` test these rules in
+the real engine.
+
 ## Blender
 
 `driver.blender.adoption.scan` maps the `.blend` file open in the driver session. Open the
@@ -92,6 +143,9 @@ project with `driver.blender.file.open` first.
 - C# and `@tool` GDScript edits are not verified, so those files are protected.
 - Godot node protection depends on the class registry of the running editor; the offline scan
   can only infer GDExtension classes by name.
+- Node paths that a script builds at run time, that are inside a dictionary or a nested resource, or
+  that other scenes store to a node of the open scene, are not found when that node is renamed,
+  moved or removed.
 - Protection covers the scene open in the editor and the files a command names. Changes that a
   scene's own scripts make at run time are outside Semwright's control.
 - Blender modifier inputs report the modifier's name as their group, not the node group's panel.

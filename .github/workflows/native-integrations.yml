@@ -1,4 +1,5 @@
 name: Native application integration
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 defaults:
   run:
     shell: bash
@@ -6,6 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
       full_cert:
@@ -22,7 +24,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-${{ github.ref }}-${{ github.event_name }}
+  group: native-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0
@@ -30,6 +32,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 jobs:
   scope:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -67,7 +70,7 @@ jobs:
 
   chromium:
     needs: scope
-    if: ${{ (inputs.full_cert == true || needs.scope.outputs.native_chromium == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && ((inputs.full_cert == true || needs.scope.outputs.native_chromium == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -104,7 +107,7 @@ jobs:
 
   driver-conformance:
     needs: scope
-    if: ${{ (inputs.full_cert == true || needs.scope.outputs.native_driver_conformance == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && ((inputs.full_cert == true || needs.scope.outputs.native_driver_conformance == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -202,7 +205,7 @@ jobs:
 
   driver-distribution:
     needs: [scope, chromium]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_driver_distribution == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_driver_distribution == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -233,7 +236,7 @@ jobs:
 
   libreoffice-driver:
     needs: [scope, driver-conformance]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_libreoffice == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_libreoffice == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -315,7 +318,7 @@ jobs:
 
   blender-driver:
     needs: [scope, driver-distribution]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_blender == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_blender == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -466,7 +469,7 @@ jobs:
 
   figma-driver:
     needs: [scope, libreoffice-driver]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_figma == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_figma == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -565,7 +568,7 @@ jobs:
 
   kicad-mlt-drivers:
     needs: [scope, blender-driver]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_kicad_mlt == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_kicad_mlt == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -631,7 +634,7 @@ jobs:
 
   pipewire-screencast:
     needs: [scope, figma-driver]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_pipewire == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_pipewire == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -660,7 +663,7 @@ jobs:
 
   x11-backend:
     needs: [scope, kicad-mlt-drivers]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_x11 == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_x11 == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -692,7 +695,7 @@ jobs:
 
   atspi-backend:
     needs: [scope, pipewire-screencast]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_atspi == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_atspi == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -738,7 +741,7 @@ jobs:
 
   atspi-qt-backend:
     needs: [scope, x11-backend]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_atspi == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_atspi == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -813,7 +816,7 @@ jobs:
 
   sway-backend:
     needs: [scope, atspi-backend]
-    if: ${{ always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_sway == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && ((inputs.full_cert == true || needs.scope.outputs.native_sway == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

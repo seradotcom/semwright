@@ -1,6 +1,7 @@
 //! One shared filesystem Backend, parameterized by an enforcing native factory.
+use crate::publish::{Destination, Publisher};
 use async_trait::async_trait;
-use semwright_backend_api::{Backend, Context, feature};
+use semwright_backend_api::{Backend, Context, ExistingFile, feature};
 use semwright_platform_api::filesystem::{ScopedFilesystem, ScopedRoot};
 use semwright_policy::FilesystemGrant;
 use semwright_types::*;
@@ -10,6 +11,7 @@ use std::{collections::BTreeMap, path::Path};
 const MAX_PUBLIC_TEXT_BYTES: usize = 1024 * 1024;
 pub struct Filesystem {
     roots: BTreeMap<String, Box<dyn ScopedRoot>>,
+    publisher: Publisher,
 }
 impl Filesystem {
     pub fn new(grants: &[FilesystemGrant]) -> Result<Self> {
@@ -31,7 +33,23 @@ impl Filesystem {
                 return Err(Error::invalid("Duplicate filesystem root"));
             }
         }
-        Ok(Self { roots })
+        Ok(Self {
+            roots,
+            publisher: Publisher::new(grants),
+        })
+    }
+    fn destination<'a>(&'a self, ctx: &'a Context, args: &'a Value) -> Result<Destination<'a>> {
+        let root_name = arg_str(args, "root")?;
+        Ok(Destination {
+            session: &ctx.session,
+            root_name,
+            root: self
+                .roots
+                .get(root_name)
+                .ok_or_else(|| Error::new(ErrorCode::PolicyDenied, "Unknown filesystem root"))?
+                .as_ref(),
+            path: arg_str(args, "path")?,
+        })
     }
 }
 #[async_trait]
@@ -59,6 +77,17 @@ impl Backend for Filesystem {
             &format!("Explicit root grants; confinement: {strength}"),
             "Use named owner grants. Mac roots accept only an immediate child, not nested paths.",
         )]
+    }
+    async fn existing_file(
+        &self,
+        ctx: &Context,
+        c: &str,
+        args: &Value,
+    ) -> Result<Option<ExistingFile>> {
+        if c != "filesystem.write" {
+            return Ok(None);
+        }
+        self.publisher.existing(&self.destination(ctx, args)?)
     }
     async fn execute(&self, ctx: &Context, c: &str, args: &Value) -> Result<Value> {
         ctx.check_cancelled()?;
@@ -92,7 +121,8 @@ impl Backend for Filesystem {
                         "filesystem.write exceeds the 1 MiB text budget",
                     ));
                 }
-                root.write_atomic(path, text.as_bytes())?;
+                self.publisher
+                    .publish(&self.destination(ctx, args)?, text.as_bytes(), args)?;
                 Ok(json!({"written":true,"bytes":text.len(),"atomic":true}))
             }
             _ => Err(Error::new(

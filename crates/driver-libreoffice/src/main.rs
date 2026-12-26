@@ -2,10 +2,12 @@
 //! The agent receives typed capabilities; no arbitrary Python or macro surface is exposed.
 use async_trait::async_trait;
 use semwright_driver_sdk::{
-    Capability, Driver, DriverExecutionContext, DriverInterfaces, RuntimeToolArg,
-    RuntimeToolSession, artifact_output_tag, descriptor_digest, serve,
+    Capability, Driver, DriverExecutionContext, DriverInterfaces, MAX_TOOL_SESSION_IDLE,
+    RuntimeToolArg, RuntimeToolSession, artifact_output_tag, descriptor_digest, serve,
 };
-use semwright_types::{CommandDescriptor, Error, ErrorCode, Idempotency, MAX_FRAME, Result, Risk};
+use semwright_types::{
+    CommandDescriptor, Error, ErrorCode, FileRefusal, Idempotency, MAX_FRAME, Result, Risk,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -18,7 +20,6 @@ const DRIVER_SCOPE: &str = "driver:libreoffice";
 const WORKSPACE_MOUNT: &str = "workspace";
 const RUNTIME_MOUNT: &str = "libreoffice-runtime";
 const SESSION_RUNNER_TOOL: &str = "libreoffice-session-runner";
-const MAX_DRIVER_SESSIONS: usize = 2;
 
 fn descriptor(
     name: &str,
@@ -317,10 +318,7 @@ fn ensure_source(path: &Path) -> Result<()> {
 
 fn ensure_new_target(path: &Path) -> Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "LibreOffice output already exists",
-        ));
+        return Err(FileRefusal::Exists.into_error());
     }
     let parent = path
         .parent()
@@ -422,6 +420,9 @@ fn decode_uno_response(bytes: &[u8]) -> Result<Value> {
         ));
     }
     let code = match response.get("code").and_then(Value::as_str) {
+        Some("InUse") => return Err(FileRefusal::InUse.into_error()),
+        Some("ReadOnly") => return Err(FileRefusal::ReadOnly.into_error()),
+        Some("Exists") => return Err(FileRefusal::Exists.into_error()),
         Some("NotFound") => ErrorCode::NotFound,
         Some("Conflict") => ErrorCode::Conflict,
         Some("InvalidArgument") => ErrorCode::InvalidArgument,
@@ -432,6 +433,28 @@ fn decode_uno_response(bytes: &[u8]) -> Result<Value> {
         code,
         "LibreOffice rejected the typed UNO operation",
     ))
+}
+
+/// The host no longer knows the session. LibreOffice also answers `NotFound`, for a sheet or cell
+/// that does not exist, and that is no reason to start it again.
+fn session_gone(mut error: Error) -> Error {
+    if error.code == ErrorCode::NotFound {
+        error.code = ErrorCode::Unavailable;
+    }
+    error
+}
+
+/// Whether LibreOffice starts again for the next command. Every command opens, saves and closes its
+/// own document, so nothing is lost with it.
+fn starts_again(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Unavailable
+            | ErrorCode::ProtocolMismatch
+            | ErrorCode::PluginProtocolError
+            | ErrorCode::Timeout
+            | ErrorCode::Cancelled
+    )
 }
 
 struct LibreOffice {
@@ -486,7 +509,8 @@ impl LibreOffice {
                 payload,
                 Duration::from_millis(timeout_ms.max(1)),
             )
-            .await?;
+            .await
+            .map_err(session_gone)?;
         decode_uno_response(&response)
     }
 
@@ -497,17 +521,11 @@ impl LibreOffice {
         if let Some(session) = self.sessions.get(context.session()) {
             return Ok(session.clone());
         }
-        if self.sessions.len() >= MAX_DRIVER_SESSIONS {
-            return Err(Error::new(
-                ErrorCode::ResourceExhausted,
-                "LibreOffice DriverProvider session capacity is exhausted",
-            ));
-        }
         let session = context
             .start_runtime_tool_session_args(
                 SESSION_RUNNER_TOOL,
                 session_arguments(),
-                Duration::from_secs(3_600),
+                MAX_TOOL_SESSION_IDLE,
                 None,
             )
             .await?;
@@ -570,6 +588,17 @@ impl Driver for LibreOffice {
 
     async fn capabilities(&mut self) -> Result<Vec<Capability>> {
         capabilities()
+    }
+
+    /// The Host closed LibreOffice because the user session that had it open is over.
+    async fn tool_session_ended(&mut self, session: &RuntimeToolSession) {
+        self.sessions.retain(|user, open| {
+            let over = open == session;
+            if over {
+                self.versions.remove(user);
+            }
+            !over
+        });
     }
 
     async fn health(&mut self) -> Result<Value> {
@@ -731,17 +760,7 @@ impl Driver for LibreOffice {
 
         match result {
             Ok(value) => Ok(value),
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::Unavailable
-                        | ErrorCode::ProtocolMismatch
-                        | ErrorCode::PluginProtocolError
-                        | ErrorCode::Timeout
-                        | ErrorCode::Cancelled
-                        | ErrorCode::NotFound
-                ) =>
-            {
+            Err(error) if starts_again(error.code) => {
                 self.sessions.remove(context.session());
                 self.versions.remove(context.session());
                 let _ = context.close_runtime_tool_session(&session).await;
@@ -767,6 +786,23 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_in_use_says_that_nothing_was_changed() {
+        let error = decode_uno_response(br#"{"ok":false,"code":"InUse"}"#).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.file_refusal, Some(FileRefusal::InUse));
+        assert!(error.outcome_known);
+        for (answer, reason) in [
+            (&br#"{"ok":false,"code":"Exists"}"#[..], FileRefusal::Exists),
+            (br#"{"ok":false,"code":"ReadOnly"}"#, FileRefusal::ReadOnly),
+        ] {
+            let error = decode_uno_response(answer).unwrap_err();
+            assert_eq!(error.file_refusal, Some(reason));
+        }
+        let error = decode_uno_response(br#"{"ok":false,"code":"Conflict"}"#).unwrap_err();
+        assert!(error.file_refusal.is_none());
+    }
 
     #[test]
     fn pdf_export_advertises_generic_artifact_output() {

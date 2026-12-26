@@ -402,6 +402,14 @@ fn no_permissions_command_can_widen_a_policy() {
         revoke["input_schema"]["properties"]["action"]["enum"],
         json!(["revoke", "suspend"])
     );
+    // This command waits for the owner's answer to the first-run question while it runs, so
+    // its limit must outlast the five minutes that question stays open.
+    let setup = commands
+        .iter()
+        .find(|command| command["name"] == "permissions.project.use")
+        .unwrap();
+    let limit = setup["timeout_ms"].as_u64().unwrap();
+    assert!(limit > 300_000, "{limit}");
 }
 
 #[tokio::test]

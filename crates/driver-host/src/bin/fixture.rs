@@ -144,7 +144,7 @@ fn tool_job_capability() -> Capability {
                     "action":{"enum":["start","start_stdin_custody","status","cancel"]},
                     "job":{"type":"string","minLength":1,"maxLength":128},
                     "sleep_ms":{"type":"integer","minimum":1,"maximum":5000},
-                    "stderr_case":{"enum":["exit2","exact_limit","overflow","stdout_overflow","frame_overflow","hold","deadline"]},
+                    "stderr_case":{"enum":["exit2","exact_limit","overflow","stdout_overflow","frame_overflow","hold","deadline","memory"]},
                     "cwd_mount":{"type":"string","minLength":1,"maxLength":64},
                     "lifecycle_marker":{"type":"boolean"}
                 },
@@ -190,11 +190,12 @@ fn tool_session_capability() -> Capability {
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "action":{"enum":["start","request","close"]},
+                    "action":{"enum":["start","request","close","ended"]},
                     "session":{"type":"string","minLength":1,"maxLength":128},
                     "payload":{"type":"string","maxLength":1024},
                     "cwd_mount":{"type":"string","minLength":1,"maxLength":64},
                     "lifecycle_marker":{"type":"boolean"},
+                    "lifetime_ms":{"type":"integer","minimum":1},
                     "session_config":{"enum":["read","table"]}
                 },
                 "required":["action"],
@@ -204,7 +205,7 @@ fn tool_session_capability() -> Capability {
                 "type":"object",
                 "properties":{
                     "session":{"type":"string"},
-                    "state":{"enum":["open","frame","closed"]},
+                    "state":{"enum":["open","frame","closed","ended"]},
                     "payload":{"type":"string"}
                 },
                 "required":["session","state"],
@@ -438,10 +439,17 @@ fn long_capability() -> Capability {
     }
 }
 
-struct Fixture;
+#[derive(Default)]
+struct Fixture {
+    /// Sessions the Host said are over, in order.
+    ended: Vec<String>,
+}
 
 #[async_trait]
 impl Driver for Fixture {
+    async fn tool_session_ended(&mut self, session: &RuntimeToolSession) {
+        self.ended.push(session.id.clone());
+    }
     fn id(&self) -> &str {
         "fixture"
     }
@@ -754,6 +762,7 @@ impl Driver for Fixture {
                         | "payload"
                         | "cwd_mount"
                         | "lifecycle_marker"
+                        | "lifetime_ms"
                         | "session_config"
                 )
             }) {
@@ -809,7 +818,11 @@ impl Driver for Fixture {
                         .start_runtime_tool_session_args(
                             "probe",
                             tool_args,
-                            std::time::Duration::from_secs(60),
+                            std::time::Duration::from_millis(
+                                args.get("lifetime_ms")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(60_000),
+                            ),
                             cwd,
                         )
                         .await?;
@@ -840,7 +853,7 @@ impl Driver for Fixture {
                         .runtime_tool_session_request(
                             &session,
                             payload.as_bytes().to_vec(),
-                            std::time::Duration::from_secs(2),
+                            std::time::Duration::from_secs(if payload == "slow" { 10 } else { 2 }),
                         )
                         .await?;
                     let response = String::from_utf8(response).map_err(|_| {
@@ -851,6 +864,7 @@ impl Driver for Fixture {
                     })?;
                     Ok(json!({"session":session.id,"state":"frame","payload":response}))
                 }
+                "ended" => Ok(json!({"session":self.ended.join(" "),"state":"ended"})),
                 "close" => {
                     if args.get("payload").is_some()
                         || args.get("cwd_mount").is_some()
@@ -932,6 +946,7 @@ impl Driver for Fixture {
                                     | "frame_overflow"
                                     | "hold"
                                     | "deadline"
+                                    | "memory"
                             ) =>
                         {
                             Some(value.as_str())
@@ -1297,7 +1312,7 @@ async fn main() {
     if let Ok(path) = std::env::var("SEMWRIGHT_DRIVER_LOOPBACK_PIPE") {
         tokio::spawn(loopback_echo_task(path));
     }
-    if let Err(error) = serve(Fixture).await {
+    if let Err(error) = serve(Fixture::default()).await {
         eprintln!("{error}");
         std::process::exit(error.exit_code());
     }

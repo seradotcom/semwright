@@ -1,4 +1,4 @@
-//! Approval questions as a card in the corner of the screen that never takes focus.
+//! Approval questions as a card, movable with the mouse, that never takes focus.
 //!
 //! Questions wait in a first-come queue and the card shows one at a time, with how many more
 //! are waiting. Like the approval window, the card belongs to the broker: no client or agent
@@ -7,7 +7,7 @@
 use crate::project_card::{FIRST_RUN_BUTTONS, first_run_choice, first_run_question};
 use crate::{
     approval_dialog::{answer, buttons, choice_for_label, describe, offer_notes},
-    safety::Safety,
+    safety::{Safety, waits_for_person},
 };
 use async_trait::async_trait;
 use semwright_core::project_policy::{FirstRun, ProjectIntro, ProjectSetup};
@@ -23,9 +23,9 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
-/// How long a shown card waits for an answer. The broker ends any request after five minutes,
-/// so the card must answer, or expire, before that.
-pub const CARD_TIMEOUT: Duration = Duration::from_secs(240);
+/// How long a shown card waits for an answer. Time in the queue does not count, but the broker
+/// still ends a request at its longest lifetime.
+pub const CARD_TIMEOUT: Duration = crate::approval_dialog::APPROVAL_TIMEOUT;
 
 /// Where a card is drawn. The surface reports the pressed button's index through `pressed`.
 pub trait CardSurface: Send + Sync {
@@ -187,13 +187,13 @@ impl CardApprover {
         body: &str,
         labels: &[&'static str],
         cancellation: &CancellationToken,
+        stop: &CancellationToken,
         on_shown: impl FnOnce(),
     ) -> Result<Ended> {
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        let _counted = self.safety.approval_waiting();
-        let stop = self.safety.stop_token();
+        let counted = self.safety.approval_waiting();
         // Wait for this question's turn. The semaphore is fair, so questions are shown in the
         // order they arrived.
         let permit = {
@@ -213,7 +213,7 @@ impl CardApprover {
         if let Ok(mut shown) = self.shown.lock() {
             *shown = Some(id);
         }
-        let _shown = Shown { approver: self, id };
+        let shown = Shown { approver: self, id };
         self.surface.show(
             id,
             heading,
@@ -235,7 +235,7 @@ impl CardApprover {
                 None => Ended::Stopped,
             }),
         };
-        drop(permit);
+        drop((shown, permit, counted));
         outcome
     }
 }
@@ -247,18 +247,30 @@ impl Approver for CardApprover {
         approval: Approval,
         cancellation: CancellationToken,
     ) -> Result<ApprovalAnswer> {
+        let stop = self.safety.stop_token();
         let labels = buttons(&approval);
         let (heading, body) = card_question(&approval);
         // Recorded in the operation's audit record: the card is on screen, not just queued.
         let ended = self
-            .ask(&heading, &body, &labels, &cancellation, || {
+            .ask(&heading, &body, &labels, &cancellation, &stop, || {
                 approval.shown.mark("window")
             })
             .await?;
-        Ok(match ended {
+        let answer = match ended {
             Ended::Pressed(label) => answer(choice_for_label(label), &approval),
             Ended::Stopped => ApprovalAnswer::Declined,
-        })
+        };
+        // The person kept using the computer while the card waited, or paused the agent. An
+        // approved desktop action waits for them again instead of running over them.
+        if answer != ApprovalAnswer::Declined && waits_for_person(&approval.command, approval.risk)
+        {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(ApprovalAnswer::Declined),
+                clear = self.safety.wait_until_clear(&cancellation) => clear?,
+            }
+        }
+        Ok(answer)
     }
 }
 
@@ -269,13 +281,21 @@ impl ProjectSetup for CardApprover {
         intro: ProjectIntro,
         cancellation: CancellationToken,
     ) -> Result<FirstRun> {
+        let stop = self.safety.stop_token();
         let (heading, mut body) = first_run_question(&intro);
         body.push_str(&format!(
             "\n\nThe agent waits for your choice. No answer within {} minutes declines.",
             CARD_TIMEOUT.as_secs() / 60
         ));
         let ended = self
-            .ask(&heading, &body, &FIRST_RUN_BUTTONS, &cancellation, || {})
+            .ask(
+                &heading,
+                &body,
+                &FIRST_RUN_BUTTONS,
+                &cancellation,
+                &stop,
+                || {},
+            )
             .await?;
         let choice = match ended {
             Ended::Pressed(label) => first_run_choice(label),
@@ -513,6 +533,8 @@ mod tests {
             escalation: None,
             pairing: None,
             remember: None,
+            application: None,
+            subject: None,
             shown: Default::default(),
         }
     }
@@ -766,6 +788,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_approved_desktop_action_waits_for_the_pause() {
+        let (surface, presses, safety, approver) = setup(CARD_TIMEOUT);
+        let spawn_one = |command: &str, token| spawn(&approver, approval(command, false), token);
+
+        let typing = spawn_one("input.type", CancellationToken::new());
+        settle().await;
+        safety.set_paused(true);
+        presses.pressed(1, 0);
+        settle().await;
+        assert!(!typing.is_finished());
+        // The card is gone and the next question is not held up by the wait.
+        assert_eq!(surface.lines().last().unwrap(), "hide 1");
+        assert_eq!(safety.status().approvals_waiting, 0);
+        let driver = spawn_one("driver.blender.light.set", CancellationToken::new());
+        settle().await;
+        presses.pressed(2, 0);
+        assert_eq!(driver.await.unwrap().unwrap(), ApprovalAnswer::Once);
+        assert!(!typing.is_finished());
+        safety.set_paused(false);
+        assert_eq!(typing.await.unwrap().unwrap(), ApprovalAnswer::Once);
+
+        // Declining needs no wait; a stop or a cancellation ends one.
+        safety.set_paused(true);
+        let declined = spawn_one("pointer.click", CancellationToken::new());
+        settle().await;
+        presses.pressed(3, 1);
+        assert_eq!(declined.await.unwrap().unwrap(), ApprovalAnswer::Declined);
+        let stopped = spawn_one("pointer.click", CancellationToken::new());
+        settle().await;
+        presses.pressed(4, 0);
+        settle().await;
+        safety.stop();
+        assert_eq!(stopped.await.unwrap().unwrap(), ApprovalAnswer::Declined);
+        let token = CancellationToken::new();
+        let abandoned = spawn_one("pointer.click", token.clone());
+        settle().await;
+        presses.pressed(5, 0);
+        settle().await;
+        token.cancel();
+        assert_eq!(
+            abandoned.await.unwrap().unwrap_err().code,
+            ErrorCode::Cancelled
+        );
+    }
+
+    #[tokio::test]
     async fn an_unanswered_card_expires_and_hides() {
         let (surface, _, _, approver) = setup(Duration::from_millis(30));
         let error = approver
@@ -781,6 +849,6 @@ mod tests {
         let (heading, body) = card_question(&approval("driver.blender.light.set", true));
         assert_eq!(heading, "Allow driver.blender.light.set?");
         assert!(body.contains("up to 50 operations or 15 minutes"));
-        assert!(body.contains("No answer within 4 minutes declines."));
+        assert!(body.contains("No answer within 5 minutes declines."));
     }
 }

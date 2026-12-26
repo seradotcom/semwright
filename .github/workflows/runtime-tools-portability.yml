@@ -1,6 +1,8 @@
 name: Runtime tools portability
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   workflow_call:
+  workflow_dispatch:
   push:
     branches: [feat/runtime-tools-portability]
     paths:
@@ -17,6 +19,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-sdk/**'
       - 'crates/driver-host/**'
@@ -28,7 +31,7 @@ on:
       - 'integrations/*/driver/src/**'
       - 'scripts/verify-driver-runtime-tools.py'
 concurrency:
-  group: runtime-tools-portability-${{ github.head_ref || github.ref_name }}
+  group: runtime-tools-portability-${{ github.head_ref || github.ref_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -37,11 +40,13 @@ defaults:
     shell: bash
 jobs:
   source-boundary:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: python3 scripts/verify-driver-runtime-tools.py
   sdk:
+    if: ${{ github.event.pull_request.draft != true }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -71,7 +76,7 @@ jobs:
 
   linux-v5-host:
     needs: [sdk]
-    if: ${{ always() && !cancelled() && (true) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (true)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -129,6 +134,13 @@ jobs:
           cargo test --locked -p semwright-driver-host --features test-tools \
             --test runtime_tools_linux linux_v7_runtime_tool_paths_are_mount_and_dependency_scoped \
             -- --ignored --exact --nocapture
+      - name: Linux v7 runtime-tool workload
+        env:
+          SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
+        run: |
+          cargo test --locked -p semwright-driver-host --features test-tools \
+            --test runtime_tools_linux linux_v7_runtime_tool_workload_reserves_without_writing_more \
+            -- --ignored --exact --nocapture
       - name: Linux v8 per-tool system config
         env:
           SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
@@ -143,10 +155,30 @@ jobs:
           cargo test --locked -p semwright-driver-host --features test-tools \
             --test runtime_tools_linux linux_v8_runtime_tool_sessions_are_provider_scoped_and_reaped \
             -- --ignored --exact --nocapture
+      - name: Linux stop keeps applications open
+        env:
+          SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
+        run: |
+          cargo test --locked -p semwright-driver-host --features test-tools \
+            --test runtime_tools_linux linux_stop_keeps_applications_open_and_limits_the_running_command \
+            -- --ignored --exact --nocapture
+      - name: Install PipeWire headers for the core test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev
+      - name: Linux session end leaves a shared application alone
+        env:
+          SEMWRIGHT_TEST_SANDBOX_HELPER: ${{ github.workspace }}/target/debug/semwright-sandbox
+          SEMWRIGHT_TEST_FIXTURES: ${{ github.workspace }}/target/debug
+        run: |
+          cargo build --locked -p semwright-driver-host --features test-tools --bins
+          cargo test --locked -p semwright-core \
+            --test shared_application_linux ending_one_session_leaves_the_running_command_of_the_other \
+            -- --ignored --exact --nocapture
 
   windows-v5-host:
     needs: [sdk]
-    if: ${{ always() && !cancelled() && (true) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (true)) }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -159,3 +191,4 @@ jobs:
       - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_v7_runtime_tool_paths_are_mount_and_dependency_scoped -- --exact
       - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_v8_runtime_tool_receives_only_declared_system_config -- --exact
       - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_v8_runtime_tool_sessions_are_provider_scoped_and_reaped -- --exact
+      - run: cargo test --locked -p semwright-driver-host --test windows_secure_host secure_windows_stop_keeps_applications_open_and_limits_the_running_command -- --exact

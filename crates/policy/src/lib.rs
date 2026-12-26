@@ -1,11 +1,16 @@
 //! Pure authorization decisions plus Linux descriptor-relative filesystem confinement.
 //! Caller-provided backend preferences and confirmation flags never grant authority.
+mod app_permission;
 mod filesystem;
 mod grants;
 mod guarantee;
 pub mod permissions;
 mod project;
 mod project_store;
+mod reference;
+pub use app_permission::{
+    APP_PERMISSION_SECONDS, AppAuthorization, AppOffer, AppRequest, ApprovedAccess, app_access,
+};
 pub use filesystem::{Root, validate_relative_path};
 pub use grants::{
     Authorization, GrantOffer, GrantRequest, GrantScope, GrantStore, SessionGrantConfig,
@@ -339,9 +344,14 @@ pub fn reject_reserved_arguments(args: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Opens the question about a Blender save that skips the check for work saved by others.
+const SAVE_OVER_NOTICE: &str = "This saves over the file even if someone else changed it. \
+     Anything they saved there will be lost.";
+
 /// Select metadata suitable for the trusted operator, never the audit sink.
 /// JSON escaping prevents a malicious field from injecting terminal control codes.
 /// Every argument key is shown; only the values of known secret-bearing keys are redacted.
+/// A reference is shown as the thing it names, because nobody can judge its encoded form.
 pub fn confirmation_summary(command: &str, args: &Value) -> String {
     let mut redacted = serde_json::Map::new();
     if let Some(map) = args.as_object() {
@@ -361,15 +371,22 @@ pub fn confirmation_summary(command: &str, args: &Value) -> String {
             {
                 redacted.insert(k.clone(), Value::String("[REDACTED]".into()));
             } else {
-                redacted.insert(k.clone(), v.clone());
+                redacted.insert(k.clone(), reference::readable(v));
             }
         }
     }
-    format!(
+    let request = format!(
         "{} {}",
         serde_json::to_string(command).unwrap_or_default(),
         Value::Object(redacted)
-    )
+    );
+    let saves_over = matches!(command, "blender.file.save" | "driver.blender.file.save")
+        && args.get("replace") == Some(&Value::Bool(true));
+    if saves_over {
+        format!("{SAVE_OVER_NOTICE} {request}")
+    } else {
+        request
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -537,6 +554,15 @@ mod tests {
         assert_eq!(summary.matches("[REDACTED]").count(), 2);
     }
     #[test]
+    fn confirmation_summary_names_the_target_of_a_reference() {
+        let summary = confirmation_summary(
+            "driver.blender.semantic.property.set",
+            &serde_json::json!({"ref":"blender-rna/v1/lights/U3R1ZHkgTGFtcA@7","property":"energy","value":0}),
+        );
+        assert!(summary.contains(r#""name":"Study Lamp""#), "{summary}");
+        assert!(!summary.contains("U3R1ZHkgTGFtcA"), "{summary}");
+    }
+    #[test]
     fn confirmation_summary_never_hides_underscore_keys() {
         let summary = confirmation_summary(
             "external.tool",
@@ -544,6 +570,28 @@ mod tests {
         );
         assert!(summary.contains("_destination"));
         assert!(summary.contains("/tmp/elsewhere"));
+    }
+
+    #[test]
+    fn saving_over_work_by_others_says_that_it_is_lost() {
+        for command in ["blender.file.save", "driver.blender.file.save"] {
+            let summary = confirmation_summary(
+                command,
+                &serde_json::json!({"path":"set.blend","replace":true}),
+            );
+            assert!(
+                summary.starts_with("This saves over the file even if someone else changed it.")
+            );
+            assert!(summary.contains("\"path\":\"set.blend\""));
+            for args in [
+                serde_json::json!({"path":"set.blend"}),
+                serde_json::json!({"path":"set.blend","replace":false}),
+            ] {
+                assert!(!confirmation_summary(command, &args).contains("will be lost"));
+            }
+        }
+        let other = serde_json::json!({"path":"set.blend","replace":true});
+        assert!(!confirmation_summary("filesystem.write", &other).contains("will be lost"));
     }
 
     #[test]

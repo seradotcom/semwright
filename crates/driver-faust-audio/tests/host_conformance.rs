@@ -391,6 +391,7 @@ async fn broker_sealed_faust_render_has_pcm_provenance_and_no_overwrite() {
             dependencies: vec![],
             nvidia_gpu: false,
             resources: None,
+            windows_lpac: Vec::new(),
         }],
         network: false,
         nvidia_gpu: false,

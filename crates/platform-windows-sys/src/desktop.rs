@@ -7,9 +7,11 @@
 //!
 //! Only real hardware input can press a card button. Low-level hooks see the injected flag on
 //! every synthetic event (SendInput from any process, Semwright's own included), and a click
-//! counts only when the hook saw a real button press and release over the card. Posted window
-//! messages and accessibility Invoke calls therefore cannot answer: the card has no child
-//! controls, so it exposes no invokable buttons. The hooks record that input happened and where,
+//! counts only when the hook saw a real button press and release over the card. The button is the
+//! one under the point the hook saw, never one named by a window message, so posted messages
+//! and accessibility Invoke calls cannot answer: the card has no child controls, so it exposes
+//! no invokable buttons. Buttons stay disabled until the card has been on screen for a moment,
+//! so a click meant for something else never answers a card that just appeared. The hooks record that input happened and where,
 //! never which key.
 use semwright_types::{Error, Result};
 use std::{
@@ -24,42 +26,47 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER,
         DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-        DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetTextExtentPoint32W, HDC, HFONT,
-        HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject,
-        SetBkMode, SetTextColor, TRANSPARENT,
+        DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
+        HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromRect, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+        SetTextColor, TRANSPARENT, UpdateWindow,
     },
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
+    System::{
+        LibraryLoader::GetModuleHandleW, SystemServices::MK_LBUTTON, Threading::GetCurrentProcessId,
+    },
     UI::{
+        Controls::WM_MOUSELEAVE,
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetThreadDpiAwarenessContext, SystemParametersInfoForDpi,
         },
         Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture,
+            SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
         },
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
-            NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
             Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GA_ROOT, GetAncestor,
-            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
-            GetWindowThreadProcessId, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-            IDI_INFORMATION, IDI_WARNING, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-            LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LoadCursorW,
-            LoadIconW, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
-            NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
-            RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
-            ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-            TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-            WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
-            WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
-            WNDCLASSEXW, WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK, HICON,
+            HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDI_INFORMATION, IDI_WARNING,
+            IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+            LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LoadCursorW, LoadIconW, MA_NOACTIVATE,
+            MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, NONCLIENTMETRICSW,
+            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+            SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos,
+            SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+            WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+            WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
+            WS_OVERLAPPEDWINDOW, WS_POPUP,
         },
     },
 };
@@ -115,15 +122,20 @@ const MENU_STOP: usize = 11;
 const MENU_PERMISSIONS: usize = 12;
 /// A press and release count as one click only when both were real and recent.
 const REAL_CLICK_WINDOW: Duration = Duration::from_millis(500);
+/// How long a card must have been on screen before a press on it counts.
+const ARMING_DELAY: Duration = Duration::from_millis(700);
+const ARMING_TIMER: usize = 1;
 const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_millis(250);
 
 // Layout in 96-DPI pixels.
 const CARD_WIDTH: i32 = 460;
+const MARGIN: i32 = 16;
 const PADDING: i32 = 16;
 const GAP: i32 = 8;
 const BUTTON_HEIGHT: i32 = 32;
 const BUTTON_PADDING: i32 = 14;
-const MARGIN: i32 = 16;
+/// The one-pixel WS_BORDER frame between the card's placement and its client area.
+const BORDER: i32 = 1;
 const WHEEL_STEP: i32 = 48;
 /// Created at this size; the panel sizes itself when first shown.
 const PANEL_DEFAULT: i32 = 640;
@@ -134,8 +146,13 @@ const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
 const BACKGROUND: COLORREF = rgb(250, 250, 250);
 const TEXT: COLORREF = rgb(28, 28, 28);
 const MUTED: COLORREF = rgb(96, 96, 96);
+const DISABLED_TEXT: COLORREF = rgb(160, 160, 160);
+const DISABLED_EDGE: COLORREF = rgb(216, 216, 216);
 const BUTTON_FILL: COLORREF = rgb(255, 255, 255);
 const BUTTON_EDGE: COLORREF = rgb(160, 160, 160);
+const HOVER_FILL: COLORREF = rgb(232, 240, 250);
+const PRESSED_FILL: COLORREF = rgb(0, 95, 184);
+const PRESSED_TEXT: COLORREF = rgb(255, 255, 255);
 
 enum Command {
     Show {
@@ -230,8 +247,8 @@ impl Desktop {
         unsafe { PostMessageW(self.host as HWND, WM_COMMANDS, 0, 0) };
     }
 
-    /// Show a card in the corner of the primary work area without activating it, replacing
-    /// any card shown. `waiting` is how many more questions are queued behind it.
+    /// Show a card in the center of the primary work area, or where the person last dragged
+    /// one, without activating it, replacing any card shown. `waiting` is how many more questions are queued behind it.
     pub fn show_card(&self, id: u64, heading: &str, body: &str, buttons: &[&str], waiting: usize) {
         self.send(Command::Show {
             id,
@@ -348,8 +365,79 @@ struct Card {
     screen_rect: RECT,
     body_height: i32,
     scroll: i32,
+    /// When this card was first painted where it is now. `None` until then, and again each
+    /// time the card is placed, so its buttons arm only once the person could see them.
+    visible_since: Option<Instant>,
     /// The button under a real press, until release.
     pressed: Option<usize>,
+    /// The button under the mouse, only for how it looks.
+    hover: Option<usize>,
+    /// While the person drags the card: where on it they hold it, from its top-left corner.
+    grip: Option<POINT>,
+}
+
+impl Card {
+    fn armed(&self, at: Instant) -> bool {
+        self.visible_since
+            .is_some_and(|since| at.saturating_duration_since(since) >= ARMING_DELAY)
+    }
+
+    /// The button a person's click is on. The point comes from the low-level hook and is tested
+    /// against where the card was placed; what a window message says is never used.
+    fn button_under(&self, click: HookClick) -> Option<usize> {
+        self.button_at(click.point)
+    }
+
+    fn button_at(&self, screen: POINT) -> Option<usize> {
+        if !contains(&self.screen_rect, screen) {
+            return None;
+        }
+        let point = POINT {
+            x: screen.x - self.screen_rect.left - BORDER,
+            y: screen.y - self.screen_rect.top - BORDER,
+        };
+        self.button_rects
+            .iter()
+            .position(|rect| contains(rect, point))
+    }
+
+    /// A press begins. It counts only if the card had been on screen long enough when the
+    /// person pressed, which also drops a press that started before this card replaced another.
+    fn press(&mut self, down: Option<HookClick>) {
+        self.pressed = down
+            .filter(|click| self.armed(click.at))
+            .and_then(|click| self.button_under(click));
+        // A press anywhere but on a button, working or not yet, takes hold of the card.
+        self.grip = down
+            .filter(|click| {
+                contains(&self.screen_rect, click.point) && self.button_under(*click).is_none()
+            })
+            .map(|click| POINT {
+                x: click.point.x - self.screen_rect.left,
+                y: click.point.y - self.screen_rect.top,
+            });
+    }
+
+    /// Follow the mouse while the person holds the card. Returns the new top-left corner if it
+    /// changed.
+    fn drag_to(&mut self, cursor: POINT) -> Option<POINT> {
+        let grip = self.grip?;
+        let origin = POINT {
+            x: cursor.x - grip.x,
+            y: cursor.y - grip.y,
+        };
+        if (origin.x, origin.y) == (self.screen_rect.left, self.screen_rect.top) {
+            return None;
+        }
+        self.screen_rect = moved(self.screen_rect, origin);
+        Some(origin)
+    }
+
+    /// The press ends: the button, if the release is on the same one.
+    fn release(&mut self, up: Option<HookClick>) -> Option<usize> {
+        let pressed = self.pressed.take()?;
+        (self.button_under(up?) == Some(pressed)).then_some(pressed)
+    }
 }
 
 struct Ui {
@@ -360,6 +448,8 @@ struct Ui {
     card: Option<Card>,
     panel_window: HWND,
     panel: Option<Panel>,
+    /// Where the person last dragged a card, for the next ones. Kept until the broker ends.
+    moved_to: Option<POINT>,
     fonts: Option<Fonts>,
     tooltip: String,
     indicator: Indicator,
@@ -389,42 +479,50 @@ enum Over {
 struct HookClick {
     at: Instant,
     injected: bool,
-    /// Which visible Semwright window the hook's point lies on.
+    /// Where it happened, in per-monitor-aware screen coordinates.
+    point: POINT,
+    /// Which visible Semwright window that point lies on.
     over: Over,
 }
 
-/// Whether a window may treat its own button message as a person's click: the hook must
-/// have seen the matching event moments ago, not injected, on that window. A synthetic click
-/// fails because the hook marks it injected; a posted message fails because the hook saw no
-/// matching person's click on the window.
-fn real_click(seen: Option<HookClick>, on: Over) -> bool {
-    seen.is_some_and(|click| {
+/// The click behind a button message a window received, if a person made it: the hook must
+/// have seen it moments ago, not injected, on that window. A synthetic click fails because the
+/// hook marks it injected; a posted message fails because the hook saw no matching person's
+/// click on the window.
+fn real_click(seen: Option<HookClick>, on: Over) -> Option<HookClick> {
+    seen.filter(|click| {
         !click.injected && click.over == on && click.at.elapsed() < REAL_CLICK_WINDOW
     })
 }
 
-/// Whether a low-level hook point lies on the visible card. Called from inside the hook,
-/// `WindowFromPoint` and `GetWindowRect` answered in scaled coordinates on a 125% display while
-/// the hook reported per-monitor-aware ones, so the rectangle the card was placed at is tested
-/// first, then the window's own rectangle.
+/// The person's click behind a button message `window` just received. Another window can cover
+/// it; a click on that window is not a click on this one, even if a message is posted here at
+/// the same time. Call from the window's procedure, where coordinates are per-monitor aware
+/// like the hook's; inside the hook this query can answer in scaled coordinates.
+fn person_click(
+    window: HWND,
+    on: Over,
+    take: impl FnOnce(&mut Ui) -> Option<HookClick>,
+) -> Option<HookClick> {
+    let click = with_ui(|ui| real_click(take(ui), on)).flatten()?;
+    // SAFETY: a plain query with a point value.
+    let under =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(click.point) };
+    (under == window).then_some(click)
+}
+
+/// Whether a low-level hook point lies on the visible card. The hook reports per-monitor-aware
+/// coordinates, the ones the card was placed in. Window queries made inside the hook answered
+/// in scaled coordinates on a 125% display, so the placement is the reference.
 fn on_card(ui: &Ui, point: POINT) -> bool {
     let window = ui.card_window;
-    let Some(card) = ui.card.as_ref() else {
-        return false;
-    };
     // SAFETY: a plain query on the card window this thread owns.
-    if window.is_null() || unsafe { IsWindowVisible(window) } == 0 {
-        return false;
-    }
-    // The placement rectangle is in the per-monitor-aware coordinates the hook reports; the
-    // window query below can answer in scaled coordinates inside the hook.
-    if contains(&card.screen_rect, point) {
-        return true;
-    }
-    let mut rect = RECT::default();
-    // SAFETY: `rect` is a RECT the call fills.
-    let placed = unsafe { GetWindowRect(window, &mut rect) } != 0;
-    placed && contains(&rect, point)
+    !window.is_null()
+        && unsafe { IsWindowVisible(window) } != 0
+        && ui
+            .card
+            .as_ref()
+            .is_some_and(|card| contains(&card.screen_rect, point))
 }
 
 thread_local! {
@@ -580,6 +678,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             card: None,
             panel_window,
             panel: None,
+            moved_to: None,
             fonts: None,
             tooltip: "Semwright: Idle".into(),
             indicator: Indicator::Idle,
@@ -595,7 +694,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             last_report: None,
         })
     });
-    tray(NIM_ADD, None);
+    tray(NIM_ADD);
     let _ = ready.send(Ok((host as isize, shortcut)));
     // SAFETY: MSG is plain data; all-zero is a valid value.
     let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -625,8 +724,8 @@ fn icon(indicator: Indicator) -> HICON {
     unsafe { LoadIconW(std::ptr::null_mut(), name) }
 }
 
-/// Add, update or remove the tray icon, optionally with a quiet notification balloon.
-fn tray(message: u32, balloon: Option<(&str, &str)>) {
+/// Add, update or remove the tray icon.
+fn tray(message: u32) {
     let Some((host, tooltip, indicator)) =
         with_ui(|ui| (ui.host, ui.tooltip.clone(), ui.indicator))
     else {
@@ -642,18 +741,12 @@ fn tray(message: u32, balloon: Option<(&str, &str)>) {
         ..Default::default()
     };
     fill(&mut data.szTip, &tooltip);
-    if let Some((title, text)) = balloon {
-        data.uFlags |= NIF_INFO;
-        data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-        fill(&mut data.szInfoTitle, title);
-        fill(&mut data.szInfo, text);
-    }
     // SAFETY: `data` is a fully initialized NOTIFYICONDATAW for this thread's window.
     unsafe { Shell_NotifyIconW(message, &data) };
 }
 
 fn shutdown() {
-    tray(NIM_DELETE, None);
+    tray(NIM_DELETE);
     if let Some((host, card, panel, mouse, keyboard, shortcut)) = with_ui(|ui| {
         ui.fonts = None;
         ui.panel = None;
@@ -698,7 +791,6 @@ fn drain_commands() {
                 buttons,
                 waiting,
             } => {
-                let balloon = heading.clone();
                 with_ui(|ui| {
                     ui.card = Some(Card {
                         id,
@@ -711,11 +803,13 @@ fn drain_commands() {
                         screen_rect: RECT::default(),
                         body_height: 0,
                         scroll: 0,
+                        visible_since: None,
                         pressed: None,
+                        hover: None,
+                        grip: None,
                     })
                 });
                 place_card();
-                tray(NIM_MODIFY, Some(("Semwright approval waiting", &balloon)));
             }
             Command::Waiting { id, waiting } => {
                 let window = with_ui(|ui| match &mut ui.card {
@@ -755,7 +849,7 @@ fn drain_commands() {
                     ui.indicator = indicator;
                     ui.paused = paused;
                 });
-                tray(NIM_MODIFY, None);
+                tray(NIM_MODIFY);
             }
             Command::Panel(command) => panel::handle(command),
             Command::Quit => {
@@ -786,8 +880,145 @@ fn text_rect(dc: HDC, font: HFONT, text: &[u16], width: i32, flags: u32) -> RECT
     rect
 }
 
+/// `rect` with its top-left corner at `origin`.
+fn moved(rect: RECT, origin: POINT) -> RECT {
+    RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + rect.right - rect.left,
+        bottom: origin.y + rect.bottom - rect.top,
+    }
+}
+
+/// `rect` in the center of `work`.
+fn centered(rect: RECT, work: RECT) -> RECT {
+    let x = work.left + (work.right - work.left - (rect.right - rect.left)) / 2;
+    let y = work.top + (work.bottom - work.top - (rect.bottom - rect.top)) / 2;
+    inside(moved(rect, POINT { x, y }), work)
+}
+
+/// `rect` moved by the least that puts it inside `work`; the top-left corner wins if it does
+/// not fit.
+fn inside(rect: RECT, work: RECT) -> RECT {
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let x = rect.left.min(work.right - width).max(work.left);
+    let y = rect.top.min(work.bottom - height).max(work.top);
+    moved(rect, POINT { x, y })
+}
+
+fn primary_work_area() -> RECT {
+    let mut work = RECT::default();
+    // SAFETY: `work` is a RECT the call fills.
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) };
+    work
+}
+
+/// The work area of the monitor that holds most of `rect`, or the nearest one.
+fn work_area_at(rect: RECT) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a valid RECT, and a MONITORINFO whose size is set.
+    let found =
+        unsafe { GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut info) };
+    if found == 0 {
+        primary_work_area()
+    } else {
+        info.rcWork
+    }
+}
+
+/// Move the card with the mouse while the person holds it. The position comes from the cursor,
+/// not from the message, and only a real press can have started the drag.
+fn drag_card(window: HWND) {
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a POINT the call fills.
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return;
+    }
+    let origin = with_ui(|ui| {
+        let origin = ui.card.as_mut()?.drag_to(cursor)?;
+        ui.moved_to = Some(origin);
+        Some(origin)
+    })
+    .flatten();
+    if let Some(origin) = origin {
+        // SAFETY: the card window owned by this thread; the flags keep focus, size and order.
+        unsafe {
+            SetWindowPos(
+                window,
+                std::ptr::null_mut(),
+                origin.x,
+                origin.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        };
+    }
+}
+
+/// Highlight the button under the mouse. It only changes how the button looks.
+fn hover(window: HWND, inside: bool) {
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a POINT the call fills.
+    let known = inside && unsafe { GetCursorPos(&mut cursor) } != 0;
+    let changed = with_ui(|ui| {
+        let card = ui.card.as_mut()?;
+        let button = known.then(|| card.button_at(cursor)).flatten();
+        (card.hover != button).then(|| card.hover = button)
+    })
+    .flatten()
+    .is_some();
+    if changed {
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: window,
+            dwHoverTime: 0,
+        };
+        // SAFETY: this window and a structure whose size is set.
+        unsafe {
+            if inside {
+                TrackMouseEvent(&mut track);
+            }
+            InvalidateRect(window, std::ptr::null(), 0);
+        }
+    }
+}
+
+/// The person let go of the card. If it ended partly off the screen, or on a monitor with
+/// another scale, place it again there; that also makes its buttons wait again.
+fn drop_card(window: HWND) {
+    // SAFETY: a plain query on the card window this thread owns.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let dropped = with_ui(|ui| {
+        let card = ui.card.as_mut()?;
+        // A press that lost the mouse without a release answers nothing.
+        card.pressed = None;
+        card.grip.take()?;
+        let same_scale = ui.fonts.as_ref().is_some_and(|fonts| fonts.dpi == dpi);
+        Some((card.screen_rect, same_scale))
+    })
+    .flatten();
+    if let Some((rect, same_scale)) = dropped {
+        let fits = inside(rect, work_area_at(rect));
+        if !same_scale || (fits.left, fits.top) != (rect.left, rect.top) {
+            with_ui(|ui| {
+                ui.moved_to = Some(POINT {
+                    x: fits.left,
+                    y: fits.top,
+                })
+            });
+            place_card();
+        }
+    }
+}
+
 /// Lay the card out for its window's DPI, size it to its content (at most 70% of the work
-/// area), and show it in the bottom-right corner without activating it.
+/// area), and show it without activating it: in the center of the primary work area, or where
+/// the person last dragged a card, moved as needed to be fully on that screen.
 fn place_card() {
     let Some(window) = with_ui(|ui| ui.card_window) else {
         return;
@@ -797,9 +1028,20 @@ fn place_card() {
         0 => 96,
         dpi => dpi,
     };
-    let mut work = RECT::default();
-    // SAFETY: `work` is a RECT the call fills.
-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) };
+    let moved_to = with_ui(|ui| ui.moved_to).flatten();
+    let work = match moved_to {
+        // A point just inside the corner, so the monitor is the one the card is mostly read on.
+        Some(origin) => work_area_at(moved(
+            RECT {
+                left: 0,
+                top: 0,
+                right: scale(CARD_WIDTH, dpi),
+                bottom: scale(BUTTON_HEIGHT, dpi),
+            },
+            origin,
+        )),
+        None => primary_work_area(),
+    };
     let geometry = with_ui(|ui| {
         if ui.fonts.as_ref().is_none_or(|fonts| fonts.dpi != dpi) {
             ui.fonts = Some(Fonts::new(dpi));
@@ -872,6 +1114,10 @@ fn place_card() {
         };
         card.body_height = body.bottom;
         card.scroll = 0;
+        card.visible_since = None;
+        card.pressed = None;
+        card.hover = None;
+        card.grip = None;
         // Buttons right-aligned, in order, wrapping is not needed for the fixed labels.
         let top = height - padding - button_height;
         let mut right = width - padding;
@@ -886,14 +1132,17 @@ fn place_card() {
             right -= button_width + gap;
         }
         card.button_rects = rects;
-        let margin = scale(MARGIN, dpi);
-        let (x, y) = (work.right - width - margin, work.bottom - height - margin);
-        card.screen_rect = RECT {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
+        let size = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
         };
+        card.screen_rect = match moved_to {
+            Some(origin) => inside(moved(size, origin), work),
+            None => centered(size, work),
+        };
+        let (x, y) = (card.screen_rect.left, card.screen_rect.top);
         Some((x, y, width, height))
     })
     .flatten();
@@ -920,9 +1169,18 @@ fn paint(window: HWND) {
     // SAFETY: WM_PAINT for this window; EndPaint below.
     let dc = unsafe { BeginPaint(window, &mut paint) };
     with_ui(|ui| {
-        let (Some(fonts), Some(card)) = (ui.fonts.as_ref(), ui.card.as_ref()) else {
+        let (Some(fonts), Some(card)) = (ui.fonts.as_ref(), ui.card.as_mut()) else {
             return;
         };
+        let now = Instant::now();
+        let since = *card.visible_since.get_or_insert(now);
+        let armed = card.armed(now);
+        if !armed {
+            // Paint again once the buttons work. The margin covers the timer's resolution.
+            let left = ARMING_DELAY.saturating_sub(now.saturating_duration_since(since));
+            // SAFETY: a timer on this window, handled in its procedure.
+            unsafe { SetTimer(window, ARMING_TIMER, left.as_millis() as u32 + 20, None) };
+        }
         let dpi = fonts.dpi;
         let padding = scale(PADDING, dpi);
         let gap = scale(GAP, dpi);
@@ -1030,12 +1288,25 @@ fn paint(window: HWND) {
                 SetTextColor(dc, TEXT);
             }
 
-            let fill = CreateSolidBrush(BUTTON_FILL);
-            let edge = CreatePen(PS_SOLID, 1, BUTTON_EDGE);
-            let previous_brush = SelectObject(dc, fill as HGDIOBJ);
+            let (edge_color, label_color) = if armed {
+                (BUTTON_EDGE, TEXT)
+            } else {
+                (DISABLED_EDGE, DISABLED_TEXT)
+            };
+            let edge = CreatePen(PS_SOLID, 1, edge_color);
             let previous_pen = SelectObject(dc, edge as HGDIOBJ);
             let corner = scale(6, dpi);
-            for (rect, label) in card.button_rects.iter().zip(&card.buttons) {
+            for (index, (rect, label)) in card.button_rects.iter().zip(&card.buttons).enumerate() {
+                let (fill_color, text_color) = if card.pressed == Some(index) {
+                    (PRESSED_FILL, PRESSED_TEXT)
+                } else if armed && card.hover == Some(index) {
+                    (HOVER_FILL, label_color)
+                } else {
+                    (BUTTON_FILL, label_color)
+                };
+                SetTextColor(dc, text_color);
+                let fill = CreateSolidBrush(fill_color);
+                let previous_brush = SelectObject(dc, fill as HGDIOBJ);
                 RoundRect(
                     dc,
                     rect.left,
@@ -1053,10 +1324,10 @@ fn paint(window: HWND) {
                     &mut text,
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER,
                 );
+                SelectObject(dc, previous_brush);
+                DeleteObject(fill as HGDIOBJ);
             }
-            SelectObject(dc, previous_brush);
             SelectObject(dc, previous_pen);
-            DeleteObject(fill as HGDIOBJ);
             DeleteObject(edge as HGDIOBJ);
             SelectObject(dc, previous);
         }
@@ -1065,21 +1336,8 @@ fn paint(window: HWND) {
     unsafe { EndPaint(window, &paint) };
 }
 
-fn point_from(lparam: LPARAM) -> POINT {
-    POINT {
-        x: (lparam & 0xffff) as i16 as i32,
-        y: ((lparam >> 16) & 0xffff) as i16 as i32,
-    }
-}
-
 fn contains(rect: &RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
-}
-
-fn button_at(card: &Card, point: POINT) -> Option<usize> {
-    card.button_rects
-        .iter()
-        .position(|rect| contains(rect, point))
 }
 
 unsafe extern "system" fn card_procedure(
@@ -1094,27 +1352,68 @@ unsafe extern "system" fn card_procedure(
             paint(window);
             return 0;
         }
+        // The position in these messages is ignored: anyone can post them. Only the click the
+        // hook saw says which button the person is on.
         WM_LBUTTONDOWN => {
-            let point = point_from(lparam);
-            with_ui(|ui| {
-                let real = real_click(ui.last_down.take(), Over::Card);
-                if let Some(card) = ui.card.as_mut() {
-                    card.pressed = if real { button_at(card, point) } else { None };
+            let click = person_click(window, Over::Card, |ui| ui.last_down.take());
+            let held = with_ui(|ui| {
+                ui.card.as_mut().is_some_and(|card| {
+                    card.press(click);
+                    card.pressed.is_some() || card.grip.is_some()
+                })
+            })
+            .unwrap_or(false);
+            if held {
+                // SAFETY: this window; the capture ends with the release. Painting now shows
+                // the button pressed even for a quick click.
+                unsafe {
+                    SetCapture(window);
+                    InvalidateRect(window, std::ptr::null(), 0);
+                    UpdateWindow(window);
                 }
-            });
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            if wparam & MK_LBUTTON as usize == 0 {
+                drop_card(window);
+            } else {
+                drag_card(window);
+            }
+            hover(window, true);
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            hover(window, false);
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            drop_card(window);
             return 0;
         }
         WM_LBUTTONUP => {
-            let point = point_from(lparam);
+            let click = person_click(window, Over::Card, |ui| ui.last_up.take());
             let pressed = with_ui(|ui| {
-                let real = real_click(ui.last_up.take(), Over::Card);
                 let card = ui.card.as_mut()?;
-                let pressed = card.pressed.take()?;
-                (real && button_at(card, point) == Some(pressed)).then_some((card.id, pressed))
+                card.release(click).map(|button| (card.id, button))
             })
             .flatten();
+            // SAFETY: this window, and this thread's own capture, if any; ending it drops the
+            // card.
+            unsafe {
+                ReleaseCapture();
+                InvalidateRect(window, std::ptr::null(), 0);
+            }
             if let Some((card, button)) = pressed {
                 emit(DesktopEvent::Pressed { card, button });
+            }
+            return 0;
+        }
+        WM_TIMER if wparam == ARMING_TIMER => {
+            // SAFETY: this window and its timer; painting decides whether the card is armed.
+            unsafe {
+                KillTimer(window, ARMING_TIMER);
+                InvalidateRect(window, std::ptr::null(), 1);
             }
             return 0;
         }
@@ -1135,7 +1434,10 @@ unsafe extern "system" fn card_procedure(
             }
             return 0;
         }
-        WM_DPICHANGED => {
+        // While the person drags the card to a monitor with another scale it keeps its size;
+        // letting go places it again.
+        WM_DPICHANGED if with_ui(|ui| ui.card.as_ref()?.grip).flatten().is_some() => return 0,
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
             place_card();
             return 0;
         }
@@ -1145,8 +1447,19 @@ unsafe extern "system" fn card_procedure(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// The stop item. It names the shortcut only when this process owns it, because otherwise the
+/// keys do nothing here; choosing the item works either way.
+fn stop_item(shortcut: bool) -> String {
+    let label = "Stop all agent work";
+    if shortcut {
+        format!("{label}\t{STOP_SHORTCUT}")
+    } else {
+        label.into()
+    }
+}
+
 fn show_menu(host: HWND) {
-    let Some(paused) = with_ui(|ui| ui.paused) else {
+    let Some((paused, shortcut)) = with_ui(|ui| (ui.paused, ui.shortcut)) else {
         return;
     };
     let tooltip = with_ui(|ui| ui.tooltip.clone()).unwrap_or_default();
@@ -1173,8 +1486,12 @@ fn show_menu(host: HWND) {
             "Pause agent"
         };
         AppendMenuW(menu, MF_STRING, MENU_PAUSE, wide(pause).as_ptr());
-        let stop = format!("Stop all agent work\t{STOP_SHORTCUT}");
-        AppendMenuW(menu, MF_STRING, MENU_STOP, wide(&stop).as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_STOP,
+            wide(&stop_item(shortcut)).as_ptr(),
+        );
         let mut point = POINT::default();
         GetCursorPos(&mut point);
         SetForegroundWindow(host);
@@ -1225,7 +1542,7 @@ unsafe extern "system" fn host_procedure(
     }
     if with_ui(|ui| ui.taskbar_created).is_some_and(|created| created != 0 && created == message) {
         // Explorer restarted: the notification area forgot the icon.
-        tray(NIM_ADD, None);
+        tray(NIM_ADD);
         return 0;
     }
     // SAFETY: default handling for this window's messages.
@@ -1275,6 +1592,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 let click = HookClick {
                     at: Instant::now(),
                     injected,
+                    point: info.pt,
                     over,
                 };
                 match message {
@@ -1302,11 +1620,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 )
             };
             let report = with_ui(|ui| {
-                if over != Over::Elsewhere
-                    || on_card(ui, info.pt)
-                    || panel::on_panel(ui, info.pt)
-                    || own_window(ui, target)
-                {
+                // The card is topmost, so its rectangle is enough. The permissions panel can lie
+                // behind another program, whose clicks are the person's: only a click that lands
+                // on the panel's own window is left out.
+                if on_card(ui, info.pt) || own_window(ui, target) {
                     false
                 } else {
                     report_activity(ui)
@@ -1345,10 +1662,173 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 mod tests {
     use super::*;
 
+    /// A card placed at (1000, 500) with two buttons side by side.
+    fn card(visible_since: Option<Instant>) -> Card {
+        let button = |left| RECT {
+            left,
+            top: 100,
+            right: left + 80,
+            bottom: 132,
+        };
+        Card {
+            id: 1,
+            heading: wide("Allow?"),
+            body: wide(""),
+            buttons: vec![wide("Approve once"), wide("Decline")],
+            waiting: 0,
+            button_rects: vec![button(100), button(200)],
+            body_rect: RECT::default(),
+            screen_rect: RECT {
+                left: 1000,
+                top: 500,
+                right: 1460,
+                bottom: 700,
+            },
+            body_height: 0,
+            scroll: 0,
+            visible_since,
+            pressed: None,
+            hover: None,
+            grip: None,
+        }
+    }
+    const APPROVE: POINT = POINT { x: 1140, y: 615 };
+    const REFUSE: POINT = POINT { x: 1240, y: 615 };
+
+    fn click(at: Instant, point: POINT) -> Option<HookClick> {
+        Some(HookClick {
+            at,
+            injected: false,
+            point,
+            over: Over::Card,
+        })
+    }
+
+    #[test]
+    fn a_press_counts_only_after_the_card_has_been_visible() {
+        let shown = Instant::now();
+        let ready = shown + ARMING_DELAY;
+
+        let mut waiting = card(Some(shown));
+        waiting.press(click(ready - Duration::from_millis(1), APPROVE));
+        // Releasing after the delay does not rescue a press made before it.
+        assert_eq!(waiting.release(click(ready, APPROVE)), None);
+
+        let mut armed = card(Some(shown));
+        armed.press(click(ready, APPROVE));
+        assert_eq!(armed.release(click(ready, APPROVE)), Some(0));
+
+        let mut unseen = card(None);
+        unseen.press(click(ready, APPROVE));
+        assert_eq!(unseen.release(click(ready, APPROVE)), None);
+
+        // A press made before this card replaced the previous one.
+        let mut replaced = card(Some(shown));
+        replaced.press(click(shown - Duration::from_millis(50), APPROVE));
+        assert_eq!(replaced.release(click(ready, APPROVE)), None);
+    }
+
+    #[test]
+    fn the_button_is_the_one_under_the_persons_click() {
+        let shown = Instant::now();
+        let ready = shown + ARMING_DELAY;
+        let mut card = card(Some(shown));
+        card.press(click(ready, REFUSE));
+        assert_eq!(card.release(click(ready, REFUSE)), Some(1));
+
+        // Pressed on one button, released on another, off the buttons or never seen.
+        for up in [
+            click(ready, APPROVE),
+            click(ready, POINT { x: 1010, y: 510 }),
+            None,
+        ] {
+            card.press(click(ready, REFUSE));
+            assert_eq!(card.release(up), None);
+        }
+        // A real click on the card's text presses nothing, nor does one outside the card.
+        for down in [POINT { x: 1010, y: 510 }, POINT { x: 140, y: 115 }] {
+            card.press(click(ready, down));
+            assert_eq!(card.release(click(ready, APPROVE)), None);
+        }
+    }
+
+    #[test]
+    fn a_press_off_the_buttons_drags_the_card() {
+        let shown = Instant::now();
+        let ready = shown + ARMING_DELAY;
+        let mut card = card(Some(shown));
+        card.press(click(ready, POINT { x: 1010, y: 510 }));
+        assert!(card.drag_to(POINT { x: 1010, y: 510 }).is_none());
+        let origin = card.drag_to(POINT { x: 710, y: 410 }).unwrap();
+        assert_eq!((origin.x, origin.y), (700, 400));
+        assert_eq!(
+            (card.screen_rect.right, card.screen_rect.bottom),
+            (1160, 600)
+        );
+        // Letting go answers nothing, even over a button.
+        assert_eq!(card.release(click(ready, POINT { x: 840, y: 515 })), None);
+        // The buttons moved with the card.
+        card.press(click(ready, POINT { x: 840, y: 515 }));
+        assert!(card.grip.is_none());
+        assert_eq!(
+            card.release(click(ready, POINT { x: 840, y: 515 })),
+            Some(0)
+        );
+
+        // A button never drags, also while it is disabled, and neither does a click the hook
+        // did not see or one outside the card.
+        card.visible_since = None;
+        for down in [
+            click(ready, POINT { x: 840, y: 515 }),
+            click(ready, POINT { x: 10, y: 10 }),
+            None,
+        ] {
+            card.press(down);
+            assert!(card.drag_to(POINT { x: 0, y: 0 }).is_none());
+        }
+    }
+
+    #[test]
+    fn cards_are_centered_and_stay_on_the_screen() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let size = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 200,
+        };
+        let at = |rect: RECT| (rect.left, rect.top, rect.right, rect.bottom);
+        assert_eq!(at(centered(size, work)), (-1160, 420, -760, 620));
+        let kept = moved(size, POINT { x: -1000, y: 10 });
+        assert_eq!(at(inside(kept, work)), at(kept));
+        for (x, y, fits) in [(-100, 1000, (-400, 840)), (-3000, -50, (-1920, 0))] {
+            let rect = inside(moved(size, POINT { x, y }), work);
+            assert_eq!((rect.left, rect.top), fits);
+        }
+        let tall = RECT {
+            bottom: 2000,
+            ..size
+        };
+        assert_eq!(centered(tall, work).top, 0);
+    }
+
     #[test]
     fn only_a_recent_person_click_on_the_card_counts() {
         let now = Instant::now();
-        let click = |at, injected, over| Some(HookClick { at, injected, over });
+        let real_click = |seen, on| real_click(seen, on).is_some();
+        let click = |at, injected, over| {
+            Some(HookClick {
+                at,
+                injected,
+                point: APPROVE,
+                over,
+            })
+        };
         assert!(real_click(click(now, false, Over::Card), Over::Card));
         assert!(real_click(click(now, false, Over::Panel), Over::Panel));
         assert!(!real_click(click(now, false, Over::Card), Over::Panel));
@@ -1371,10 +1851,8 @@ mod tests {
     }
 
     #[test]
-    fn client_points_keep_their_sign() {
-        let lparam = ((-5i16 as u16 as isize) << 16) | 12_isize;
-        let point = point_from(lparam);
-        assert_eq!((point.x, point.y), (12, -5));
+    fn rectangles_exclude_their_far_edges() {
+        let point = POINT { x: 12, y: -5 };
         let rect = RECT {
             left: 0,
             top: -10,
@@ -1383,6 +1861,12 @@ mod tests {
         };
         assert!(contains(&rect, point));
         assert!(!contains(&rect, POINT { x: 20, y: -5 }));
+    }
+
+    #[test]
+    fn the_menu_names_the_stop_shortcut_only_when_it_works() {
+        assert_eq!(stop_item(true), "Stop all agent work\tCtrl+Alt+Shift+S");
+        assert_eq!(stop_item(false), "Stop all agent work");
     }
 
     #[test]

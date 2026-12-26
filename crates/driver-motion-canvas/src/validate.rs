@@ -262,6 +262,12 @@ pub fn properties(node: &Node, theme: &Theme) -> Result<()> {
             "Invalid line dash",
         )?;
     }
+    semwright_motion_authoring::validate_pixel_effects(&p.pixel_effects)
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    ensure(
+        p.pixel_effects.is_empty() || !matches!(node.kind, NodeKind::Camera | NodeKind::Knot),
+        "Pixel effects require a drawable node",
+    )?;
     ensure(p.filters.len() <= 16, "Too many node filters")?;
     for filter in &p.filters {
         let valid = match filter.kind {
@@ -377,6 +383,7 @@ fn animated_value(
     kind: NodeKind,
     property: &AnimatedProperty,
     value: &AnimatedValue,
+    effects: &[PixelEffect],
     theme: &Theme,
 ) -> Result<()> {
     use AnimatedProperty::*;
@@ -441,6 +448,15 @@ fn animated_value(
             ensure(number(*v, -1e9, 1e9), "Counter exceeds bounds")
         }
         (Semantic(_), _) => unreachable!("handled above"),
+        (PixelEffect(target), AnimatedValue::Number(v)) => {
+            semwright_motion_authoring::validate_pixel_effect_animation(
+                effects,
+                &target.effect,
+                target.parameter,
+                *v,
+            )
+            .map_err(|e| Error::invalid(e.to_string()))
+        }
         _ => Err(Error::invalid("Animation value has the wrong type")),
     }
 }
@@ -464,11 +480,16 @@ fn property_key(property: &AnimatedProperty) -> &str {
         LetterSpacing => "letter_spacing",
         CameraZoom => "zoom",
         Semantic(name) => name,
+        PixelEffect(_) => "pixel_effects",
     }
 }
 fn conflicting(a: &AnimatedProperty, b: &AnimatedProperty) -> bool {
     use AnimatedProperty::*;
-    property_key(a) == property_key(b) && !matches!((a, b), (X, Y) | (Y, X))
+    match (a, b) {
+        (X, Y) | (Y, X) => false,
+        (PixelEffect(a), PixelEffect(b)) => a == b,
+        _ => property_key(a) == property_key(b),
+    }
 }
 pub fn animations(scene: &Scene, theme: &Theme) -> Result<()> {
     let mut intervals: Vec<(&Animation, u64, u64)> = Vec::new();
@@ -494,10 +515,16 @@ pub fn animations(scene: &Scene, theme: &Theme) -> Result<()> {
                 )?;
             }
         }
-        animated_value(node.kind, &animation.property, &animation.to, theme)?;
-        if let Some(v) = &animation.from {
-            animated_value(node.kind, &animation.property, v, theme)?;
+        let effects = &node.properties.pixel_effects;
+        for value in animation.from.iter().chain(std::iter::once(&animation.to)) {
+            animated_value(node.kind, &animation.property, value, effects, theme)?;
         }
+        match animation.easing {
+            Easing::CubicBezier(curve) => curve.validate(),
+            Easing::Spring(spring) => spring.validate(),
+            _ => Ok(()),
+        }
+        .map_err(|e| Error::invalid(e.to_string()))?;
         let (start, end) = animation_times(scene, animation)?;
         for (other, os, oe) in &intervals {
             ensure(
