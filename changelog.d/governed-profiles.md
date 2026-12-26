@@ -7,4 +7,4 @@
   after. Profiles cannot share a folder on disk, a document inside a governed folder is refused,
   and a plan with no changes cannot be adopted. `governed.propose` passes on the adapter's
   `not_observed` list, and `governed.apply` passes on `changed_on_save` when the saved file reads
-  differently. See [Governed code tools](docs/mcp-federation.md#governed-code-tools).
+  differently. See "Governed code tools" in `docs/mcp-federation.md`.
