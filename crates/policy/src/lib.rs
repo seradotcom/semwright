@@ -433,7 +433,7 @@ pub fn reject_reserved_arguments(args: &Value) -> Result<()> {
 }
 
 /// Opens the question about a Blender save that skips the check for work saved by others.
-const SAVE_OVER_NOTICE: &str = "This saves over the file even if someone else changed it. \
+pub const SAVE_OVER_NOTICE: &str = "This saves over the file even if someone else changed it. \
      Anything they saved there will be lost.";
 
 /// Select metadata suitable for the trusted operator, never the audit sink.
