@@ -2429,8 +2429,31 @@ impl Broker {
                         .await?
                 }
                 "governed.blender.adopt" => {
-                    if needs_confirmation {
+                    // The copies it makes are of files, so a part is asked about here. The tool
+                    // that proposes and the command that applies are asked about on their own.
+                    let part_question = self
+                        .part_question(
+                            &Context {
+                                session: session.into(),
+                                request_id: request_id.into(),
+                                cancellation: cancellation.child_token(),
+                            },
+                            descriptor,
+                            &request.args,
+                            &capability.metadata,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    if part_question.is_some() {
+                        audit.decision("require_confirmation");
+                    }
+                    if needs_confirmation || part_question.is_some() {
                         let summary = governed.adoption_summary(session, &request.args)?;
+                        let summary = match &part_question {
+                            Some(question) => format!("{question} {summary}"),
+                            None => summary,
+                        };
                         if let unattended::Question::Deferred(error) = self.runs()?.question(
                             session,
                             request_id,
@@ -2704,7 +2727,7 @@ impl Broker {
                 },
                 descriptor,
                 &request.args,
-                capability.metadata.app.as_deref(),
+                &capability.metadata,
                 reference.as_ref(),
                 selected_provider.as_deref(),
             )

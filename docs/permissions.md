@@ -667,10 +667,14 @@ Before a change of that application runs, the broker looks at what it reaches:
 - A change that stays in those places runs as the policy says.
 - A change that reaches anything else asks you first, and the question names it. No policy, project
   rule or session permission answers that question, and it cannot be remembered.
-- When the broker cannot tell, you are asked too. The same goes for changes made through the
-  application's window instead of its driver, and for typing, clicking or closing a window when
-  Semwright cannot name the program behind it, which on Linux and macOS is always the
-  case.
+- When the broker cannot tell, you are asked too. That is always the case for a change that does
+  not go through the driver of that application:
+  - the built-in `blender.*` commands, which work in the Blender you have open, and the
+    `governed.blender.*` ones;
+  - the application's window, and typing, clicking or closing a window when Semwright cannot name
+    the program behind it, which on Linux and macOS is always the case;
+  - an imported MCP tool or a plugin, whatever it is for, because nothing says which application
+    it is connected to. A tool that you reviewed as read-only does not ask.
 
 In Blender the driver answers, because it knows what else uses a material, a mesh or a parent, and
 the settings of the scene count as outside. What follows an object of the part, such as another
@@ -695,9 +699,14 @@ work. If the server cannot set the part, it runs nothing. `permissions.check` re
 as `unknown`, because what they reach is only known when they run.
 `driver.blender.semantic.outside` answers it for Blender without making the change.
 
+A part holds the session that has it and nothing else. Another client, a session without a part,
+or a program that the agent can run outside Semwright is not limited by it, so give every task that
+shares a document its own part.
+
 A part is about what a change reaches in the document. It does not limit which files the task reads
-or writes; the filesystem roots and the driver workspaces do that. Reading the whole document stays
-allowed.
+or writes; the filesystem roots and the driver workspaces do that, and
+[replacing a file](#replacing-a-file-that-already-exists) has its own question. Reading the whole
+document stays allowed.
 
 ## Cross-root artifact transfer
 
