@@ -14,6 +14,8 @@ from .validation import CommandError, ensure_nodes, validate
 from .export_scope import inspect_export_closure
 
 SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
+# What Python must not release while Blender runs.
+KEPT = []
 
 
 def canonical_existing(path):
@@ -552,10 +554,29 @@ class Commands:
             return answer
         raise CommandError("Unsupported", "Unimplemented host command")
 
+    def _save_as_it_is(self, **arguments):
+        """Save without working the scene out. Every operator called from Python does that first, and
+        again at the end, for the view layer in use. A scene can be too heavy for it: Blender closes
+        and takes the unsaved work along. Where there is a window, it has shown the scene already."""
+        if not getattr(self.bpy.app, "background", False):
+            return self.bpy.ops.wm.save_as_mainfile(**arguments)
+        import _bpy
+        if hasattr(_bpy.ops, "call"):
+            return _bpy.ops.call("wm.save_as_mainfile", arguments)
+        # Since Blender 5.1 it is part of the call itself. So the call gets the view layer of an
+        # empty scene, which belongs to no document.
+        holder = self.bpy.data.temp_data()
+        with holder as apart:
+            # Before 5.2.6, Blender hands this out without counting the reference.
+            KEPT.append((holder, apart))
+            scene = apart.scenes.new("Semwright")
+            with self.bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+                return self.bpy.ops.wm.save_as_mainfile(**arguments)
+
     def write_copy(self, path):
         """Write the scene to a file of our own. The open document keeps its name and its file."""
         try:
-            result = self.bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False, copy=True)
+            result = self._save_as_it_is(filepath=path, check_existing=False, copy=True)
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "Save did not finish")
             os.chmod(path, 0o600)
