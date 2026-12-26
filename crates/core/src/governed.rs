@@ -862,6 +862,7 @@ impl GovernedController {
         )
         .await?;
         // Reading the real file back proves the adopted bytes are what persisted.
+        let suffix = &profile.document_suffix;
         let readback = format!("{}/adopted-{}{suffix}", plan.directory, unique_id());
         let verified = match self
             .handoff(
