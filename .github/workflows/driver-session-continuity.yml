@@ -1,4 +1,5 @@
 name: Driver session continuity
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 
 defaults:
   run:
@@ -7,6 +8,7 @@ defaults:
 on:
   workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/driver-sdk/**"
       - "crates/driver-host/**"
@@ -35,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: driver-session-continuity-${{ github.ref }}-${{ github.event_name }}
+  group: driver-session-continuity-${{ github.ref }}-${{ github.event_name }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 
 env:
@@ -45,7 +47,7 @@ env:
 
 jobs:
   contract-and-bridges:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     name: SDK + Figma + Godot continuity
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -76,7 +78,7 @@ jobs:
           cargo clippy --locked -p semwright-driver-godot --all-targets --all-features -- -D warnings
 
   figma-plugin:
-    if: ${{ !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
+    if: ${{ github.event.pull_request.draft != true && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     name: Figma trusted-resume plugin
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -100,7 +102,7 @@ jobs:
 
   host-loss:
     needs: [contract-and-bridges]
-    if: ${{ always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     name: Driver Host transport-loss wakeup
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -142,7 +144,7 @@ jobs:
 
   obs-fault-injection:
     needs: [figma-plugin]
-    if: ${{ always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     name: OBS reconnect fault injection
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -175,7 +177,7 @@ jobs:
 
   stdio-driver-regression:
     needs: [host-loss]
-    if: ${{ always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     name: Process-backed stdio driver regression
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -230,7 +232,7 @@ jobs:
 
   continuity-fuzz:
     needs: [obs-fault-injection]
-    if: ${{ always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
+    if: ${{ github.event.pull_request.draft != true && (always() && !cancelled() && (!(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')))) }}
     name: Continuity protocol fuzz smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 20

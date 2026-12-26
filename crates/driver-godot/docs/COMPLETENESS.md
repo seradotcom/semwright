@@ -6,7 +6,7 @@ Completeness is measured against a curated semantic-computer-I/O boundary, not a
 one-to-one mirror of every Godot ClassDB method. Arbitrary `Object.call`, arbitrary GDScript
 execution, shell access and unrestricted server APIs are deliberately outside the boundary.
 
-The certified runtime target for this closeout is **Godot 4.7.2-stable on Linux x86_64**.
+The certified runtime target for this closeout is **Godot 4.7.2-stable and 4.8-stable on Linux x86_64**.
 macOS, Windows and Linux ARM64 require their own real-editor acceptance before they can inherit
 that certification.
 
@@ -67,7 +67,7 @@ The certified path includes:
 - digest-pinned secondary tools staged by Driver Host as sealed executable payloads;
 - Driver Package v2 companion artifacts with explicit paths, digests, size budgets and no
   automatic Godot-project activation;
-- real Godot 4.7.2 editor acceptance, save/reload, runtime, export, cancellation and artifact
+- real Godot 4.7.2 and 4.8 editor acceptance, save/reload, runtime, export, cancellation and artifact
   verification.
 
 ## Deliberate exclusions

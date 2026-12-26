@@ -222,7 +222,7 @@ pub enum Plan {
     },
 }
 
-fn read_existing(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_existing(path: &Path) -> Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             Err(Error::new(

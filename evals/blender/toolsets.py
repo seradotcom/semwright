@@ -20,11 +20,17 @@ from harness.schema import SchemaError, validate
 HERE = Path(__file__).resolve().parent
 SEMWRIGHT_CATALOG = HERE / "semwright-tools.json"
 PREFIX = "driver.blender."
-# Kept in step with `shared_data_conflict` in crates/driver-blender/src/main.rs.
+# Kept in step with `SharedDataHint` in crates/types/src/shared_data.rs.
 SHARED_HINTS = {
-    "copy": "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them.",
-    "object_data": "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them.",
-    "slot_link": "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them.",
+    "copy": "To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them.",
+    "object_data": "To change one Object only, give it its own copy with driver.blender.semantic.relation.single_user on the Object and property 'data', or pass allow_shared: true to change all of them.",
+    "slot_link": "To give one Object its own material, call driver.blender.semantic.relation.single_user on this slot and property 'material', or set the slot's link to 'OBJECT' first. Pass allow_shared: true to change all of them.",
+}
+# Kept in step with `FileRefusal` in crates/types/src/file_refusal.rs.
+FILE_REFUSALS = {
+    "changed_on_disk": "Nothing was saved: the file changed on disk after this session last read it, so saving would erase someone else's work. Tell the user. Save under a new name with file.save_new, or open the file again and repeat the changes on it. Use file.save with replace: true only if the user agrees to lose what is on disk",
+    "not_opened": "Nothing was saved: a file with this name already exists and it is not the one open in this session. Choose a new name, or open that file first. Use file.save with replace: true only if the user agrees to lose what is on disk",
+    "exists": "Nothing was changed: there is already a file with this name, and this command does not replace files it did not make. Choose a new name",
 }
 MAX_RESULT = 24_000
 
@@ -64,7 +70,12 @@ def plain_tools() -> list[Tool]:
 
 
 def tools_for(arm: str) -> list[Tool]:
-    return {"semwright": semwright_tools, "plain": plain_tools}[arm]()
+    return {"semwright": semwright_tools, "semwright-broker": semwright_tools, "plain": plain_tools}[arm]()
+
+
+# The driver's fixed texts (crates/driver-blender/src/main.rs); a test keeps them equal.
+REJECTED_MESSAGE = "Blender rejected the typed operation"
+STALE_MESSAGE = "A reference or plan in this call is out of date because the Blender file changed after it was read. Look it up again and use the new one"
 
 
 def shared_message(detail: dict) -> str:
@@ -92,17 +103,27 @@ def invoke(arm_process, tool: Tool, args: dict) -> ToolOutcome:
             return ToolOutcome(_clip(data), "error")
         return ToolOutcome(_clip(data), "ok")
     failure = reply.get("error") or {}
+    if reply.get("via_broker"):
+        # The broker's error is what an MCP client sees: its code and message, verbatim. A
+        # shared-data refusal carries the driver's sentence and the affected objects as candidates.
+        error = {"code": failure.get("code", "BackendFailed"), "message": failure.get("message", "")}
+        if failure.get("candidates"):
+            error["candidates"] = failure["candidates"]
+        shared = error["code"] == "Conflict" and " is shared by " in error["message"]
+        return ToolOutcome(_clip({"error": error}), "refused_shared" if shared else "error")
     if tool.command.startswith(PREFIX):
         if isinstance(failure.get("shared"), dict):
             message = shared_message(failure["shared"])
             return ToolOutcome(_clip({"error": {"code": "Conflict", "message": message, "candidates": failure["shared"]["objects"]}}), "refused_shared")
-        return ToolOutcome(_clip({"error": {"code": failure.get("code", "BackendFailed"), "message": "Blender rejected the typed operation"}}), "error")
+        if failure.get("file") in FILE_REFUSALS:
+            return ToolOutcome(_clip({"error": {"code": "Conflict", "message": FILE_REFUSALS[failure["file"]]}}), "error")
+        return ToolOutcome(_clip({"error": {"code": failure.get("code", "BackendFailed"), "message": STALE_MESSAGE if failure.get("code") == "StaleReference" else REJECTED_MESSAGE}}), "error")
     return ToolOutcome(_clip({"error": failure}), "error")
 
 
 def save(arm: str, arm_process, path: str) -> dict:
     """Save the open file after the conversation; the harness does this, never the model."""
-    command = "driver.blender.file.save" if arm == "semwright" else "plain.save"
+    command = "driver.blender.file.save" if arm.startswith("semwright") else "plain.save"
     reply = arm_process.call(command, {"path": path})
     if not reply.get("ok"):
         raise RuntimeError(f"saving the result failed: {reply.get('error')}")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import stat
 from pathlib import Path
@@ -70,7 +71,26 @@ EXECUTABLE_IDENTIFIERS = {
 }
 SENSITIVE_RELATIONS = {"driver", "drivers", "library", "script", "text"}
 RUNTIME_RELATIONS = {"id_data", "original", "override_library", "library_weak_reference", "user"}
+# Flags of every datablock that only exist while Blender runs. They are not saved, so they would
+# differ between a file and its reload. Setting `is_runtime_data` also leaves the datablock itself
+# out of the saved file: its users lose it, and Blender can crash when the file is opened.
+VOLATILE_IDENTIFIERS = {"tag", "is_runtime_data", "use_extra_user"}
+# How an attribute's values are laid out in memory, not what they are: Blender 5 changes it from
+# SINGLE to ARRAY when the attribute is read. The values themselves are hashed.
+VOLATILE_IDENTIFIERS |= {"storage_type"}
 DOMAIN_SPECIFIC_POINTERS = {("Object", "data")}
+# How Blender puts meshes and curves together. Blender trusts these numbers: one that does not fit
+# makes it read memory that is not the geometry, and a file saved like that can close Blender when
+# it is opened. The geometry commands write them as a whole and check them.
+GEOMETRY_STRUCTURE = {
+    ("MeshEdge", "vertices"), ("MeshLoop", "edge_index"), ("MeshLoop", "vertex_index"),
+    ("MeshPolygon", "loop_start"), ("MeshPolygon", "loop_total"), ("MeshPolygon", "vertices"),
+}
+GEOMETRY_STRUCTURE_ATTRIBUTES = {".corner_edge", ".corner_vert", ".edge_verts", "curve_type"}
+# Numbers of curves that Blender uses without checking them, with the first and the last that it can
+# use. Any other can close Blender when the curves are drawn or saved.
+CURVE_ATTRIBUTE_LIMITS = {"knots_mode": (0, 3), "nurbs_order": (1, 64), "resolution": (1, 1024)}
+GEOMETRY_STRUCTURE_RELATIONS = {"curve_offset_data", "curve_offsets"}
 UNCOPYABLE_ROOTS = {
     "objects": "Object copies need collection membership; use driver.blender.semantic.object.create",
     "scenes": "Scene copies need dedicated scene semantics",
@@ -137,6 +157,8 @@ def _property_status(prop):
         return "unsupported_by_design", "Executable/external relation requires a dedicated trusted domain"
     if identifier.casefold() in RUNTIME_RELATIONS:
         return "runtime_owned", "Runtime/back-reference relation is not persistent authoring state"
+    if identifier in VOLATILE_IDENTIFIERS:
+        return "runtime_owned", "Blender does not save this flag; it only exists while Blender runs"
     if ptype in {"POINTER", "COLLECTION"}:
         return "relation", "Pointer/collection identity requires a typed domain relation"
     if bool(getattr(prop, "is_readonly", False)):
@@ -421,11 +443,28 @@ class SemanticError(Exception):
         self.code = code
 
 
+def canonical_existing(path):
+    """Canonical form of an existing path.
+
+    Inside the Windows AppContainer sandbox the final-path query behind ``resolve`` needs the
+    mount manager, which is denied. The Host already hands over canonical grant paths, so there
+    the path itself is accepted when it exists and is not a reparse point.
+    """
+    try:
+        return path.resolve(strict=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+    if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError("path is a reparse point")
+    return path
+
+
 class SemanticStore:
     def __init__(self, bpy, workspace):
         self.bpy = bpy
         self.workspace = Path(workspace)
-        if not self.workspace.is_absolute() or self.workspace == Path("/") or self.workspace.resolve(strict=True) != self.workspace:
+        if not self.workspace.is_absolute() or self.workspace == Path("/") or canonical_existing(self.workspace) != self.workspace:
             raise ValueError("Blender semantic workspace must be canonical and absolute")
         self.generation = 1
 
@@ -733,6 +772,7 @@ class SemanticStore:
             if existing is not None and existing is not item:
                 raise SemanticError("Conflict", "Datablock name already exists; implicit suffixing is forbidden")
         old_name = str(getattr(item, "name", ""))
+        _require_free_attribute_name(path, old_name, new_name)
         try:
             item.name = new_name
         except Exception as error:
@@ -844,16 +884,29 @@ class SemanticStore:
         path = self.workspace.joinpath(*parts)
         if path.suffix.casefold() not in extensions:
             raise SemanticError("Unsupported", "Asset extension is outside the allowlist for this Blender datablock")
+        # canonical_existing does not follow links inside the Windows sandbox, so every parent
+        # below the workspace is checked here: a directory link would otherwise lead outside it.
+        current = self.workspace
+        for segment in parts[:-1]:
+            current = current / segment
+            try:
+                parent = current.lstat()
+            except FileNotFoundError as error:
+                raise SemanticError("NotFound", "Asset file does not exist") from error
+            if (not stat.S_ISDIR(parent.st_mode)
+                    or getattr(parent, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise SemanticError("PolicyDenied", "Directory links are not allowed in asset paths")
         try:
             metadata = path.lstat()
         except FileNotFoundError as error:
             raise SemanticError("NotFound", "Asset file does not exist") from error
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_ISLNK(metadata.st_mode):
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_ISLNK(metadata.st_mode)
+                or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise SemanticError("PolicyDenied", "Asset must be a single-link regular file")
         if metadata.st_size > 512 * 1024 * 1024:
             raise SemanticError("PolicyDenied", "Asset exceeds the 512 MiB semantic import ceiling")
         try:
-            resolved = path.resolve(strict=True)
+            resolved = canonical_existing(path)
             resolved.relative_to(self.workspace)
         except Exception as error:
             raise SemanticError("PolicyDenied", "Asset escaped the workspace root") from error
@@ -1145,6 +1198,79 @@ class SemanticStore:
             "changed": True,
             "generation": self.generation,
         }
+
+    def _root_of(self, datablock):
+        for root in ROOTS:
+            collection = getattr(self.bpy.data, root, None)
+            if collection is not None and collection.get(getattr(datablock, "name", "")) == datablock:
+                return root
+        raise SemanticError("Unsupported", "Datablock is outside the semantic RNA roots")
+
+    def relation_single_user(self, reference, property_id, name, allow_shared=False):
+        """Give one user its own copy of the datablock it points to (Blender's Make Single User).
+
+        The other users keep the original. The user is whatever holds the pointer: an Object
+        (`data`), a material slot (`material`), a group node (`node_tree`) or animation data
+        (`action`).
+        """
+        root, owner_name, path, item = self._resolve(reference)
+        rna = getattr(item, "bl_rna", None)
+        prop = rna.properties.get(property_id) if rna is not None else None
+        if prop is None:
+            raise SemanticError("NotFound", "RNA pointer property does not exist")
+        status, reason = _property_status(prop)
+        if status != "relation" or str(getattr(prop, "type", "")) != "POINTER" or bool(getattr(prop, "is_readonly", False)):
+            raise SemanticError("Unsupported", reason or "RNA pointer is not generically mutable")
+        source = getattr(item, property_id)
+        if not _is_id(source) or source.is_embedded_data:
+            raise SemanticError("InvalidArgument", "The property does not point to a datablock that can be copied")
+        if not isinstance(allow_shared, bool):
+            raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
+        source_root = self._root_of(source)
+        # A material slot can hold its material itself, so a slot of Object data that other Objects
+        # share, or that belongs to another .blend file, needs no change to that data. Any other
+        # pointer inside shared data would change all of its users.
+        slot_type = getattr(self.bpy.types, "MaterialSlot", None)
+        shared_slot = linked_slot = False
+        if property_id == "material" and slot_type is not None and isinstance(item, slot_type) and item.link == "DATA":
+            data = item.id_data.data
+            shared_slot = data.users - int(bool(data.use_fake_user)) > 1
+            linked_slot = data.library is not None
+        move_slot = shared_slot or linked_slot
+        if not allow_shared and not move_slot:
+            _require_unshared(self, reference, property_id)
+        if not shared_slot and source.users - int(bool(source.use_fake_user)) < 2:
+            return {"ref": self._ref(source_root, source.name), "root": source_root, "name": _text(source.name, MAX_NAME), "rna_type": _text(source.bl_rna.identifier, 256), "copied": False, "generation": self.generation}
+        action_slot = getattr(item, "action_slot", None) if property_id == "action" else None
+        slot = getattr(action_slot, "identifier", None)
+        held = None  # what a DATA-linked slot holds for the Object itself, normally unseen
+        copy = self.datablock_copy(self._ref(source_root, source.name), name)
+        copied = self._root(source_root).get(copy["name"])
+        try:
+            if move_slot:
+                item.link = "OBJECT"
+                held = item.material
+            setattr(item, property_id, copied)
+            if slot is not None and getattr(item.action_slot, "identifier", None) != slot:
+                item.action_slot = next(entry for entry in copied.slots if entry.identifier == slot)
+            if getattr(item, property_id) != copied:
+                raise RuntimeError("Blender did not keep the assignment")
+        except Exception as error:
+            try:
+                if move_slot:
+                    if item.link == "OBJECT":
+                        item.material = held
+                        item.link = "DATA"
+                else:
+                    setattr(item, property_id, source)
+                    if action_slot is not None:
+                        item.action_slot = action_slot
+                self._root(source_root).remove(copied)
+            except Exception:
+                raise SemanticError("BackendFailed", "Blender rejected the copy and the previous state could not be restored") from error
+            raise SemanticError("InvalidArgument", "Blender rejected the copied datablock for this property") from error
+        self.changed()
+        return {"ref": self._ref(source_root, copy["name"]), "root": source_root, "name": copy["name"], "rna_type": copy["rna_type"], "copied": True, "generation": self.generation}
 
     def _require_object(self, reference):
         root, name, path, item = self._resolve(reference)
@@ -3255,6 +3381,7 @@ class SemanticStore:
         return {"ref": self._ref(root, name, path), "property": property_id, "value": value, "descriptor": _property_descriptor(prop, owner_identifier, item, self.bpy)}
 
     def property_set(self, reference, property_id, value):
+        _require_not_geometry_structure(self, reference, property_id, value)
         root, name, path, item = self._resolve(reference)
         rna = getattr(item, "bl_rna", None)
         prop = rna.properties.get(property_id) if rna is not None else None
@@ -3274,6 +3401,7 @@ class SemanticStore:
         return {"ref": self._ref(root, name, path), "property": property_id, "value": _serialize(getattr(item, property_id), prop), "changed": True, "generation": self.generation}
 
     def property_reset(self, reference, property_id):
+        _require_not_geometry_structure(self, reference, property_id, 0)
         root, name, path, item = self._resolve(reference)
         rna = getattr(item, "bl_rna", None)
         prop = rna.properties.get(property_id) if rna is not None else None
@@ -3298,17 +3426,48 @@ class SemanticStore:
 #   values    - generically managed scalar properties (the `semantic.property.set` vocabulary);
 #   relations - top-level pointers/collections whose targets are persistent IDs;
 #   content   - everything else reachable through bounded RNA traversal (nested structs, geometry,
-#               node trees, path-bearing strings). Content has no generic typed mutation.
+#               node trees, path-bearing strings, custom properties). Content has no generic
+#               typed mutation.
 # Read-only scalars are excluded: they are derived or session-local (user counts, session ids)
 # and would otherwise report effects that no script produced.
+#
+# A snapshot never claims more than it read. Every read that fails, every value it cannot
+# represent and every budget it reaches marks the snapshot incomplete and names the gap, so a plan
+# built on it can say what it could not see instead of looking complete.
 
-STATE_SCHEMA = "blender-semantic-state/v1"
+STATE_SCHEMA = "blender-semantic-state/v2"
 STATE_MAX_IDS = 1024
 STATE_MAX_DETAILS = 8
 STATE_MAX_DEPTH = 8
 STATE_MAX_NODES = 200_000
 STATE_MAX_COLLECTION_ITEMS = 4096
 STATE_MAX_GEOMETRY = 4_000_000
+# Bytes of one packed file hashed in a snapshot; a larger one is a gap.
+STATE_MAX_PACKED_BYTES = 64 * 1024 * 1024
+# Vertices whose group weights are read one by one through RNA, which has no bulk read for them.
+STATE_MAX_WEIGHTED_VERTICES = 1_000_000
+STATE_MAX_ARRAY = 4096
+STATE_MAX_PROPERTIES = 1024
+STATE_MAX_IDPROP_ITEMS = 65_536
+STATE_MAX_TEXT_BYTES = 16 * 1024 * 1024
+# Gaps named in one snapshot; the snapshot is incomplete whatever the count.
+STATE_MAX_GAPS = 16
+STATE_MAX_GAP_TEXT = 256
+
+# Read for change detection only. Their datablocks never become typed operations: texts hold code,
+# so a change to one is always left for the owner to judge.
+STATE_CONTENT_ROOTS = {"texts": "Text"}
+# Data the snapshot leaves out on purpose: user interface layout, and the libraries that linked
+# data comes from (linked data is never an effect target). Any other non-empty root of
+# `bpy.data` that the snapshot does not read is a gap.
+STATE_UNREAD_ROOTS = {"libraries", "screens", "window_managers", "workspaces"}
+# Views over the roots above, not data of their own (Blender 5 lists every ID in `all_ids`).
+STATE_UNREAD_ROOTS |= {"all_ids"}
+# Editor cursor and per-line structs of a text; its body is hashed as one string instead.
+TEXT_EDITOR_PROPERTIES = {
+    "lines", "current_line", "select_end_line", "current_character", "select_end_character",
+    "current_line_index", "select_end_line_index",
+}
 
 ID_TYPE_ROOTS = {
     "ACTION": "actions", "ARMATURE": "armatures", "BRUSH": "brushes", "CACHEFILE": "cache_files",
@@ -3332,17 +3491,25 @@ DERIVED_VALUES = {
     ("Object", "matrix_local"),
     ("Object", "matrix_basis"),
     ("Object", "dimensions"),
+    # Pose matrices follow the bone's location, rotation and scale and its constraints.
+    ("PoseBone", "matrix"),
+    ("PoseBone", "matrix_basis"),
 }
-
-# Runtime-only flags that are not saved and would differ between a file and its reload.
-VOLATILE_IDENTIFIERS = {"tag", "is_runtime_data"}
 
 # Reading these loads external payloads or evaluated runtime state rather than authored data.
 SKIPPED_PROPERTIES = {("Image", "pixels")}
+# The inverse of each bone's parent pointer, which is read: following it walks the whole chain
+# again from every bone and runs out of depth on any real rig.
+SKIPPED_PROPERTIES |= {("Bone", "children")}
 SKIPPED_STRUCTS = {"Depsgraph", "DepsgraphObjectInstance", "DepsgraphUpdate", "WindowManager", "Window", "Screen", "Area", "Region", "Space", "WorkSpace"}
+# Preview thumbnails are rendered from the datablock, not authored, and Blender regenerates them.
+SKIPPED_STRUCTS |= {"ImagePreview"}
 
 # Mesh element collections are hashed through foreach_get instead of per-element RNA walks.
 MESH_GEOMETRY = {"vertices", "edges", "loops", "polygons", "loop_triangles", "loop_triangle_polygons", "attributes", "uv_layers", "color_attributes", "vertex_normals", "polygon_normals", "corner_normals", "normals_domain"}
+# Blender 4 points at two of the UV layers above for texture painting; their data is already
+# hashed with the layers, and the choice is kept in uv_layer_clone_index and uv_layer_stencil_index.
+MESH_GEOMETRY |= {"uv_layer_clone", "uv_layer_stencil"}
 
 
 def _is_id(value):
@@ -3413,6 +3580,18 @@ class _Hasher:
         return self._digest.hexdigest()
 
 
+class _Gaps:
+    """What one snapshot could not read, in order, without repeats and within a fixed bound."""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, text):
+        text = text.replace("\x00", "")[:STATE_MAX_GAP_TEXT]
+        if text not in self.items and len(self.items) < STATE_MAX_GAPS:
+            self.items.append(text)
+
+
 class _Walk:
     """Bounded deterministic RNA traversal for content digests.
 
@@ -3420,20 +3599,36 @@ class _Walk:
     states in different files produce equal digests.
     """
 
-    def __init__(self):
+    def __init__(self, label="", gaps=None):
         self.nodes = 0
         self.complete = True
         self.seen = {}
+        self.label = label
+        self.gaps = gaps if gaps is not None else _Gaps()
+        self.exhausted = False
+
+    def gap(self, kind, path="", count=None):
+        """Record what was not read; the datablock is then incomplete."""
+        self.complete = False
+        where = f"{self.label}.{path}" if path else self.label
+        suffix = f" ({count})" if count is not None else ""
+        self.gaps.add(f"{kind} at {where}{suffix}")
 
     def spend(self, count=1):
         self.nodes += count
         if self.nodes > STATE_MAX_NODES:
-            self.complete = False
+            if not self.exhausted:
+                self.exhausted = True
+                self.gap("node_budget", "", STATE_MAX_NODES)
             return False
         return True
 
     def struct(self, hasher, value, path, depth):
         if not self.spend():
+            return
+        if value is None:
+            # An empty slot (such as an unused texture slot) is a value that was read.
+            hasher.add(["null", path])
             return
         key = None
         pointer = getattr(value, "as_pointer", None)
@@ -3450,15 +3645,20 @@ class _Walk:
         rna = getattr(value, "bl_rna", None)
         if rna is None:
             hasher.add(["opaque-struct", path])
+            self.gap("unreadable_struct", path)
             return
         if str(getattr(rna, "identifier", "")) in SKIPPED_STRUCTS:
             return
         hasher.add(["struct", path, _text(getattr(rna, "identifier", ""), 256)])
         if depth >= STATE_MAX_DEPTH:
-            self.complete = False
+            self.gap("depth", path, STATE_MAX_DEPTH)
             return
-        for prop in list(rna.properties)[:1024]:
+        properties = list(rna.properties)
+        if len(properties) > STATE_MAX_PROPERTIES:
+            self.gap("property_count", path, len(properties))
+        for prop in properties[:STATE_MAX_PROPERTIES]:
             self.prop(hasher, value, prop, path, depth, top_level=False)
+        _custom_properties(hasher, value, rna, path, self)
 
     def prop(self, hasher, owner, prop, path, depth, top_level):
         identifier = str(getattr(prop, "identifier", ""))
@@ -3468,11 +3668,12 @@ class _Walk:
         if (owner_rna, identifier) in SKIPPED_PROPERTIES:
             return
         ptype = str(getattr(prop, "type", ""))
-        child = f"{path}.{identifier}"
+        child = f"{path}.{identifier}" if path else identifier
         try:
             value = getattr(owner, identifier)
         except Exception:
             hasher.add(["unreadable", child])
+            self.gap("unreadable", child)
             return
         if ptype in {"BOOLEAN", "INT", "FLOAT", "ENUM", "STRING"}:
             if bool(getattr(prop, "is_readonly", False)):
@@ -3480,9 +3681,10 @@ class _Walk:
             if top_level and _value_property(owner, prop):
                 return
             try:
-                hasher.add(["value", child, _content_value(value, prop)])
+                hasher.add(["value", child, _portable(value, prop)])
             except Exception:
                 hasher.add(["unrepresentable", child])
+                self.gap("unrepresentable", child)
             return
         if ptype == "POINTER":
             if value is None:
@@ -3501,9 +3703,13 @@ class _Walk:
                 items = list(value)
             except Exception:
                 hasher.add(["unreadable", child])
+                self.gap("unreadable", child)
                 return
-            if len(items) > STATE_MAX_COLLECTION_ITEMS or not self.spend(len(items)):
-                self.complete = False
+            if len(items) > STATE_MAX_COLLECTION_ITEMS:
+                hasher.add(["truncated", child, len(items)])
+                self.gap("collection_items", child, len(items))
+                return
+            if not self.spend(len(items)):
                 hasher.add(["truncated", child, len(items)])
                 return
             hasher.add(["collection", child, len(items)])
@@ -3518,16 +3724,133 @@ class _Walk:
                     self.struct(hasher, item, f"{child}[{index}]", depth + 1)
 
 
-def _content_value(value, prop):
+def _flatten(value):
+    """Items of an RNA array in order; matrices and other multi-dimensional arrays are flattened."""
+    out = []
+    for item in value:
+        if isinstance(item, str) or not hasattr(item, "__len__"):
+            out.append(item)
+        else:
+            out.extend(_flatten(item))
+    return out
+
+
+def _portable_scalar(value, ptype):
+    # Digests need every value, including those a typed operation cannot carry: whole strings, and
+    # non-finite floats as text, since JSON has no form for them.
+    if ptype == "BOOLEAN":
+        return bool(value)
+    if ptype == "INT":
+        return int(value)
+    if ptype == "FLOAT":
+        number = float(value)
+        return number if math.isfinite(number) else ["float", repr(number)]
+    if ptype in {"ENUM", "STRING"}:
+        return str(value or "")
+    raise ValueError("unsupported RNA value kind")
+
+
+def _portable(value, prop):
+    """Lossless form of an RNA scalar or array, for digests only."""
     length = int(getattr(prop, "array_length", 0) or 0)
     ptype = str(getattr(prop, "type", ""))
     if length:
-        if length > 4096:
+        if length > STATE_MAX_ARRAY:
             raise ValueError("array too large")
-        return [_serialize_scalar(item, ptype) for item in list(value)[:length]]
+        items = _flatten(value)
+        if len(items) != length:
+            raise ValueError("array shape differs from its declared length")
+        return [_portable_scalar(item, ptype) for item in items]
     if ptype == "ENUM" and isinstance(value, (set, frozenset)):
-        return sorted(_text(item, 256) for item in value)
-    return _serialize_scalar(value, ptype)
+        return sorted(str(item) for item in value)
+    return _portable_scalar(value, ptype)
+
+
+def _idprop_value(value, walk, path, budget):
+    """Canonical form of an ID property value; nested groups and arrays are expanded."""
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise OverflowError("custom property budget")
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", value]
+    if isinstance(value, float):
+        return ["float", value if math.isfinite(value) else repr(value)]
+    if isinstance(value, str):
+        return ["str", value]
+    if isinstance(value, (bytes, bytearray)):
+        import hashlib
+
+        return ["bytes", len(value), hashlib.sha256(bytes(value)).hexdigest()]
+    if _is_id(value):
+        return ["id", _id_target(value)]
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict) or hasattr(value, "keys"):
+        keys = sorted(str(key) for key in value.keys())
+        return ["group", [[key, _idprop_value(value[key], walk, f"{path}.{key}", budget)] for key in keys]]
+    to_list = getattr(value, "to_list", None)
+    if callable(to_list):
+        value = to_list()
+    if isinstance(value, (list, tuple)):
+        return ["list", [_idprop_value(item, walk, path, budget) for item in value]]
+    raise ValueError("unsupported custom property value")
+
+
+def _python_properties_share_custom_storage():
+    try:
+        import bpy
+
+        return tuple(bpy.app.version[:2]) < (5, 0)
+    except Exception:
+        # Outside Blender, or a version that cannot be read: skipping the key is the reading that
+        # was used before, and the RNA property that holds the value is still hashed.
+        return True
+
+
+def _custom_properties(hasher, owner, rna, path, walk):
+    """Hash custom (ID) properties, which RNA does not list.
+
+    Keys that a registered RNA property already reads are skipped: that property is hashed with
+    the rest of the struct, and Blender creates its storage lazily, so it is not stable here.
+    """
+    keys = getattr(owner, "keys", None)
+    if not callable(keys):
+        return
+    try:
+        names = sorted(str(key) for key in keys())
+    except TypeError:
+        # This struct type cannot hold custom properties.
+        return
+    except Exception:
+        hasher.add(["unreadable", f"{path}[custom]"])
+        walk.gap("unreadable_custom_properties", path)
+        return
+    # A key named like one of Blender's own properties (obj["location"]) is a separate value and is
+    # read. Before Blender 5.0 a property registered from Python kept its value under its own name
+    # among the custom ones, so that key is the RNA property's storage and is skipped. Since 5.0
+    # that storage is apart, and a key of the same name (scene["cycles"]) is a separate value too.
+    registered = set()
+    if _python_properties_share_custom_storage():
+        registered = {
+            str(getattr(prop, "identifier", ""))
+            for prop in getattr(rna, "properties", ())
+            if getattr(prop, "is_runtime", False)
+        }
+    names = [name for name in names if name not in registered]
+    if not names:
+        return
+    budget = [STATE_MAX_IDPROP_ITEMS]
+    for name in names:
+        try:
+            hasher.add(["custom", path, name, _idprop_value(owner[name], walk, f"{path}[{name}]", budget)])
+        except OverflowError:
+            hasher.add(["truncated", f"{path}[custom]"])
+            walk.gap("custom_property_items", path, STATE_MAX_IDPROP_ITEMS)
+            return
+        except Exception:
+            hasher.add(["unrepresentable", f"{path}[{name}]"])
+            walk.gap("unrepresentable_custom_property", f"{path}[{name}]")
 
 
 def _mesh_geometry(hasher, mesh, walk):
@@ -3536,14 +3859,15 @@ def _mesh_geometry(hasher, mesh, walk):
 
     def bulk(collection, field, count, typecode, label):
         if count > STATE_MAX_GEOMETRY:
-            walk.complete = False
             hasher.add(["truncated", label, count])
+            walk.gap("geometry_elements", label, count)
             return
         buffer = array.array(typecode, bytes(array.array(typecode).itemsize * count))
         try:
             collection.foreach_get(field, buffer)
         except Exception:
             hasher.add(["unreadable", label])
+            walk.gap("unreadable", label)
             return
         hasher.add(["bulk", label, count], buffer.tobytes())
 
@@ -3555,48 +3879,138 @@ def _mesh_geometry(hasher, mesh, walk):
     bulk(mesh.polygons, "loop_start", polygons, "i", "polygons.loop_start")
     bulk(mesh.polygons, "material_index", polygons, "i", "polygons.material_index")
     bulk(mesh.polygons, "use_smooth", polygons, "b", "polygons.use_smooth")
-    attributes = sorted(list(mesh.attributes), key=lambda attribute: str(attribute.name))
-    hasher.add(["attributes", len(attributes)])
+    # An attribute wrapper points into the mesh's layer storage, which a read can reallocate
+    # (Blender materializes some layers lazily). Names and types are copied first, each one read
+    # through a fresh wrapper, and every attribute is looked up again right before its data is
+    # read. A name that cannot be read is a gap, not a failed snapshot.
+    descriptors = []
+    for position in range(len(mesh.attributes)):
+        try:
+            attribute = mesh.attributes[position]
+            descriptors.append((str(attribute.name), str(getattr(attribute, "domain", "")), str(getattr(attribute, "data_type", ""))))
+        except Exception:
+            hasher.add(["unreadable", f"attributes[{position}]"])
+            walk.gap("unreadable_attribute", f"attributes[{position}]")
+    descriptors.sort()
+    hasher.add(["attributes", len(descriptors)])
     widths = {"FLOAT": ("value", 1, "f"), "INT": ("value", 1, "i"), "BOOLEAN": ("value", 1, "b"),
               "FLOAT_VECTOR": ("vector", 3, "f"), "FLOAT2": ("vector", 2, "f"), "FLOAT_COLOR": ("color", 4, "f"),
               "BYTE_COLOR": ("color", 4, "f"), "INT8": ("value", 1, "i"), "INT32_2D": ("value", 2, "i"),
+              "INT16_2D": ("value", 2, "i"),
               "QUATERNION": ("value", 4, "f"), "FLOAT4X4": ("value", 16, "f")}
-    for attribute in attributes:
-        name = _text(attribute.name, MAX_NAME)
-        data_type = str(getattr(attribute, "data_type", ""))
-        hasher.add(["attribute", name, str(getattr(attribute, "domain", "")), data_type])
+    for name, domain, data_type in descriptors:
+        hasher.add(["attribute", name, domain, data_type])
         shape = widths.get(data_type)
         if shape is None:
             hasher.add(["unsupported-attribute", name])
-            walk.complete = False
+            walk.gap("unsupported_attribute", f"attribute.{name}:{data_type}")
+            continue
+        try:
+            attribute = mesh.attributes.get(name)
+            stable = attribute is not None and str(attribute.data_type) == data_type and str(attribute.domain) == domain
+            data = attribute.data if stable else None
+        except Exception:
+            data = None
+        if data is None:
+            hasher.add(["unreadable", f"attribute.{name}"])
+            walk.gap("unreadable_attribute", f"attribute.{name}")
             continue
         field, width, typecode = shape
-        bulk(attribute.data, field, len(attribute.data) * width, typecode, f"attribute.{name}")
+        bulk(data, field, len(data) * width, typecode, f"attribute.{name}")
+    _vertex_weights(hasher, mesh, vertices, walk)
+
+
+def _vertex_weights(hasher, mesh, vertices, walk):
+    """Hash each vertex's group indices and weights, which are neither attributes nor RNA values."""
+    import array
+
+    if vertices > STATE_MAX_WEIGHTED_VERTICES:
+        hasher.add(["truncated", "vertex_weights", vertices])
+        walk.gap("weighted_vertices", "vertex_weights", vertices)
+        return
+    indices, weights = array.array("i"), array.array("f")
+    try:
+        for vertex in mesh.vertices:
+            for element in vertex.groups:
+                indices.append(vertex.index)
+                indices.append(element.group)
+                weights.append(element.weight)
+            if len(weights) > STATE_MAX_GEOMETRY:
+                hasher.add(["truncated", "vertex_weights", len(weights)])
+                walk.gap("geometry_elements", "vertex_weights", len(weights))
+                return
+    except Exception:
+        hasher.add(["unreadable", "vertex_weights"])
+        walk.gap("unreadable", "vertex_weights")
+        return
+    hasher.add(["vertex_weights", len(weights)], indices.tobytes() + weights.tobytes())
+
+
+def _packed_files(hasher, item, walk):
+    """Hash the bytes of files packed into the .blend: RNA exposes them only as read-only data."""
+    packed = []
+    single = getattr(item, "packed_file", None)
+    if single is not None:
+        packed.append(("packed_file", single))
+    for position, entry in enumerate(getattr(item, "packed_files", None) or ()):
+        packed.append((f"packed_files[{position}]", getattr(entry, "packed_file", entry)))
+    for label, packed_file in packed:
+        try:
+            size = int(packed_file.size)
+            if size > STATE_MAX_PACKED_BYTES:
+                hasher.add(["truncated", label, size])
+                walk.gap("packed_bytes", label, size)
+                continue
+            data = bytes(packed_file.data)
+        except Exception:
+            hasher.add(["unreadable", label])
+            walk.gap("unreadable", label)
+            continue
+        hasher.add(["packed", label, size], data)
 
 
 class _StateReader:
     def __init__(self, store):
         self.store = store
+        self.gaps = _Gaps()
 
     def entry(self, root, item, detail):
         rna = getattr(item, "bl_rna", None)
         owner = _text(getattr(rna, "identifier", ""), 256)
         values, relations, content = _Hasher(), _Hasher(), _Hasher()
-        walk = _Walk()
+        walk = _Walk(f"{root}/{_text(getattr(item, 'name', ''), MAX_NAME)}", self.gaps)
         properties, pointers, collections, sections = {}, {}, {}, {}
-        for prop in list(rna.properties)[:1024] if rna is not None else []:
+        # Content-only roots never yield typed values or relations, so nothing typed is proposed.
+        content_only = root in STATE_CONTENT_ROOTS
+        all_properties = list(rna.properties) if rna is not None else []
+        if rna is None:
+            walk.gap("unreadable_struct")
+        if len(all_properties) > STATE_MAX_PROPERTIES:
+            walk.gap("property_count", "", len(all_properties))
+        for prop in all_properties[:STATE_MAX_PROPERTIES]:
             identifier = str(getattr(prop, "identifier", ""))
             if identifier in {"rna_type", "name"} or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
                 continue
             if (owner, identifier) in SKIPPED_PROPERTIES:
                 continue
+            if content_only and root == "texts" and identifier in TEXT_EDITOR_PROPERTIES:
+                continue
             ptype = str(getattr(prop, "type", ""))
             status = _property_status(prop)[0]
-            if _value_property(item, prop):
+            if not content_only and _value_property(item, prop):
                 try:
-                    value = _serialize(getattr(item, identifier), prop)
+                    raw = getattr(item, identifier)
+                    value = _serialize(raw, prop)
+                    if ptype == "STRING" and value != str(raw or ""):
+                        # A shortened string would let a change past the bound go unseen.
+                        raise ValueError("string exceeds the typed value bound")
                 except Exception:
-                    content.add(["unrepresentable", identifier])
+                    # Not a typed value, but still observed: its whole value goes to content.
+                    section = _Hasher()
+                    walk.prop(section, item, prop, "", 0, top_level=False)
+                    content.add([identifier, section.hex()])
+                    if detail:
+                        sections[identifier] = section.hex()
                     continue
                 values.add([identifier, value])
                 if detail:
@@ -3607,11 +4021,12 @@ class _StateReader:
             if root == "meshes" and identifier in MESH_GEOMETRY:
                 continue
             section = _Hasher()
-            if ptype == "POINTER" and _targets_id(prop):
+            if not content_only and ptype == "POINTER" and _targets_id(prop):
                 try:
                     target = getattr(item, identifier)
                 except Exception:
                     target = None
+                    walk.gap("unreadable", identifier)
                 if target is None or _id_target(target) != "embedded":
                     portable = None if target is None else _id_target(target)
                     relations.add([identifier, portable])
@@ -3619,7 +4034,7 @@ class _StateReader:
                         writable = status == "relation" and not bool(getattr(prop, "is_readonly", False)) and (owner, identifier) not in DOMAIN_SPECIFIC_POINTERS
                         pointers[identifier] = {"target": portable, "writable": writable}
                     continue
-            if ptype == "COLLECTION" and _targets_id(prop):
+            if not content_only and ptype == "COLLECTION" and _targets_id(prop):
                 try:
                     relation = getattr(item, identifier)
                     members = list(relation)
@@ -3632,12 +4047,38 @@ class _StateReader:
                         linkable = status == "relation" and callable(getattr(relation, "link", None)) and callable(getattr(relation, "unlink", None))
                         collections[identifier] = {"members": portable, "linkable": linkable}
                     continue
-                walk.complete = walk.complete and members is not None and len(members) <= STATE_MAX_COLLECTION_ITEMS
-            walk.prop(section, item, prop, identifier, 0, top_level=True)
+                # Unreadable or oversized relations are read as content below, which names the gap.
+            walk.prop(section, item, prop, "", 0, top_level=True)
             digest = section.hex()
             content.add([identifier, digest])
             if detail:
                 sections[identifier] = digest
+        custom = _Hasher()
+        _custom_properties(custom, item, rna, "", walk)
+        content.add(["custom_properties", custom.hex()])
+        if detail:
+            sections["custom_properties"] = custom.hex()
+        if root == "texts":
+            body = _Hasher()
+            try:
+                text = item.as_string()
+            except Exception:
+                text = None
+                walk.gap("unreadable", "body")
+            if text is not None:
+                encoded = text.encode("utf-8", "surrogatepass")
+                if len(encoded) > STATE_MAX_TEXT_BYTES:
+                    walk.gap("text_bytes", "body", len(encoded))
+                else:
+                    body.add(encoded)
+            content.add(["body", body.hex()])
+            if detail:
+                sections["body"] = body.hex()
+        packed = _Hasher()
+        _packed_files(packed, item, walk)
+        content.add(["packed_files", packed.hex()])
+        if detail:
+            sections["packed_files"] = packed.hex()
         if root == "meshes":
             geometry = _Hasher()
             _mesh_geometry(geometry, item, walk)
@@ -3693,10 +4134,34 @@ def _settle_mesh(store, reader, mesh):
     settled.add(identity)
 
 
+def _state_roots():
+    return sorted(set(ROOTS) | set(STATE_CONTENT_ROOTS))
+
+
+def _unread_roots(data, gaps):
+    """Name every non-empty root of `bpy.data` that the snapshot does not read."""
+    complete = True
+    rna = getattr(data, "bl_rna", None)
+    read = set(ROOTS) | set(STATE_CONTENT_ROOTS) | STATE_UNREAD_ROOTS
+    for prop in list(getattr(rna, "properties", ())):
+        identifier = str(getattr(prop, "identifier", ""))
+        if str(getattr(prop, "type", "")) != "COLLECTION" or identifier in read or identifier == "rna_type":
+            continue
+        try:
+            count = len(getattr(data, identifier))
+        except Exception:
+            count = None
+        if count != 0:
+            complete = False
+            gaps.add(f"unread_root at {identifier}" + (f" ({count})" if count is not None else ""))
+    return complete
+
+
 def _state(store, detail_requests):
     reader = _StateReader(store)
     ids, complete = [], True
-    for root in sorted(ROOTS):
+    complete = _unread_roots(store.bpy.data, reader.gaps)
+    for root in _state_roots():
         source = getattr(store.bpy.data, root, None)
         if source is None:
             continue
@@ -3708,6 +4173,7 @@ def _state(store, detail_requests):
                 continue
             if len(ids) >= STATE_MAX_IDS:
                 complete = False
+                reader.gaps.add(f"datablock_count ({STATE_MAX_IDS})")
                 break
             if root == "meshes":
                 _settle_mesh(store, reader, item)
@@ -3721,7 +4187,7 @@ def _state(store, detail_requests):
         item = next(
             (
                 candidate
-                for candidate in store._root(request["root"])
+                for candidate in (getattr(store.bpy.data, request["root"], None) or ())
                 if getattr(candidate, "library", None) is None and not _runtime_only(request["root"], candidate) and _text(getattr(candidate, "name", ""), MAX_NAME) == request["name"]
             ),
             None,
@@ -3736,6 +4202,7 @@ def _state(store, detail_requests):
         "complete": complete,
         "ids": ids,
         "details": details,
+        "gaps": list(reader.gaps.items),
     }
 
 
@@ -3749,7 +4216,7 @@ def _state_detail_requests(detail):
         if not isinstance(entry, dict) or set(entry) != {"root", "name"}:
             raise SemanticError("InvalidArgument", "State detail request requires root and name")
         root, name = entry["root"], entry["name"]
-        if root not in ROOTS or not isinstance(name, str) or not name or len(name) > MAX_NAME or "\x00" in name:
+        if (root not in ROOTS and root not in STATE_CONTENT_ROOTS) or not isinstance(name, str) or not name or len(name) > MAX_NAME or "\x00" in name:
             raise SemanticError("InvalidArgument", "State detail request is invalid")
         if (root, name) in seen:
             raise SemanticError("InvalidArgument", "State detail request is duplicated")
@@ -3802,8 +4269,9 @@ ADOPTION_ROOT_OPS = {
 ADOPTION_CODE_OPS = ("governed.blender.propose", "governed.blender.apply")
 # ADOPTION-OPS-END
 ADOPTION_SCHEMA = "semwright-adoption-map/v1"
-ADOPTION_DEFAULT_ENTRIES = 512
+ADOPTION_DEFAULT_ENTRIES = 128
 ADOPTION_MAX_ENTRIES = 4096
+ADOPTION_PAGE_BYTES = 900_000  # keeps a page of entries well inside one driver frame
 ADOPTION_MAX_CONTROLS = 128
 ADOPTION_MAX_LIST = 64
 ADOPTION_MAX_IDS = 50_000
@@ -4045,9 +4513,21 @@ def adoption_blocker(item):
     return None
 
 
-def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
+def _adoption_page(entries, offset, max_entries):
+    page, size = [], 0
+    for entry in entries[offset:offset + max_entries]:
+        size += len(json.dumps(entry, separators=(",", ":"), ensure_ascii=False).encode()) + 1
+        if page and size > ADOPTION_PAGE_BYTES:
+            break
+        page.append(entry)
+    return page
+
+
+def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES, offset=0):
     if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= ADOPTION_MAX_ENTRIES:
         raise SemanticError("InvalidArgument", "Adoption max_entries is invalid")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise SemanticError("InvalidArgument", "Adoption offset is invalid")
     data = self.bpy.data
     entries, complete, seen = [], True, 0
     for root in sorted(ROOTS):
@@ -4097,6 +4577,8 @@ def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
         summary[entry["coverage"]] += 1
         protected += int(entry["protected"])
     entries.sort(key=lambda entry: (ADOPTION_RANK[entry["coverage"]], entry["path"]))
+    page = _adoption_page(entries, offset, max_entries)
+    end = offset + len(page)
     addons = []
     try:
         import addon_utils  # noqa: PLC0415 - only available inside Blender
@@ -4111,8 +4593,9 @@ def _store_adoption(self, max_entries=ADOPTION_DEFAULT_ENTRIES):
         "complete": complete,
         "enabled_addons": [_adoption_text(name) for name in addons[:ADOPTION_MAX_LIST]],
         "summary": dict(summary, entries=len(entries), protected=protected),
-        "omitted": max(0, len(entries) - max_entries),
-        "entries": entries[:max_entries],
+        "omitted": max(0, len(entries) - end),
+        "next_offset": end if page and end < len(entries) else None,
+        "entries": page,
         "rules": [
             "The scan only reads the open file; it changed nothing.",
             "Protected datablocks are never deleted by Semwright, and linked data is never written.",
@@ -4130,7 +4613,7 @@ SemanticStore.adoption = _store_adoption
 # against every SemanticStore method that changes state.
 WRITE_TARGET_METHODS = (
     "rename", "custom_set", "custom_remove", "datablock_copy", "datablock_remove", "relation_link",
-    "relation_unlink", "relation_set", "armature_bone_add", "armature_bone_remove",
+    "relation_unlink", "relation_set", "relation_single_user", "armature_bone_add", "armature_bone_remove",
     "armature_bone_parent_set", "pose_constraint_add", "pose_constraint_remove",
     "bone_collection_add", "bone_collection_remove", "bone_collection_assign",
     "node_interface_socket_add", "node_interface_panel_add", "node_interface_item_remove",
@@ -4166,14 +4649,16 @@ WRITE_TARGET_METHODS = (
 # Object using the Material; editing a Mesh shared by three Objects changes all three. Writes whose
 # owning ID is used by two or more Objects are refused unless the caller passes allow_shared, so a
 # change meant for one Object never spreads silently. Writes owned by an Object are never guarded.
+# Names and custom properties are guarded when the reference reaches the shared ID through another
+# one, such as an Object; naming or labelling the shared ID itself stays allowed.
 
 SHARED_MAX_DEPTH = 8
 SHARED_MAX_VISITED = 4096
 SHARED_NAMED_OBJECTS = 8
 SHARED_HINTS = {
-    "copy": "Copy it with driver.blender.semantic.datablock.copy and assign the copy, or pass allow_shared: true to change all of them.",
-    "object_data": "Generic semantics cannot give one Object its own data, so pass allow_shared: true to change all of them.",
-    "slot_link": "Set this material slot's link to 'OBJECT' to give one Object its own material, or pass allow_shared: true to change all of them.",
+    "copy": "To change only one user, give it its own copy with driver.blender.semantic.relation.single_user, or copy it with driver.blender.semantic.datablock.copy and assign the copy. Pass allow_shared: true to change all of them.",
+    "object_data": "To change one Object only, give it its own copy with driver.blender.semantic.relation.single_user on the Object and property 'data', or pass allow_shared: true to change all of them.",
+    "slot_link": "To give one Object its own material, call driver.blender.semantic.relation.single_user on this slot and property 'material', or set the slot's link to 'OBJECT' first. Pass allow_shared: true to change all of them.",
 }
 
 # Generic writes into the content of the ID that their first ref resolves into.
@@ -4181,6 +4666,9 @@ SHARED_GUARD_METHODS = (
     "property_set", "property_reset", "relation_set", "relation_link", "relation_unlink",
     "node_add", "node_remove", "node_link", "node_unlink",
 )
+# Writes guarded only when they land outside the ID that the reference names, with the RNA property
+# that each one changes.
+SHARED_GUARD_THROUGH = {"rename": "name", "custom_set": None, "custom_remove": None}
 
 
 def shared_message(detail):
@@ -4199,27 +4687,83 @@ class SharedDataError(SemanticError):
         self.shared = detail
 
 
-def _write_owner(store, reference, property_id=None):
-    """The persistent ID a write through `reference` changes, and the hint for a refusal.
+# Properties of an Object that Blender keeps in the Object data, which other Objects may share.
+STORED_IN_DATA = {
+    "use_mesh_mirror_x", "use_mesh_mirror_y", "use_mesh_mirror_z", "use_mesh_mirror_vertex_groups",
+}
 
-    Embedded IDs (a Material's node tree) belong to the ID that embeds them; a path that leaves its
-    root through a pointer to another ID (an Object's `data`) writes into that ID instead.
-    """
+
+def _rna_type(store, name):
+    return getattr(store.bpy.types, name, None) or ()
+
+
+def _walk(store, reference):
+    """The named ID, then each (step, value) along the path of `reference`."""
     root, name, path, _item = store._resolve(reference)
     current = store._root(root).get(name)
-    owner = current
+    yield None, current
     for step in path:
         relation = getattr(current, step[1])
         current = relation if step[0] == "p" else relation[step[2]]
-        if _is_id(current) and not current.is_embedded_data:
-            owner = current
-    slot_type = getattr(store.bpy.types, "MaterialSlot", None)
-    if property_id == "material" and slot_type is not None and isinstance(current, slot_type) and _text(getattr(current, "link", ""), 16) == "DATA":
+        yield step, current
+
+
+def _write_owner(store, reference, property_id=None):
+    """The persistent ID a write through `reference` changes, and the hint for a refusal.
+
+    Blender knows which ID holds each struct (`id_data`). A path can end in the struct of another ID
+    without passing through that ID: the pose of an Object points to the bones of its Armature.
+    Embedded IDs (a Material's node tree) belong to the ID that embeds them.
+    """
+    owner = current = None
+    for _step, current in _walk(store, reference):
+        holder = current if _is_id(current) else getattr(current, "id_data", None)
+        if owner is None or (_is_id(holder) and not holder.is_embedded_data):
+            owner = holder
+    if not isinstance(owner, store.bpy.types.Object) or not _is_id(owner.data):
+        return owner, None
+    slot = current if property_id == "material" and isinstance(current, _rna_type(store, "MaterialSlot")) else None
+    if property_id == "active_material" and current == owner:
+        index = owner.active_material_index
+        if index >= len(owner.material_slots):  # Blender adds a slot, to the Object data as well
+            return owner.data, "object_data"
+        slot = owner.material_slots[index]
+    if slot is not None and _text(slot.link, 16) == "DATA":
         # A DATA-linked slot stores its material in the Object data, which other Objects may share.
-        data = getattr(getattr(current, "id_data", None), "data", None)
-        if _is_id(data):
-            return data, "slot_link"
+        return owner.data, "slot_link"
+    if (
+        (property_id in STORED_IN_DATA and current == owner)
+        or isinstance(current, _rna_type(store, "VertexGroup"))
+        or (property_id == "name" and isinstance(current, _rna_type(store, "PoseBone")))
+    ):
+        return owner.data, "object_data"
     return owner, None
+
+
+def _require_not_geometry_structure(store, reference, property_id, value):
+    """Refuse a raw write to the numbers that hold a mesh or a set of curves together, and one that
+    curves cannot use."""
+    item = attribute = None
+    structural = False
+    for step, item in _walk(store, reference):
+        if step is not None and step[1] == "attributes":
+            attribute = _text(getattr(item, "name", ""), 64)
+        structural |= step is not None and step[1] in GEOMETRY_STRUCTURE_RELATIONS
+    kind = getattr(getattr(item, "bl_rna", None), "identifier", "")
+    if structural or attribute in GEOMETRY_STRUCTURE_ATTRIBUTES or (kind, property_id) in GEOMETRY_STRUCTURE:
+        raise SemanticError("Unsupported", "The structure of a mesh or of curves changes only through their geometry commands")
+    if attribute is not None and property_id == "name":
+        raise SemanticError("Unsupported", "Attributes are renamed with driver.blender.semantic.rename")
+    if attribute in CURVE_ATTRIBUTE_LIMITS and property_id == "value" and isinstance(item.id_data, _rna_type(store, "Curves")):
+        first, last = CURVE_ATTRIBUTE_LIMITS[attribute]
+        if isinstance(value, (int, float)) and not first <= value <= last:
+            raise SemanticError("InvalidArgument", f"Curves can only use a {attribute} from {first} to {last}")
+
+
+def _require_free_attribute_name(path, old_name, new_name):
+    """Refuse to turn an attribute into one of those above, or one of those into another."""
+    if path and path[-1][1] == "attributes" and {old_name, new_name} & {*GEOMETRY_STRUCTURE_ATTRIBUTES, *CURVE_ATTRIBUTE_LIMITS}:
+        raise SemanticError("Unsupported", "Blender gives this attribute name a meaning of its own")
 
 
 def _affected_objects(store, owner):
@@ -4253,10 +4797,14 @@ def _affected_objects(store, owner):
     return list(objects.values()), not frontier
 
 
-def _require_unshared(store, reference, property_id=None):
+def _require_unshared(store, reference, property_id=None, through=False):
     owner, hint = _write_owner(store, reference, property_id)
     if isinstance(owner, store.bpy.types.Object):
         return
+    if through:
+        root, name, _path = store._parse_ref(reference)
+        if store._root(root).get(name) == owner:
+            return
     objects, complete = _affected_objects(store, owner)
     if len(objects) < 2 and complete:
         return
@@ -4273,8 +4821,12 @@ def _require_unshared(store, reference, property_id=None):
     })
 
 
-def _guard_shared(method):
-    """Adds the keyword-only `allow_shared` argument to a generic content write."""
+def _guard_shared(method, through=False, changes=None):
+    """Adds the keyword-only `allow_shared` argument to a generic content write.
+
+    `through` guards only writes that land outside the ID the reference names; `changes` is the RNA
+    property that such a method always writes.
+    """
 
     first, second = method.__code__.co_varnames[1:3]
 
@@ -4282,9 +4834,9 @@ def _guard_shared(method):
         if not isinstance(allow_shared, bool):
             raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
         reference = args[0] if args else kwargs.get(first)
-        property_id = args[1] if len(args) > 1 else kwargs.get(second)
+        property_id = changes if through else args[1] if len(args) > 1 else kwargs.get(second)
         if not allow_shared and isinstance(reference, str):
-            _require_unshared(self, reference, property_id if isinstance(property_id, str) else None)
+            _require_unshared(self, reference, property_id if isinstance(property_id, str) else None, through)
         return method(self, *args, **kwargs)
 
     guarded.__name__ = method.__name__
@@ -4295,23 +4847,41 @@ def _guard_shared(method):
 
 for _name in SHARED_GUARD_METHODS:
     setattr(SemanticStore, _name, _guard_shared(getattr(SemanticStore, _name)))
+for _name, _changes in SHARED_GUARD_THROUGH.items():
+    setattr(SemanticStore, _name, _guard_shared(getattr(SemanticStore, _name), through=True, changes=_changes))
 
-def _require_local(store, reference):
+
+
+# Methods whose second argument is the RNA property they change, and methods that take an Object and
+# change its data.
+PROPERTY_METHODS = {"property_set", "property_reset", "relation_set", "relation_link", "relation_unlink", "relation_single_user"}
+OBJECT_DATA_METHODS = {"vertex_group_add", "shape_key_add"}
+
+
+def _require_local(store, reference, property_id=None, object_data=False):
     root, name, _path, item = store._resolve(reference)
-    owner = getattr(item, "id_data", None) or item
-    datablock = store._root(root).get(name)
-    for candidate in (owner, datablock):
+    written, hint = _write_owner(store, reference, property_id)
+    if object_data:
+        written = getattr(item, "data", None)
+    elif hint == "slot_link" and property_id == "material":
+        # Blender refuses an assignment through this slot, and single_user moves the slot to the Object.
+        written = None
+    for candidate in (getattr(item, "id_data", None) or item, store._root(root).get(name), written):
         if getattr(candidate, "library", None) is not None:
             raise SemanticError("PolicyDenied", "Semwright does not change data linked from another .blend file")
 
 
 def _guard_write_target(method):
-    first = getattr(method, "__wrapped__", method).__code__.co_varnames[1]
+    first, second = getattr(method, "__wrapped__", method).__code__.co_varnames[1:3]
+    name = method.__name__
 
     def guarded(self, *args, **kwargs):
         reference = args[0] if args else kwargs.get(first)
         if isinstance(reference, str):
-            _require_local(self, reference)
+            property_id = SHARED_GUARD_THROUGH.get(name)
+            if name in PROPERTY_METHODS:
+                property_id = args[1] if len(args) > 1 else kwargs.get(second)
+            _require_local(self, reference, property_id, name in OBJECT_DATA_METHODS)
         return method(self, *args, **kwargs)
 
     guarded.__name__ = method.__name__

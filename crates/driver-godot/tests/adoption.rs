@@ -234,7 +234,7 @@ public partial class Mover : Node3D
 }
 
 fn scan(root: &Path) -> Value {
-    adoption::scan("harbor", root, 512).unwrap()
+    adoption::scan("harbor", root, 0, 512).unwrap()
 }
 
 fn by_path(map: &Value) -> BTreeMap<String, Value> {
@@ -447,7 +447,7 @@ fn every_op_the_scan_suggests_exists() {
 fn scan_is_bounded_and_reports_what_it_left_out() {
     let dir = tempfile::tempdir().unwrap();
     existing_project(dir.path());
-    let map = adoption::scan("harbor", dir.path(), 3).unwrap();
+    let map = adoption::scan("harbor", dir.path(), 0, 3).unwrap();
     assert_eq!(map["entries"].as_array().unwrap().len(), 3);
     assert_eq!(
         map["omitted"].as_u64().unwrap() + 3,
@@ -465,7 +465,7 @@ fn scan_is_bounded_and_reports_what_it_left_out() {
 #[test]
 fn scan_requires_a_godot_project() {
     let dir = tempfile::tempdir().unwrap();
-    let error = adoption::scan("empty", dir.path(), 10).unwrap_err();
+    let error = adoption::scan("empty", dir.path(), 0, 10).unwrap_err();
     assert_eq!(error.code, semwright_types::ErrorCode::NotFound);
 }
 
@@ -685,4 +685,36 @@ fn scene_neutral_mutations_are_mutating_commands() {
             "{name} changes the open scene"
         );
     }
+}
+
+#[test]
+fn a_large_project_is_mapped_in_pages_that_fit_a_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
+    let exports: String = (0..40)
+        .map(|index| format!("@export var control_number_{index}: float = 1.0\n"))
+        .collect();
+    for index in 0..400 {
+        fs::write(
+            dir.path().join(format!("part_{index:03}.gd")),
+            format!("extends Node\n{exports}"),
+        )
+        .unwrap();
+    }
+    let (mut offset, mut paths, mut pages) = (0, std::collections::BTreeSet::new(), 0);
+    loop {
+        let map = adoption::scan("harbor", dir.path(), offset, adoption::MAX_ENTRIES).unwrap();
+        assert!(map.to_string().len() < semwright_types::MAX_FRAME - 8192);
+        let entries = map["entries"].as_array().unwrap();
+        paths.extend(entries.iter().map(|entry| entry["path"].to_string()));
+        pages += 1;
+        let Some(next) = map["next_offset"].as_u64() else {
+            assert_eq!(map["omitted"], 0);
+            assert_eq!(paths.len() as u64, map["summary"]["entries"]);
+            break;
+        };
+        assert_eq!(next as usize, offset + entries.len());
+        offset = next as usize;
+    }
+    assert!(pages > 1, "the project must not fit in one page");
 }

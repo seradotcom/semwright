@@ -10,12 +10,14 @@ use semwright_policy::{
     ProjectRequest, ProjectStore, Rule, Source, Stopped, TaskLimit, Verdict, combine,
 };
 use semwright_registry::Metadata;
-use semwright_types::{AppIdentity, CommandDescriptor, Error, ErrorCode, Result, Risk, SourceKind};
+use semwright_types::{
+    AppIdentity, CommandDescriptor, Error, ErrorCode, NativeTarget, Result, Risk, SourceKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The policy in force for one session.
 #[derive(Debug, Clone)]
@@ -121,6 +123,34 @@ pub trait ProjectSetup: Send + Sync {
 /// no opinion on them; the global policy still decides.
 const NARROWING_COMMANDS: [&str; 2] = ["permissions.revoke", "permissions.suspend"];
 
+/// Broker reads that can return the content of any application on the desktop. Listing
+/// applications and windows is not among them: it is how a client gets the reference that
+/// names one, and it reports titles, not content.
+const DESKTOP_READS: [&str; 7] = [
+    "ui.snapshot",
+    "ui.find",
+    "ui.hit_test",
+    "screen.capture",
+    "screen.read_elements",
+    "screen.stream.start",
+    "screen.stream.capture",
+];
+
+/// Whether this read is not tied to one application the broker can name, so its result may
+/// come from every application. A reference ties it; an application named in the arguments
+/// ties it unless it is a process the backend could not identify.
+fn reads_whole_desktop(
+    descriptor: &CommandDescriptor,
+    metadata: &Metadata,
+    args: &Value,
+    application: Option<&str>,
+) -> bool {
+    metadata.source == SourceKind::Builtin
+        && DESKTOP_READS.contains(&descriptor.name.as_str())
+        && args.get("ref").is_none()
+        && application.is_none_or(|app| app.starts_with("pid:"))
+}
+
 /// Most rules one session keeps for its own duration.
 const MAX_TASK_RULES: usize = 64;
 
@@ -188,12 +218,60 @@ struct State {
     /// The program each application is running as now, by application, as
     /// [`AppIdentity::app_key`]. Only what a platform backend observed is recorded here.
     programs: BTreeMap<String, String>,
+    /// Programs without a driver that a session working in a project touched, by the name
+    /// their row in a project policy has. Kept in memory so the owner can be shown them.
+    seen: BTreeMap<String, SeenApp>,
+    /// The program name already read for a reference, by [`target_key`].
+    named_targets: BTreeMap<String, String>,
+}
+
+/// A program without a driver that an operation in a project was about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeenApp {
+    /// The name of its row in a project policy: [`AppIdentity::app_key`].
+    pub app: String,
+    /// A short name to show next to it, taken from the executable or package name.
+    pub label: String,
+    /// When an operation was last about it, in seconds since the Unix epoch.
+    pub last_seen: u64,
+}
+
+/// Most programs remembered for the owner at once; the least recently seen leaves first.
+const MAX_SEEN_APPS: usize = 256;
+/// Most references whose program is remembered; the list starts over when it is full.
+const MAX_NAMED_TARGETS: usize = 1024;
+
+/// Names one issued reference: the provider generation it came from and every field of its
+/// target. A target that was issued again after a change has another revision or fingerprint.
+fn target_key(provider: &str, generation: u64, target: &NativeTarget) -> String {
+    serde_json::json!([provider, generation, target]).to_string()
+}
+
+/// Longest application name a project policy accepts.
+const MAX_APP_NAME: usize = 256;
+
+/// A short name for a program-based application name: the file name of `exe:<path>` or the
+/// package name of `package:<family>`. Any other name is returned as it is.
+pub fn app_label(app: &str) -> String {
+    if let Some(path) = app.strip_prefix("exe:") {
+        path.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(path)
+            .to_string()
+    } else if let Some(family) = app.strip_prefix("package:") {
+        family.split('_').next().unwrap_or(family).to_string()
+    } else {
+        app.to_string()
+    }
 }
 
 /// Project policies known to the broker.
 #[derive(Debug)]
 pub struct ProjectPolicies {
     store: ProjectStore,
+    /// Held from reading a policy to writing it, so a change never replaces one it did not
+    /// see. Taken before `state`, never while holding it.
+    writing: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -205,8 +283,16 @@ impl ProjectPolicies {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             store: ProjectStore::new(directory),
+            writing: Mutex::new(()),
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// The lock guards no data, so a panic while it was held leaves nothing to distrust.
+    fn writing(&self) -> MutexGuard<'_, ()> {
+        self.writing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Read access to the store, for listing and explaining. Write through this type.
@@ -309,6 +395,13 @@ impl ProjectPolicies {
         }
     }
 
+    /// Forget the rules allowed for the task of `session`. Its project and its limit stay.
+    pub fn end_task(&self, session: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.task_rules.remove(session);
+        }
+    }
+
     /// Keep `rule` for `session` only, after the owner chose that on a Semwright surface.
     pub fn allow_for_task(&self, session: &str, rule: Rule) -> Result<()> {
         let mut state = self.state.lock().map_err(poisoned)?;
@@ -345,9 +438,21 @@ impl ProjectPolicies {
         apps.into_iter().collect()
     }
 
-    /// Write a first policy as a proposal for the owner to review.
-    pub fn propose(&self, policy: &ProjectPolicy) -> Result<()> {
-        self.store.propose(policy)
+    /// Save the first policy of a project after the owner chose how it starts: confirmed, or
+    /// as a proposal to review. The project may have received a policy or a proposal while the
+    /// question waited, for example from another session that asked about it. That one stays
+    /// as it is and nothing is written. Returns whether `policy` was saved.
+    pub fn start(&self, policy: &ProjectPolicy, confirmed: bool) -> Result<bool> {
+        let _writing = self.writing();
+        if !matches!(self.store.load(&policy.id)?, Loaded::Missing) {
+            return Ok(false);
+        }
+        if confirmed {
+            self.confirm_locked(policy)?;
+        } else {
+            self.store.propose(policy)?;
+        }
+        Ok(true)
     }
 
     /// The policy `session` works under. A poisoned lock reports none, which leaves every
@@ -403,6 +508,83 @@ impl ProjectPolicies {
         }
     }
 
+    /// The name a project policy uses for a program that has no driver: its package or its
+    /// executable path, as [`AppIdentity::app_key`]. The program is remembered so the owner
+    /// can be shown what a project touched. `None` when the name is longer than a policy
+    /// accepts; such a program stays under the row for applications that are not listed.
+    /// Only a platform backend's own observation belongs here, never a client's claim.
+    pub fn program_app(&self, identity: &AppIdentity) -> Option<String> {
+        let app = identity.app_key();
+        if app.len() > MAX_APP_NAME || app.chars().any(char::is_control) {
+            return None;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if !state.seen.contains_key(&app) && state.seen.len() >= MAX_SEEN_APPS {
+                let oldest = state
+                    .seen
+                    .values()
+                    .min_by_key(|seen| seen.last_seen)
+                    .map(|seen| seen.app.clone());
+                if let Some(oldest) = oldest {
+                    state.seen.remove(&oldest);
+                }
+            }
+            state.seen.insert(
+                app.clone(),
+                SeenApp {
+                    label: app_label(&app),
+                    app: app.clone(),
+                    last_seen: now_seconds(),
+                },
+            );
+        }
+        Some(app)
+    }
+
+    /// The program name already read for this exact reference, so a reference used many times
+    /// asks the platform once. The process behind a reference does not change its program: when
+    /// that process ends the reference is stale, and the backend refuses it before any effect.
+    pub fn named_target(
+        &self,
+        provider: &str,
+        generation: u64,
+        target: &NativeTarget,
+    ) -> Option<String> {
+        let mut state = self.state.lock().ok()?;
+        let app = state
+            .named_targets
+            .get(&target_key(provider, generation, target))?
+            .clone();
+        if let Some(seen) = state.seen.get_mut(&app) {
+            seen.last_seen = now_seconds();
+        }
+        Some(app)
+    }
+
+    /// Remember the program name [`Self::program_app`] gave for this reference.
+    pub fn name_target(&self, provider: &str, generation: u64, target: &NativeTarget, app: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.named_targets.len() >= MAX_NAMED_TARGETS {
+                state.named_targets.clear();
+            }
+            state
+                .named_targets
+                .insert(target_key(provider, generation, target), app.to_string());
+        }
+    }
+
+    /// Programs without a driver that operations in a project were about since the broker
+    /// started, most recent first.
+    pub fn seen_apps(&self) -> Vec<SeenApp> {
+        let mut seen: Vec<SeenApp> = self
+            .state
+            .lock()
+            .map(|state| state.seen.values().cloned().collect())
+            .unwrap_or_default();
+        seen.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(a.app.cmp(&b.app)));
+        seen
+    }
+
     /// The program each application was last seen running as.
     pub fn running_programs(&self) -> BTreeMap<String, String> {
         self.state
@@ -445,12 +627,46 @@ impl ProjectPolicies {
     /// Record `policy` as confirmed by the owner. Call only after the owner approved the
     /// listed changes on a Semwright surface; a request from a client never qualifies.
     pub fn confirm(&self, policy: &ProjectPolicy) -> Result<()> {
+        let _writing = self.writing();
+        self.confirm_locked(policy)
+    }
+
+    /// Record `policy` as confirmed by the owner, who decided while looking at `seen`. When the
+    /// project is no longer as shown, nothing is written and the answer is false: the working
+    /// file can be edited by any program of this user, and another surface or session can
+    /// change the policy, so what is saved must be what the owner saw.
+    pub fn confirm_seen(&self, seen: &Loaded, policy: &ProjectPolicy) -> Result<bool> {
+        let _writing = self.writing();
+        let current = self.store.load(&policy.id)?;
+        if !current.same_as(seen)? {
+            return Ok(false);
+        }
+        let mut policy = policy.clone();
+        // Uses counted since the owner looked are kept.
+        if let Some(active) = current.active() {
+            for rule in &mut policy.rules {
+                if let Some(known) = active
+                    .rules
+                    .iter()
+                    .find(|known| known.id == rule.id && known.uses > rule.uses)
+                {
+                    rule.uses = known.uses;
+                    rule.last_used = known.last_used;
+                }
+            }
+        }
+        self.confirm_locked(&policy)?;
+        Ok(true)
+    }
+
+    fn confirm_locked(&self, policy: &ProjectPolicy) -> Result<()> {
         self.store.confirm(policy)?;
         self.reload(&policy.id).map(|_| ())
     }
 
     /// Save a rule the owner chose to remember on a Semwright surface.
     pub fn remember(&self, project: &str, rule: Rule) -> Result<()> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         let running = rule
             .app
@@ -460,11 +676,12 @@ impl ProjectPolicies {
         if let Some((app, program)) = running {
             policy.tie_to_program(&app, program);
         }
-        self.confirm(&policy)
+        self.confirm_locked(&policy)
     }
 
     /// Remove a rule. The caller ends the session permissions issued under it.
     pub fn revoke_rule(&self, project: &str, rule: &str) -> Result<Rule> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         let removed = policy.revoke(rule)?;
         self.store.save_narrowing(&policy)?;
@@ -475,6 +692,7 @@ impl ProjectPolicies {
     /// Stop a rule without removing it. The caller ends the session permissions issued
     /// under it.
     pub fn suspend_rule(&self, project: &str, rule: &str, reason: &str) -> Result<()> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         policy.suspend(rule, reason)?;
         self.store.save_narrowing(&policy)?;
@@ -484,6 +702,7 @@ impl ProjectPolicies {
     /// Check the policy against the present folder, programs and integration versions, and
     /// save whatever stopped applying.
     pub fn revalidate(&self, project: &str, now: &Conditions) -> Result<Vec<Stopped>> {
+        let _writing = self.writing();
         let mut policy = self.current(project)?;
         let before = policy.clone();
         let stopped = policy.revalidate(now);
@@ -520,6 +739,7 @@ impl ProjectPolicies {
     /// Write the rule uses counted for `project` since its file was last written. Called when
     /// the interval has passed and when the broker stops.
     pub fn save_uses(&self, project: &str) {
+        let _writing = self.writing();
         let policy = {
             let Ok(mut state) = self.state.lock() else {
                 return;
@@ -604,6 +824,23 @@ impl ProjectPolicies {
                 resolve: None,
             };
         }
+        // A read of the whole desktop would also show the applications the owner keeps this
+        // project away from, so it cannot run while there is one.
+        let whole_desktop = reads_whole_desktop(descriptor, metadata, args, application);
+        if whole_desktop
+            && outcome.verdict != Verdict::Deny
+            && let Some((app, source)) = active.policy.kept_away()
+        {
+            outcome = Outcome {
+                verdict: Verdict::Deny,
+                source,
+                reason: format!(
+                    "This project keeps away from {}, and this operation may show every application; name one application or window instead",
+                    app_label(app)
+                ),
+                resolve: None,
+            };
+        }
         // Looking that touches no application (the broker's own catalog, plans, status and
         // permission reports) is not what the row for unlisted applications is about.
         // The same holds for the broker's own commands that can only remove authority: asking
@@ -612,6 +849,7 @@ impl ProjectPolicies {
             && NARROWING_COMMANDS.contains(&descriptor.name.as_str());
         if outcome.verdict == Verdict::Ask
             && application.is_none()
+            && !whole_desktop
             && ((outcome.source == Source::OtherApps && descriptor.risk == Risk::ReadOnly)
                 || only_narrows)
         {
@@ -1034,6 +1272,39 @@ mod tests {
     use semwright_types::Idempotency;
     use serde_json::json;
 
+    #[test]
+    fn programs_without_a_driver_get_a_bounded_name_and_a_short_label() {
+        assert_eq!(
+            app_label(r"exe:c:\windows\system32\notepad.exe"),
+            "notepad.exe"
+        );
+        assert_eq!(app_label("exe:/usr/bin/gedit"), "gedit");
+        assert_eq!(
+            app_label("package:microsoft.windowsnotepad_8wekyb3d8bbwe"),
+            "microsoft.windowsnotepad"
+        );
+        assert_eq!(app_label("org.blender.Blender"), "org.blender.Blender");
+
+        let directory = tempfile::tempdir().unwrap();
+        let projects = ProjectPolicies::new(directory.path());
+        let program = |executable: String| AppIdentity {
+            executable,
+            package: None,
+            pid: 1,
+            started: 1,
+        };
+        let notepad = program("/opt/notepad".into());
+        assert_eq!(projects.program_app(&notepad), Some(notepad.app_key()));
+        // A name a policy could not hold is not used, so the program stays unlisted.
+        assert_eq!(projects.program_app(&program("x".repeat(300))), None);
+        assert_eq!(projects.program_app(&program("/opt/a\nb".into())), None);
+        // The list shown to the owner stays bounded and keeps the most recent programs.
+        for index in 0..MAX_SEEN_APPS + 10 {
+            projects.program_app(&program(format!("/opt/app-{index}")));
+        }
+        assert_eq!(projects.seen_apps().len(), MAX_SEEN_APPS);
+    }
+
     fn descriptor(name: &str, risk: Risk, requires: &[&str]) -> CommandDescriptor {
         CommandDescriptor {
             name: name.into(),
@@ -1113,6 +1384,30 @@ mod tests {
             Some("driver:blender"),
             &[],
         )
+    }
+
+    #[test]
+    fn only_what_the_owner_saw_is_confirmed() {
+        let fixture = fixture();
+        let policies = &fixture.policies;
+        let load = || policies.store().load("robotgame").unwrap();
+        let mut proposed = load().active().unwrap().clone();
+        proposed
+            .effects
+            .insert(Effect::ModifyFile, semwright_policy::Setting::Allow);
+        policies.store().propose(&proposed).unwrap();
+        let seen = load();
+        // Any program of this user can edit the working file while the owner reads.
+        let mut edited = proposed.clone();
+        edited
+            .effects
+            .insert(Effect::OverwriteFile, semwright_policy::Setting::Allow);
+        policies.store().propose(&edited).unwrap();
+        let waiting = load();
+        assert!(!policies.confirm_seen(&seen, &proposed).unwrap());
+        assert_eq!(load(), waiting);
+        assert!(policies.confirm_seen(&waiting, &edited).unwrap());
+        assert_eq!(load(), Loaded::Confirmed(Box::new(edited)));
     }
 
     #[test]
@@ -1325,6 +1620,37 @@ mod tests {
         let (combined, in_project) = placed(json!({"paths": many}));
         assert!(!in_project);
         assert_ne!(combined, Decision::Allow);
+    }
+
+    /// The effects list is matched by command name, so a driver renaming a command would
+    /// silently drop its entry. Each listed name must still be one its driver declares.
+    #[test]
+    fn every_listed_driver_command_is_declared_by_its_driver() {
+        let sources = [
+            (
+                "driver.obs.",
+                include_str!("../../driver-obs/src/capabilities.json"),
+            ),
+            (
+                "driver.godot.",
+                include_str!("../../driver-godot/src/catalog.rs"),
+            ),
+            (
+                "driver.blender.",
+                include_str!("../../driver-blender/src/main.rs"),
+            ),
+        ];
+        for (name, _) in DRIVER_EFFECTS {
+            let (prefix, source) = sources
+                .iter()
+                .find(|(prefix, _)| name.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{name} belongs to no driver this test knows"));
+            let local = name.strip_prefix(prefix).unwrap();
+            assert!(
+                source.contains(&format!("\"{name}\"")) || source.contains(&format!("\"{local}\"")),
+                "{name} is no longer declared by its driver"
+            );
+        }
     }
 
     #[test]
@@ -1610,6 +1936,19 @@ mod tests {
                 .rules
                 .is_empty()
         );
+        fixture.policies.end_task("s1");
+        let later = decide(
+            &fixture,
+            "s1",
+            Decision::RequireConfirmation,
+            &export,
+            args.clone(),
+        );
+        assert_eq!(later.combined, Decision::RequireConfirmation);
+        fixture
+            .policies
+            .allow_for_task("s1", later.remember.unwrap().rule)
+            .unwrap();
         fixture.policies.revoke_session("s1");
         fixture.policies.bind("s1", "robotgame", None).unwrap();
         let again = decide(&fixture, "s1", Decision::RequireConfirmation, &export, args);

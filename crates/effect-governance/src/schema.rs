@@ -1,6 +1,7 @@
 use crate::{
     Digest, EFFECT_CONTRACT_VERSION, MAX_CONSTRUCTOR_PARAMS, MAX_ENUM_ITEMS, MAX_MEMBERS_PER_TYPE,
-    MAX_TYPES, Result, canonical_digest, check, identifier, invalid, strict_decode,
+    MAX_TYPES, Result, canonical_digest, check, identifier, invalid, member_identifier,
+    strict_decode,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,16 @@ impl ValueSpec {
         }
         if let (Some(min), Some(max)) = (self.min, self.max) {
             check(min <= max, format!("{at}: min exceeds max"))?;
+        }
+        let integral = self.kind == ValueKind::Int
+            || (self.kind == ValueKind::Array && self.element == Some(ValueKind::Int));
+        if integral {
+            for bound in [self.min, self.max].into_iter().flatten() {
+                check(
+                    bound.fract() == 0.0 && bound.abs() <= crate::op::INTEGER_BOUND_LIMIT,
+                    format!("{at}: integer bounds must be integral and within 64 bits"),
+                )?;
+            }
         }
         Ok(())
     }
@@ -306,7 +317,7 @@ impl ApiSchema {
         )?;
         let mut ids = BTreeSet::new();
         for ty in &self.types {
-            identifier(&ty.id, "type id")?;
+            member_identifier(&ty.id, "type id")?;
             check(
                 ids.insert(ty.id.as_str()),
                 format!("duplicate type {}", ty.id),
@@ -346,7 +357,7 @@ impl ApiSchema {
         let mut names = BTreeSet::new();
         for property in &ty.properties {
             let at = format!("{}.{}", ty.id, property.id);
-            identifier(&property.id, &at)?;
+            member_identifier(&property.id, &at)?;
             check(
                 names.insert(property.id.as_str()),
                 format!("duplicate member {at}"),
@@ -398,7 +409,7 @@ impl ApiSchema {
         )?;
         for nested in &ty.nested {
             let at = format!("{}.{}", ty.id, nested.id);
-            identifier(&nested.id, &at)?;
+            member_identifier(&nested.id, &at)?;
             check(
                 names.insert(nested.id.as_str()),
                 format!("duplicate member {at}"),
@@ -417,7 +428,7 @@ impl ApiSchema {
         ids: &BTreeSet<&str>,
         at: &str,
     ) -> Result<()> {
-        identifier(&collection.id, at)?;
+        member_identifier(&collection.id, at)?;
         check(
             ids.contains(collection.element_type.as_str()),
             format!("{at}: unknown element type {}", collection.element_type),
@@ -563,13 +574,43 @@ impl ApiSchema {
         self.roots.iter().find(|r| r.id == id)
     }
 
-    /// True when the type or any ancestor declares sensitive content.
+    /// True when a node of exactly `ty` can hold sensitive content: a sensitive
+    /// property on the type or an ancestor, or anywhere below it through nested
+    /// structures and collections. An element type also stands for its subtypes,
+    /// because a collection of a base type may hold any of them; `ty` itself does not,
+    /// since callers bind it to the observed node kind.
     pub fn holds_sensitive(&self, ty: &str) -> bool {
-        self.lineage(ty).any(|t| {
-            t.properties
-                .iter()
-                .any(|p| p.class == PropertyClass::Sensitive)
-        })
+        let mut derived: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for t in &self.types {
+            if let Some(base) = t.base.as_deref() {
+                derived.entry(base).or_default().push(t.id.as_str());
+            }
+        }
+        let mut visited: BTreeSet<(&str, bool)> = BTreeSet::new();
+        let mut pending: Vec<(&str, bool)> = vec![(ty, false)];
+        while let Some((current, with_subtypes)) = pending.pop() {
+            if !visited.insert((current, with_subtypes)) {
+                continue;
+            }
+            for t in self.lineage(current) {
+                if t.properties
+                    .iter()
+                    .any(|p| p.class == PropertyClass::Sensitive)
+                {
+                    return true;
+                }
+                pending.extend(t.nested.iter().map(|n| (n.element_type.as_str(), true)));
+                pending.extend(
+                    t.collections
+                        .iter()
+                        .map(|c| (c.element_type.as_str(), true)),
+                );
+            }
+            if with_subtypes && let Some(children) = derived.get(current) {
+                pending.extend(children.iter().map(|child| (*child, true)));
+            }
+        }
+        false
     }
 
     fn lineage<'a>(&'a self, ty: &str) -> impl Iterator<Item = &'a TypeSchema> + use<'a> {

@@ -1,15 +1,23 @@
 name: Tideling game checkpoint
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 on:
   workflow_dispatch:
   push:
     branches: [feat/tideling]
     paths: ["demos/tideling/**", ".github/workflows/tideling.yml"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: ["demos/tideling/**", ".github/workflows/tideling.yml"]
 permissions:
   contents: read
+
+concurrency:
+  group: tideling-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
+  cancel-in-progress: true
+
 jobs:
   game:
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:

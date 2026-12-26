@@ -1,9 +1,11 @@
 name: Blender semantic driver
+run-name: ${{ github.event.pull_request.draft == true && format('[draft] {0}', github.event.pull_request.title) || github.event.pull_request.title }}
 
 on:
   workflow_call:
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/driver-blender/**"
       - "adapters/blender/**"
@@ -22,8 +24,13 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: blender-semantic-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
+  cancel-in-progress: true
+
 jobs:
   blender-semantic:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Blender ${{ matrix.blender }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -130,13 +137,42 @@ jobs:
           PY
       - name: Bounded semantic security and adversarial refs
         run: |
-          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py
+          python3 -m py_compile crates/driver-blender/src/semantic.py crates/driver-blender/src/bridge.py crates/driver-blender/tests/protocol_probe.py crates/driver-blender/tests/semantic_state_oracle.py crates/driver-blender/tests/adoption_oracle.py crates/driver-blender/src/operations.py crates/driver-blender/tests/operations_oracle.py crates/driver-blender/tests/shared_data_oracle.py crates/driver-blender/tests/file_commands_oracle.py crates/driver-blender/tests/authoring_hostile.py crates/driver-blender/tests/public_file_probe.py
           python3 crates/driver-blender/tests/semantic_security.py
       - name: Effect snapshot oracle with real Blender
         run: |
           set -o pipefail
           "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1             --python crates/driver-blender/tests/semantic_state_oracle.py             2>&1 | tee verification/blender-semantic/semantic-state-oracle.log
           grep -q "semantic state oracle passed" verification/blender-semantic/semantic-state-oracle.log
+      - name: Public file snapshot probe with real Blender
+        # Three public files from field reports: two whose snapshot was incomplete with no reason
+        # given, and one whose mesh attribute names failed to decode. Each is pinned by commit and
+        # checked against its Git blob id. The base branch's driver is recorded for comparison;
+        # this revision must read every file without an error and give stable readings.
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/public-blend"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 "$1" -o "$RUNNER_TEMP/public-blend/$2"
+            test "$(git hash-object --no-filters "$RUNNER_TEMP/public-blend/$2")" = "$3"
+          }
+          fetch https://raw.githubusercontent.com/godotengine/godot-demo-projects/64e8cd6dd1495acf1dfa1461d632b9b18abeab0e/3d/occlusion_culling_mesh_lod/room.blend room.blend 357605b657fa06966a661cf4566c94e5450ff4f4
+          fetch https://raw.githubusercontent.com/KhronosGroup/glTF-Blender-IO/18ed65a97898dd0d45f31ffca26513cf3460c2a6/tests/scenes/03_skinned_cylinder.blend skinned_cylinder.blend 0c8200e665bfbea47345947ef7729f8399c1ea95
+          fetch https://raw.githubusercontent.com/godotengine/tps-demo/a82f15448e9b015440d3bbdf5e10801b260c4e9f/level/geometry/models/lights.blend tps_lights.blend 9d04b1f992fb5af5e16d2d38cf4ccec09efaa669
+          files=("$RUNNER_TEMP/public-blend/room.blend" "$RUNNER_TEMP/public-blend/skinned_cylinder.blend" "$RUNNER_TEMP/public-blend/tps_lights.blend")
+          git fetch --no-tags --depth=1 origin main
+          git show FETCH_HEAD:crates/driver-blender/src/semantic.py > "$RUNNER_TEMP/semantic-main.py"
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/public_file_probe.py -- \
+            --semantic "$RUNNER_TEMP/semantic-main.py" --label main --record-only "${files[@]}" \
+            2>&1 | tee verification/blender-semantic/public-file-probe-main.log \
+            || echo "the base branch probe exited with status $? (recorded, not a failure of this revision)"
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/public_file_probe.py -- \
+            --semantic crates/driver-blender/src/semantic.py --label branch "${files[@]}" \
+            2>&1 | tee verification/blender-semantic/public-file-probe.log
+          grep -q "public file probe finished: branch" verification/blender-semantic/public-file-probe.log
+          grep -h "^PUBLIC_FILE_PROBE" verification/blender-semantic/public-file-probe-main.log verification/blender-semantic/public-file-probe.log >> "$GITHUB_STEP_SUMMARY"
       - name: Adoption scan oracle with real Blender
         run: |
           set -o pipefail
@@ -158,6 +194,20 @@ jobs:
             --python crates/driver-blender/tests/shared_data_oracle.py \
             2>&1 | tee verification/blender-semantic/shared-data-oracle.log
           grep -q "blender shared data oracle: ok" verification/blender-semantic/shared-data-oracle.log
+      - name: File commands oracle with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/file_commands_oracle.py \
+            2>&1 | tee verification/blender-semantic/file-commands-oracle.log
+          grep -q "file commands oracle passed" verification/blender-semantic/file-commands-oracle.log
+      - name: Hostile GLB export fixtures with real Blender
+        run: |
+          set -o pipefail
+          "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python crates/driver-blender/tests/authoring_hostile.py \
+            2>&1 | tee verification/blender-semantic/hostile-export.log
+          grep -q '^BLENDER_AUTHORING_HOSTILE .*"passed": true' verification/blender-semantic/hostile-export.log
       - name: Build semantic driver and sandbox
         run: |
           cargo build --locked -p semwright-driver-blender \
