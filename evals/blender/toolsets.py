@@ -33,6 +33,7 @@ FILE_REFUSALS = {
     "exists": "Nothing was changed: there is already a file with this name, and this command does not replace files it did not make. Choose a new name",
     "not_written": "Nothing was saved: Blender could not write the file, so whatever was there before is as it was. The disk may be full, or the folder may not take new files. The open document keeps its changes. Tell the user, or save to another folder with file.save_new",
     "not_readable": "Nothing was opened: Blender could not read the file. It may be damaged, or not a .blend at all. The document that was open is still open. Tell the user",
+    "disk_almost_full": "Nothing was written: the disk has less than 2 GB left, and that space is kept so that open work can still be saved. Tell the user. Saving over the file that is open still works",
 }
 MAX_RESULT = 24_000
 

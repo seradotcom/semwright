@@ -955,6 +955,30 @@ class DispatcherTests(unittest.TestCase):
             self.commands("blender.file.open", {"path": "scene.blend"})
         self.assertEqual(caught.exception.code, "BackendFailed")
 
+    def test_an_almost_full_disk_takes_saves_but_no_new_files(self):
+        scene = self.root / "scene.blend"
+        scene.write_bytes(b"original")
+        self.writer()
+        self.commands("blender.file.open", {"path": "scene.blend"})
+        module = sys.modules[Commands.__module__]
+        left = types.SimpleNamespace(free=module.KEPT_FREE_BYTES - 1)
+        with mock.patch.object(module.shutil, "disk_usage", return_value=left):
+            for command, args in (("blender.file.save_new", {"path": "copy.blend"}),
+                                  ("blender.file.save", {"path": "copy.blend"}),
+                                  ("blender.render", {"path": "copy.png"}),
+                                  ("blender.export.glb", {"path": "copy.glb", "collection": "Scene"})):
+                with self.subTest(command=command), self.assertRaises(CommandError) as caught:
+                    self.commands(command, args)
+                self.assertEqual(getattr(caught.exception, "file_refusal", None), "disk_almost_full")
+            self.assertEqual([p.name for p in self.root.iterdir()], ["scene.blend"])
+            self.commands("blender.file.save", {"path": "scene.blend"})
+            self.assertTrue(scene.read_bytes().startswith(b"ours"))
+            # Unsaved work at the end of a session is what that space is for.
+            self.assertTrue((self.root / self.commands.keep_unsaved("scene.blend")).exists())
+        # A drive that does not say how much is left does not stop the work.
+        with mock.patch.object(module.shutil, "disk_usage", side_effect=PermissionError):
+            self.commands("blender.file.save_new", {"path": "copy.blend"})
+
     def test_render_replaces_only_its_own_pictures(self):
         render, during = self.bpy.context.scene.render, []
 
