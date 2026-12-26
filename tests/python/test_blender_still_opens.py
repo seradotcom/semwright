@@ -38,6 +38,7 @@ class StillOpensTests(unittest.TestCase):
         commands = types.SimpleNamespace(
             workspace=types.SimpleNamespace(path=lambda path, _suffix: str(self.folder / path)),
             seen=types.SimpleNamespace(key=str), write_copy=lambda path: Path(path).touch(),
+            check_replace=mock.Mock(),
         )
         self.parts = types.SimpleNamespace(
             altered={"Hall"}, altered_scenes=lambda: None if self.parts.altered is None else sorted(self.parts.altered),
@@ -76,6 +77,13 @@ class StillOpensTests(unittest.TestCase):
         self.assertEqual(self.save("open.blend", "failed", "failed"), ("unknown", both))
         self.assertEqual(self.save("open.blend", "failed"), ("unknown", both[:1]))
         self.assertEqual(self.save("open.blend", "opened"), ("yes", both[:1]))
+
+    def test_a_save_that_will_be_refused_is_not_tried(self):
+        self.check.commands.check_replace.side_effect = InterruptedError
+        with self.assertRaises(InterruptedError):
+            self.check.ask("open.blend", replace=True)
+        self.check.commands.check_replace.assert_called_once_with(str(self.folder / "open.blend"), True)
+        self.assertFalse((self.folder / "opens-again.json").exists())
 
     def test_a_blender_that_did_not_start_says_nothing(self):
         self.assertEqual(self.save("open.blend", "unknown")[0], "unknown")

@@ -422,7 +422,8 @@ fn still_opens_capability() -> Capability {
         "driver.blender.file.still_opens",
         "Say whether a .blend in the workspace would still open after a save over it, without saving: a second Blender with the same limits opens a copy and plays the scenes that can have changed. `no` means that it could not in 25 seconds, although it can do so with the file as it is now; `unknown` that it could not tell",
         json!({"type":"object","properties":{
-            "path":{"type":"string","minLength":1,"maxLength":4096}
+            "path":{"type":"string","minLength":1,"maxLength":4096},
+            "replace":{"type":"boolean","description":"As in file.save. Without it, a save that would be refused because the file changed on disk is refused here too"}
         },"required":["path"],"additionalProperties":false}),
         json!({"type":"object","properties":{
             "still_opens":{"enum":["yes","no","unknown"]}
@@ -430,8 +431,9 @@ fn still_opens_capability() -> Capability {
         Risk::ReadOnly,
         Idempotency::ReadOnly,
     );
-    // Two files, and a second Blender that starts for each.
-    capability.descriptor.timeout_ms = 180_000;
+    // Two files, and a second Blender for each with its time to start and 25 seconds. The rest is
+    // for the copy. When this time is over the save stops without a question.
+    capability.descriptor.timeout_ms = 230_000;
     capability
 }
 
