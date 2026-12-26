@@ -106,7 +106,8 @@ app is never interrupted and a keystroke can never answer it.
   session permissions. It also ends an active [unattended run](unattended.md): changes stay
   refused until the owner closes it. Open applications stay open, such as the agent's Blender,
   until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
-  its unsaved changes are lost; its next command says so. A stop does not undo what was already
+  its unsaved changes are lost; its next command says so. The same goes for one whose chat ended
+  while it was working. A stop does not undo what was already
   written. The chat can go on, but it has to ask for every session permission again. It stays in
   its project, with the rules remembered there and any limit it works under. A pause set from the
   menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,

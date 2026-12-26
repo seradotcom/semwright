@@ -57,10 +57,19 @@ class Unsaved:
     def __init__(self):
         self.path = None
         self.settled = semantic.generation
+        self.composed = None
 
     def settle(self, path):
         self.path = path
         self.settled = semantic.generation
+
+    def authored(self, step, before):
+        """A managed composition goes to its own file, and the open scene stays as it is. It counts as
+        saved then, unless something else had changed too."""
+        if before in (self.settled, self.composed):
+            self.composed = semantic.generation
+            if step in {"persist", "reopen"}:
+                self.settled = self.composed
 
     def keep(self):
         """Copy the unsaved scene to the recovery folder. Nothing is written when all is saved."""
@@ -452,6 +461,7 @@ def summary():
         "enabled_addons": len(enabled),
         "features": features(),
         "recovery_copies": commands.recovery_copies()[:5],
+        "recovery_full": commands.recovery_full(),
         "arbitrary_python": False,
         "generic_operator_invoke": False,
     }
@@ -494,7 +504,10 @@ def dispatch(command, args):
     if not isinstance(command, str) or not isinstance(args, dict):
         raise CommandError("InvalidArgument", "Blender driver request is malformed")
     if command.startswith("driver.blender._authoring."):
-        return authoring.dispatch(command[len("driver.blender._authoring."):], args)
+        step, before = command[len("driver.blender._authoring."):], semantic.generation
+        data = authoring.dispatch(step, args)
+        unsaved.authored(step, before)
+        return data
     if command == "driver.blender._session.keep":
         return {"kept": unsaved.keep()}
     if command == "driver.blender._session.opened":
@@ -1141,18 +1154,28 @@ else:
     os.chmod(socket_path, 0o600)
     listener.listen(4)
 
+
+def run(request):
+    if (
+        not isinstance(request, dict)
+        or set(request) != {"command", "args"}
+    ):
+        raise CommandError("InvalidArgument", "Malformed Blender driver frame")
+    if request["command"] == "driver.blender._effect.call":
+        # Driver-internal: what a plan replays is nobody's unsaved work, also when it is cut short.
+        try:
+            return run(request["args"])
+        finally:
+            unsaved.settled = semantic.generation
+    with parts.running(request["command"], request["args"]):
+        return dispatch(request["command"], request["args"])
+
+
 while True:
     connection, _ = listener.accept()
     with connection:
         try:
-            request = read_frame(connection)
-            if (
-                not isinstance(request, dict)
-                or set(request) != {"command", "args"}
-            ):
-                raise CommandError("InvalidArgument", "Malformed Blender driver frame")
-            with parts.running(request["command"], request["args"]):
-                data = dispatch(request["command"], request["args"])
+            data = run(read_frame(connection))
             write_frame(connection, {"ok": True, "data": data})
         except (CommandError, SemanticError) as error:
             failure = {"code": error.code}

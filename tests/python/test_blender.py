@@ -1231,10 +1231,17 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.commands.recovery_copies("scene.blend"), [second])
         self.assertEqual(self.commands.recovery_copies()[-1], first)
         module = sys.modules[Commands.__module__]
+        self.assertFalse(self.commands.recovery_full())
         with mock.patch.object(module, "RECOVERY_BYTES", 1), self.assertRaises(CommandError) as full:
+            self.assertTrue(self.commands.recovery_full())
             self.commands.keep_unsaved("scene.blend")
         self.assertEqual(full.exception.code, "ResourceExhausted")
         self.assertEqual(len(self.commands.recovery_copies()), 3)
+        # A long name is cut in its copy, and the file still finds it.
+        (self.root / f"{'á' * 100}.blend").touch()
+        os.utime(self.root / f"{'á' * 100}.blend", (2, 2))
+        long = self.commands.keep_unsaved(f"{'á' * 100}.blend")
+        self.assertEqual(self.commands.recovery_copies(f"{'á' * 100}.blend"), [long])
 
     @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
     def test_unsaved_work_does_not_follow_a_link(self):

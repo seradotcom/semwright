@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{
     io::AsyncReadExt,
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -56,10 +56,13 @@ struct Session {
     ends: StdMutex<Instant>,
     users: StdMutex<BTreeSet<String>>,
     over: CancellationToken,
+    /// It has no more time to end by itself.
+    at_once: CancellationToken,
     /// Counts up when a request starts and when it has finished, so it is odd in between.
     work: AtomicU64,
-    /// The request the person stopped, by that count, and when it has to be done.
-    stopped: StdMutex<Option<(u64, Instant)>>,
+    /// How many requests had started when the person stopped the last of them, and when that one
+    /// has to be done.
+    stopped: watch::Sender<Option<(u64, Instant)>>,
 }
 
 impl Session {
@@ -78,7 +81,9 @@ impl Session {
     async fn end(&self, grace: Option<Duration>) {
         // Read first: a request that lets go of the channel counts as finished.
         let work = self.work.load(Ordering::SeqCst);
-        let stopped = lock(&self.stopped).filter(|(at_work, _)| *at_work == work);
+        if grace.is_none() {
+            self.at_once.cancel();
+        }
         // Whoever waits for an answer lets go of the channel first.
         self.over.cancel();
         let mut channel = self.channel.lock().await;
@@ -89,23 +94,58 @@ impl Session {
         } = &mut *channel;
         if let Some(grace) = grace {
             *stdin = Box::new(tokio::io::sink());
-            let _ = tokio::time::timeout(grace, async {
-                // A request the person stopped has no more time than before. Its answer says it is done.
-                if let Some((_, until)) = stopped
-                    && tokio::time::timeout_at(until, stdout.read_u8())
-                        .await
-                        .is_err()
-                {
-                    return;
+            let finish = async {
+                // The person can still stop a request that is under way. Its answer says it is done.
+                if !work.is_multiple_of(2) {
+                    tokio::select! {
+                        biased;
+                        _ = stdout.read_u8() => {}
+                        _ = self.stop_is_due(work.div_ceil(2)) => return,
+                    }
                 }
                 // An answer that nobody reads must not hold it up.
                 let _ = tokio::io::copy(stdout, &mut tokio::io::sink()).await;
                 let _ = process.wait().await;
-            })
-            .await;
+            };
+            tokio::select! {
+                biased;
+                _ = self.at_once.cancelled() => {}
+                _ = tokio::time::timeout(grace, finish) => {}
+            }
         }
         let _ = process.kill().await;
         let _ = process.wait().await;
+    }
+    /// The person stopped the request that started last: it has [`STOP_FINISH`] left. Another stop
+    /// gives it no more time.
+    fn stop(&self) -> Instant {
+        let started = self.work.load(Ordering::SeqCst).div_ceil(2);
+        let mut until = Instant::now() + STOP_FINISH;
+        self.stopped.send_if_modified(|stopped| match *stopped {
+            Some((last, earlier)) if last == started => {
+                until = earlier;
+                false
+            }
+            _ => {
+                *stopped = Some((started, until));
+                true
+            }
+        });
+        until
+    }
+    /// Wait until the person has stopped request number `request` and its time is over.
+    async fn stop_is_due(&self, request: u64) {
+        let mut stops = self.stopped.subscribe();
+        let until = loop {
+            match *stops.borrow_and_update() {
+                Some((last, until)) if last == request => break until,
+                _ => {}
+            }
+            if stops.changed().await.is_err() {
+                return;
+            }
+        };
+        tokio::time::sleep_until(until).await;
     }
 }
 
@@ -145,9 +185,9 @@ pub(super) struct Sessions {
     ended: StdMutex<VecDeque<String>>,
     /// Why the Host itself turned a request down, for the caller to read.
     refused: StdMutex<BTreeMap<String, Error>>,
-    /// Applications that may take their time to end. They no longer count as open, so one user
-    /// session after the other could otherwise leave any number of them behind.
-    ending: Arc<Semaphore>,
+    /// Applications that nobody uses any more and that are still ending. One moves here from
+    /// `entries` while that is locked, so a stop always finds it. Taken after `entries`.
+    ending: Arc<StdMutex<Vec<Arc<Session>>>>,
     /// The driver's input, to tell it which sessions are over.
     driver: Arc<Mutex<SandboxStdin>>,
     runtime: tokio::runtime::Handle,
@@ -160,7 +200,7 @@ impl Sessions {
             entries: StdMutex::default(),
             ended: StdMutex::default(),
             refused: StdMutex::default(),
-            ending: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            ending: Arc::default(),
             driver,
             runtime: tokio::runtime::Handle::current(),
         })
@@ -240,8 +280,9 @@ impl Sessions {
             ends: StdMutex::new(Instant::now() + idle),
             users: StdMutex::new(user.iter().cloned().collect()),
             over: CancellationToken::new(),
+            at_once: CancellationToken::new(),
             work: AtomicU64::new(0),
-            stopped: StdMutex::default(),
+            stopped: watch::Sender::default(),
         });
         let (inserted, ended) = {
             let mut entries = lock(&self.entries);
@@ -396,8 +437,13 @@ impl Sessions {
     }
 
     pub async fn close_all(&self) {
-        let entries = std::mem::take(&mut *lock(&self.entries));
-        for session in entries.into_values() {
+        let sessions: Vec<_> = {
+            let mut entries = lock(&self.entries);
+            let ending = lock(&self.ending);
+            let open = std::mem::take(&mut *entries).into_values();
+            open.chain(ending.iter().cloned()).collect()
+        };
+        for session in sessions {
             session.reap().await;
         }
     }
@@ -412,12 +458,20 @@ impl Sessions {
         user.is_some_and(|user| lock(&self.ended).iter().any(|ended| ended == user))
     }
 
-    /// Nobody uses this application any more. It may finish and keep its work before it ends.
+    /// Nobody uses this application any more. It may finish and keep its work before it ends. The
+    /// caller took it from `entries` and still holds the lock.
     fn retire(&self, session: Arc<Session>) {
         let ending = self.ending.clone();
+        let grace = {
+            let mut ending = lock(&ending);
+            ending.push(session.clone());
+            // These no longer count as open, so one user session after the other could otherwise
+            // leave any number of them behind.
+            (ending.len() <= MAX_SESSIONS).then_some(FINISH)
+        };
         self.runtime.spawn(async move {
-            let place = ending.try_acquire();
-            session.end(place.is_ok().then_some(FINISH)).await;
+            session.end(grace).await;
+            lock(&ending).retain(|other| !Arc::ptr_eq(other, &session));
         });
     }
 
@@ -441,7 +495,6 @@ impl Sessions {
             }
             !over
         });
-        drop(entries);
         for (id, session) in ended {
             self.retire(session);
             let driver = self.driver.clone();
@@ -469,9 +522,7 @@ impl Sessions {
                 continue;
             }
             let session = session.clone();
-            let until = Instant::now() + STOP_FINISH;
-            // For when its chat ends before that.
-            *lock(&session.stopped) = Some((work, until));
+            let until = session.stop();
             self.runtime.spawn(async move {
                 tokio::time::sleep_until(until).await;
                 // Its entry stays, so the next request of the driver hears what was lost.
@@ -479,6 +530,14 @@ impl Sessions {
                     session.reap().await;
                 }
             });
+        }
+    }
+
+    /// The same for applications whose user sessions are over: one that still works on a request
+    /// gets [`STOP_FINISH`]. No user session leads to them any more.
+    pub fn stop_ending(&self) {
+        for session in lock(&self.ending).iter() {
+            session.stop();
         }
     }
 }
@@ -489,18 +548,15 @@ async fn end_when_idle(sessions: Weak<Sessions>, id: String, mut at: Instant) {
         let Some(sessions) = sessions.upgrade() else {
             return;
         };
-        let ended = {
-            let mut entries = lock(&sessions.entries);
-            let Some(session) = entries.get(&id) else {
-                return;
-            };
-            at = session.ends();
-            if at > Instant::now() {
-                continue;
-            }
-            entries.remove(&id)
+        let mut entries = lock(&sessions.entries);
+        let Some(session) = entries.get(&id) else {
+            return;
         };
-        if let Some(session) = ended {
+        at = session.ends();
+        if at > Instant::now() {
+            continue;
+        }
+        if let Some(session) = entries.remove(&id) {
             sessions.retire(session);
         }
         return;

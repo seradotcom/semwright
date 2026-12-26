@@ -234,6 +234,10 @@ fn introspection_capabilities() -> Vec<Capability> {
                         "type":"array","maxItems":5,"items":{"type":"string","maxLength":4096},
                         "description":"The newest copies of scenes that earlier sessions changed and did not save"
                     },
+                    "recovery_full":{
+                        "type":"boolean",
+                        "description":"The folder with these copies is full, so no more work is kept there. Tell the user to remove some."
+                    },
                     "arbitrary_python":{"const":false},
                     "generic_operator_invoke":{"const":false}
                 },
@@ -2364,11 +2368,12 @@ impl effect::EffectBridge for EffectSession<'_> {
         } else {
             62
         };
+        // Its changes are part of the replay, so no session that ends keeps a copy of them.
         BlenderDriver::exchange(
             self.context,
             self.session,
-            command,
-            args,
+            "driver.blender._effect.call",
+            json!({"command":command,"args":args}),
             seconds.saturating_mul(1000),
         )
         .await
