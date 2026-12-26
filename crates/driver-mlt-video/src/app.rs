@@ -327,6 +327,13 @@ impl App {
             "frames.encode" => return self.frames_encode(a),
             "av.mux" => return self.av_mux(a),
             "audio.derive" => return self.audio_derive(a),
+            "av.join.start" => return self.av_join(a),
+            "av.join.status" | "av.join.cancel" => {
+                return Err(Error::new(
+                    "StaleReference",
+                    "Join job belongs to another driver lifetime or was evicted",
+                ));
+            }
             "av.caption_pixels.verify" => return self.av_caption_pixels_verify(a),
             "sync.probe" => return self.sync_probe(a),
             "render.profiles" => {
@@ -1819,6 +1826,32 @@ impl App {
             })
             .map(|_| ());
         finish_audio_derivative_original(original, retained)
+    }
+
+    /// The driver runs this in a background Host job. Here it finishes before it returns.
+    fn av_join(&self, a: &Value) -> Result<Value> {
+        let request = crate::join::JoinRequest::parse(a)?;
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            Error::new(
+                "Unavailable",
+                "Joining parts requires the pinned confined FFmpeg runtime",
+            )
+        })?;
+        let created_at = jobs::now();
+        let result = crate::join::join(&self.roots, runtime, &request)?;
+        Ok(crate::join::JoinSnapshot {
+            job: format!("join:{}", random_id()?),
+            output: request.output_path.clone(),
+            parts: request.parts(),
+            frames: request.frames(),
+            state: jobs::State::Succeeded,
+            created_at,
+            completed_at: Some(jobs::now()),
+            result: Some(result),
+            error: None,
+            cancellation_requested: false,
+        }
+        .json())
     }
 
     fn av_mux(&self, a: &Value) -> Result<Value> {

@@ -792,6 +792,26 @@ pub fn checked_ffv1_process_observation(
     result.checked()
 }
 
+/// Longest CPU time a supervised tool can ask for. Every recipe except a join asks for 300 or less.
+const MAX_CPU_SECONDS: u64 = 3600;
+const JOIN_LOG_LIMIT: usize = 16 * 1024;
+
+/// Largest file this process may write. Windows has no such limit for a process.
+pub(crate) fn file_size_ceiling() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut current = Limit {
+            current: 0,
+            maximum: 0,
+        };
+        // SAFETY: the pointer names a live, correctly laid out rlimit value.
+        if unsafe { getrlimit(1, &mut current) } == 0 {
+            return current.current;
+        }
+    }
+    u64::MAX
+}
+
 pub const AUDIO_DERIVATIVE_STDIN_LIMIT: usize = 65_536;
 pub const AUDIO_DERIVATIVE_METADATA_LIMIT: usize = 65_536;
 pub const AUDIO_DERIVATIVE_STREAM_LIMIT: usize = 262_144;
@@ -1659,6 +1679,7 @@ fn run_with_output_limits_observed(
     )
 }
 
+/// No file of these processes can be larger than one artifact. Only a join asks for more.
 #[doc(hidden)]
 pub fn run_with_file_limit_observed(
     spec: &ProcessSpec,
@@ -1666,14 +1687,29 @@ pub fn run_with_file_limit_observed(
     retained_limit: usize,
     total_limit: usize,
     file_size_limit: u64,
+    observation: Option<&mut ProcessObservation>,
+) -> Result<ProcessResult> {
+    run_within_file_bound_observed(
+        spec,
+        cancel,
+        (retained_limit, total_limit),
+        (file_size_limit, crate::jobs::MAX_ARTIFACT_BYTES),
+        observation,
+    )
+}
+
+fn run_within_file_bound_observed(
+    spec: &ProcessSpec,
+    cancel: &AtomicBool,
+    (retained_limit, total_limit): (usize, usize),
+    (file_size_limit, file_size_bound): (u64, u64),
     mut observation: Option<&mut ProcessObservation>,
 ) -> Result<ProcessResult> {
     let result = run_with_output_limits_inner(
         spec,
         cancel,
-        retained_limit,
-        total_limit,
-        file_size_limit,
+        (retained_limit, total_limit),
+        (file_size_limit, file_size_bound),
         observation.as_deref_mut(),
     );
     if let (Some(observation), Err(error)) = (observation, result.as_ref()) {
@@ -1688,15 +1724,14 @@ pub fn run_with_file_limit_observed(
 fn run_with_output_limits_inner(
     spec: &ProcessSpec,
     cancel: &AtomicBool,
-    retained_limit: usize,
-    total_limit: usize,
-    file_size_limit: u64,
+    (retained_limit, total_limit): (usize, usize),
+    (file_size_limit, file_size_bound): (u64, u64),
     mut observation: Option<&mut ProcessObservation>,
 ) -> Result<ProcessResult> {
     if retained_limit == 0 || retained_limit > total_limit || total_limit > 8 * 1024 * 1024 {
         return Err(Error::limit("Process output capture budget is invalid"));
     }
-    if file_size_limit == 0 || file_size_limit > crate::jobs::MAX_ARTIFACT_BYTES {
+    if file_size_limit == 0 || file_size_limit > file_size_bound {
         return Err(Error::limit(
             "Process file-size limit is outside the existing bound",
         ));
@@ -1892,7 +1927,7 @@ impl ProcessGroup {
     fn prepare(command: &mut Command, spec: &ProcessSpec, file_size_limit: u64) {
         command.stdin(Stdio::null()).process_group(0);
         let parent = std::process::id() as i32;
-        let cpu = spec.cpu_seconds.clamp(1, 300);
+        let cpu = spec.cpu_seconds.clamp(1, MAX_CPU_SECONDS);
         let address_space = spec.address_space_bytes;
         // SAFETY: the closure only uses async-signal-safe Linux syscalls and stack values after fork.
         unsafe {
@@ -1989,7 +2024,8 @@ impl ProcessGroup {
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
         limits.BasicLimitInformation.ActiveProcessLimit = 128;
         limits.BasicLimitInformation.PerJobUserTimeLimit =
-            i64::try_from(spec.cpu_seconds.clamp(1, 300) * 10_000_000).unwrap_or(i64::MAX);
+            i64::try_from(spec.cpu_seconds.clamp(1, MAX_CPU_SECONDS) * 10_000_000)
+                .unwrap_or(i64::MAX);
         limits.ProcessMemoryLimit = usize::try_from(spec.address_space_bytes).unwrap_or(usize::MAX);
         // SAFETY: job is live and limits is a correctly sized input buffer.
         let configured = unsafe {
@@ -2485,7 +2521,7 @@ impl Runtime {
         constrained_environment()
     }
 
-    fn input_path(&self, inputs: &Path, name: &str) -> PathBuf {
+    pub(crate) fn input_path(&self, inputs: &Path, name: &str) -> PathBuf {
         if self.host_sandboxed {
             inputs.join(name)
         } else {
@@ -2493,12 +2529,59 @@ impl Runtime {
         }
     }
 
-    fn work_path(&self, work: &Path, name: &str) -> PathBuf {
+    pub(crate) fn work_path(&self, work: &Path, name: &str) -> PathBuf {
         if self.host_sandboxed {
             work.join(name)
         } else {
             PathBuf::from(format!("/work/{name}"))
         }
+    }
+
+    pub(crate) fn ffmpeg_sha256(&self) -> &str {
+        &self.ffmpeg.sha256
+    }
+
+    /// Run FFmpeg once for a join. Return the record of that run beside its result. The Host's own
+    /// CPU and file-size limits still apply: a child never raises them.
+    pub(crate) fn join_process(
+        &self,
+        stage: &str,
+        args: Vec<OsString>,
+        (inputs, work): (&Path, &Path),
+        timeout: Duration,
+        file_size_limit: u64,
+    ) -> (serde_json::Value, Result<()>) {
+        let mut spec = match self.spec("ffmpeg", args, inputs, work, timeout) {
+            Ok(spec) => spec,
+            Err(error) => return (serde_json::json!({"stage": stage}), Err(error)),
+        };
+        spec.cpu_seconds = MAX_CPU_SECONDS;
+        let started = Instant::now();
+        let mut observation = ProcessObservation::default();
+        let result = run_within_file_bound_observed(
+            &spec,
+            &AtomicBool::new(false),
+            (JOIN_LOG_LIMIT, JOIN_LOG_LIMIT),
+            (file_size_limit, crate::join::MAX_JOIN_BYTES),
+            Some(&mut observation),
+        );
+        let text = |stream: &Option<CapturedPipe>| {
+            stream
+                .as_ref()
+                .map(|pipe| String::from_utf8_lossy(&pipe.retained).into_owned())
+        };
+        let record = serde_json::json!({
+            "stage": stage,
+            "spec": process_spec_original(&spec, "Join").ok(),
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "exit_code": result.as_ref().ok().and_then(|result| result.exit_code),
+            "term_signal": result.as_ref().ok().and_then(|result| result.term_signal),
+            "timed_out": result.as_ref().ok().map(|result| result.timed_out),
+            "stdout": text(&observation.stdout),
+            "stderr": text(&observation.stderr),
+        });
+        let result = checked_ffv1_process_observation(result, &observation).map(|_| ());
+        (record, result)
     }
 
     pub fn input_reference(&self, inputs: &Path, name: &str) -> String {
@@ -4889,7 +4972,7 @@ pub(crate) mod native_closure_test_tools {
 
     /// Opt-in check against the real host FFmpeg/ffprobe pair named by
     /// SEMWRIGHT_TEST_FFMPEG / SEMWRIGHT_TEST_FFPROBE (melt stays the fixture).
-    fn real_decoder_runtime() -> (Runtime, PrivateDir) {
+    pub(crate) fn real_decoder_runtime() -> (Runtime, PrivateDir) {
         let executable = std::env::current_exe().unwrap();
         let directory = executable.parent().unwrap().parent().unwrap();
         let tools = PrivateDir::new(Path::new("/tmp")).unwrap();
@@ -5720,6 +5803,37 @@ mod ffv1_original_custody_tests {
         observation.stdout.as_mut().unwrap().observed_bytes = 100;
         // Intentional legacy prefix capture is not reclassified as a panic.
         assert!(checked_ffv1_process_observation(Ok(result(0)), &observation).is_ok());
+    }
+
+    #[test]
+    fn only_a_join_can_ask_for_files_larger_than_an_artifact() {
+        let (directory, _root) = fixture();
+        let spec = ProcessSpec {
+            executable: std::env::current_exe().unwrap(),
+            args: vec!["--list".into()],
+            cwd: directory.path().into(),
+            timeout: Duration::from_secs(10),
+            cpu_seconds: 5,
+            address_space_bytes: 536_870_912,
+            environment: BTreeMap::new(),
+        };
+        let run = |limit: u64| {
+            let mut observation = ProcessObservation::default();
+            let result = run_with_file_limit_observed(
+                &spec,
+                &AtomicBool::new(false),
+                RETAIN_LOG,
+                TOTAL_LOG,
+                limit,
+                Some(&mut observation),
+            );
+            (result, observation.spawn_attempted)
+        };
+        assert_eq!(crate::jobs::MAX_ARTIFACT_BYTES, 1_073_741_824);
+        assert!(run(crate::jobs::MAX_ARTIFACT_BYTES).0.is_ok());
+        let (refused, spawned) = run(crate::jobs::MAX_ARTIFACT_BYTES + 1);
+        assert!(refused.is_err());
+        assert!(!spawned);
     }
 
     #[test]

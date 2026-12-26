@@ -1060,6 +1060,7 @@ fn allowed_av_operation(command: &str) -> bool {
             | "driver.mlt-video.av.mux"
             | "driver.mlt-video.av.caption_pixels.verify"
             | "driver.mlt-video.sync.probe"
+            | semwright_mlt_video::join::START
             | semwright_mlt_video::runtime::AUDIO_DERIVATIVE_COMMAND
     )
 }
@@ -1395,6 +1396,7 @@ mod audio_derivative_runner_tests {
             "driver.mlt-video.av.mux",
             "driver.mlt-video.av.caption_pixels.verify",
             "driver.mlt-video.sync.probe",
+            "driver.mlt-video.av.join.start",
         ] {
             assert!(allowed_av_operation(command));
         }
@@ -1404,6 +1406,7 @@ mod audio_derivative_runner_tests {
     fn audio_selection_never_accepts_a_shell_alias_or_caller_named_operation() {
         for command in [
             "audio.derive",
+            "driver.mlt-video.av.join.status",
             "driver.mlt-video.audio.convert",
             "driver.mlt-video.audio.derive --filter x",
             "driver.mlt-video.audio.derive\n",

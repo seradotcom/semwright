@@ -14,6 +14,7 @@ pub mod error;
 pub mod fs;
 pub mod hash;
 pub mod jobs;
+pub mod join;
 pub mod json;
 pub mod model;
 #[doc(hidden)]

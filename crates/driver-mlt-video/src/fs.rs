@@ -156,6 +156,59 @@ impl Root {
         })
     }
 
+    /// A private directory beneath this output Root for files too large for the
+    /// temporary directory. It is removed when dropped.
+    pub fn create_private_directory(&self, relative: &str) -> Result<PrivateDir> {
+        if !self.readable || !self.writable {
+            return Err(Error::new(
+                "PermissionDenied",
+                "A private work directory requires the read/write output Root",
+            ));
+        }
+        self.require_vacant(relative)?;
+        let mut directory = self.create_original_directory(relative)?;
+        directory.retain_originals = false;
+        Ok(directory)
+    }
+
+    /// Refuse a work directory name that a file or directory already has.
+    pub fn require_vacant(&self, relative: &str) -> Result<()> {
+        match beneath(&self.dir, relative, Access::Probe) {
+            Ok(_) => Err(Error::new(
+                "Conflict",
+                format!(
+                    "{relative} already exists beside the output; it may be left from a join that \
+                     could not clean up"
+                ),
+            )),
+            Err(error) if error.code == "NotFound" => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Remove a directory made by `create_private_directory` whose process ended
+    /// before it could. The caller must know that the name was vacant before that
+    /// process started: on Windows any ordinary directory passes the check here.
+    pub fn discard_private_directory(&self, relative: &str) -> Result<()> {
+        let directory = match beneath(&self.dir, relative, Access::Directory) {
+            Ok(directory) => directory,
+            Err(error) if error.code == "NotFound" => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        self.instance_identity()?;
+        let path = self.materialized_path.join(relative);
+        verify_directory_binding(&directory, &path)?;
+        if !self.writable || !sys::private_directory(&directory)? {
+            return Err(Error::new(
+                "PermissionDenied",
+                "Only a private work directory can be removed",
+            ));
+        }
+        drop(directory);
+        std::fs::remove_dir_all(&path)?;
+        Ok(())
+    }
+
     /// An observation of the current, still-bound descriptor; not a grant or a
     /// substitute for the Host/Core capsule's own lifetime validation.
     #[doc(hidden)]
