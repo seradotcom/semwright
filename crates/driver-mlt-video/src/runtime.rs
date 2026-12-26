@@ -1679,6 +1679,7 @@ fn run_with_output_limits_observed(
     )
 }
 
+/// No file of these processes can be larger than one artifact. Only a join asks for more.
 #[doc(hidden)]
 pub fn run_with_file_limit_observed(
     spec: &ProcessSpec,
@@ -1686,14 +1687,29 @@ pub fn run_with_file_limit_observed(
     retained_limit: usize,
     total_limit: usize,
     file_size_limit: u64,
+    observation: Option<&mut ProcessObservation>,
+) -> Result<ProcessResult> {
+    run_within_file_bound_observed(
+        spec,
+        cancel,
+        (retained_limit, total_limit),
+        (file_size_limit, crate::jobs::MAX_ARTIFACT_BYTES),
+        observation,
+    )
+}
+
+fn run_within_file_bound_observed(
+    spec: &ProcessSpec,
+    cancel: &AtomicBool,
+    (retained_limit, total_limit): (usize, usize),
+    (file_size_limit, file_size_bound): (u64, u64),
     mut observation: Option<&mut ProcessObservation>,
 ) -> Result<ProcessResult> {
     let result = run_with_output_limits_inner(
         spec,
         cancel,
-        retained_limit,
-        total_limit,
-        file_size_limit,
+        (retained_limit, total_limit),
+        (file_size_limit, file_size_bound),
         observation.as_deref_mut(),
     );
     if let (Some(observation), Err(error)) = (observation, result.as_ref()) {
@@ -1708,15 +1724,14 @@ pub fn run_with_file_limit_observed(
 fn run_with_output_limits_inner(
     spec: &ProcessSpec,
     cancel: &AtomicBool,
-    retained_limit: usize,
-    total_limit: usize,
-    file_size_limit: u64,
+    (retained_limit, total_limit): (usize, usize),
+    (file_size_limit, file_size_bound): (u64, u64),
     mut observation: Option<&mut ProcessObservation>,
 ) -> Result<ProcessResult> {
     if retained_limit == 0 || retained_limit > total_limit || total_limit > 8 * 1024 * 1024 {
         return Err(Error::limit("Process output capture budget is invalid"));
     }
-    if file_size_limit == 0 || file_size_limit > crate::join::MAX_JOIN_BYTES {
+    if file_size_limit == 0 || file_size_limit > file_size_bound {
         return Err(Error::limit(
             "Process file-size limit is outside the existing bound",
         ));
@@ -2543,12 +2558,11 @@ impl Runtime {
         spec.cpu_seconds = MAX_CPU_SECONDS;
         let started = Instant::now();
         let mut observation = ProcessObservation::default();
-        let result = run_with_file_limit_observed(
+        let result = run_within_file_bound_observed(
             &spec,
             &AtomicBool::new(false),
-            JOIN_LOG_LIMIT,
-            JOIN_LOG_LIMIT,
-            file_size_limit,
+            (JOIN_LOG_LIMIT, JOIN_LOG_LIMIT),
+            (file_size_limit, crate::join::MAX_JOIN_BYTES),
             Some(&mut observation),
         );
         let text = |stream: &Option<CapturedPipe>| {
@@ -5789,6 +5803,37 @@ mod ffv1_original_custody_tests {
         observation.stdout.as_mut().unwrap().observed_bytes = 100;
         // Intentional legacy prefix capture is not reclassified as a panic.
         assert!(checked_ffv1_process_observation(Ok(result(0)), &observation).is_ok());
+    }
+
+    #[test]
+    fn only_a_join_can_ask_for_files_larger_than_an_artifact() {
+        let (directory, _root) = fixture();
+        let spec = ProcessSpec {
+            executable: std::env::current_exe().unwrap(),
+            args: vec!["--list".into()],
+            cwd: directory.path().into(),
+            timeout: Duration::from_secs(10),
+            cpu_seconds: 5,
+            address_space_bytes: 536_870_912,
+            environment: BTreeMap::new(),
+        };
+        let run = |limit: u64| {
+            let mut observation = ProcessObservation::default();
+            let result = run_with_file_limit_observed(
+                &spec,
+                &AtomicBool::new(false),
+                RETAIN_LOG,
+                TOTAL_LOG,
+                limit,
+                Some(&mut observation),
+            );
+            (result, observation.spawn_attempted)
+        };
+        assert_eq!(crate::jobs::MAX_ARTIFACT_BYTES, 1_073_741_824);
+        assert!(run(crate::jobs::MAX_ARTIFACT_BYTES).0.is_ok());
+        let (refused, spawned) = run(crate::jobs::MAX_ARTIFACT_BYTES + 1);
+        assert!(refused.is_err());
+        assert!(!spawned);
     }
 
     #[test]

@@ -54,6 +54,16 @@ async fn call(
     name: &str,
     args: &Value,
 ) -> semwright_types::Result<Value> {
+    call_as("mlt-video-join-live", provider, caps, name, args).await
+}
+
+async fn call_as(
+    session: &str,
+    provider: &DriverProvider,
+    caps: &[ProvidedCapability],
+    name: &str,
+    args: &Value,
+) -> semwright_types::Result<Value> {
     let name = format!("driver.mlt-video.{name}");
     let capability = caps
         .iter()
@@ -62,7 +72,7 @@ async fn call(
     Provider::execute(
         provider,
         &Context {
-            session: "mlt-video-join-live".into(),
+            session: session.into(),
             request_id: semwright_types::unique_id(),
             cancellation: CancellationToken::new(),
         },
@@ -80,6 +90,26 @@ async fn finish(provider: &DriverProvider, caps: &[ProvidedCapability], job: &Va
             return status;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Start a join as soon as the one before it has ended, without reading that one.
+async fn start_when_free(
+    provider: &DriverProvider,
+    caps: &[ProvidedCapability],
+    request: &Value,
+) -> semwright_types::Result<Value> {
+    let began = std::time::Instant::now();
+    loop {
+        match call(provider, caps, "av.join.start", request).await {
+            Err(error)
+                if error.code == semwright_types::ErrorCode::ResourceExhausted
+                    && began.elapsed() < Duration::from_secs(60) =>
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -161,16 +191,19 @@ pub async fn check(
     assert_eq!(started["state"], "running");
     assert_eq!(started["frame_count"], frames);
     assert!(started["artifact"].is_null());
-    // One join at a time.
-    let second = call(
-        provider,
-        caps,
-        "av.join.start",
-        &with("output_path", json!("join-second.mp4")),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(second.code, semwright_types::ErrorCode::ResourceExhausted);
+    // One join at a time, also for another session.
+    for session in ["mlt-video-join-live", "mlt-video-join-other"] {
+        let second = call_as(
+            session,
+            provider,
+            caps,
+            "av.join.start",
+            &with("output_path", json!("join-second.mp4")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(second.code, semwright_types::ErrorCode::ResourceExhausted);
+    }
     let done = finish(provider, caps, &started).await;
     println!(
         "join of {frames} frames took {:?}: {done:#}",
@@ -204,19 +237,40 @@ pub async fn check(
     );
     let mut stale = stale;
     stale["output_path"] = json!("join-stale.mp4");
-    let started = call(provider, caps, "av.join.start", &stale).await.unwrap();
-    let failed = finish(provider, caps, &started).await;
-    assert_eq!(failed["state"], "failed", "{failed:#}");
-    assert_eq!(failed["error"]["code"], "StaleReference");
+    let unread = call(provider, caps, "av.join.start", &stale).await.unwrap();
 
-    let started = call(
+    // A directory that was there before is refused at the start and keeps its contents.
+    for (index, directory) in ["join-inputs", "join-work"].into_iter().enumerate() {
+        let name = format!("join-taken-{index}.mp4");
+        let taken = output.join(format!("{name}.{directory}"));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("notes.txt"), "keep").unwrap();
+        let refused = start_when_free(provider, caps, &with("output_path", json!(name)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, semwright_types::ErrorCode::Conflict);
+        assert_eq!(
+            std::fs::read_to_string(taken.join("notes.txt")).unwrap(),
+            "keep"
+        );
+        assert!(
+            !output
+                .join(format!("{name}.join-host.stdin.original.bin"))
+                .exists()
+        );
+    }
+
+    // Nobody read the failed join above, and it did not block the next one.
+    let started = start_when_free(
         provider,
         caps,
-        "av.join.start",
         &with("output_path", json!("join-stopped.mp4")),
     )
     .await
     .unwrap();
+    let failed = finish(provider, caps, &unread).await;
+    assert_eq!(failed["state"], "failed", "{failed:#}");
+    assert_eq!(failed["error"]["code"], "StaleReference");
     call(
         provider,
         caps,

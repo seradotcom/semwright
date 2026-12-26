@@ -27,7 +27,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{Read, Write},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct HostRenderJob {
@@ -235,6 +235,7 @@ impl HostRenderJobs {
 
 /// One join in the background. The runner owns FFmpeg and publication; this keeps its state.
 struct HostJoinJob {
+    started: Instant,
     snapshot: JoinSnapshot,
     host_job: RuntimeToolJob,
     custody: AvHostCustody,
@@ -575,6 +576,9 @@ impl AvHostCustody {
             app.roots.get("output").cloned().ok_or_else(|| {
                 Error::new(ErrorCode::Unavailable, "Original output grant is absent")
             })?;
+        if matches!(scope, AvHostScope::Join) {
+            join::require_vacant_workspaces(&output, &output_path).map_err(map_error)?;
+        }
         for family in ["host", "catalog"] {
             for tail in [
                 "stdin.original.bin",
@@ -1159,6 +1163,12 @@ fn host_av_operation_failure(bytes: &[u8]) -> Error {
 }
 
 /// Read what the runner answered about a join. Its errors carry their code before the message.
+/// Whether the Host may still run a join that started this long ago. It ends every join after
+/// `JOB_TIMEOUT`; the margin is for stopping the processes.
+fn join_may_still_run(age: Duration) -> bool {
+    age <= join::JOB_TIMEOUT + Duration::from_secs(60)
+}
+
 fn join_result(app: &App, output: &ToolExecutionOutput) -> Result<JoinResult> {
     if output.exit_code != 0 {
         let message = host_runner_failure(&output.stdout).unwrap_or_else(|| "Join failed".into());
@@ -1480,11 +1490,40 @@ impl MltVideoDriver {
             self.host_join_jobs.pop_front();
         }
         self.host_join_jobs.push_back(HostJoinJob {
+            started: Instant::now(),
             snapshot: snapshot.clone(),
             host_job,
             custody,
         });
         Ok(snapshot)
+    }
+
+    /// One join at a time. Only the session that started a job can read it, so a job whose session
+    /// is gone stops counting once the Host must have ended it.
+    async fn require_no_running_join(&mut self, context: &DriverExecutionContext) -> Result<()> {
+        let open = self
+            .host_join_jobs
+            .iter()
+            .filter(|job| !job.snapshot.state.terminal())
+            .map(|job| (job.snapshot.job.clone(), job.started))
+            .collect::<Vec<_>>();
+        for (id, started) in open {
+            let ended = match self.update_host_join(&id, false, context).await {
+                Ok(snapshot) => snapshot.state.terminal(),
+                // The Host already gave the result of this job away.
+                Err(error) => error.code == ErrorCode::NotFound,
+            };
+            if !ended && join_may_still_run(started.elapsed()) {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    format!(
+                        "Only one join may run at a time and {id} has not ended; the session that \
+                         started it can read it with av.join.status or stop it with av.join.cancel"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn update_host_join(
@@ -3171,17 +3210,9 @@ impl Driver for MltVideoDriver {
         }
         // Refuse a request that can never work before anything is written beside its output.
         let join_request = if command == join::START {
-            if self
-                .host_join_jobs
-                .iter()
-                .any(|job| !job.snapshot.state.terminal())
-            {
-                return Err(Error::new(
-                    ErrorCode::ResourceExhausted,
-                    "Only one join may run at a time; read it with av.join.status",
-                ));
-            }
-            Some(JoinRequest::parse(&internal).map_err(map_error)?)
+            let request = JoinRequest::parse(&internal).map_err(map_error)?;
+            self.require_no_running_join(&context).await?;
+            Some(request)
         } else {
             None
         };
@@ -3314,6 +3345,15 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abandoned_join_stops_counting_after_its_deadline() {
+        assert!(join_may_still_run(Duration::ZERO));
+        assert!(join_may_still_run(join::JOB_TIMEOUT));
+        assert!(!join_may_still_run(
+            join::JOB_TIMEOUT + Duration::from_secs(61)
+        ));
+    }
 
     #[test]
     fn host_runner_failure_is_strict_and_bounded() {

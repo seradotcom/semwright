@@ -37,7 +37,7 @@ pub const MAX_FRAMES: u64 = 216_000;
 
 const SAMPLE_RATE: u32 = 48_000;
 const AAC_FRAME: u64 = 1024;
-const PARTS_PER_PROCESS: usize = 12;
+const PARTS_PER_PROCESS: usize = 10;
 const PROCESS_RECORD_LIMIT: usize = 2 * 1024 * 1024;
 /// Bytes of one packet line, with room for longer numbers.
 const PACKET_LINE: u64 = 160;
@@ -264,7 +264,17 @@ pub fn workspace_paths(output_path: &str) -> [String; 2] {
     ]
 }
 
-/// Remove what a stopped join left behind. The caller knows that its process has ended.
+/// Refuse a join whose temporary directories exist before it starts. Cleaning up after a stopped
+/// join removes them, so they must not be somebody else's.
+pub fn require_vacant_workspaces(output: &Root, output_path: &str) -> Result<()> {
+    for path in workspace_paths(output_path) {
+        output.require_vacant(&path)?;
+    }
+    Ok(())
+}
+
+/// Remove what a stopped join left behind. The caller knows that its process has ended and that
+/// `require_vacant_workspaces` passed before it started.
 pub fn discard_workspaces(output: &Root, output_path: &str) -> Result<()> {
     for path in workspace_paths(output_path) {
         output.discard_private_directory(&path)?;
@@ -418,7 +428,8 @@ fn base_args() -> Vec<OsString> {
 fn part_packets_argv(parts: &[(OsString, OsString)]) -> Vec<OsString> {
     let mut args = base_args();
     for (input, _) in parts {
-        args.extend(["-i".into(), input.clone()]);
+        // Never let FFmpeg guess: a playlist could bring in files that no digest covers.
+        args.extend(["-f".into(), "mov".into(), "-i".into(), input.clone()]);
     }
     for (index, (_, table)) in parts.iter().enumerate() {
         args.extend(["-map".into(), format!("{index}:v:0").into()]);
