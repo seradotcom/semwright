@@ -326,11 +326,36 @@ async fn build(
     }
 }
 
+/// A failed video-only render keeps what each media tool said beside its
+/// output; the error itself never carries it. Print it for the CI log.
+fn print_retained_reports(output_root: &Path, output: &str) {
+    let mut paths = std::fs::read_dir(output_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let Some(role) = name.strip_prefix(&format!("{output}.native-video-")) else {
+            continue;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        if role.ends_with(".terminal.original.json") {
+            let terminal: Value = serde_json::from_slice(&bytes).unwrap();
+            println!("{role}: {:#}", terminal["same_spawn_observation"]);
+        } else if role.contains(".stderr.") || role.contains(".stdout.") {
+            let text = String::from_utf8_lossy(&bytes);
+            println!("{role}: {}", text.chars().take(4096).collect::<String>());
+        }
+    }
+}
+
 async fn render(
     provider: &DriverProvider,
     caps: &[ProvidedCapability],
     built: &Built,
     profile: &str,
+    output_root: &Path,
     output: &str,
 ) -> Value {
     let (project, revision, current) = (&built.project, &built.revision, &built.sequence);
@@ -365,6 +390,9 @@ async fn render(
         }
     };
     println!("{profile} terminal: {terminal:#}");
+    if terminal["state"] != "succeeded" {
+        print_retained_reports(output_root, output);
+    }
     assert_eq!(terminal["state"], "succeeded", "{profile}: {terminal:#}");
     must(
         provider,
@@ -534,7 +562,15 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         "Main",
     )
     .await;
-    let lossless = render(&provider, &caps, &small, "lossless", "windows-lossless.mkv").await;
+    let lossless = render(
+        &provider,
+        &caps,
+        &small,
+        "lossless",
+        output.path(),
+        "windows-lossless.mkv",
+    )
+    .await;
     assert_eq!(lossless["artifact"]["root"], "output");
     assert_eq!(lossless["media"]["video"], true);
     assert_eq!(lossless["media"]["audio"], true);
@@ -556,6 +592,7 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         &caps,
         &long,
         "lossless-video-only",
+        output.path(),
         "windows-long.mkv",
     )
     .await;
@@ -577,6 +614,7 @@ async fn real_mlt_timeline_renders_inside_windows_sandbox() {
         &caps,
         &full_hd,
         "h264-1080p",
+        output.path(),
         "windows-delivery.mp4",
     )
     .await;
