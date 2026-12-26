@@ -24,7 +24,7 @@ pub const MAX_RETAINED_JOBS: usize = 16;
 pub const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_JOB_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)

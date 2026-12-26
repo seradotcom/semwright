@@ -55,7 +55,15 @@
         "melt",
         "ffprobe",
         "ffmpeg"
-      ]
+      ],
+      "resources": {
+        "open_files": 512,
+        "processes": 256,
+        "cpu_seconds": 3600,
+        "operation_cpu_seconds": 0,
+        "address_space_bytes": 4294967296,
+        "file_size_bytes": 17179869184
+      }
     },
     {
       "root": "melt-root",
