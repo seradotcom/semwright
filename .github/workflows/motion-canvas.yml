@@ -67,7 +67,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 concurrency:
-  group: motion-canvas-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: motion-canvas-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 
 jobs:

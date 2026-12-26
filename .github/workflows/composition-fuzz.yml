@@ -56,7 +56,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: composition-fuzz-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: composition-fuzz-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 
 jobs:

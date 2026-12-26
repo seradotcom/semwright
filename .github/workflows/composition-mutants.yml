@@ -46,7 +46,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: composition-mutants-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: composition-mutants-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: true
 
 jobs:

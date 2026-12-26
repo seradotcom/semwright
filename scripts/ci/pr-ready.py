@@ -105,13 +105,19 @@ def evaluate(get, repo: str, number: int) -> tuple[str, list[str], list[str]]:
     if pull["base"]["ref"] != main:
         problems.append(f"its base is {pull['base']['ref']}, not {main}")
 
+    def is_draft(run: dict) -> bool:
+        return (run["display_title"] or "").startswith(DRAFT_RUN)
+
+    # A push and the "ready" event can arrive in either order, so on one commit a full run
+    # counts before a draft run, whichever started last.
     latest: dict[str, dict] = {}
     path = f"repos/{repo}/actions/runs?head_sha={sha}&event=pull_request"
     for run in pages(get, path, "workflow_runs"):
         if run["head_branch"] != pull["head"]["ref"]:
             continue
         workflow = run["path"].split("@")[0].rsplit("/", 1)[-1]
-        if workflow not in latest or run["id"] > latest[workflow]["id"]:
+        rank = (not is_draft(run), run["id"])
+        if workflow not in latest or rank > (not is_draft(latest[workflow]), latest[workflow]["id"]):
             latest[workflow] = run
     # GitHub runs the workflows of the merge with the base branch, not of the head.
     ref = pull.get("merge_commit_sha") or sha
@@ -123,7 +129,7 @@ def evaluate(get, repo: str, number: int) -> tuple[str, list[str], list[str]]:
     base_changed = base_changed_at(get, repo, number)
     drafts = 0
     for workflow, run in sorted(latest.items()):
-        if (run["display_title"] or "").startswith(DRAFT_RUN):
+        if is_draft(run):
             drafts += 1
         elif run["created_at"] <= base_changed:
             problems.append(f"{workflow}: its latest run is from before the base branch changed")
