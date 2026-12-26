@@ -87,11 +87,21 @@ screen. Drag it by any part that is not a button to move it; the next cards appe
 left it, until the broker restarts. The card never takes keyboard focus, so typing in another
 app is never interrupted and a keystroke can never answer it.
 
+- **A plain sentence first.** The card looks like a Windows dialog, in light, dark or
+  high-contrast mode. It names the program, shows its icon and says what the agent wants to do,
+  such as `Press "Save" in Notepad?`. **Details** holds the rest: the exact command and arguments,
+  and what each longer-lasting choice keeps. It starts open whenever the sentence does not say
+  everything the request carries, or when a name had to be shortened or cleaned, and then it lists
+  the original name; a question about a whole application starts closed, and its
+  details name the first step. Actions that delete, run code, show private information or change
+  permissions carry a warning, and no button is highlighted. Program and control names come from
+  the programs themselves, so they are shortened and stripped of characters that could restyle or
+  reorder the text.
 - **One card at a time.** Questions wait in arrival order; the card shows how many more are
-  waiting. A shown card waits five minutes for an answer, then declines. Time in the queue does
-  not count toward those five minutes, but the broker ends every request ten and a half minutes
-  after it starts. A queued question whose request is cancelled leaves the queue
-  without a card. Only a visible card is recorded in `approval.shown`.
+  waiting, and the time left on its Decline button. A shown card waits five minutes for an
+  answer, then declines. Time in the queue does not count toward those five minutes, but the broker ends every
+  request ten and a half minutes after it starts. A queued question whose request is cancelled
+  leaves the queue without a card. Only a visible card is recorded in `approval.shown`.
 - **Only real clicks answer.** A button counts only when Windows reports a real mouse press and
   release over it, with no other window covering it. The button is taken from where that click
   happened, never from a window message. Synthetic input from any program (`SendInput`, Semwright's own included),
@@ -115,15 +125,18 @@ app is never interrupted and a keystroke can never answer it.
   own windows, and for three seconds after, requests that control the desktop (`input.*`,
   `pointer.*`, `window.*` and `ui.*` commands that change something) wait instead of running, so
   the agent never types or clicks over you. Reads and driver operations (for example Blender or
-  Figma edits through their drivers) keep running. A desktop action approved on a card waits
-  again after the answer, so it does not run while you type or after you pause; until it runs
-  or ends, every other request waits behind it, reads and driver operations included. Only real input
-  counts; the broker records that input happened, never which key or where you typed.
-- **Recipes and workflows that are already running are not paused.** The pause is checked when a
-  request starts and after an approval on the card. The steps of `recipe.run`, `workflow.replay`
-  or a promoted recipe that a session permission or an allow rule already covers keep running
-  while you type or after **Pause agent**, including `input.*` and `ui.*` steps. Use
-  **Stop all agent work** to end them.
+  Figma edits through their drivers) keep running. The broker checks this for every operation
+  when it starts and again right before it acts, so it also covers an action you just approved
+  and each step of a recipe or workflow that is already running. After a wait, an action whose
+  permission you took back meanwhile is refused. A recipe step that waits longer than its own
+  timeout ends without acting. Only real input counts; the broker records that
+  input happened, never which key or where you typed.
+- **Your mouse stays yours.** On Windows, `pointer.click` presses wherever the pointer is, so it
+  runs only while the pointer is exactly where the same session left it. If you moved it, even
+  without pressing anything, the click is refused. A `pointer.click` that would need a question on
+  the card is refused without asking, because answering would move the pointer.
+  `pointer.click_at` carries its position and can ask. `pointer.scroll` still scrolls wherever the
+  pointer is.
 
 The card cannot be answered from the keyboard or with assistive technology, because it accepts
 only real clicks. Use the console mode when that matters.

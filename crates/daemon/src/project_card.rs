@@ -4,7 +4,7 @@
 //! The card only shows the question and returns the owner's choice. The broker keeps the rule
 //! it offered and is the only writer of the project policy, so an answer cannot swap the rule.
 use crate::approval_dialog::DECLINE;
-use semwright_core::project_policy::{FirstRun, ProjectIntro, RememberOffer};
+use semwright_core::project_policy::{FirstRun, RememberOffer};
 use semwright_policy::{Guarantee, INTEGRATED_NOTICE, Rule};
 
 /// Button that saves the shown rule for the project.
@@ -55,7 +55,7 @@ pub fn shown(text: &str) -> String {
 }
 
 /// Letters and digits of scripts written right to left. They reorder the text around them.
-fn reorders(character: char) -> bool {
+pub(crate) fn reorders(character: char) -> bool {
     matches!(
         u32::from(character),
         0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF
@@ -63,7 +63,7 @@ fn reorders(character: char) -> bool {
 }
 
 /// Characters that count as letters but show nothing.
-fn blank(character: char) -> bool {
+pub(crate) fn blank(character: char) -> bool {
     matches!(
         character,
         '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}'
@@ -109,41 +109,14 @@ pub fn offer_note(offer: &RememberOffer, labels: &[&str]) -> String {
     note
 }
 
-/// The first-run card text.
-///
-/// The agent's client chose the folder and the project name, and confirming is what relaxes
-/// the rules inside that folder. So the card leads with the folder as the broker resolved it,
-/// and shows the name only as the client's label for it.
-pub fn first_run_question(intro: &ProjectIntro) -> (String, String) {
-    let heading = "Let agents work in this folder?".to_string();
-    let apps = if intro.driver_apps.is_empty() {
-        "none yet".to_string()
-    } else {
-        shown(&intro.driver_apps.join(", "))
-    };
-    let body = format!(
-        "{root}\n\nCheck this folder before you choose: the rules below apply to everything inside it. The agent asked for it and named it \"{name}\".\nApplications with a driver: {apps}\n\n\"{START_WORKING}\" lets agents look at and edit those applications and create files inside this folder. Changing existing files, handing an image to the agent, and using the mouse or keyboard ask first. Deleting, leaving the folder, running code, publishing and installing are denied.\n\n\"{SET_UP}\" saves the same starting rules as a proposal and opens the permissions window: nothing applies until you review and confirm it there, and until then every operation asks.\n\nYou can change either choice later. {INTEGRATED_NOTICE}",
-        root = shown_folder(&intro.root),
-        name = shown(&intro.name),
-    );
-    (heading, body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card_text::first_run_text;
+    use semwright_core::project_policy::ProjectIntro;
     use semwright_policy::{Effect, ProjectRequest};
     use semwright_types::Risk;
     use std::collections::BTreeSet;
-
-    fn intro() -> ProjectIntro {
-        ProjectIntro {
-            id: "robot-game".into(),
-            name: "RobotGame".into(),
-            root: "/home/owner/RobotGame".into(),
-            driver_apps: vec!["blender".into()],
-        }
-    }
 
     fn export_rule(effects: &BTreeSet<Effect>) -> Rule {
         let request = ProjectRequest {
@@ -199,13 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn first_run_names_the_folder_and_both_choices() {
-        let (heading, body) = first_run_question(&intro());
-        assert!(heading.contains("folder"));
-        assert!(body.starts_with("/home/owner/RobotGame\n"));
-        assert!(body.contains("named it \"RobotGame\""));
-        assert!(body.contains(START_WORKING) && body.contains(SET_UP));
-        assert!(body.contains("can still"));
+    fn only_the_first_run_buttons_choose() {
         assert_eq!(first_run_choice(START_WORKING), FirstRun::StartWorking);
         assert_eq!(first_run_choice(SET_UP), FirstRun::SetUp);
         assert_eq!(first_run_choice(DECLINE), FirstRun::Declined);
@@ -219,15 +186,22 @@ mod tests {
         ];
         for character in hidden {
             let name = format!("Robot{character}Game");
-            let mut project = intro();
+            let mut project = ProjectIntro {
+                id: "robot-game".into(),
+                name: "RobotGame".into(),
+                root: "/home/owner/RobotGame".into(),
+                driver_apps: Vec::new(),
+            };
             project.name = name.clone();
             project.root = format!("/home/owner/{name}");
             project.driver_apps = vec![name.clone()];
-            let (_, body) = first_run_question(&project);
+            let card = first_run_text(&project);
+            let body = format!("{}\n{}", card.lead, card.details);
             assert!(!body.contains(character), "{character:?}");
             let escaped = format!("Robot{}Game", character.escape_unicode());
             assert!(body.starts_with(&format!("/home/owner/{escaped}\n")));
-            assert_eq!(body.matches(&escaped).count(), 3);
+            // The folder, the name, and the applications in the sentence and in the details.
+            assert_eq!(body.matches(&escaped).count(), 4);
 
             let mut rule = export_rule(&BTreeSet::from([Effect::CreateFile]));
             rule.folder = Some(name.clone());
@@ -236,9 +210,13 @@ mod tests {
             assert_eq!(note.matches(&escaped).count(), 2);
         }
         // A quote cannot end the quotation around the name.
-        let mut project = intro();
-        project.name = "Robot\". Checked by Semwright".into();
-        let (_, body) = first_run_question(&project);
+        let project = ProjectIntro {
+            id: "robot-game".into(),
+            name: "Robot\". Checked by Semwright".into(),
+            root: "/robot".into(),
+            driver_apps: Vec::new(),
+        };
+        let body = first_run_text(&project).details;
         assert!(body.contains("named it \"Robot\\\". Checked by Semwright\"."));
     }
 
