@@ -14,8 +14,8 @@ use crate::project_card::{
     REMEMBER, SET_UP, START_WORKING, blank, offer_note, reorders, shown, shown_folder,
 };
 use semwright_core::{
-    Approval, ApprovedAccess, PART_OUTSIDE, PART_UNKNOWN, REPLACE_NOTICE, UNSEEN_NOTICE,
-    project_policy::ProjectIntro,
+    Approval, ApprovedAccess, PART_OUTSIDE, PART_UNKNOWN, REPLACE_NOTICE, SAVE_NOT_TRIED,
+    SAVE_TOO_HEAVY, UNSEEN_NOTICE, project_policy::ProjectIntro,
 };
 use semwright_policy::{INTEGRATED_NOTICE, SAVE_OVER_NOTICE};
 use semwright_types::Risk;
@@ -136,21 +136,22 @@ fn opening(summary: &str) -> Opening<'_> {
     }
 }
 
-/// The question about the task's part, and what follows it. It ends at the first full stop
-/// outside a quoted name.
+/// The question about the task's part, or about a save in it that may not open again, and what
+/// follows it. It ends at the first full stop after its opening and outside a quoted name.
 fn part_question(summary: &str) -> Option<(&str, &str)> {
-    [PART_OUTSIDE, PART_UNKNOWN]
+    let names = [PART_OUTSIDE, PART_UNKNOWN, SAVE_TOO_HEAVY, SAVE_NOT_TRIED]
         .iter()
         .find_map(|start| summary.strip_prefix(start))
         .filter(|names| names.starts_with('"'))?;
+    let opening = summary.len() - names.len();
     let (mut quoted, mut escape) = (false, false);
-    for (index, character) in summary.char_indices() {
+    for (index, character) in names.char_indices() {
         match character {
             _ if escape => escape = false,
             '\\' if quoted => escape = true,
             '"' => quoted = !quoted,
             '.' if !quoted => {
-                let (part, rest) = summary.split_at(index + 1);
+                let (part, rest) = summary.split_at(opening + index + 1);
                 return Some((part, rest.trim_start()));
             }
             _ => {}
@@ -368,6 +369,15 @@ fn sentence(approval: &Approval, program: Option<&str>, control: Option<&str>) -
                 false,
             )
         }
+        "driver.blender.file.save" | "driver.blender.file.save_current" => say(
+            format!(
+                "Save {}?",
+                file_name(arguments.as_ref(), "path")
+                    .map_or("a Blender file".to_string(), |file| format!("\"{file}\""))
+            ),
+            "The agent wants to save the open scene in this file.",
+            false,
+        ),
         "governed.blender.adopt" | "governed.adopt" => say(
             format!(
                 "Replace {}?",
@@ -413,7 +423,15 @@ fn details(approval: &Approval) -> String {
         lines.push_str(&format!("\nProgram file: {}", escaped(&file)));
     }
     if let Some(part) = opening(&approval.summary).part {
-        lines.push_str(&format!("\nPart: {}", part_text(part)));
+        let label = if [SAVE_TOO_HEAVY, SAVE_NOT_TRIED]
+            .iter()
+            .any(|start| part.starts_with(start))
+        {
+            "Check"
+        } else {
+            "Part"
+        };
+        lines.push_str(&format!("\n{label}: {}", part_text(part)));
     }
     match arguments(approval) {
         Some(map) => {
@@ -819,6 +837,28 @@ mod tests {
                 json!({"replace": "art/scene.blend"}).to_string(),
             );
             assert_eq!(adopt.heading, "Replace \"scene.blend\"?");
+        }
+
+        // A save that may not open again says so whole, also when it is two sentences.
+        for check in [
+            format!(r#"{SAVE_TOO_HEAVY}"art/hall. v2.blend" may not open any more."#),
+            format!(r#"{SAVE_NOT_TRIED}"art/hall. v2.blend" would still open after this save."#),
+        ] {
+            let args = json!({"path": "art/hall. v2.blend"});
+            let request = confirmation_summary("driver.blender.file.save_current", &args);
+            let save = question("driver.blender.file.save_current", &check, request.clone());
+            assert_eq!(save.heading, "Save \"hall. v2.blend\"?");
+            assert_eq!(
+                save.lead,
+                format!("{check}\n\nThe agent wants to save the open scene in this file.")
+            );
+            assert!(save.details_open && save.details.contains(&format!("\nCheck: {check}")));
+            assert!(save.details.contains("\npath: \"art/hall. v2.blend\""));
+            // The notice about the changes of others still follows it.
+            let over = format!("{check} {SAVE_OVER_NOTICE}");
+            let save = question("driver.blender.file.save_current", &over, request);
+            assert_eq!(save.heading, "Save over \"hall. v2.blend\"?");
+            assert_eq!(save.lead, format!("{check}\n\n{SAVE_OVER_NOTICE}"));
         }
 
         // A long list is cut in sight and whole in the details; hidden characters are escaped.
