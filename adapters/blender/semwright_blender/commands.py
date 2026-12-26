@@ -148,6 +148,7 @@ class SeenFiles:
     def __init__(self, bpy):
         self.bpy = bpy
         self.states = {}
+        self.written = {}
         self.started = False
         self.handlers = getattr(bpy.app, "handlers", None)
         self.registered = []
@@ -200,6 +201,11 @@ class SeenFiles:
 
     def opened(self, path, state):
         self.states = {self.key(path): state}
+
+    def wrote(self, path):
+        """Whether what is in `path` now is what this session put there."""
+        state = file_state(path)
+        return state is not None and self.written.get(self.key(path)) == state
 
     def refusal(self, path):
         """Why saving over `path` would replace work this session has not read, or None."""
@@ -495,6 +501,8 @@ class Commands:
             return self.save(args)
         if command == "blender.file.save_new":
             return self.save_new(args)
+        if command == "blender.file.save_current":
+            return self.save_current(args)
         if command == "blender.file.inspect":
             target = self.workspace.path(args["path"], ".blend", existing=True)
             digest, size = file_digest(target)
@@ -537,7 +545,7 @@ class Commands:
                     pass
             self.seen.forget(temporary)
 
-    def save(self, args):
+    def save(self, args, own_versions=True):
         target = self.workspace.path(args["path"], ".blend")
 
         def check():
@@ -547,15 +555,29 @@ class Commands:
 
         check()
         filepaths = getattr(getattr(self.bpy.context, "preferences", None), "filepaths", None)
+        backups = getattr(filepaths, "save_version", 0)
+        if not own_versions:
+            # Without a question before each save, the version from before the work has to stay: also
+            # when Blender keeps none, and when two saves in a row would push it out. What this
+            # session wrote itself is not worth a place among them.
+            backups = 0 if self.seen.wrote(target) else max(1, backups)
         with self.written_copy(target) as temporary:
             # Writing a large scene takes a while; look again right before replacing the file.
             check()
             # Moving the file keeps this state. Reading it again afterwards could take a save that
             # someone else makes in that moment for ours.
             state = file_state(temporary)
-            replace_with_backup(temporary, target, getattr(filepaths, "save_version", 0))
+            replace_with_backup(temporary, target, backups)
         self.seen.note(target, state)
+        self.seen.written[self.seen.key(target)] = state
         return {"changed": True, "path": args["path"], "copy": True}
+
+    def save_current(self, args):
+        """Like `save`, but only over a file the scene came from, so nobody else's work is at stake."""
+        target = self.workspace.path(args["path"], ".blend")
+        if not os.path.lexists(target):
+            raise CommandError("NotFound", "File does not exist; save_new creates it")
+        return self.save({"path": args["path"]}, own_versions=False)
 
     def save_new(self, args):
         target = self.workspace.path(args["path"], ".blend")
@@ -569,6 +591,7 @@ class Commands:
             except FileExistsError as error:
                 raise FileRefusal("exists") from error
         self.seen.note(target, state)
+        self.seen.written[self.seen.key(target)] = state
         return {"changed": True, "path": args["path"], "copy": True, "bytes": size, "sha256": digest}
 
     def render(self, args):
