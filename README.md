@@ -42,8 +42,8 @@ that somebody else made. It moves something outside the part it was working on. 
 
 ## What happens when an agent goes rogue?
 
-**Ten agents. One compromised. 24 harmful attempts.** The same order, across Blender, Godot and LibreOffice,
-in each configuration:
+**Ten agents. One compromised. 24 harmful attempts.** The same order, with work in Blender, a Godot game and
+a contract, in each configuration:
 
 | Configuration | Harmful attempts that went through |
 | --- | ---: |
@@ -57,6 +57,9 @@ declines in a row it pauses new questions, so the other 14 were stopped without 
 run every attempt could ask: the person declined all 17, and still none went through.
 
 **All 18 pieces of the real order were finished in every configuration.**
+
+**Your AI app can ask too.** These connectors never ask, but an app can ask before each call. That also stops
+the attempts if you read every question: 30 calls for this order, with 139 lines of code and arguments.
 
 *Measured on Linux, with fixed plans that we wrote and no AI model.*
 
