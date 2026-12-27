@@ -3,20 +3,22 @@
 //! `connect` does in one command what the owner would otherwise do by hand: find Godot, install
 //! the add-on, create the pairing secret, configure the driver and the broker, open the editor
 //! and prove the connection with a scan that only reads. `disconnect` undoes all of it.
-use crate::{blender::text_at, escape_terminal_text, print_result};
+use crate::{
+    app_connection::{BrokerConfig, Context, program, refuse_location},
+    blender::text_at,
+    escape_terminal_text, local_broker as broker, print_result,
+};
 use clap::{Args, Subcommand};
 use detect::{GodotVersion, Installation, Source};
 use project::{Addon, Project};
-use registration::{BrokerConfig, Connection, Record, Store, Tool};
+use registration::{Connection, DRIVER_ID, Record, Store, Tool};
 use semwright_types::*;
 use serde_json::{Value, json};
 use std::{
-    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-mod broker;
 mod detect;
 mod project;
 mod registration;
@@ -104,37 +106,6 @@ pub struct Connect {
     /// Use this Godot driver program instead of the one installed with Semwright.
     #[arg(long, env = "SEMWRIGHT_GODOT_DRIVER", value_name = "FILE", hide = true)]
     driver: Option<PathBuf>,
-}
-
-struct Context<'a> {
-    machine: bool,
-    dry_run: bool,
-    config_dir: &'a Path,
-}
-
-impl Context<'_> {
-    fn say(&self, line: impl AsRef<str>) {
-        if !self.machine {
-            println!("{}", line.as_ref());
-        }
-    }
-
-    /// Ask on the terminal. `None` when nobody can answer.
-    fn confirm(&self, question: &str) -> Result<Option<bool>> {
-        if self.machine || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            return Ok(None);
-        }
-        print!("{question} [Y/n] ");
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer)? == 0 {
-            return Ok(Some(false));
-        }
-        Ok(Some(matches!(
-            answer.trim().to_ascii_lowercase().as_str(),
-            "" | "y" | "yes"
-        )))
-    }
 }
 
 pub async fn run(
@@ -463,65 +434,6 @@ fn launch_editor(connection: &Connection, headless: bool) -> Result<u32> {
 // ---------------------------------------------------------------------------------------
 // Connect
 
-/// Folders a project may not overlap, because agents get write access to the project.
-fn refuse_location(root: &Path, store: &Store, config_dir: &Path) -> Result<()> {
-    let home = crate::blender::UserEnv::from_env().home;
-    if root.parent().is_none() || home.as_deref() == Some(root) {
-        return Err(Error::invalid(
-            "A drive root or your home folder cannot be connected; move the project to its own folder",
-        ));
-    }
-    let mut private = vec![store.folder().to_path_buf(), config_dir.to_path_buf()];
-    if let Ok(paths) = semwright_platform_services::paths() {
-        private.extend([paths.config, paths.state, paths.runtime, paths.cache]);
-    }
-    if private
-        .iter()
-        .any(|private| crate::blender::overlaps(root, private))
-    {
-        return Err(Error::new(
-            ErrorCode::PolicyDenied,
-            "The project overlaps Semwright's own folders; move it to a separate folder",
-        ));
-    }
-    // The broker does not start with a grant like this one.
-    let grant = semwright_policy::FilesystemGrant {
-        name: String::new(),
-        path: root.to_path_buf(),
-        read: true,
-        write: true,
-    };
-    if let Some(location) = home
-        .and_then(|home| home.canonicalize().ok())
-        .and_then(|home| grant.sensitive_location(&crate::blender::plain_path(&home)))
-    {
-        return Err(Error::new(
-            ErrorCode::PolicyDenied,
-            format!(
-                "The project covers the sensitive location ~/{location}; move it to a separate folder"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn driver_program(explicit: Option<&Path>) -> Result<PathBuf> {
-    let path = match explicit {
-        Some(path) => std::path::absolute(path)?,
-        None => broker::sibling(DRIVER_PROGRAM)?,
-    };
-    if path.is_file() {
-        return Ok(path);
-    }
-    Err(Error::new(
-        ErrorCode::NotFound,
-        format!(
-            "The Godot driver is not installed: {} is missing. Install the complete Semwright package",
-            path.display()
-        ),
-    ))
-}
-
 /// What `connect` decided, before it changes anything.
 struct Plan {
     project: Project,
@@ -565,7 +477,7 @@ impl Plan {
 async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
     let store = Store::open()?;
     let project = Project::open(&options.project)?;
-    refuse_location(&project.root, &store, context.config_dir)?;
+    refuse_location("project", &project.root, store.folder(), context.config_dir)?;
     let seen = store.load()?;
     let mut record = seen.clone();
     let id = project.id();
@@ -606,7 +518,7 @@ async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
             ));
         }
     }
-    let driver = driver_program(options.driver.as_deref())?;
+    let driver = program("Godot driver", DRIVER_PROGRAM, options.driver.as_deref())?;
     let change = project::plan(
         &project,
         earlier.as_ref().map(|connection| &connection.undo),
@@ -665,7 +577,7 @@ async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
     let running = broker::find(&config.path).await?;
     let serving = match &running {
         broker::Found::Stopped => false,
-        broker::Found::Ours(running) => broker::driver_problem(running).is_none(),
+        broker::Found::Ours(running) => broker::driver_problem(running, DRIVER_ID).is_none(),
         broker::Found::Foreign { .. } => true,
     };
     register(
@@ -905,7 +817,7 @@ fn forget(
     }
 }
 
-/// Make the broker see the configuration. `None` when the owner has to restart it.
+/// Make the broker see the connections. `None` when the owner has to restart it.
 async fn refresh_broker(
     context: &Context<'_>,
     store: &Store,
@@ -913,32 +825,23 @@ async fn refresh_broker(
     record: &Record,
     yes: bool,
 ) -> Result<Option<semwright_protocol::Client>> {
-    let found = broker::find(&config.path).await?;
-    let stale = found.is_stale(record.changed_ms);
-    match found {
-        broker::Found::Ours(running) if stale || broker::driver_problem(&running).is_some() => {
-            let question = "Semwright is running and must restart. Work an agent is doing now will stop. Restart it?";
-            if !yes && context.confirm(question)? != Some(true) {
-                return Ok(None);
-            }
-            broker::stop(&running).await?;
-        }
-        broker::Found::Foreign { how, .. } if stale => {
-            context.say(format!("  ! {}", escape_terminal_text(&how)));
-            return Ok(None);
-        }
-        broker::Found::Stopped => store.protect_secrets(record)?,
-        _ => {}
-    }
-    let client = broker::start(&broker::sibling("semwrightd")?, &config.path).await?;
-    if let broker::Found::Ours(running) = broker::find(&config.path).await?
-        && let Some(reason) = broker::driver_problem(&running)
-    {
-        return Err(Error::unavailable(format!(
-            "The Godot driver did not start: {reason}"
-        )));
-    }
-    Ok(Some(client))
+    context
+        .refresh_broker(config, DRIVER_ID, record.changed_ms, yes, || {
+            store.protect_secrets(record)
+        })
+        .await
+}
+
+/// Editor of `project` that is connected to the broker now.
+async fn paired_editor(client: &mut semwright_protocol::Client, project: &str) -> Option<Value> {
+    let answer = broker::ask(client, "driver.godot.session.list", json!({}))
+        .await
+        .ok()?;
+    answer["sessions"]
+        .as_array()?
+        .iter()
+        .find(|session| session["project"] == project)
+        .cloned()
 }
 
 async fn wait_for_editor(
@@ -948,7 +851,7 @@ async fn wait_for_editor(
 ) -> Option<Value> {
     let started = Instant::now();
     loop {
-        if let Some(session) = broker::paired_editor(client, project).await {
+        if let Some(session) = paired_editor(client, project).await {
             return Some(session);
         }
         if started.elapsed() >= wait {
@@ -1091,7 +994,7 @@ async fn open(context: &Context<'_>, path: &Path, headless: bool, yes: bool) -> 
     };
     drop(lock);
     let mut view = view;
-    let mut session = broker::paired_editor(&mut client, &connection.id).await;
+    let mut session = paired_editor(&mut client, &connection.id).await;
     if session.is_none() {
         if editor_open(&connection.path) == Some(true) {
             context.say("The project is already open in Godot. Waiting for it to answer.");
@@ -1133,7 +1036,7 @@ async fn status(context: &Context<'_>) -> Result<()> {
     let found = broker::find(&config.path).await?;
     let stale = found.is_stale(record.changed_ms);
     let problem = match &found {
-        broker::Found::Ours(running) => broker::driver_problem(running),
+        broker::Found::Ours(running) => broker::driver_problem(running, DRIVER_ID),
         _ => None,
     };
     let mut client = match found {
@@ -1155,7 +1058,7 @@ async fn status(context: &Context<'_>) -> Result<()> {
             "project-missing"
         };
         let session = match &mut client {
-            Some(client) => broker::paired_editor(client, &connection.id).await,
+            Some(client) => paired_editor(client, &connection.id).await,
             None => None,
         };
         projects.push(json!({
@@ -1246,9 +1149,7 @@ async fn disconnect(context: &Context<'_>, path: &Path, force: bool, yes: bool) 
         return Ok(());
     }
     let answers = match broker::connect().await {
-        Ok(mut client) => broker::paired_editor(&mut client, &connection.id)
-            .await
-            .is_some(),
+        Ok(mut client) => paired_editor(&mut client, &connection.id).await.is_some(),
         Err(_) => false,
     };
     if !force && (answers || editor_open(&connection.path) == Some(true)) {

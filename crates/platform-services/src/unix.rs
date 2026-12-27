@@ -8,6 +8,22 @@ pub fn current_uid() -> u32 {
     // SAFETY: getuid has no pointer parameters.
     unsafe { libc::getuid() }
 }
+/// Bytes the owner can still write where `path` is.
+pub fn free_space(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| Error::invalid("A path cannot contain a zero byte"))?;
+    let mut raw = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is a live C string, and statvfs initializes the struct when it succeeds.
+    if unsafe { libc::statvfs(path.as_ptr(), raw.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the successful call above initialized every field.
+    let found = unsafe { raw.assume_init() };
+    // The width of both fields depends on the system.
+    #[allow(clippy::unnecessary_cast)]
+    Ok((found.f_bavail as u64).saturating_mul(found.f_frsize as u64))
+}
 pub fn private_directory(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(m) => {

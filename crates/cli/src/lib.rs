@@ -6,9 +6,11 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+mod app_connection;
 pub mod blender;
 pub mod connect;
 pub mod godot;
+mod local_broker;
 pub mod mcp_connect;
 
 #[derive(Parser, Debug)]
