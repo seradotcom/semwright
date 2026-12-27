@@ -224,7 +224,7 @@ The summary names the step that stopped and what to do:
 
 | Message | What to do |
 | --- | --- |
-| The Semwright broker is not running | Start `semwrightd --config <daemon.toml>` in a terminal. |
+| The Semwright broker is not running | Start `semwrightd --config <daemon.toml> --approval-dialog` in a terminal. |
 | The Blender add-on is not reachable | `install-addon`, then `launch`; wait for the Blender window. |
 | The broker policy does not allow this Blender command | Run `blender setup --workspace ...` and restart the broker. |
 | This action needs your approval | Your policy asks for confirmations (`confirm_mutations`); start the broker with `--approval-dialog` to answer in Semwright's window, or with `--approval-console` to answer in its terminal. |
