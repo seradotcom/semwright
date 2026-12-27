@@ -341,11 +341,11 @@ async fn run(args: Args) -> Result<()> {
                     desktop.approver
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "approval window unavailable; only ordinary changes can be approved, from the client");
+                    tracing::warn!(%error, "approval window unavailable; every action that needs an approval will be refused");
                     Arc::new(NoApprover)
                 }
             };
-            // Clients that support it answer ordinary questions; everything else uses the window.
+            // Clients that support it can decline a question; only the window can approve.
             let routed = Arc::new(ClientQuestions::default());
             questions = Some(routed.clone());
             Arc::new(RoutedApprover::new(routed, window))

@@ -4,8 +4,8 @@
 //! reachable it asks the sibling `semwright setup` (idempotent, never overwrites,
 //! observe-only when it has to create a config) for the exact broker command,
 //! verifies that the command is the sibling `semwrightd`, and starts it detached.
-//! An existing owner configuration is used unchanged. No approval console is
-//! attached, so sensitive actions keep failing with `ConsentRequired`.
+//! An existing owner configuration is used unchanged. The broker asks for approvals in
+//! its own window (`--approval-dialog`); without one, sensitive actions are refused.
 use semwright_protocol::broker_control;
 use semwright_types::{Error, ErrorCode, Result};
 use serde_json::Value;
