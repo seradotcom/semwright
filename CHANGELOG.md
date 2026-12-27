@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 1.1.0 — 2026-12-27
+## 1.1.0 — 2026-12-28
 
 ### Fixes for lost work
 
@@ -169,6 +169,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - The permissions window lists programs without a driver that a project's operations reached
   and can give each one its own rows: looking can be allowed, asked about or denied; changes can
   only ask or be denied. See the permissions window (`docs/permissions.md`).
+- On Windows, the notification area, the permissions window and its taskbar button show Semwright's
+  icon.
 - On Windows, an action on a control that is no longer there fails at once. Before, Semwright asked
   about it first, and it failed after the answer.
 - On Windows, **Permissions…** in the tray menu opens a window to review and change each

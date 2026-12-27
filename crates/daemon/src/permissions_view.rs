@@ -1020,7 +1020,7 @@ fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
         line(LineKind::Heading, "Always blocked"),
         line(
             LineKind::Note,
-            "These win over every choice above. They don't recognise the same thing done with clicks and typing.",
+            "These win over every choice above. Clicks and typing are only covered by \"Never use\" for a program without a driver.",
         ),
     ];
     for never in NEVER_CHOICES {

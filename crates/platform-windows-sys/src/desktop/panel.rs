@@ -552,19 +552,12 @@ fn place_bar(
             taken += px(ROW_PADDING);
         }
         let width = (right - taken - left).max(1);
-        let height = match drawn.line.style {
-            PanelStyle::Bar => text_rect(dc, fonts.text, &drawn.text, width, WRAPPED).bottom,
-            _ => {
-                text_rect(
-                    dc,
-                    fonts.small,
-                    &drawn.text,
-                    width,
-                    DT_SINGLELINE | DT_NOPREFIX,
-                )
-                .bottom
-            }
+        // Wrapped, never cut: a change ends with its new setting.
+        let font = match drawn.line.style {
+            PanelStyle::Bar => fonts.text,
+            _ => fonts.small,
         };
+        let height = text_rect(dc, font, &drawn.text, width, WRAPPED).bottom;
         place.text = RECT {
             left,
             top: y,
@@ -578,11 +571,13 @@ fn place_bar(
     }
     let height = (y + padding).max(px(BUTTON_HEIGHT) + 2 * padding);
     let lower = (height - y - padding) / 2;
+    // In the middle, but still in sight when very long names make the bar taller than the window.
+    let beside = ((height - px(BUTTON_HEIGHT)) / 2).min(3 * px(BUTTON_HEIGHT));
     for (drawn, place) in lines.iter().zip(laid) {
         if drawn.in_bar() {
             place.text = moved_down(&place.text, lower);
             for rect in &mut place.buttons {
-                *rect = moved_down(rect, (height - px(BUTTON_HEIGHT)) / 2);
+                *rect = moved_down(rect, beside);
             }
         }
     }
@@ -926,12 +921,11 @@ fn draw_panel(dc: HDC, client: &RECT, panel: &Panel, ready: bool) {
     );
     for (index, (drawn, laid)) in lines().filter(|(_, (drawn, _))| drawn.in_bar()) {
         let text = moved_down(&laid.text, panel.view);
-        if drawn.line.style == PanelStyle::Bar {
-            write_text(dc, fonts.text, theme.text, &drawn.text, &text, WRAPPED);
-        } else {
-            let flags = DT_SINGLELINE | DT_END_ELLIPSIS;
-            write_text(dc, fonts.small, theme.muted, &drawn.text, &text, flags);
-        }
+        let (font, color) = match drawn.line.style {
+            PanelStyle::Bar => (fonts.text, theme.text),
+            _ => (fonts.small, theme.muted),
+        };
+        write_text(dc, font, color, &drawn.text, &text, WRAPPED);
         look.buttons(dc, index, drawn, laid, panel.view, theme.bar);
     }
 }
