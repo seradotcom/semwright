@@ -106,7 +106,7 @@ semwright-mcp --part "godot=res://main.tscn#Shelf"    # a node, with every node 
   permission answers it.
 - **When Semwright cannot tell** what a change reaches, it asks too. That includes every change made in the
   Blender window you already have open: for Blender, boundaries are for the
-  [Blender that Semwright starts for the task](crates/driver-blender/README.md).
+  [Blender that Semwright starts for the task](docs/blender.md#connect-a-folder).
 
 Boundaries limit changes, not reading, and they hold only the connection that has them.
 [How they work, and which commands they cover →](docs/permissions.md#giving-a-task-part-of-a-document)
@@ -215,7 +215,7 @@ These integrations expose selected operations. Coverage varies by application, v
 
 | Application | Integration guide |
 | --- | --- |
-| Blender | [First task](docs/blender.md) · [Scene authoring and export](crates/driver-blender/README.md) |
+| Blender | [Connect a folder](docs/blender.md#connect-a-folder) · [Your open Blender](docs/blender.md#your-open-blender-first-task) · [Scene authoring and export](crates/driver-blender/README.md) |
 | Godot | [Connect a project](docs/godot.md) · [Editor and project operations](crates/driver-godot/README.md) |
 | Chromium | [Browser operations through CDP](adapters/chromium/README.md) |
 | LibreOffice | [Selected Writer, Calc and PDF operations](crates/driver-libreoffice/README.md) |

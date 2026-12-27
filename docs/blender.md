@@ -1,4 +1,63 @@
-# Blender: first task
+# Blender
+
+There are two ways to let agents work in Blender:
+
+| | [Connect a folder](#connect-a-folder) | [Your open Blender](#your-open-blender-first-task) |
+| --- | --- | --- |
+| Agents work on | the `.blend` files of a folder, each task in a Blender of its own without a window | the scene in the Blender window you have open |
+| Limits | a task can be kept to its collections with `--part`; data that others share is protected; unsaved work is copied when a task ends | your approvals, and the workspace folder |
+| Systems | Linux and Windows | Linux, Windows and macOS |
+| Starts with | `semwright blender connect <folder>` | `semwright blender install-addon` |
+
+Choose the first for work you hand over, the second to work together on what you see. You can use
+both, with different folders.
+
+## Connect a folder
+
+```sh
+semwright blender connect <folder with .blend files>
+```
+
+It finds Blender, copies it to a private folder, gives the Blender driver access to the folder,
+starts Semwright and starts a real Blender once, to see that it works. If it does not work, everything
+is put back as it was. `--dry-run` shows what would change without changing anything, and `--json`
+prints a machine-readable result.
+
+| Command | What it does |
+| --- | --- |
+| `semwright blender detect` | Lists the Blender versions on this computer. |
+| `semwright blender connect <folder>` | Connects a folder. Running it again updates or repairs the connection. |
+| `semwright blender status` | Shows the connected folder and whether Semwright can use it. |
+| `semwright blender disconnect` | Undoes the connection. Your files stay as they are. |
+
+Then give each task its part of the file, for example with
+`semwright-mcp --part blender=Attic`. See
+[Giving a task part of a document](permissions.md#giving-a-task-part-of-a-document) and, for what
+agents can do, the [Blender driver](../crates/driver-blender/README.md).
+
+- **One folder at a time.** Connecting another folder takes the place of the first one, and the
+  command says so. Folders inside the connected one are part of it.
+- **The folder is reserved for the Blender driver.** Generic file commands cannot read or write it.
+  `--allow-file-access` lifts that. If the broker configuration already grants the folder, one above
+  it or one inside it, the command stops before it changes anything and names the grant.
+- **Which Blender.** The newest certified one, or the one you name with `--blender <file>`. The
+  sandbox needs a complete release in one folder, which is what blender.org, Steam and Snap give you.
+  The packages of Linux distributions and Flatpak spread Blender over the system, so the command
+  refuses them and says what to install.
+- **The copy.** It takes about 1 GB, so the command first checks that the disk keeps 2 GB free. An
+  update of your Blender does not change it; run `connect` again to use the new version. Your own
+  Blender, its settings and its add-ons are not touched, and agents do not get them.
+- **macOS.** The command stops before changing anything, because the sandbox that drivers need does
+  not exist there yet. The add-on below works.
+
+`disconnect` removes the copy, the driver's programs and the entries in `daemon.toml`. They are kept
+in `~/.local/share/semwright-blender` (or `$XDG_DATA_HOME/semwright-blender`) on Linux and in
+`%LOCALAPPDATA%\Semwright\blender-driver` on Windows.
+
+If you already configured the Blender driver by hand, `connect` does not replace it: it names the
+entry to remove first.
+
+# Your open Blender: first task
 
 Semwright drives the Blender you already have, on Windows, macOS or Linux. A small add-on runs
 inside your Blender, in your normal window, and accepts only typed, allowlisted commands from the
