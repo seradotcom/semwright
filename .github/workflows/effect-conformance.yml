@@ -24,7 +24,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: effect-conformance-${{ github.ref }}
+  group: effect-conformance-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'full' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_INCREMENTAL: 0
