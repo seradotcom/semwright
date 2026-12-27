@@ -1,6 +1,10 @@
 # Blender adapter
 
-The add-on receives allowlisted typed operations over a private user-owned Unix socket.
+This is the add-on for the Blender you already have. To install and use it, follow
+[Blender: first task](../../docs/blender.md), which works on Windows, macOS and Linux.
+
+The add-on receives allowlisted typed operations on a loopback port, where both sides prove a private
+token, or on Linux over a private user-owned Unix socket.
 A main-thread timer drains a bounded queue; socket threads never call bpy. The Rust client
 is a broker backend. No arbitrary `python.exec`, `eval`, expression, shell or remote TCP
 interface exists.
@@ -11,7 +15,9 @@ collections, materials, render settings, render and scoped open/save. Consult
 Only allowlisted primitive kinds and constrained numeric/path inputs are accepted.
 Duplicate/non-finite JSON, oversized frames and unknown command fields are rejected.
 
-## Install after review
+## Manual setup on Linux
+
+`semwright blender install-addon`, `setup` and `launch` do this for you. By hand:
 
 Choose a **private, canonical, trusted workspace**, not your whole home directory. Start
 Blender from the same graphical login with:
@@ -24,10 +30,9 @@ blender
 `XDG_RUNTIME_DIR` must already be provided by your login. Do not use `sudo`, a guessed
 another-user runtime, or an untrusted shared workspace. Package the `semwright_blender/`
 folder into an add-on ZIP for your Blender version, install through Blender preferences,
-and explicitly enable it. Packaging uses the legacy add-on registration path; live
-compatibility with your actual Blender version must be established before claiming support.
+and explicitly enable it. Packaging uses the legacy add-on registration path.
 
-The default endpoint is `$XDG_RUNTIME_DIR/semwright-blender/bridge.sock`. A custom socket
+The Unix socket is `$XDG_RUNTIME_DIR/semwright-blender/bridge.sock`. A custom socket
 is configured by top-level `blender_socket` in the broker's owner TOML. Allow
 `blender.observe` separately from `blender.modify`. Deletion/open/save/render may require
 additional capability or sensitive-action confirmation according to their descriptors.
@@ -50,10 +55,10 @@ inspect the scene/output before retrying.
 
 ## Evidence and removal
 
-The executed Python suite exercises framing, validation, socket queue handling and
-operations against mocked bpy objects. **No Blender binary or GUI was run.** The Rust
-bridge was not compiled. Disable the add-on in preferences before uninstalling its folder;
-its unregister handler stops the host and removes its socket. Keep project files. Never
+The Python suite exercises framing, validation, queue handling and operations against mocked
+bpy objects. CI also runs the full first task on real Blender 5.3 and 4.5 LTS, on Linux, macOS and
+Windows. Disable the add-on in preferences before uninstalling its folder;
+its unregister handler stops the host and removes its endpoint. Keep project files. Never
 remove a live socket owned by an unrelated process to force startup.
 
 ## Finite Cycles compute selection

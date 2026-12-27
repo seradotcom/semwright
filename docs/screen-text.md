@@ -41,8 +41,6 @@ the broker has it, `TESSDATA_PREFIX`. Without this section `screen.read_elements
 |---|---|
 | `ref` | Windows: capture this `win:` window from `window.list` without the picker (full resolution), then read it. |
 | `capture` | Reuse an earlier image: a `cap:` id from `screen.capture_window` (Windows), or a path returned by this backend's `screen.capture`. Only images in the backend's private artifact directory are accepted. |
-
-With neither field, the backend asks for a new capture through the system picker or portal dialog.
 | `query`, `match` | Return only elements whose text matches (`contains`, the default, or `exact`). Case and surrounding punctuation are ignored. A match on part of a longer line (`kind: text_span`, for controls drawn next to each other) must keep the query's letter case when `match` is `exact`, so `File` is not taken from a sentence like "a scratch file". |
 | `min_confidence` | Drop elements below this confidence (0 to 1). |
 | `max_elements` | At most this many elements (default 200, maximum 1000). |
@@ -50,6 +48,8 @@ With neither field, the backend asks for a new capture through the system picker
 | `detect_boxes` | Look for a rectangle around each text (default `true`). |
 | `languages` | Up to four BCP-47 tags, most preferred first. |
 | `keep_image` | Keep the capture and return its path, so it can be passed to `capture` again. |
+
+With neither `ref` nor `capture`, the backend asks for a new capture through the system picker or portal dialog.
 
 The command requires the `screen.capture` permission and is approved like a screen capture.
 

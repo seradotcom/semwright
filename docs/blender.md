@@ -145,17 +145,19 @@ also when Blender's **Save Versions** preference is 0: `.blend1` has what was th
 first saved, and the session's own versions do not push it out.
 
 The preset does not relax confirmations. Opening a `.blend` over the current scene, saving over an
-existing file, deleting objects and rendering stay destructive, and the broker asks you to approve
-them **on the broker's own terminal**. The exceptions are `driver.blender.file.open` and
-`driver.blender.file.save_current`, in the driver's own Blender. The first task needs none of them: it
+existing file, deleting objects and rendering stay destructive, and Semwright asks you to approve
+them in its own window, or on the broker's terminal with `--approval-console`.
+The exceptions are `driver.blender.file.open` and `driver.blender.file.save_current`, in the driver's own Blender. The first task needs none of them: it
 only adds to the scene, saves a new copy that never replaces a file, and reads that copy back without
 opening it. Restart the broker so it reads the new policy:
 
 ```sh
-semwrightd --config <path to daemon.toml>
+semwrightd --config <path to daemon.toml> --approval-dialog
 ```
 
-`semwright setup` prints the exact path.
+`semwright setup` prints the exact path. Without `--approval-dialog` or `--approval-console`, a broker you
+start yourself has nowhere to ask and refuses those actions. A broker started by your AI app already uses
+the window.
 
 ## 4. Start Blender
 
@@ -225,10 +227,16 @@ The summary names the step that stopped and what to do:
 | The Semwright broker is not running | Start `semwrightd --config <daemon.toml>` in a terminal. |
 | The Blender add-on is not reachable | `install-addon`, then `launch`; wait for the Blender window. |
 | The broker policy does not allow this Blender command | Run `blender setup --workspace ...` and restart the broker. |
-| Approval required on the broker's terminal | Your policy asks for confirmations (`confirm_mutations`); run the broker in a terminal and approve the prompts. |
+| Approval required on the broker's terminal | Your policy asks for confirmations (`confirm_mutations`); start the broker with `--approval-dialog` to answer in Semwright's window, or with `--approval-console` to answer in its terminal. |
 | A material named `SemwrightMaterial` already exists with a different color | Rename or delete it in Blender. |
 | The disk has less than 2 GB left | Free some space. New files are refused until then, so that open work can still be saved. |
 | The outcome of a command is unknown | Look at Blender before rerunning. Semwright never retries a change whose result it could not confirm. |
+
+## Unsaved work
+
+The Blender in your window is yours: it stays open when a session ends. The separate Blender that the
+[deep driver](../crates/driver-blender/README.md) opens for a session keeps a
+[copy of unsaved work](../crates/driver-blender/README.md#copies-of-unsaved-work) when that session ends.
 
 ## Limits
 

@@ -22,7 +22,8 @@ preflight keeps its failed Windows result as historical evidence. Consult
 | macOS ARM64 / Intel | `platform-macos[-sys]` + Swift/C Apple bridge | native hosted macOS CI on Apple Silicon and Intel plus both Darwin target checks | TCC/live interactive Mac acceptance |
 | macOS Accessibility/Input/Capture | AXUIElement / CoreGraphics / ScreenCaptureKit | native hosted builds/noninteractive platform checks; actual TCC-gated operation depends on an authorized desktop | real authorized interactive Mac |
 | macOS arbitrary drivers/plugins | platform launcher boundary | deliberately unavailable | prove supported isolation model before enabling |
-| Blender / LibreOffice / MLT / KiCad / OBS | first-party DriverProviders | repository-specific tests/integration gates | per-application live matrix varies |
+| Blender | add-on in your own Blender, and a separate sandboxed driver | 5.3 and 4.5 LTS certified: first task in CI on Linux, macOS and Windows; the driver runs both on Linux and 4.5 LTS on Windows | the driver with Blender 5.3 in the Windows sandbox; other versions from 4.2 start without certification |
+| LibreOffice / MLT / KiCad / OBS | first-party DriverProviders | repository-specific tests/integration gates | per-application live matrix varies |
 | Figma | official Plugin API via authenticated loopback DriverProvider bridge | typed/plugin/fake-host tests, sandboxed host CI and historical Figma 126.5.6 driver-protocol proof at 3cd86958 | full CLI/broker and broader Design/FigJam/Motion acceptance are not established by that limited proof |
 | Chromium | private-profile CDP adapter | real hosted browser integration on Linux and Windows x64 (Google Chrome) | macOS; Windows ARM64; interactive Windows evidence |
 | Plugins | platform sandbox service | Linux Bubblewrap/Landlock with executed hostile plugin/driver fixtures; platform-specific Windows authority tests | independent review and broader platform/live coverage |

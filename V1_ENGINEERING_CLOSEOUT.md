@@ -1,5 +1,8 @@
 # V1 engineering closeout
 
+> **Historical record of the initial v1 work.** For version 1.1.0, see the [changelog](https://github.com/seradotcom/semwright/blob/main/CHANGELOG.md) and the
+> [release notes](https://github.com/seradotcom/semwright/releases/tag/v1.1.0).
+
 Date: 2026-10-03
 
 This document records engineering completion separately from full platform/release certification.

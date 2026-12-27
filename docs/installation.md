@@ -63,9 +63,9 @@ claude-desktop cursor` (or `--detected`) adds one `semwright` entry that runs th
 With `--start-broker`, `semwright-mcp` starts the sibling `semwrightd` when no broker answers. It
 asks the sibling `semwright setup` for the exact broker command, accepts only the sibling daemon with
 `--config <absolute path>`, and starts it detached so it is shared by later sessions. Your existing
-`daemon.toml` is used unchanged; no approval console is attached, so sensitive actions still fail
-with `ConsentRequired` until you run an interactive broker. Broker output goes to
-`broker-autostart.log` in the private runtime directory. When the broker does not start, the client
+`daemon.toml` is used unchanged. Actions that need an approval ask in Semwright's own window on your
+desktop; without a graphical session they are refused. See [permissions](permissions.md). Broker
+output goes to `broker-autostart.log` in the private runtime directory. When the broker does not start, the client
 gets its reason and the full path of that file. A socket left by a crashed broker is removed
 only when it is owned by you, sits in your private (0700) runtime directory and refuses connections;
 anything else is reported, not replaced. Without the flag, `semwright-mcp` behaves as before.
@@ -363,7 +363,8 @@ semwright --json doctor
 semwright ui snapshot --max-nodes 100
 ```
 
-Observe access can reveal application labels. Sensitive actions need human approval: either
+Started like this, the broker refuses every action that needs an approval. Observe access can reveal
+application labels. Sensitive actions need human approval: either
 the broker's desktop window (`--approval-dialog`, the default when `semwright-mcp` starts the
 broker) or a separate foreground `--approval-console`; do not connect an agent to the operator
 terminal. See [permissions](permissions.md).
@@ -391,7 +392,7 @@ native job. Linux also exercises the actual deb package-manager lifecycle in dis
 certificates. Its `release_admission=false` is intentional. Reproducibility here covers repeated
 assembly from the same binaries, not independent reproducibility of every compiler input/output.
 The macOS/Windows sandbox command remains its documented fail-closed compatibility sentinel;
-including five commands is not a claim of identical cross-platform isolation functionality.
+including that command is not a claim of identical cross-platform isolation functionality.
 
 See [release policy](release-policy.md), [platforms](platforms.md) and the exact run/SHA record.
 Green packaging does not imply physical Hyprland, unlocked-Windows, TCC, signing or independent

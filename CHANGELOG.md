@@ -364,11 +364,9 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - Questions to the owner wait five minutes for an answer instead of two. The first-run question
   about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
   it before it could be read.
-- The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
-  look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
-  broker does not show it yet, and it has not been tested by a person at a real Mac. It comes with
-  a status icon to pause and stop agent work, and on Linux it follows dark mode, notices a person
-  on GNOME and can ask Wayland desktops for the stop shortcut. See
+- The new crate `semwright-approval-surface` draws the approval card outside Windows. The broker uses
+  it on Linux, on X11 and on Wayland desktops with layer shell or XWayland. The macOS version is not
+  used yet and has not been tested by a person at a real Mac, so macOS keeps the simple window. See
   [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
@@ -413,7 +411,7 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   [Semwright Evals](evals/README.md).
 - Approvals happen only in the Semwright window, which now opens at once for every question. An
   MCP client is told about the question at the same time and can only decline (which closes the
-  window); its answers can no longer approve. Mark Semwright's tools as always allowed in the
+  window); its answers never approve. Mark Semwright's tools as always allowed in the
   client so a person approves once.
 - Looking at a window is no longer handing it over. A window permission granted while the image
   stayed inside Semwright (`include_image: false`, or text recognition) does not cover a capture
@@ -429,9 +427,6 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   `screen.read_elements` with a window `ref`) keeps the image in broker memory only and writes no
   file, so nothing on disk can hand it to the agent. The memory copy is forgotten after 120 seconds,
   like a file.
-- The broker no longer has an "approved in the client" answer: the `approved_in_client` approval
-  answer and the `allow_after_client_confirmation` decision are gone, since a client can only
-  decline.
 - A command whose approval is answered in the Semwright window returns at once, even while the
   agent's client still shows its own form for that question. No late answer is sent for it.
 - On Windows, windows of password managers, credential prompts and Semwright's own executables are
@@ -549,17 +544,10 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   Tesseract in `daemon.toml` (`[text_recognition.tesseract]`, path and SHA-256); it is never
   looked up on `PATH` and runs with an empty environment.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
-  desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
-  session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
-  bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
-  When the window cannot be shown, only ordinary changes a client approves in its own form can
-  run; everything else is refused.
-- MCP clients that support form elicitation can approve one ordinary change at a time (Approve once,
-  Decline, or Open the Semwright window). Session permissions and destructive, secret,
-  code-execution and privilege-sensitive actions are still asked only in the broker's window.
-  A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
-  operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
-  other risk.
+  desktop window with **Approve once**, **Approve for this session** and **Decline**: the approval
+  card on Windows and Linux, and a system window on macOS. A broker started by `semwright-mcp`,
+  including the Claude Desktop bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
+  When no window can be shown, everything that needs an approval is refused.
 - Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
   reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
   startup than the default limit, so they could not run before. Network and file access do not

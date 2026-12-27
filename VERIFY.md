@@ -1,5 +1,8 @@
 # Verification — Semwright 0.9.0-dev.1
 
+> **Historical record of the initial v1 work.** For version 1.1.0, see the [changelog](CHANGELOG.md) and the
+> [release notes](https://github.com/seradotcom/semwright/releases/tag/v1.1.0).
+
 > Historical receipts under [`verification/`](verification/README.md) preserve their original source-scoped terminology and identifiers; they are evidence records, not current governance or product copy.
 
 ## Current staging policy
