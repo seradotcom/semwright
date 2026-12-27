@@ -34,7 +34,7 @@ use uiautomation::patterns::{
 };
 use uiautomation::{
     UIAutomation, UIElement, UITreeWalker,
-    types::{Handle, Point, TreeScope, WindowVisualState},
+    types::{Handle, Point, StructureChangeType, TreeScope, WindowVisualState},
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -359,18 +359,18 @@ fn name_digest(element: &UIElement) -> [u8; 32] {
     Sha256::digest(element.get_name().unwrap_or_default().as_bytes()).into()
 }
 
-/// Count a structural event for the process it came from.
-fn count_change(epochs: &Mutex<StructureEpochs>, sender: &UIElement, event: Option<UIEventType>) {
+/// Count a structural event for the process it came from. `removal` says that the event is
+/// about something that went away.
+fn count_change(epochs: &Mutex<StructureEpochs>, sender: &UIElement, removal: bool) {
     let process = sender.get_process_id().ok();
-    // A closed window can no longer say whose it was. Its own references fail on their own,
-    // because their elements are gone, so it does not have to end everyone else's.
-    if process.is_none() && event == Some(UIEventType::Window_WindowClosed) {
-        return;
-    }
-    epochs
+    let mut epochs = epochs
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .changed(process);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if removal {
+        epochs.removed(process);
+    } else {
+        epochs.changed(process);
+    }
 }
 
 fn install_events(
@@ -402,7 +402,8 @@ fn install_events(
     let generic: Box<CustomEventHandlerFn> = Box::new(move |sender, event| {
         let (kind, structural) = semantic_event(event);
         if structural {
-            count_change(&generic_epochs, sender, Some(event));
+            let closed = event == UIEventType::Window_WindowClosed;
+            count_change(&generic_epochs, sender, closed);
         }
         if generic_hidden(sender) {
             return Ok(());
@@ -439,7 +440,8 @@ fn install_events(
     let structure_epochs = epochs;
     let structure: Box<CustomStructureChangedEventHandlerFn> =
         Box::new(move |sender, change_type, runtime_id| {
-            count_change(&structure_epochs, sender, None);
+            let removed = change_type == StructureChangeType::ChildRemoved;
+            count_change(&structure_epochs, sender, removed);
             if structure_hidden(sender) {
                 return Ok(());
             }

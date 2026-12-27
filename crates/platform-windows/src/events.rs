@@ -72,6 +72,15 @@ impl StructureEpochs {
         }
     }
 
+    /// Record that a window or element of `process` went away. For a closed window Windows sends
+    /// both a closed and a removed event, from an element that can no longer say whose it was.
+    /// References to what went away fail on their own, so nobody else's have to end.
+    pub fn removed(&mut self, process: Option<u32>) {
+        if process.is_some() {
+            self.changed(process);
+        }
+    }
+
     pub fn of(&self, process: u32) -> StructureEpoch {
         StructureEpoch {
             everywhere: self.everywhere,
@@ -180,6 +189,18 @@ mod tests {
 
         // A source nobody can name may be any process.
         epochs.changed(None);
+        assert_ne!(epochs.of(1), editor);
+    }
+
+    #[test]
+    fn a_window_that_closed_leaves_the_references_of_every_process() {
+        let mut epochs = StructureEpochs::default();
+        let editor = epochs.of(1);
+        epochs.removed(None);
+        assert_eq!(epochs.of(1), editor);
+
+        // Something removed inside a process that is still there counts for it.
+        epochs.removed(Some(1));
         assert_ne!(epochs.of(1), editor);
     }
 
