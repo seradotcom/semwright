@@ -120,6 +120,7 @@ material itself and the data keeps its own. If shared data has no slot yet, it g
 - Scoped workspace asset loading, and `driver.blender.image.pack` to keep an Image file of the
   workspace (up to 64 MiB, and 512 MiB of pixels) inside the .blend. It refuses files outside the workspace, links, and an
   Image that two or more Objects show unless `allow_shared` is set.
+  Both refuse a PNG with more than 16 compressed texts, which Blender would unpack one by one.
 - Render settings, still render and scoped .blend open/save.
 
 The original curated scene/object/material/render/file capabilities remain for ergonomic common cases. RNA/operator/add-on introspection remains bounded and read-only; it does not grant generic operator execution.
@@ -187,7 +188,10 @@ file and work inside fixed limits.
 None of them makes Blender work the scene out: a scene can be too heavy for that, and Blender would
 close with the unsaved work in it. So `object.distance` refuses an Object with visible modifiers or
 shape keys, unless `base_shape: true` asks for the mesh without them, and one that is placed by a
-constraint, an animation, a driver or a simulation. A question ends after 60 seconds.
+constraint, an animation, a driver or a simulation.
+
+A question ends after about 10 seconds, because everybody else who uses that Blender waits meanwhile.
+`mesh.audit` then answers with an error, which can happen near the largest meshes it takes.
 
 Very dense surfaces can reach the work limit. The answer then has `settled: false`, and
 `distance_at_least` and `distance` hold the range that is certain. A relation that is not certain is

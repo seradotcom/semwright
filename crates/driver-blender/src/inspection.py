@@ -37,7 +37,7 @@ MAX_PARENTS = 64
 # Two trees are compared in blocks of at most this many pairs of triangles, because Blender lists
 # every pair that meets and has no limit of its own.
 OVERLAP_BLOCK = 1_000_000
-SECONDS = 60.0
+SECONDS = 10.0  # Everybody else who uses this Blender waits meanwhile.
 # Directions without a relation to the axes, so that a ray rarely runs along an edge.
 RAYS = tuple(Vector(ray).normalized() for ray in ((0.5377, 0.7312, 0.4193), (-0.6121, 0.3517, 0.7083), (0.2873, -0.8191, 0.4967)))
 
@@ -62,6 +62,18 @@ def _read(collection, attribute, width, kind=int):
     values = [kind(0)] * (len(collection) * width)
     collection.foreach_get(attribute, values)
     return values
+
+
+def _require_corners(mesh):
+    """Refuse a mesh whose faces point outside its own data. Blender does not check that when it cuts
+    faces into triangles or lists their corners, and closes."""
+    loops, vertices = len(mesh.loops), len(mesh.vertices)
+    starts, sizes = (_read(mesh.polygons, name, 1) for name in ("loop_start", "loop_total"))
+    corners = _read(mesh.loops, "vertex_index", 1)
+    if (any(not 0 <= index < vertices for index in corners)
+            or any(start < 0 or size < 3 or start + size > loops for start, size in zip(starts, sizes))):
+        raise SemanticError("InvalidArgument", "Mesh has faces or edges that point outside its own data")
+    return starts, sizes, corners
 
 
 class _Pieces:
@@ -125,11 +137,10 @@ class _Surface:
         if (len(mesh.vertices) > MAX_DISTANCE_VERTICES
                 or len(mesh.loops) - 2 * len(mesh.polygons) > MAX_DISTANCE_TRIANGLES):
             raise SemanticError("ResourceExhausted", f"{_text(item.name, MAX_NAME)} has too many faces to measure")
+        _require_corners(mesh)
         mesh.calc_loop_triangles()
         flat = _read(mesh.vertices, "co", 3, float)
         corners = _read(mesh.loop_triangles, "vertices", 3)
-        if any(not 0 <= index < len(mesh.vertices) for index in corners):
-            raise SemanticError("InvalidArgument", "Mesh has faces that point outside its own data")
         if not corners:
             raise SemanticError("Unsupported", f"{_text(item.name, MAX_NAME)} has no faces to measure")
         self.center = matrix @ Vector(flat[:3]) if center is None else center
@@ -289,13 +300,10 @@ class GeometryInspection:
         flat = _read(mesh.vertices, "co", 3, float)
         points = [Vector(flat[i:i + 3]) for i in range(0, len(flat), 3)]
         ends = _read(mesh.edges, "vertices", 2)
-        starts = _read(mesh.polygons, "loop_start", 1)
-        sizes = _read(mesh.polygons, "loop_total", 1)
-        corner_vertex = _read(mesh.loops, "vertex_index", 1)
+        starts, sizes, corner_vertex = _require_corners(mesh)
         corner_edge = _read(mesh.loops, "edge_index", 1)
-        if (any(not 0 <= value < counts["vertices"] for value in ends + corner_vertex)
-                or any(not 0 <= value < counts["edges"] for value in corner_edge)
-                or any(start < 0 or size < 3 or start + size > loops for start, size in zip(starts, sizes))):
+        if (any(not 0 <= value < counts["vertices"] for value in ends)
+                or any(not 0 <= value < counts["edges"] for value in corner_edge)):
             raise SemanticError("InvalidArgument", "Mesh has faces or edges that point outside its own data")
 
         broken = [i for i, point in enumerate(points) if not all(math.isfinite(value) for value in point)]
@@ -434,6 +442,8 @@ class GeometryInspection:
         items, numbers = [], 0
         for index in range(offset, min(offset + limit, len(source))):
             element = source[index]
+            if domain == "faces" and not 0 <= element.loop_start <= len(mesh.loops) - max(element.loop_total, 3):
+                raise SemanticError("InvalidArgument", f"Face {index} points outside the data of its mesh")
             value = [float(v) for v in element.co] if domain == "vertices" else [int(v) for v in element.vertices]
             if domain == "vertices" and not all(math.isfinite(v) for v in value):
                 raise SemanticError("Unsupported", f"Vertex {index} has a position that is not a number")

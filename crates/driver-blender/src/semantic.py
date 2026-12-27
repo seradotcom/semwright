@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import math
 import os
@@ -26,6 +27,8 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", "
 MAX_PACKED_IMAGE = 64 * 1024 * 1024
 MAX_DECODED_IMAGE = 512 * 1024 * 1024
 MAX_HEADER_STEPS = 65_536
+MAX_PNG_CHUNKS = 262_144
+MAX_PNG_COMPRESSED_TEXTS = 16
 
 # Owner-visible persistent authoring roots. Runtime/window-manager/preferences/text/script data are
 # intentionally absent because they cross ambient UI/configuration or executable-code boundaries.
@@ -464,6 +467,30 @@ def canonical_existing(path):
     if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise OSError("path is a reparse point")
     return path
+
+
+def _require_few_texts(stream):
+    """Refuse a PNG with many compressed texts. Blender unpacks all of them, each up to 8 MB, and a
+    small file can hold enough of them to fill the memory. Other files pass."""
+    if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+        return
+    at, texts = 8, 0
+    for _step in range(MAX_PNG_CHUNKS):
+        stream.seek(at)
+        header = stream.read(8)
+        if len(header) < 8 or header[4:] == b"IEND":
+            return
+        length = int.from_bytes(header[:4], "big")
+        if header[4:] == b"iTXt":
+            # A name of up to 79 bytes, its end, and then whether the text is compressed.
+            name, end, rest = stream.read(min(length, 81)).partition(b"\0")
+            texts += not end or rest[:1] != b"\0"
+        else:
+            texts += header[4:] == b"zTXt"
+        if texts > MAX_PNG_COMPRESSED_TEXTS:
+            raise SemanticError("ResourceExhausted", "PNG file has too many compressed texts")
+        at += 12 + length
+    raise SemanticError("ResourceExhausted", "PNG file has too many pieces")
 
 
 def _decoded_size(data):
@@ -1049,6 +1076,7 @@ class SemanticStore:
             raise SemanticError("BackendFailed", "Image file could not be read") from error
         if not data or len(data) > MAX_PACKED_IMAGE:
             raise SemanticError("ResourceExhausted", "Image file is empty or too large to pack")
+        _require_few_texts(io.BytesIO(data))
         # A small file can declare a picture that is too large for any Blender to hold.
         try:
             decoded = _decoded_size(data)
@@ -1059,7 +1087,10 @@ class SemanticStore:
         # Blender gets the bytes read here, so it does not open the path a second time.
         image.pack(data=data, data_len=len(data))
         image.reload()
-        if image.packed_file is None or image.packed_file.size != len(data) or not all(image.size):
+        shown = all(image.size)
+        # The size decodes the picture. Kept, the pixels of a few dozen pictures fill the memory.
+        image.buffers_free()
+        if image.packed_file is None or image.packed_file.size != len(data) or not shown:
             if image.packed_file is not None:
                 image.unpack(method="REMOVE")
             self.changed()
@@ -1089,6 +1120,12 @@ class SemanticStore:
         loader = getattr(collection, "load", None)
         if not callable(loader):
             raise SemanticError("Unsupported", "Blender does not expose a loader for this asset root")
+        if root in {"images", "movieclips"}:
+            try:
+                with path.open("rb") as stream:
+                    _require_few_texts(stream)
+            except OSError as error:
+                raise SemanticError("BackendFailed", "Asset file could not be read") from error
         loaded = None
         try:
             try:

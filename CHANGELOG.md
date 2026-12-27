@@ -277,6 +277,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - Blender: new command `driver.blender.image.pack` keeps an image file of the workspace inside the
   .blend, so the scene still has it when the file is moved or shared. When several Objects show the
   image, the change needs `allow_shared: true`.
+- Blender: a small PNG with hundreds of compressed texts no longer closes Blender when it is loaded.
+  `driver.blender.asset.load` refuses a PNG with more than 16 of them.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by

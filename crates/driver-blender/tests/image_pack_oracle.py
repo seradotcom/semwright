@@ -33,13 +33,25 @@ store = semantic.SemanticStore(bpy, workspace)
 
 
 def png(path, color):
+    path.write_bytes(source_png(4, zlib.compress(b"".join(b"\0" + bytes(color) * 4 for _ in range(4)))))
+    return path
+
+
+def source_png(side, rows):
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
-    rows = b"".join(b"\0" + bytes(color) * 4 for _ in range(4))
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
-    return path
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", rows) + chunk(b"IEND", b""))
+
+
+def resident():
+    """The most memory this process has used, where the system tells."""
+    try:
+        import resource
+    except ImportError:
+        return 0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
 def refused(code, image):
@@ -73,6 +85,7 @@ png(source, (0, 255, 0))
 generation = store.generation
 result = store.image_pack(loaded["ref"])
 assert result["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest() and result["bytes"] == source.stat().st_size
+assert not image.has_data, "the pixels stay in memory"
 assert result["users"] == 1 and store.generation == generation + 1 and color(image) == [0, 1, 0], result
 refused("Conflict", image)
 
@@ -182,6 +195,45 @@ for name in ("kind-8.png", "kind-8.jpg", "kind-8.webp", "kind-8.bmp", "kind-8.ti
             continue
         raise AssertionError((name, length))
 refused("Unsupported", declares("png", (workspace / "kind-8.png").read_bytes()[:20]))
+
+# Many compressed texts, each of which Blender would unpack.
+def with_texts(name, count, kind=b"zTXt", flag=b""):
+    body, text = (workspace / "kind-8.png").read_bytes(), zlib.compress(bytes(8_000_000), 9)
+    chunk = kind + b"Comment\0" + flag + text
+    packed = struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", zlib.crc32(chunk))
+    (workspace / name).write_bytes(body[:33] + packed * count + body[33:])
+    return name
+
+
+def not_loaded(root, path):
+    before = len(getattr(bpy.data, root))
+    try:
+        store.asset_load(root, path, "Never")
+    except semantic.SemanticError as error:
+        assert error.code == "ResourceExhausted" and len(getattr(bpy.data, root)) == before, error
+        return
+    raise AssertionError(path)
+
+
+for name in (with_texts("texts.png", 990), with_texts("other.png", 990, b"iTXt", b"\1\0\0\0")):
+    not_loaded("images", name)
+    not_loaded("movieclips", name)
+refused("ResourceExhausted", declares("png", (workspace / "texts.png").read_bytes()))
+few = store.asset_load("images", with_texts("few.png", 3), "Few")
+assert store.image_pack(few["ref"])["changed"]
+plain = store.asset_load("images", with_texts("plain.png", 40, b"tEXt"), "Plain")
+assert store.image_pack(plain["ref"])["changed"]
+
+# More large pictures than the memory of a session holds at once.
+wide = zlib.compress(b"".join(b"\0" + bytes((9, 9, 9)) * 4000 for _ in range(4000)), 1)
+big = workspace / "big.png"
+big.write_bytes(source_png(4000, wide))
+peak = resident()
+for number in range(45):
+    made = store.asset_load("images", "big.png", f"Big{number}")
+    assert store.image_pack(made["ref"])["changed"] and not bpy.data.images[f"Big{number}"].has_data
+assert resident() - peak < 1_000_000_000, resident() - peak
+assert color(bpy.data.images["Big44"]) == [0, 0, 0] and tuple(bpy.data.images["Big44"].size) == (4000, 4000)
 
 generated = bpy.data.images.new("Generated", 4, 4)
 refused("Unsupported", generated)

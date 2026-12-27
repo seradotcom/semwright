@@ -390,25 +390,39 @@ def test_heavy():
     # Everything in the same place: 40,000 triangles that all meet all of the other 40,000.
     count = 40_000
     pile = mesh("Pile", [(0, 0, 0), (1, 0, 0), (0, 1, 0)] * count, [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(count)])
-    seconds, inspection.SECONDS = inspection.SECONDS, 20.0
-    try:
-        for shift in (0.0, 0.1, 0.5):
-            started = time.monotonic()
-            pair = place(f"Pile a{shift}", pile, (0, 0, 700)), place(f"Pile b{shift}", pile, (shift, 0, 700 + shift))
-            try:
-                answer = distance(*pair)
-                assert answer["relation"] != "apart" or shift == 0.5, answer
-            except semantic.SemanticError as error:
-                assert error.code == "ResourceExhausted", error
-            print(f"  piles {shift} apart: {time.monotonic() - started:.1f} s")
-            assert time.monotonic() - started < 60
-        for tolerance in (0.0001, 1000):
-            started = time.monotonic()
-            found = audit(pile, tolerance=tolerance)[1]
-            assert found["vertices_in_the_same_place"]["count"] == 3 * count, found
-            assert time.monotonic() - started < 30, time.monotonic() - started
-    finally:
-        inspection.SECONDS = seconds
+    for shift in (0.0, 0.1, 0.5):
+        started = time.monotonic()
+        pair = place(f"Pile a{shift}", pile, (0, 0, 700)), place(f"Pile b{shift}", pile, (shift, 0, 700 + shift))
+        try:
+            answer = distance(*pair)
+            assert answer["relation"] != "apart" or shift == 0.5, answer
+        except semantic.SemanticError as error:
+            assert error.code == "ResourceExhausted", error
+        print(f"  piles {shift} apart: {time.monotonic() - started:.1f} s")
+        assert time.monotonic() - started < 30
+    for tolerance in (0.0001, 1000):
+        started = time.monotonic()
+        found = audit(pile, tolerance=tolerance)[1]
+        assert found["vertices_in_the_same_place"]["count"] == 3 * count, found
+        assert time.monotonic() - started < 20, time.monotonic() - started
+
+
+def test_broken():
+    """A mesh whose faces point outside its own data, as a damaged file can bring it."""
+    good = place("Good", mesh("Good", CORNERS, SIDES), (0, 0, 800))
+    for collection, name, value in (("loops", "vertex_index", 2_000_000_000), ("loops", "vertex_index", -1),
+                                    ("loops", "edge_index", 2_000_000_000), ("polygons", "loop_start", 2_000_000_000)):
+        data = mesh("Damaged", CORNERS, SIDES)
+        setattr(getattr(data, collection)[0], name, value)
+        item = place("Damaged", data, (5, 0, 800))
+        store.changed()
+        refused("InvalidArgument", lambda: audit(data))
+        if name != "edge_index":  # Distance does not use it.
+            refused("InvalidArgument", distance, good, item)
+        if collection == "polygons":
+            refused("InvalidArgument", look.mesh_geometry_read, store._ref("meshes", data.name), "faces")
+        D.objects.remove(item)
+        D.meshes.remove(data)
 
 
 test_audit()
@@ -421,4 +435,5 @@ test_scene_state()
 test_random_distances()
 test_limits()
 test_heavy()
+test_broken()
 print(f"inspection oracle passed on Blender {bpy.app.version_string}")
