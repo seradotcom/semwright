@@ -548,6 +548,7 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   card on Windows and Linux, and a system window on macOS. A broker started by `semwright-mcp`,
   including the Claude Desktop bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
   When no window can be shown, everything that needs an approval is refused.
+  The broker commands that Semwright prints include `--approval-dialog`.
 - Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
   reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
   startup than the default limit, so they could not run before. Network and file access do not

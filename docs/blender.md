@@ -227,7 +227,7 @@ The summary names the step that stopped and what to do:
 | The Semwright broker is not running | Start `semwrightd --config <daemon.toml>` in a terminal. |
 | The Blender add-on is not reachable | `install-addon`, then `launch`; wait for the Blender window. |
 | The broker policy does not allow this Blender command | Run `blender setup --workspace ...` and restart the broker. |
-| Approval required on the broker's terminal | Your policy asks for confirmations (`confirm_mutations`); start the broker with `--approval-dialog` to answer in Semwright's window, or with `--approval-console` to answer in its terminal. |
+| This action needs your approval | Your policy asks for confirmations (`confirm_mutations`); start the broker with `--approval-dialog` to answer in Semwright's window, or with `--approval-console` to answer in its terminal. |
 | A material named `SemwrightMaterial` already exists with a different color | Rename or delete it in Blender. |
 | The disk has less than 2 GB left | Free some space. New files are refused until then, so that open work can still be saved. |
 | The outcome of a command is unknown | Look at Blender before rerunning. Semwright never retries a change whose result it could not confirm. |

@@ -560,7 +560,7 @@ fn print_setup(value: &Value, machine: bool) -> Result<()> {
     );
     println!("     The MCP entry starts the broker on demand with this config.");
     println!(
-        "  2. Or start the broker yourself: \"{}\" --config \"{}\"",
+        "  2. Or start the broker yourself: \"{}\" --config \"{}\" --approval-dialog",
         command_path("/next/broker/0"),
         command_path("/next/broker/2")
     );
