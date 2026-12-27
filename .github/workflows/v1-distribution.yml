@@ -162,6 +162,47 @@ jobs:
             --arch "${{ matrix.arch }}" \
             --output dist \
             --report "dist/certification-windows-${{ matrix.arch }}.json"
+      - name: Install the portable ZIP for the current user
+        # The package as an owner gets it, not the build tree: its own installer, its own
+        # programs and the sandbox's view of the install folder.
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          zips=(dist/semwright-*-windows-x86_64.zip)
+          zip=$(cygpath -w "${zips[0]}")
+          script="$RUNNER_TEMP/install-package.ps1"
+          cat > "$script" <<'PS1'
+          param([string]$Zip, [string]$Work, [string]$Prefix)
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive -LiteralPath $Zip -DestinationPath $Work
+          $bundle = Get-ChildItem -LiteralPath $Work -Directory | Select-Object -First 1
+          & (Join-Path $bundle.FullName 'Install-Semwright.ps1') -Prefix $Prefix
+          PS1
+          prefix="$LOCALAPPDATA\Programs\Semwright"
+          pwsh -NoProfile -NonInteractive -File "$(cygpath -w "$script")" \
+            -Zip "$zip" -Work "$(cygpath -w "$RUNNER_TEMP/package")" -Prefix "$prefix"
+          bin="$prefix\bin"
+          ls -l "$(cygpath -u "$bin")"
+          test -f "$(cygpath -u "$bin")/semwright-godot-driver.exe" || { echo 'The package has no semwright-godot-driver.' >&2; exit 1; }
+          echo "PACKAGE_BIN_DIR=$bin" >> "$GITHUB_ENV"
+      - name: Install pinned Godot 4.7.2
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -m "$RUNNER_TEMP")
+          mkdir -p "$temp/godot"
+          name="Godot_v4.7.2-stable_win64.exe"
+          curl -fL --retry 4 --retry-delay 2 \
+            "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/$name.zip" \
+            -o "$temp/godot.zip"
+          echo "731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953  $temp/godot.zip" | sha256sum -c -
+          7z x -y -o"$temp/godot" "$temp/godot.zip" > /dev/null
+          echo "SEMWRIGHT_TEST_GODOT_BIN=$temp/godot/$name" >> "$GITHUB_ENV"
+      - name: Connect a Godot project with the installed package
+        if: matrix.arch == 'x86_64'
+        run: |
+          # The log stays out of dist/, which holds only the gated package files.
+          BIN_DIR="$PACKAGE_BIN_DIR" python -u crates/driver-godot/tools/connect_real.py
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: semwright-v1-windows-${{ matrix.arch }}-${{ github.sha }}
