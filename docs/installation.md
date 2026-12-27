@@ -220,6 +220,9 @@ A folder above them is refused too when another account, or a group of apps, can
 access that Windows records for one installed app package, as some desktop apps add to `AppData`, is
 accepted there and on installed programs, because it admits no other account. Programs are still
 compared with their pinned digest. It is not accepted on the private folder or the files.
+An application that Semwright starts where it is installed, such as a browser under `AppData`, has its
+digest checked just before the start. The files next to it are not checked, and that app can change
+them, as it can change any other program there.
 
 On Windows, an owner can select the broker's data root by setting `SEMWRIGHT_DATA_DIR` to an
 existing absolute owner-private directory before starting Semwright. Runtime, state, config and
