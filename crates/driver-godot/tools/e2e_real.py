@@ -317,7 +317,7 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
         assert interfaces["interfaces"]["native_refs"] is True
         catalog, _ = request(driver, {"type": "capabilities", "id": "caps"}, "capabilities")
         caps = {x["descriptor"]["name"]: x for x in catalog["capabilities"]}
-        assert len(caps) == 190, len(caps)
+        assert len(caps) == 191, len(caps)
 
         env = os.environ.copy()
         env.update({
@@ -1316,6 +1316,29 @@ with tempfile.TemporaryDirectory(prefix="semwright-godot-acceptance-") as td_raw
                 "params": [{"key": scalar_param[0], "value": scalar_param[1]}],
             })
         mutate("driver.godot.asset.reimport", {"path": "res://assets/semantic_icon.svg"})
+
+        # Two files the editor has not seen yet are imported in one pass together with a known one.
+        # A path that is missing, or in a folder the editor has not seen, stops all of them.
+        icon = (project / "assets" / "semantic_icon.svg").read_text()
+        (project / "assets" / "copied.svg").write_text(icon)
+        (project / "assets" / "later").mkdir()
+        (project / "assets" / "later" / "deep.svg").write_text(icon)
+        (project / "assets" / "second.svg").write_text(icon)
+        batch = ["res://assets/copied.svg", "res://assets/second.svg", "res://assets/semantic_icon.svg"]
+        for extra, code in (("res://assets/missing.svg", "NotFound"), ("res://assets/later/deep.svg", "Conflict")):
+            refused, _ = execute_failure(driver, caps, "driver.godot.asset.reimport_batch", {
+                "session": sid, "paths": batch + [extra], "expect": st, "dry_run": False,
+            }, f"reimport-batch-{code}")
+            assert refused["code"] == code, refused
+        assert not (project / "assets" / "copied.svg.import").exists()
+        preview = call("driver.godot.asset.reimport_batch", {"session": sid, "paths": batch, "expect": st, "dry_run": True})
+        assert preview["applied"] is False and [row["import_sidecar"] for row in preview["imports"]] == [False, False, True], preview
+        imported = mutate("driver.godot.asset.reimport_batch", {"paths": batch})
+        assert imported["affected"] == batch, imported
+        assert all(row["resource_exists"] and row["import_sidecar"] for row in imported["imports"]), imported
+        # A file that Godot does not import is said to have no import.
+        scripted = mutate("driver.godot.asset.reimport_batch", {"paths": ["res://project.godot"]})
+        assert scripted["imports"][0]["import_sidecar"] is False, scripted
 
         # Non-secret export preset semantics.
         presets = call("driver.godot.export.preset.list", {"session": sid})

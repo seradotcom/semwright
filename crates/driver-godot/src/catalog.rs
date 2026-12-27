@@ -56,7 +56,7 @@ impl Catalog {
             };
             let mut tags = vec!["godot".into(), spec.tag.into()];
             match spec.name {
-                "assets.rescan" | "composition.plan" => {
+                "assets.rescan" | "asset.reimport_batch" | "composition.plan" => {
                     tags.push(artifact_input_tag("model/3d")?);
                     tags.push(artifact_input_tag("image/raster")?);
                     tags.push(artifact_input_tag("image/vector")?);
@@ -547,6 +547,20 @@ fn specs() -> Vec<Spec> {
             true,
             path_mutation_in,
             mutation_lost_out,
+        ),
+        spec(
+            "asset.reimport_batch",
+            "Import or reimport up to 32 project files in one pass, without a full rescan",
+            "asset",
+            "asset",
+            Route::Plugin,
+            CodeExecution,
+            NonIdempotent,
+            180_000,
+            true,
+            true,
+            reimport_batch_in,
+            reimport_batch_out,
         ),
         spec(
             "scene.save",
@@ -3228,6 +3242,20 @@ fn path_mutation_in() -> Value {
         &["session", "path", "expect", "dry_run"],
     )
 }
+fn reimport_batch_in() -> Value {
+    object(
+        Map::from_iter([
+            session_prop(),
+            (
+                "paths".into(),
+                json!({"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":{"type":"string","minLength":7,"maxLength":240,"pattern":"^res://"}}),
+            ),
+            expect_prop(),
+            dry_prop(),
+        ]),
+        &["session", "paths", "expect", "dry_run"],
+    )
+}
 fn scene_create_in() -> Value {
     object(
         Map::from_iter([
@@ -3665,6 +3693,14 @@ fn mutation_lost_out() -> Value {
         ]),
         &["subject", "names", "count"],
     );
+    output
+}
+fn reimport_batch_out() -> Value {
+    let mut output = mutation_lost_out();
+    output["properties"]["imports"] = json!({"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["path","resource_exists","import_sidecar"],"properties":{"path":{"type":"string","maxLength":240},"resource_exists":{"type":"boolean"},"import_sidecar":{"type":"boolean"}}}});
+    if let Some(required) = output["required"].as_array_mut() {
+        required.push(json!("imports"));
+    }
     output
 }
 fn diff_out() -> Value {

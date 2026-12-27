@@ -464,6 +464,7 @@ func _dispatch(op: String, args: Dictionary) -> Dictionary:
         "asset.inspect": return AssetOps.inspect(self, args)
         "asset.dependencies": return AssetOps.dependencies(self, args)
         "asset.reimport": return AssetOps.reimport(self, args)
+        "asset.reimport_batch": return AssetOps.reimport_batch(self, args)
         "asset.import.inspect": return AssetOps.import_inspect(self, args)
         "asset.import.configure": return AssetOps.import_configure(self, args)
         "export.preset.list": return ExportPresetOps.list(self, args)
@@ -1027,8 +1028,8 @@ func _make_ref(kind: String, path: String, klass: String, current_stamp: Diction
 # their own file targets). Everything else would change and save the open scene.
 const SCENE_NEUTRAL_MUTATIONS := [
     "scene.open", "scene.reload", "scene.create", "editor.selection.set", "editor.run.start",
-    "editor.run.stop", "assets.rescan", "asset.reimport", "asset.import.configure", "input.set",
-    "input.remove", "autoload.add", "autoload.remove", "project.main_scene",
+    "editor.run.stop", "assets.rescan", "asset.reimport", "asset.reimport_batch",
+    "asset.import.configure", "input.set", "input.remove", "autoload.add", "autoload.remove", "project.main_scene",
     "project.window.configure", "project.rendering.configure", "project.physics.configure",
     "project.layers.set", "localization.configure", "export.preset.configure", "translation.create",
     "translation.message.set", "translation.message.remove", "audio.bus.create",
