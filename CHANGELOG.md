@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 1.1.0
+## 1.1.0 — 2026-12-27
 
 ### Fixes for lost work
 
@@ -282,6 +282,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   stretched UV layers, `driver.blender.mesh.geometry.read` returns the vertices, edges and faces of a
   mesh, and `driver.blender.object.distance` measures the gap between two mesh Objects and says if they
   touch, cross or one is inside the other. It does not work out modifiers, constraints or animation.
+  A question ends after about 10 seconds, but nothing limits how often one agent asks again, and
+  everybody else who uses that Blender waits while it runs.
 - Blender: new command `driver.blender.image.pack` keeps an image file of the workspace inside the
   .blend, so the scene still has it when the file is moved or shared. When several Objects show the
   image, the change needs `allow_shared: true`.
