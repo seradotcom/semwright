@@ -563,22 +563,23 @@ the digest of the policy in force, its verdict and the rule that applied. Decisi
 
 ### The permissions window (Windows)
 
-**Permissions…** in the tray menu opens a window with one page per project. It shows what the
-policy allows (looking, editing per application, and each kind of effect: files, output, the
-screen, code and publishing, and sharing the desktop), the rules remembered from approvals with
-how often and when each was last used, and any change that waits for the owner. A rule unused
-for 30 days is marked for review. Each rule can be suspended, resumed or revoked. A rule stopped by
-an integration update was written for the earlier version, so it can only be revoked: choose
-**Remember for this project** the next time Semwright asks to keep it for the new one.
+**Permissions…** in the tray menu opens a window with one page per project. It shows what the policy
+allows, one permission per row with its choices at the right (looking and making changes per
+application, and each kind of effect: files, rendering and exporting, code and publishing, and the
+screen, mouse and keyboard), the rules remembered from approvals with how often and when each was
+last used, and any change that waits for the owner. A rule unused for 30 days asks whether you still
+need it. Each rule can be suspended, resumed or revoked. A rule stopped by an integration update was
+written for the earlier version, so it can only be revoked: choose **Remember for this project** the
+next time Semwright asks to keep it for the new one.
 
-Edits to the policy rows apply only when you press **Save**. A change that adds authority, made
-by editing the working file or by choosing **Set up permissions** on the first-run card, is shown
-as a list of changes with **Confirm changes**; until then the project keeps its current policy.
-Only what the window shows is saved: if the project changed after you looked, nothing is saved and
-the window asks you to look again.
+Edits to the policy rows apply only when you press **Save**, in the bar that appears at the bottom
+with what is not saved yet. A change that adds authority, made by editing the working file or by
+choosing **Set up permissions** on the first-run card, is shown as a list of changes with **Confirm
+changes**; until then the project keeps its current policy. Only what the window shows is saved: if
+the project changed after you looked, nothing is saved and the window asks you to look again.
 Choosing **Set up permissions** opens this window on the new project without taking focus.
 
-The **Never** section lists the negative rules Semwright can enforce: never delete, never
+The **Always blocked** section lists the negative rules Semwright can enforce: never delete, never
 overwrite existing files, never leave the project folder, never publish, never run code, never
 install extensions, never use the clipboard, and never use one of the project's applications. A
 negative rule wins over every row, remembered rule, permission and approval: the operation is
@@ -588,17 +589,16 @@ These rules apply to commands whose effect Semwright knows. Clicks and typing in
 follow the rows above instead: pressing **Delete** inside a program, or sending a form on a web
 page, is not a delete or a publish for these rules. "Never use" an application that has a driver
 covers the commands of that driver; clicks in its window follow the rows for other applications.
-"Never use" a program without a driver covers looking, clicks and typing in its windows.
-"Never delete" refuses every command classed as destructive, which includes some that do not
-delete a file: `driver.blender.file.open`, for example, replaces what is open in Blender. Like
-every limit here, a negative rule covers only what goes through Semwright.
+"Never use" a program without a driver covers looking, clicks and typing in its windows. "Never
+delete" refuses every command classed as destructive, which includes some that do not delete a file:
+`driver.blender.file.open`, for example, replaces what is open in Blender. Like every limit here, a
+negative rule covers only what goes through Semwright.
 
-**Programs without a driver** have their own section. A program that operations in a project
-reached through its windows or UI elements since Semwright started is listed under the rows for
-other applications, with **Add rows**; its rows start at Ask. Looking at it can be allowed, asked
-about or denied. Changing something in it is free-form input, so that row offers only Ask and
-Deny. These rows carry the visual interaction label, and **Remove rows** puts the program back
-under the rows for other applications.
+**Programs without a driver** have their own section. A program that operations in a project reached
+through its windows or UI elements since Semwright started is listed there with **Add**, and follows
+the rows for other applications until you press it; its own rows start at Ask. Looking at it can be
+allowed, asked about or denied. Changing something in it is free-form input, so that row offers only
+Ask and Deny. **Remove** puts the program back under the rows for other applications.
 
 Like the approval card, the window takes only real mouse clicks: a click another program sends or
 injects does nothing. Buttons wait a moment after the content changes, so a double click cannot
@@ -615,8 +615,9 @@ it for you.
 ### What Semwright can guarantee
 
 A driver is not the same as a safe operation, and Semwright governs only what passes through its
-broker. Every rule, card and policy row carries one of four labels that says how much Semwright
-knows about the operation:
+broker. Every rule, card and policy row has one of four levels that says how much Semwright
+knows about the operation. The approval card and the commands below name it. The permissions window
+says it in a sentence above the rows where Semwright knows less, those about visual interaction:
 
 | Label | What Semwright guarantees | Where it applies |
 | -- | -- | -- |

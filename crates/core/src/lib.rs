@@ -1779,28 +1779,36 @@ impl Broker {
         })
     }
     /// The app run and control name behind a UI reference, from the backend that issued it.
-    /// Any failure leaves the operation without a pinned target, so it is asked about on its
+    /// A reference that has ended is an error: no answer could make the operation run. Any
+    /// other failure leaves the operation without a pinned target, so it is asked about on its
     /// own instead of running under a permission.
     async fn ui_action_target(
         &self,
         reference: &Reference,
-    ) -> Option<(String, semwright_backend_api::UiActionTarget)> {
-        let backend = self.provider(&reference.backend)?;
-        let target = tokio::time::timeout(
+    ) -> Result<Option<(String, semwright_backend_api::UiActionTarget)>> {
+        let Some(backend) = self.provider(&reference.backend) else {
+            return Ok(None);
+        };
+        let target = match tokio::time::timeout(
             Duration::from_secs(3),
             backend.ui_action_target(&reference.target),
         )
         .await
-        .ok()?
-        .ok()??;
+        {
+            Ok(Ok(Some(target))) => target,
+            Ok(Err(error)) if error.code == ErrorCode::StaleReference => return Err(error),
+            _ => return Ok(None),
+        };
         let valid = |value: &str, max: usize| {
             !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
         };
         // Web pages share their browser's process, so a permission pinned to that process would
         // cover every page in every tab. Until a permission can be pinned to one origin, web
         // content asks once per operation.
-        (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
-            .then(|| (reference.backend.clone(), target))
+        Ok(
+            (!target.web_content && valid(&target.process, 128) && target.name.len() <= 4096)
+                .then(|| (reference.backend.clone(), target)),
+        )
     }
     /// The file `request` would replace if it ran now. A backend that cannot answer in time
     /// fails the request, because running it unasked could lose a file.
@@ -2842,7 +2850,14 @@ impl Broker {
                 Some(reference)
                     if request.command.starts_with("ui.") && reference.target.kind == "ui" =>
                 {
-                    self.ui_action_target(reference).await
+                    match self.ui_action_target(reference).await {
+                        Ok(target) => target,
+                        // Nobody is asked about a control that is no longer there.
+                        Err(error) => {
+                            audit.decision("deny");
+                            return Err(error);
+                        }
+                    }
                 }
                 _ => None,
             };
@@ -3208,6 +3223,8 @@ impl Broker {
                     && self
                         .ui_action_target(reference)
                         .await
+                        .ok()
+                        .flatten()
                         .is_none_or(|(_, now)| {
                             now.process != before.process || now.name != before.name
                         })

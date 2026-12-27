@@ -634,6 +634,8 @@ async fn real_win32_fixture_exercises_uia_without_pixel_fallback() {
         .expect_err("password text must stay protected");
     assert_eq!(denied.code, ErrorCode::PolicyDenied);
 
+    references_outlive_a_window_of_another_program(&backend, &ctx, &window_target).await;
+
     // A control approved under one name is not acted on once it has another.
     let named = native_ref(find_node(&refreshed, |node| {
         node["role"] == "button" && node["name"] == "Invoke me"
@@ -679,6 +681,57 @@ async fn real_win32_fixture_exercises_uia_without_pixel_fallback() {
 
     backend.shutdown().await.expect("shutdown backend");
     std::fs::remove_dir_all(&artifacts).expect("remove private artifact directory");
+}
+
+/// Runs in a process of its own, started by `references_outlive_a_window_of_another_program`.
+#[test]
+#[ignore = "opens and closes a window for another test"]
+fn a_window_that_opens_and_closes() {
+    let (fixture, hwnd, _) = start_fixture();
+    thread::sleep(Duration::from_millis(500));
+    // SAFETY: hwnd came from the live fixture and WM_CLOSE is a standard async message.
+    unsafe {
+        PostMessageW(
+            Some(HWND(hwnd as *mut core::ffi::c_void)),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    }
+    .expect("close fixture");
+    fixture.join().expect("fixture thread");
+}
+
+/// A window of another program opens and closes, and a reference to the fixture still works.
+///
+/// Windows may report a change in the fixture itself at any moment, which rightly ends its
+/// references, so one quiet attempt is enough. A closing window used to end them every time.
+async fn references_outlive_a_window_of_another_program(
+    backend: &Windows,
+    ctx: &Context,
+    window_target: &NativeTarget,
+) {
+    const ATTEMPTS: usize = 5;
+    for _ in 0..ATTEMPTS {
+        let snapshot = backend
+            .execute(ctx, "ui.snapshot", &json!({"_target":window_target}))
+            .await
+            .expect("snapshot of the fixture window");
+        let button = native_ref(find_node(&snapshot, |node| {
+            node["role"] == "button" && node["name"] == "Invoke me"
+        }));
+        let closed = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args(["--ignored", "--exact", "a_window_that_opens_and_closes"])
+            .status()
+            .expect("start the other program");
+        assert!(closed.success(), "the other program failed: {closed}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        match backend.validate(&button).await {
+            Ok(_) => return,
+            Err(error) => assert_eq!(error.code, ErrorCode::StaleReference),
+        }
+    }
+    panic!("a window of another program that closed ended the references every time");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

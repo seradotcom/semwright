@@ -17,7 +17,7 @@ pub use semwright_platform_windows_sys::console::{ConsoleTerminal, keep_standard
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::desktop::{
     CardContent, Desktop as DesktopSurface, DesktopEvent, Indicator, PanelButton, PanelLine,
-    PanelStyle, STOP_SHORTCUT,
+    PanelPage, PanelPress, PanelStyle, STOP_SHORTCUT,
 };
 /// Whether the interactive input desktop is locked (screen lock, secure prompt). `None` where
 /// the host cannot tell; only Windows answers today.

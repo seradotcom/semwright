@@ -1,7 +1,7 @@
 //! Drives a permissions surface from [`Editor`]: opens it when the owner asks, turns real
 //! presses into actions, and redraws after each one. The surface proves each press was a
 //! person's click; this module only checks that the press belongs to the content on screen.
-use crate::permissions_view::{Editor, LineKind, PermissionsBackend, Screen};
+use crate::permissions_view::{Editor, LineKind, PermissionsBackend, Screen, TITLE, line};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -61,16 +61,14 @@ struct Controller {
 }
 
 fn unavailable() -> Screen {
-    let mut screen = Screen {
-        title: "Semwright permissions".into(),
-        lines: Vec::new(),
-    };
-    screen.lines.push(crate::permissions_view::Line {
-        text: "Project permissions are not available in this broker.".into(),
-        kind: LineKind::Text,
-        buttons: Vec::new(),
-    });
-    screen
+    Screen {
+        title: TITLE.into(),
+        page: String::new(),
+        lines: vec![line(
+            LineKind::Text,
+            "Project permissions are not available in this broker.",
+        )],
+    }
 }
 
 impl Controller {
