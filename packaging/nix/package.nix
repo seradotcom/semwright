@@ -2,6 +2,7 @@
 , rustPlatform
 , pkg-config
 , pipewire
+, cacert
 }:
 
 assert lib.assertMsg (builtins.pathExists ../../Cargo.lock)
@@ -38,6 +39,11 @@ rustPlatform.buildRustPackage {
   ];
 
   doCheck = true;
+  # The remote MCP client loads the system certificates, and the build has none.
+  nativeCheckInputs = [ cacert ];
+  preCheck = ''
+    export SSL_CERT_FILE=${cacert}/etc/ssl/certs/ca-bundle.crt
+  '';
 
   installPhase = ''
     runHook preInstall

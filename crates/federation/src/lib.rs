@@ -455,6 +455,8 @@ fn stage_upstream(
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(&staged_path)?;
+    #[cfg(target_os = "windows")]
+    semwright_platform_services::protect_owner_only_file(&staged_path)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     #[cfg(unix)]

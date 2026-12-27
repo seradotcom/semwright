@@ -37,7 +37,7 @@ Deep relation traversal means one persistent root can reach subobjects such as m
 | NLA | Managed | track/strip lifecycle + RNA |
 | Sequence Editor | Managed | editor ensure; scoped media/datablock/meta/effect strips; strip modifiers; removal |
 | Node graphs | Managed | type discovery, node/link lifecycle, NodeTree interface sockets/panels/reparenting |
-| Mesh topology | Managed | bounded topology replace + vertex/edge/polygon refs |
+| Mesh topology | Managed | bounded topology read/replace, audit of modeling faults + vertex/edge/polygon refs |
 | Mesh attributes / color attributes | Managed | attribute lifecycle + attribute-data refs |
 | UV maps | Managed | UV layer lifecycle + UV data refs |
 | Shape keys | Managed | shape-key lifecycle + KeyBlock refs |

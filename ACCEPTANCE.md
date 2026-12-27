@@ -1,5 +1,8 @@
 # Historical acceptance resolution — all 123 original entries
 
+> **Historical record of the initial v1 work.** For version 1.1.0, see the [changelog](CHANGELOG.md) and the
+> [release notes](https://github.com/seradotcom/semwright/releases/tag/v1.1.0).
+
 **Recorded development baseline: the exact Git commit containing this historical ledger.**
 
 > Current staging/publication policy is maintained in [docs/release-policy.md](docs/release-policy.md) and supersedes this ledger as a statement of present release status.

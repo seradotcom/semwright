@@ -43,6 +43,9 @@ negotiates interfaces for cooperative cancellation, child events, progress, arti
 health and dynamic capability changes. Protocol v3 adds request context plus provider-owned
 native-reference validation. Protocol v4 adds bounded Host-mediated execution of owner-pinned,
 digest-attested sealed tools without granting child-process authority to the driver itself.
+Protocols v5 to v8 extend those tools with per-tool workspaces, detached jobs, typed paths, system
+configuration and persistent sessions; see [runtime tools](runtime-tools.md). Protocol v9 lets a plugin
+ask the person, through the broker, to connect.
 Each interface remains fail-closed unless both the child and owner manifest negotiate the same
 value; drivers may continue to negotiate an older protocol when they do not need newer
 interfaces.
@@ -235,9 +238,13 @@ That path is exercised locally and by the Native application integration workflo
 
 ## Included application drivers
 
-The workspace includes several larger integration surfaces in addition to the existing examples:
+The workspace includes several larger integration surfaces in addition to the existing examples. Each
+directory's README has the current list of capabilities:
 
-- `crates/driver-mlt-video` provides 68 bounded offline timeline, metadata, render-plan and
+- `crates/driver-blender` opens its own sandboxed Blender for scene authoring, renders and export. It
+  is separate from the add-on for the Blender you already have, described in [Blender](blender.md).
+- `crates/driver-libreoffice` covers selected Writer, Calc and PDF operations.
+- `crates/driver-mlt-video` provides bounded offline timeline, metadata, render-plan and
   job capabilities. Deep mutation is limited to the driver's normalized MLT form; arbitrary
   Kdenlive and Shotcut projects remain conservative/read-mostly inputs. Its fixtures and
   semantic tests do not by themselves certify a real editor round trip.
@@ -245,7 +252,7 @@ The workspace includes several larger integration surfaces in addition to the ex
   a Rust SDK client to a bounded Go/C ABI IPC core and supports the curated KiCad 9/10 PCB
   surface described in its own compatibility documentation. The deterministic fake IPC gate
   is not evidence of interoperability with a real KiCad process.
-- `crates/driver-obs` provides a curated obs-websocket 5.x integration with 65 capabilities,
+- `crates/driver-obs` provides a curated obs-websocket 5.x integration with
   connection generations, bounded reconnects, driver-local refs, event backpressure and output
   lifecycle tracking. Its dedicated CI exercises the production Rust client against an
   independent fake server, the real Semwright Driver Host sandbox, bounded fuzz targets and a
@@ -260,20 +267,21 @@ The workspace includes several larger integration surfaces in addition to the ex
   parameter/automation operations. Editor-only media import, from-empty native MIDI-region
   creation, full route-output topology and fade readback remain explicit coverage gaps rather
   than being approximated.
-- `crates/driver-motion-canvas` provides 18 curated capabilities over a versioned
+- `crates/driver-motion-canvas` provides curated capabilities over a versioned
   `semwright-motion.json` model, deterministic Motion Canvas generation, revision-bound refs,
   atomic semantic transactions and bounded render jobs. Generated media stays disposable and
   render authority remains inside Driver Host confinement.
-- `crates/driver-figma` provides 91 typed capabilities through an authenticated loopback bridge
+- `crates/driver-figma` provides typed capabilities through an authenticated loopback bridge
   to a Semwright development plugin using the official Figma Plugin API. It covers design nodes,
   Auto Layout, typography, components/variants/instances, variables/design systems, prototypes,
   Figma Motion Beta and FigJam. Automated CI uses an independent fake Figma host and the real
   Driver Host sandbox; real Figma acceptance remains explicitly separate and disposable-file only.
-- `crates/driver-godot` provides 53 typed capabilities through an authenticated loopback bridge
+- `crates/driver-godot` provides typed capabilities through an authenticated loopback bridge
   to a Godot EditorPlugin plus a digest-pinned Godot runner. It covers scenes/nodes/resources,
   managed scripts, signals, project InputMap persistence, animation tracks/keyframes, shaders,
   UI/physics settings, headless validation/runtime and artifact exports. Dedicated CI executes
   the production driver against both the real Driver Host sandbox and pinned Godot 4.7.2.
+  [`semwright godot connect`](godot.md) sets it up for a project you already have.
 
 These integrations use the normal owner-assigned DriverProvider identity, digest pinning,
 policy grants, bubblewrap/Landlock sandbox and descriptor-pinned execution where applicable.

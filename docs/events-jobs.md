@@ -22,11 +22,13 @@ The built-in commands are:
 
 ```text
 jobs.start
+jobs.list
 jobs.get
 jobs.cancel
 ```
 
-`jobs.start` accepts a normal Semwright execute request as its nested request. The brokervalidates that request before reserving a job, then executes it by re-entering the normal
+`jobs.start` accepts a normal Semwright execute request as its nested request. The broker
+validates that request before reserving a job, then executes it by re-entering the normal
 broker path. The nested capability therefore receives its own schema validation, policy,
 confirmation, timeout, provider provenance and audit decision.
 
@@ -47,7 +49,7 @@ the provider execution gate so an operator can stop a blocked long-running opera
 Jobs are private to the broker session that created them. Session revocation cancels and
 forgets that session's jobs without exposing or changing jobs owned by another session.
 
-The current development implementation bounds retained state to:
+The implementation bounds retained state to:
 
 - 256 jobs broker-wide;
 - 64 retained jobs per session;
@@ -59,8 +61,9 @@ the result body is omitted rather than retained unboundedly.
 
 The broker also reserves each submitted request ID per session for its current process lifetime.
 Reusing the same ID in that session returns `Conflict` with an uncertain outcome; inspect the
-original result before issuing another effect. The bounded fence fails closed at 65,536 IDs and
-does not provide durable idempotency across broker restarts or detect retries using a new ID.
+original result before issuing another effect. The broker remembers the newest 4,096 IDs
+of each session. This does not provide durable idempotency across broker restarts or detect retries
+using a new ID.
 Revocation or cancellation does not roll back an effect that may already have been dispatched.
 
 Job lifecycle events include queued, started, cancellation-requested and terminal states.
@@ -68,13 +71,12 @@ Those events are audience-scoped to the owning session.
 
 ## Deliberate limits
 
-This development line does **not** yet define a universal progress percentage, driver artifact
-model, remote task persistence, or automatic MCP Task mapping. Providers must not invent
-progress that they cannot measure.
+There is no universal progress percentage, and jobs do not survive a broker restart. Providers must
+not invent progress that they cannot measure.
 
-Driver protocol v1 also does not yet negotiate dynamic jobs/events as a provider interface.
-Those follow-on contracts remain release blockers and must be added with compatibility and
-conformance tests rather than inferred from this core job store.
+Drivers that negotiate protocol v2 or later can report progress, artifacts and events; see
+[drivers](drivers.md). MCP clients that negotiate Tasks can start a job with `semwright_execute_task`;
+see [MCP](mcp.md).
 
 ## Verification
 

@@ -1694,7 +1694,7 @@ fn print_setup(value: &Value, machine: bool) -> Result<()> {
         );
     }
     println!();
-    println!("Opening and saving .blend files still asks for approval on the broker's terminal.");
+    println!("Opening and saving .blend files still asks for approval in Semwright's own window.");
     println!("Next: restart the broker, then `semwright blender launch`.");
     Ok(())
 }
@@ -2159,8 +2159,11 @@ fn all_checks_pass(verification: &Value) -> bool {
 
 fn remediation(error: &Error, step: Option<&Step>, broker_config: Option<&Path>) -> String {
     let broker = match broker_config {
-        Some(config) => format!("semwrightd --config \"{}\"", config.display()),
-        None => "semwrightd --config <daemon.toml>".into(),
+        Some(config) => format!(
+            "semwrightd --config \"{}\" --approval-dialog",
+            config.display()
+        ),
+        None => "semwrightd --config <daemon.toml> --approval-dialog".into(),
     };
     if !error.outcome_known && step.is_some_and(|step| step.mutation) {
         return format!(
@@ -2178,7 +2181,7 @@ fn remediation(error: &Error, step: Option<&Step>, broker_config: Option<&Path>)
             "The broker policy does not allow this Blender command. Run `semwright blender setup --workspace <dir>`, then restart the broker ({broker})."
         ),
         ErrorCode::ConsentRequired => format!(
-            "The broker policy asks for approval of this action on the broker's own terminal. Start the broker in a terminal ({broker}) and approve the prompt there."
+            "This action needs your approval, and the broker could not ask you or you did not approve it. Start the broker with its approval window ({broker}), run first-task again and answer there."
         ),
         ErrorCode::Unsupported => "The running add-on does not support this command. Run `semwright blender install-addon --force` and restart Blender.".into(),
         ErrorCode::Conflict => "Resolve the conflict described above in Blender, then run first-task again.".into(),
@@ -2330,8 +2333,11 @@ pub async fn first_task(
         Ok(mut client) => run_first_task(&mut client, &workspace, broker_config, machine).await,
         Err(error) => {
             let broker = match broker_config {
-                Some(config) => format!("semwrightd --config \"{}\"", config.display()),
-                None => "semwrightd --config <daemon.toml>".into(),
+                Some(config) => format!(
+                    "semwrightd --config \"{}\" --approval-dialog",
+                    config.display()
+                ),
+                None => "semwrightd --config <daemon.toml> --approval-dialog".into(),
             };
             let report = json!({
                 "schema_version": 1,

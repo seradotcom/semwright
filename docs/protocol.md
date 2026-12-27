@@ -1,7 +1,8 @@
 # Local broker protocol v1
 
-Transport: a user-owned Unix stream socket, mode `0600`, in a user-owned private runtime
-directory. Both client and server validate the peer UID. TCP is not a broker transport.
+Transport on Linux and macOS: a user-owned Unix stream socket, mode `0600`, in a user-owned private
+runtime directory. Both client and server validate the peer UID. On Windows it is a named pipe limited
+to the same user. TCP is not a broker transport.
 Each message is UTF-8 JSON prefixed by a **four-byte unsigned big-endian length**. Empty
 payloads and payloads over 1,048,576 bytes are rejected before buffer allocation.
 
@@ -29,13 +30,14 @@ include `event`, `pong` and a structured `error`. The checked-in JSON Schema doc
 shape; Rust parsing/server state still supply bounds, authorization and lifecycle rules.
 
 The current server caps 64 connections, 32 sessions by default, 16 in-flight requests per
-session, eight per connection and 4,096 remembered request IDs per session. Hello has a
-five-second deadline, idle reads 300 seconds, writes ten seconds. A session is idle when no
+session and eight per connection. It remembers the newest 4,096 request IDs of a session, which is
+not a limit on how many requests it can send. Hello has a
+five-second deadline, idle reads 660 seconds, writes ten seconds. A session is idle when no
 connection is attached, no request is in flight and none of its jobs is queued or running.
 Idle sessions expire after 1,800 seconds; when the limit is reached, the least recently used
-idle session is forgotten to admit a new client. A connected session or one with unfinished
-work is never forgotten, so a new client then receives `ResourceExhausted` with the number
-of connected and working sessions, and the broker logs the same counts without tickets.
+idle session is forgotten to admit a new client. A connected session, one with unfinished work or
+one that keeps an application open is not forgotten to make room, so a new client then
+receives `ResourceExhausted` with the number of connected and working sessions, and the broker logs the same counts without tickets.
 A client whose idle session was forgotten receives `StaleReference` when resuming it and
 must start a new session; its refs and session grants do not carry over.
 Cancellation/connection loss invalidates the request's child token. It cannot prove an

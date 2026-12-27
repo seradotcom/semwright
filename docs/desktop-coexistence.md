@@ -69,5 +69,5 @@ restore never turns a delivered click into an error, so the agent does not retry
   Electron or most modern UI, so it is not offered as a general route.
 - Whether a given application activates itself on a UI Automation invoke is measured per
   application, not promised.
-- Pausing agent input while the person is using the same application belongs to the
-  approval card work.
+- On macOS agent input does not wait while the person uses the computer. On Windows and Linux it
+  does; see [the approval card](permissions.md#the-approval-card-windows-and-linux).

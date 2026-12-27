@@ -1,6 +1,6 @@
 # Godot capability surface
 
-The Godot driver exposes **190 curated `driver.godot.*` capabilities**. Every advertised
+The Godot driver exposes **191 curated `driver.godot.*` capabilities**. Every advertised
 capability has an operation-specific input and output schema, descriptor digest, route and
 risk/idempotency classification. The catalog is checked against the production EditorPlugin
 dispatch and runner routes. The goal is semantic domain coverage, not a one-tool-per-method
@@ -157,9 +157,13 @@ risk because the registered script executes when the project is run.
 
 ## Asset import and export configuration
 
-- `asset.inspect`, `asset.dependencies`, `asset.reimport`
+- `asset.inspect`, `asset.dependencies`, `asset.reimport`, `asset.reimport_batch`
 - `asset.import.inspect`, `asset.import.configure`
 - `export.preset.list`, `export.preset.inspect`, `export.preset.configure`
+
+`asset.reimport_batch` takes up to 32 files and imports them in one pass. It also imports files
+copied into the project since the last scan; a folder that is new needs `assets.rescan` first. All paths are checked before anything is imported,
+and the result says which files have an import sidecar and a loadable resource.
 
 Import configuration can only modify existing scalar keys in an existing `.import` sidecar
 and then reimports through EditorFileSystem. Export configuration is limited to

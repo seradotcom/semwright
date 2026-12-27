@@ -61,7 +61,7 @@ Dispatch `.github/workflows/v1-distribution.yml` on the intended branch. Record 
 `headSha`, the checked-out source SHA and run ID. A pull-request run normally validates GitHub's
 merge candidate, which must not be relabeled as the branch head. Final main is checked separately.
 
-Every native job builds the five command binaries and checks architecture, deterministic package
+Every native job builds the five command binaries and the Godot driver and checks architecture, deterministic package
 assembly, every internal checksum, installation of the **extracted** bundle into a disposable
 user location, `semwright setup` dry-run/creation/idempotence, installed execution, removal and
 cleanup. Setup acceptance verifies an observe-only config plus an exact installed MCP snippet while

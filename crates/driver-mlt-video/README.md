@@ -1,6 +1,6 @@
 # Semwright MLT video driver
 
-This Linux-only persistent Driver SDK provider exposes 71 bounded capabilities for offline
+This persistent Driver SDK provider for Linux and Windows exposes 73 bounded capabilities for offline
 video-project inspection, semantic timeline editing, safe save-as publication, render planning
 and owned render jobs. It uses the normal `driver:mlt-video` policy scope and never accepts an
 executable, shell command, environment or raw XML operation from capability arguments.

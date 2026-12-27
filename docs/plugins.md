@@ -16,7 +16,7 @@ python scripts/plugin-manifest.py target/debug/semwright-example-plugin ./textst
 ```
 
 The operator reviews that file and configures `plugin.manage` and `plugin:textstats` as
-needed. An IPC install requires the foreground operator console. Alternatively the owner
+needed. An IPC install is approved only in Semwright's own window or console. Alternatively the owner
 can load an exact `0600` manifest path through the top-level `plugins` configuration array
 at startup. Runtime installs last until broker shutdown. There is no automatic plugin
 marketplace, dependency installer, agent-approved trust grant or durable install wizard.

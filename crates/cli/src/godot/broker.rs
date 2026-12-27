@@ -95,7 +95,7 @@ pub async fn find(config: &Path) -> Result<Found> {
         }
         Some(record) => Found::Foreign {
             how: format!(
-                "The running broker (process {}) uses another configuration: {}. Start one with `semwrightd --config {}`",
+                "The running broker (process {}) uses another configuration: {}. Start one with `semwrightd --config {} --approval-dialog`",
                 record.pid,
                 record
                     .config

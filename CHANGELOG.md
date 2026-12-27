@@ -74,6 +74,10 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   out on a busy Windows computer, because it had to wait for the rest of the browser to start.
 - MLT: the read-only check that a finished MP4 kept its captions accepts up to 96 captions, before 8,
   and also looks at the middle of each one.
+- Windows: Semwright and its drivers start when other programs have access to `AppData`, such as an
+  installed desktop app or a sandbox account that may read. Semwright closes its own settings folder
+  to them. Settings that another account can change are still refused, and the message now says which
+  account has that access.
 - Windows: the one-command installer stops with an error when `semwright setup` fails, instead of
   saying that Semwright is ready.
 - Blender: an effect plan no longer looks complete when it could not see a change. Custom
@@ -229,6 +233,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Godot 4.8 is certified on Linux next to 4.7.2.
+- Godot: `driver.godot.asset.reimport_batch` imports up to 32 files in one pass, also files that were
+  just copied into the project. It says which of them Godot could import.
 - `driver.godot.adoption.scan` and `driver.blender.adoption.scan` return large projects in pages
   with `offset` and `next_offset`. A Blender file with thousands of datablocks failed when many
   entries were requested, and entries past the limit could not be read. The default page is now
@@ -270,6 +276,15 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - A permission given for the task ends when its client asks for nothing for 30 minutes, also when the
   client stays open.
 - LibreOffice: asking for a sheet or cell that does not exist no longer makes LibreOffice start again.
+- Blender: new read-only commands about geometry. `driver.blender.mesh.audit` finds modeling faults and
+  stretched UV layers, `driver.blender.mesh.geometry.read` returns the vertices, edges and faces of a
+  mesh, and `driver.blender.object.distance` measures the gap between two mesh Objects and says if they
+  touch, cross or one is inside the other. It does not work out modifiers, constraints or animation.
+- Blender: new command `driver.blender.image.pack` keeps an image file of the workspace inside the
+  .blend, so the scene still has it when the file is moved or shared. When several Objects show the
+  image, the change needs `allow_shared: true`.
+- Blender: a small PNG with hundreds of compressed texts no longer closes Blender when it is loaded.
+  `driver.blender.asset.load` refuses a PNG with more than 16 of them.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
@@ -364,11 +379,9 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - Questions to the owner wait five minutes for an answer instead of two. The first-run question
   about a new project does too: `permissions.project.use` stopped after ten seconds, which closed
   it before it could be read.
-- The approval card for macOS and Linux, in the new crate `semwright-approval-surface`: the same
-  look and rules as on Windows, on X11, on Wayland desktops with layer shell, and on macOS. The
-  broker does not show it yet, and it has not been tested by a person at a real Mac. It comes with
-  a status icon to pause and stop agent work, and on Linux it follows dark mode, notices a person
-  on GNOME and can ask Wayland desktops for the stop shortcut. See
+- The new crate `semwright-approval-surface` draws the approval card outside Windows. The broker uses
+  it on Linux, on X11 and on Wayland desktops with layer shell or XWayland. The macOS version is not
+  used yet and has not been tested by a person at a real Mac, so macOS keeps the simple window. See
   [what each system can guarantee](docs/approval-surface.md).
 - `AppIdentity` names one running app process: executable, package for packaged Windows apps,
   process id and start time. `app_key` names the app across runs, and `same_process` never
@@ -417,7 +430,7 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   [Semwright Evals](evals/README.md).
 - Approvals happen only in the Semwright window, which now opens at once for every question. An
   MCP client is told about the question at the same time and can only decline (which closes the
-  window); its answers can no longer approve. Mark Semwright's tools as always allowed in the
+  window); its answers never approve. Mark Semwright's tools as always allowed in the
   client so a person approves once.
 - Looking at a window is no longer handing it over. A window permission granted while the image
   stayed inside Semwright (`include_image: false`, or text recognition) does not cover a capture
@@ -433,9 +446,6 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   `screen.read_elements` with a window `ref`) keeps the image in broker memory only and writes no
   file, so nothing on disk can hand it to the agent. The memory copy is forgotten after 120 seconds,
   like a file.
-- The broker no longer has an "approved in the client" answer: the `approved_in_client` approval
-  answer and the `allow_after_client_confirmation` decision are gone, since a client can only
-  decline.
 - A command whose approval is answered in the Semwright window returns at once, even while the
   agent's client still shows its own form for that question. No late answer is sent for it.
 - On Windows, windows of password managers, credential prompts and Semwright's own executables are
@@ -553,17 +563,11 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   Tesseract in `daemon.toml` (`[text_recognition.tesseract]`, path and SHA-256); it is never
   looked up on `PATH` and runs with an empty environment.
 - Approvals no longer need a terminal. `semwrightd --approval-dialog` asks in a broker-owned
-  desktop window (Windows, macOS and Linux with `zenity`) with **Approve once**, **Approve for this
-  session** and **Decline**. A broker started by `semwright-mcp`, including the Claude Desktop
-  bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
-  When the window cannot be shown, only ordinary changes a client approves in its own form can
-  run; everything else is refused.
-- MCP clients that support form elicitation can approve one ordinary change at a time (Approve once,
-  Decline, or Open the Semwright window). Session permissions and destructive, secret,
-  code-execution and privilege-sensitive actions are still asked only in the broker's window.
-  A change approved in the client is recorded as `allow_after_client_confirmation`, apart from an
-  operator's `allow_after_confirmation`, and the broker itself refuses a client approval for any
-  other risk.
+  desktop window with **Approve once**, **Approve for this session** and **Decline**: the approval
+  card on Windows and Linux, and a system window on macOS. A broker started by `semwright-mcp`,
+  including the Claude Desktop bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
+  When no window can be shown, everything that needs an approval is refused.
+  The broker commands that Semwright prints include `--approval-dialog`.
 - Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
   reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
   startup than the default limit, so they could not run before. Network and file access do not

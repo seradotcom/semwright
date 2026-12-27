@@ -119,6 +119,28 @@ flowchart LR
 
 Observations describe the available evidence; they do not automatically prove that every intended change succeeded. [Read how it works →](docs/architecture.md)
 
+## You stay in control
+
+- **Approvals in Semwright's own window.** Sensitive actions ask you on a card on Windows and Linux, and in
+  a simple system window on macOS. The agent cannot approve, and its MCP client can only decline.
+  [Approvals →](docs/permissions.md)
+- **Permissions per project.** Decide once which applications and kinds of change a project folder allows,
+  asks about or denies, and review or revoke it later.
+  [Project permissions →](docs/permissions.md#project-permissions)
+- **Only its part of a document.** Give a task a Blender collection, some LibreOffice cells or a Godot node;
+  a change that reaches anything else asks you first.
+  [Parts →](docs/permissions.md#giving-a-task-part-of-a-document)
+- **Pause and stop.** On Windows and Linux an icon pauses the agent or stops all its work, and desktop
+  control waits while you type or click. [How it works →](docs/permissions.md#the-approval-card-windows-and-linux)
+- **Your files.** Semwright's file commands ask before they replace a file that the session did not write. In
+  its own Blender it keeps a [copy of unsaved work](crates/driver-blender/README.md#copies-of-unsaved-work)
+  when a session ends, and refuses new files while the disk has less than 2 GB free.
+- **Work while you are away.** An [unattended run](docs/unattended.md) has limits you set, never adds
+  permissions, and leaves a report with what still needs you.
+
+These limits cover what goes through Semwright. An agent that also has a shell under your account can act
+outside it.
+
 ## Why not use Blender MCP directly?
 
 Blender MCP servers usually run Python you have to trust line by line: approving the tool approves the
@@ -130,6 +152,9 @@ code, not its effect. Semwright can put that same tool behind a governed path:
 3. **Apply.** Only the typed changes you approve are replayed, and only if the real file still matches
    the version the plan started from.
 4. **Verify.** The file is saved only when the result matches the planned state, and is read back.
+
+If you want the result exactly as the script left it, unexplained parts included, adopting the whole file is
+a separate step that always asks you.
 
 [Governed code tools →](docs/mcp-federation.md#governed-code-tools)
 
@@ -158,7 +183,7 @@ flowchart TB
 
 **They work together.** Use MCP to connect your agent; use Semwright to discover and run supported application operations through a shared execution and permission model. An MCP server can implement permissions and application logic of its own; Semwright supplies that runtime across its integrations.
 
-Already have an MCP server? Semwright can also bring an **owner-configured local stdio server** into the same permission and audit path. [MCP connection guide →](docs/mcp.md) · [Governed MCP federation →](docs/mcp-federation.md)
+Already have an MCP server? Semwright can put it behind the same permission and audit path. `semwright mcp connect <url>` adds a server that is reached by URL, `semwright mcp import` finds the ones your AI apps already use, and a local stdio server can be configured by its owner. [Governed MCP federation →](docs/mcp-federation.md) · [MCP connection guide →](docs/mcp.md)
 
 ## Choose an application
 
@@ -166,8 +191,8 @@ These integrations expose selected operations. Coverage varies by application, v
 
 | Application | Integration guide |
 | --- | --- |
-| Blender | [Scene authoring and export](crates/driver-blender/README.md) |
-| Godot | [Editor and project operations](crates/driver-godot/README.md) |
+| Blender | [First task](docs/blender.md) · [Scene authoring and export](crates/driver-blender/README.md) |
+| Godot | [Connect a project](docs/godot.md) · [Editor and project operations](crates/driver-godot/README.md) |
 | Chromium | [Browser operations through CDP](adapters/chromium/README.md) |
 | LibreOffice | [Selected Writer, Calc and PDF operations](crates/driver-libreoffice/README.md) |
 | Figma | [Plugin API integration](crates/driver-figma/README.md) |

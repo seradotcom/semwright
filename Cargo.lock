@@ -4396,6 +4396,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
  "windows 0.62.2",
  "windows-sys 0.61.2",
