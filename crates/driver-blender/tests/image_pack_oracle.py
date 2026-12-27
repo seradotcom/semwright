@@ -10,6 +10,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import types
 import zlib
 from pathlib import Path
@@ -153,6 +154,23 @@ refused("ResourceExhausted", declares("exr", replaced("kind-32.exr", struct.pack
 refused("ResourceExhausted", declares("hdr", replaced("kind-32.hdr", b"-Y 21 +X 37", b"-Y 60000 +X 60000")))
 refused("ResourceExhausted", declares("webp", b"RIFF\x16\0\0\0WEBPVP8X\n\0\0\0\0\0\0\0" + b"\xff\xff\0" * 2))
 refused("ResourceExhausted", declares("tif", b"II*\0\x08\0\0\0\x02\0" + struct.pack("<HHIIHHII", 256, 4, 1, 60000, 257, 4, 1, 60000)))
+# Headers that another reader could take for a larger picture than the one checked here.
+def tiff(*entries):
+    return b"II*\0\x08\0\0\0" + struct.pack("<H", len(entries)) + b"".join(struct.pack("<HHII", *entry) for entry in entries)
+
+
+refused("Unsupported", declares("tif", tiff((256, 9, 1, 60000), (256, 4, 1, 10), (257, 9, 1, 60000), (257, 4, 1, 10))))
+refused("Unsupported", declares("tif", tiff((256, 4, 1, 10), (256, 4, 1, 60000), (257, 4, 1, 10))))
+refused("Unsupported", declares("tif", tiff((256, 4, 1, 10), (257, 4, 1, 10), (322, 9, 1, 60000), (323, 9, 1, 60000))))
+refused("Unsupported", declares("tif", tiff((256, 4, 2, 10), (257, 4, 1, 10))))
+refused("Unsupported", declares("tif", tiff((256, 4, 1, 10))))
+refused("Unsupported", declares("hdr", b"#?RADIANCE\n\n-Y 60000 +X" + b" " * 52 + b"60000\n"))
+refused("Unsupported", declares("hdr", b"#?RADIANCE\n\n-Y 60000\n+X 60000\n"))
+# Headers without an end do not keep Blender busy.
+started = time.monotonic()
+refused("Unsupported", declares("jpg", b"\xff\xd8" + b"\xff" * (60 * 1024 * 1024)))
+refused("Unsupported", declares("exr", b"\x76\x2f\x31\x01\x02\0\0\0" + b"a\0b\0\0\0\0\0" * 7_000_000))
+assert time.monotonic() - started < 5, time.monotonic() - started
 # The name does not decide what a file is.
 refused("ResourceExhausted", declares("jpg", replaced("kind-8.png", small, large)))
 for name in ("kind-8.png", "kind-8.jpg", "kind-8.webp", "kind-8.bmp", "kind-8.tif", "kind-32.exr", "kind-32.hdr"):
@@ -160,7 +178,7 @@ for name in ("kind-8.png", "kind-8.jpg", "kind-8.webp", "kind-8.bmp", "kind-8.ti
     for length in range(1, 24):
         try:
             semantic._decoded_size(body[:length])
-        except (struct.error, ValueError, IndexError):
+        except (struct.error, ValueError, LookupError):
             continue
         raise AssertionError((name, length))
 refused("Unsupported", declares("png", (workspace / "kind-8.png").read_bytes()[:20]))

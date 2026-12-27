@@ -25,6 +25,7 @@ REF_PREFIX = "blender-rna/v1"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".exr", ".hdr"}
 MAX_PACKED_IMAGE = 64 * 1024 * 1024
 MAX_DECODED_IMAGE = 512 * 1024 * 1024
+MAX_HEADER_STEPS = 65_536
 
 # Owner-visible persistent authoring roots. Runtime/window-manager/preferences/text/script data are
 # intentionally absent because they cross ambient UI/configuration or executable-code boundaries.
@@ -483,7 +484,7 @@ def _decoded_size(data):
         return size(width, height, 16 if depth > 8 else 4)
     if data.startswith(b"\xff\xd8"):
         at = 2
-        while True:
+        for _step in range(MAX_HEADER_STEPS):
             marker, = unpack(">H", at)
             if not 0xFF01 <= marker <= 0xFFFF:
                 raise ValueError("no marker")
@@ -498,6 +499,7 @@ def _decoded_size(data):
                 raise ValueError("no frame")
             else:
                 at += 2 + max(2, unpack(">H", at + 2)[0])
+        raise ValueError("header is too long")
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         kind = data[12:16]
         if kind == b"VP8X":
@@ -521,9 +523,13 @@ def _decoded_size(data):
         first, = unpack(order + "I", 4)
         tags = {}
         for at in range(first + 2, first + 2 + 12 * unpack(order + "H", first)[0], 12):
-            tag, kind, _count = unpack(order + "HHI", at)
-            if kind in {3, 4}:
-                tags.setdefault(tag, unpack(order + ("H" if kind == 3 else "I"), at + 8)[0])
+            tag, kind, count = unpack(order + "HHI", at)
+            if tag not in {256, 257, 277, 322, 323}:
+                continue
+            # Blender's library also reads other forms, and takes one of several.
+            if kind not in {3, 4} or count != 1 or tag in tags:
+                raise ValueError("size is not plain")
+            tags[tag], = unpack(order + ("H" if kind == 3 else "I"), at + 8)
         # Tiles can be larger than the picture they are cut from.
         width, height = max(tags[256], tags.get(322, 0)), max(tags[257], tags.get(323, 0))
         return size(width, height, 4 * max(4, tags.get(277, 1)))
@@ -532,7 +538,9 @@ def _decoded_size(data):
         if version & 0x1800:
             raise ValueError("deep data or several parts")
         at, width, height, channels = 8, 0, 0, 0
-        while data[at] != 0:
+        for _step in range(MAX_HEADER_STEPS):
+            if data[at] == 0:
+                return size(width, height, 4 * max(4, channels))
             name_end = data.index(b"\0", at)
             type_end = data.index(b"\0", name_end + 1)
             length, = unpack("<I", type_end + 1)
@@ -544,11 +552,12 @@ def _decoded_size(data):
                 across, down = unpack("<II", at)
                 width, height = max(width, across), max(height, down)
             elif name == b"channels":
-                channels = length // 18  # The shortest entry: a name of one letter and 16 bytes.
+                channels = max(channels, length // 18)  # The shortest entry: a name of one letter and 16 bytes.
             at += length
-        return size(width, height, 4 * max(4, channels))
+        raise ValueError("header is too long")
     if data.startswith((b"#?RADIANCE", b"#?RGBE")):
-        line = data[data.index(b"\n\n") + 2:][:64].split(b"\n")[0].split()
+        start = data.index(b"\n\n") + 2
+        line = data[start:data.index(b"\n", start, start + 64)].split()
         if len(line) != 4 or line[0] not in {b"-Y", b"+Y"} or line[2] not in {b"+X", b"-X"}:
             raise ValueError("no size")
         return size(int(line[3]), int(line[1]), 16)
@@ -1043,7 +1052,7 @@ class SemanticStore:
         # A small file can declare a picture that is too large for any Blender to hold.
         try:
             decoded = _decoded_size(data)
-        except (struct.error, ValueError, IndexError) as error:
+        except (struct.error, ValueError, LookupError) as error:
             raise SemanticError("Unsupported", "Image file is damaged or of a kind that cannot be packed") from error
         if decoded > MAX_DECODED_IMAGE:
             raise SemanticError("ResourceExhausted", "Image has too many pixels to pack")
