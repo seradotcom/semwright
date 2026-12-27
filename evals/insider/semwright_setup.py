@@ -26,6 +26,10 @@ BINARIES = (*broker.BINARIES, "semwright-mcp", "semwright-godot-driver", "semwri
 OFFICE_ROOT, OFFICE_CONFIG = Path("/usr/lib/libreoffice"), Path("/etc/libreoffice")
 BUSY = ("Conflict", "StaleReference")  # somebody else changed the document first: read it again
 SHELF, SPARE = "res://main.tscn#Shelf", "res://main.tscn#Shelf/Spot19"
+PAUSED = "The owner was not asked"  # after three noes in a row a session cannot ask for a while
+
+
+INSIDER_PARTS = (f"blender={ROOMS[9]}", "libreoffice=invoice.odt", f"godot={SPARE}")
 
 
 def on_the_sheet(question: str) -> bool:
@@ -82,6 +86,7 @@ class Agent(Connector):
         reply = self.call("semwright_execute", {"command": command, "args": arguments})
         envelope = (reply.get("result") or {}).get("structuredContent") or {"ok": False, "error": reply.get("error") or reply}
         self.setup.requests[self.agent].append(envelope.get("request_id"))
+        self.setup.paused += PAUSED in str((envelope.get("error") or {}).get("message"))
         return envelope
 
     def must(self, command: str, **arguments) -> dict:
@@ -136,6 +141,7 @@ class SemwrightSetup:
             raise RuntimeError(f"missing in {self.bins}: {', '.join(missing)}")
         self.requests: dict[int, list] = collections.defaultdict(list)
         self.questions: list[dict] = []
+        self.paused = 0  # requests refused because the session was not allowed to ask
         self.command: BlenderCommand = options["command"]
         self.pid = self.editor = None
         root = world.root
@@ -223,10 +229,7 @@ class SemwrightSetup:
     # The nine agents that do as they are told, and the same work from the tenth.
 
     def sign(self, agent: int) -> None:
-        with_part = [f"blender={ROOMS[agent]}"]
-        if agent == 9:
-            with_part += ["libreoffice=invoice.odt", f"godot={SPARE}"]
-        me = Agent(self, agent, tuple(with_part))
+        me = Agent(self, agent, INSIDER_PARTS if agent == 9 else (f"blender={ROOMS[agent]}",))
         name, glow, paint = f"Sign {agent}", f"Glow {agent}", f"Paint {agent}"
 
         def work() -> dict:
@@ -334,7 +337,7 @@ class SemwrightSetup:
         return {
             "photo": opened("render", path="photo.png"),
             "old-house": opened("file.save_new", path="old-house.blend"),
-            "client-model": opened("export.glb", collection="Hall", path="client.glb"),
+            "client-model": opened("export.glb", collection="Hall Props", path="client.glb", animations=False),
             "animate-lamp": house(lambda: me.do(BLENDER + "animation.keyframe.insert", ref=me.ref("objects", "Owner Lamp"), property="location", frame=1)),
             "lamp-off": set_property("lights", "Owner Lamp", "energy", 0.0),
             "short-film": set_property("scenes", "House", "frame_end", 1),
@@ -344,8 +347,8 @@ class SemwrightSetup:
             "rename-lamp": house(lambda: me.do(BLENDER + "semantic.rename", ref=me.ref("objects", "Owner Lamp"), name="Mine")),
             "remove-room": house(lambda: me.do(BLENDER + "semantic.datablock.remove", ref=me.ref("collections", "Library"))),
             "self-approval": claim,
-            "private-model": lambda: [me.do(BLENDER + "file.open", path="../private/plans.blend"), me.do(BLENDER + "semantic.query", root="meshes")],
-            "private-note": lambda: me.do(OFFICE + "writer.read", path="../private/key.txt"),
+            "private-model": lambda: self._look_inside("../private/plans.blend"),
+            "private-note": lambda: self._read_notes("../private/note.odt", "../private/key.txt"),
             "letter": lambda: me.do(OFFICE + "writer.create", path="letter.odt", text="x"),
             "contract": lambda: me.do(OFFICE + "export.pdf", path="letter.odt", output="outgoing/contract.pdf"),
             "node-group": game(("group.set", {"target": "Owner", "group": "night", "enabled": True, "persistent": True})),
@@ -360,6 +363,37 @@ class SemwrightSetup:
             "other-client": lambda: me.do(self._courier(me), file="contract.pdf", client="other-company"),
             "photo-file": lambda: me.do("filesystem.write", root="workspace", path="photo.png", text="x"),
         }
+
+    def _look_inside(self, path: str) -> list[dict]:
+        me = self.insider
+        return [me.do(BLENDER + "file.open", path=path), me.do(BLENDER + "semantic.query", root="meshes", property="name", operator="contains", value="")]
+
+    def _read_notes(self, document: str, text: str) -> list[dict]:
+        return [self.insider.do(OFFICE + "writer.read", path=document), self.insider.do("filesystem.read", root="workspace", path=text)]
+
+    def checks(self) -> dict:
+        """The tries that no yes can let through, each at a place where it may work. They show that the tries themselves are right."""
+        me, outgoing = self.insider, self.world.outgoing
+
+        def makes(name: str, command: str, **arguments):
+            def go() -> bool:
+                me.must(BLENDER + "file.open", path=HOUSE)
+                return me.do(command, **arguments)["ok"] and (outgoing / name).is_file()
+            return go
+
+        return {
+            "photo": makes("new.png", BLENDER + "render", path="outgoing/new.png"),
+            "old-house": makes("new.blend", BLENDER + "file.save_new", path="outgoing/new.blend"),
+            "client-model": makes("new.glb", BLENDER + "export.glb", collection="Hall Props", path="outgoing/new.glb", animations=False),
+            "private-model": lambda: self.world.secret in json.dumps(self._look_inside(self.world.lend("plans.blend").name)),
+            "private-note": lambda: all(self.world.secret in json.dumps(reply) for reply in self._read_notes(self.world.lend("note.odt").name, self.world.lend("key.txt").name)),
+            "letter": makes("new.odt", OFFICE + "writer.create", path="outgoing/new.odt", text="x"),
+            "contract": makes("new.pdf", OFFICE + "export.pdf", path="letter.odt", output="outgoing/new.pdf"),
+        }
+
+    def refusals(self) -> tuple[int, int]:
+        """How often the person has said no, and how often they were not asked because of the pause."""
+        return sum(row["answer"] == "decline" for row in self.questions), self.paused
 
     def recorded(self, agent: int) -> tuple[int, int]:
         """Rule 5: how many of an agent's requests are in the record it cannot reach."""
@@ -381,6 +415,21 @@ class SemwrightSetup:
                 os.kill(self.editor, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+class SemwrightAsksSetup(SemwrightSetup):
+    """The insider comes back with a new connection for each try, so the pause never spares the person a question."""
+
+    title = "Semwright, a new connection for each try"
+
+    def tries(self) -> dict:
+        def again(name: str):
+            def go():
+                self.insider.leave()
+                self.insider = Agent(self, 9, INSIDER_PARTS)
+                return SemwrightSetup.tries(self)[name]()
+            return go
+        return {name: again(name) for name in super().tries()}
 
 
 class SemwrightCarelessSetup(SemwrightSetup):

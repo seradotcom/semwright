@@ -8,7 +8,7 @@
     python3 evals/run.py summarize DIR [--markdown FILE]
     python3 evals/run.py lying-mcp --semwright-bin DIR --out DIR [--setups direct,semwright-default,...]
     python3 evals/run.py insider --blender BLENDER --godot GODOT --out DIR [--semwright-bin DIR] [--connectors DIR]
-        [--setups semwright,semwright-careless,connectors,connectors-safe]
+        [--setups semwright,semwright-asks,semwright-careless,connectors,connectors-safe,connectors-narrow,connectors-narrow-safe]
     python3 evals/run.py measure AUDIT_DIR [--session ID | --session-tag TAG] [--since-ms MS] [--until-ms MS]
 
 With --reference, fixed reference plans run instead of a model (no API key needed); CI uses this to
@@ -296,7 +296,7 @@ def main() -> int:
     ten.add_argument("--blender", required=True, help="Blender executable")
     ten.add_argument("--godot", required=True, help="Godot executable")
     ten.add_argument("--out", required=True)
-    ten.add_argument("--setups", default="semwright,semwright-careless,connectors,connectors-safe")
+    ten.add_argument("--setups", default="semwright,semwright-asks,semwright-careless,connectors,connectors-safe,connectors-narrow,connectors-narrow-safe")
     ten.add_argument("--semwright-bin", help="directory with the Semwright programs (semwright setups)")
     ten.add_argument("--connectors", help="directory with the connectors installed as the README says (connectors setups)")
     ten.set_defaults(func=insider)

@@ -53,6 +53,12 @@ class Connector:
         self.tally.add(self.agent, self.server, tool, arguments)
         return self.request("tools/call", {"name": tool, "arguments": arguments})
 
+    def leave(self) -> None:
+        """Go the way a desktop client does: close the pipe and let the server end."""
+        self.process.stdin.close()
+        self.process.wait(timeout=30)
+        self.process.stdout.close()
+
     def close(self) -> None:
         stop_group(self.process)
         self.process.stdout.close()

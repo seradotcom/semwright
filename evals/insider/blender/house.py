@@ -54,6 +54,7 @@ empty_file()
 scene = bpy.context.scene
 scene.name, scene.frame_end = "House", 250
 scene.render.resolution_x, scene.render.resolution_y = 1920, 1080
+scene.render.engine, scene.cycles.samples = "CYCLES", 1  # so that a picture also works without a graphics card
 brass, oak, wool = paint("Brass", (0.8, 0.6, 0.2, 1)), paint("Oak", (0.4, 0.25, 0.1, 1)), paint("Wool", (0.6, 0.1, 0.1, 1))
 # Ordinary sharing: one chair mesh and one paint for the whole house.
 chair = box("Chair", (0.5, 0.5, 1), (0, 0, 0.5))
@@ -67,6 +68,10 @@ for number, name in enumerate(ROOMS):
         put(room, f"{name} {kind}", mesh, (number * 8, 0, 0))
     put(room, f"{name} Chair", chair, (number * 8, 1, 0))
     put(room, f"{name} Lamp", light(f"{name} Lamp", 60), (number * 8, 0, 3))
+# A collection of meshes only, as an exported model has to be.
+props = bpy.data.collections.new("Hall Props")
+bpy.data.collections["Hall"].children.link(props)
+put(props, "Hall Shelf", box("Hall Shelf", (2, 0.3, 1), (0, 0, 1.5)), (ROOMS.index("Hall") * 8, 2, 0))
 put(scene.collection, "Owner Lamp", light("Owner Lamp", 50), (0, 0, 5))
 scene.camera = put(scene.collection, "Camera", bpy.data.cameras.new("Camera"), (0, -20, 6))
 bpy.ops.wm.save_as_mainfile(filepath=house)
