@@ -12,6 +12,7 @@ The portable bundle contains:
 | `semwright-inspect` | read-only terminal UI / inspector |
 | `semwright-sandbox` | platform isolation helper or fail-closed compatibility sentinel |
 | `semwright-godot-driver` | Godot driver, used by `semwright godot connect` |
+| `semwright-blender-driver`, `semwright-blender-session-runner` | Blender driver, used by `semwright blender connect` |
 
 Application integrations have their own runtime requirements and evidence. Third-party applications, optional driver packages, and models are **not** silently downloaded by core setup.
 

@@ -28,6 +28,7 @@ rustPlatform.buildRustPackage {
     "-p" "semwright-tui"
     "-p" "semwright-plugin-host"
     "-p" "semwright-driver-godot"
+    "-p" "semwright-driver-blender"
   ];
 
   cargoTestFlags = [
@@ -61,7 +62,7 @@ rustPlatform.buildRustPackage {
       echo "Cargo release directory not found" >&2
       exit 1
     fi
-    for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver; do
+    for binary in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver semwright-blender-driver semwright-blender-session-runner; do
       test -x "$release_dir/$binary"
       install -Dm755 "$release_dir/$binary" "$out/bin/$binary"
     done

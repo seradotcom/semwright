@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
-BINS=('semwright','semwrightd','semwright-mcp','semwright-inspect','semwright-sandbox','semwright-godot-driver')
+BINS=('semwright','semwrightd','semwright-mcp','semwright-inspect','semwright-sandbox','semwright-godot-driver','semwright-blender-driver','semwright-blender-session-runner')
 def private(path):
     path.mkdir(parents=True,exist_ok=True,mode=0o700)
     m=path.lstat()
