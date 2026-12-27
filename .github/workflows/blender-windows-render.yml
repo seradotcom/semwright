@@ -6,6 +6,11 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/driver-blender/**'
+      - 'crates/cli/src/blender/**'
+      - 'crates/cli/src/app_connection.rs'
+      - 'crates/cli/src/local_broker.rs'
+      - 'scripts/dev/owner_home.py'
+      - 'scripts/ci/fetch-blender.sh'
       - 'adapters/blender/semwright_blender/**'
       - 'crates/driver-host/**'
       - 'crates/platform-windows-sys/**'
@@ -65,20 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/blender.zip"
-          verified=""
-          for host in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release \
-              https://mirror.clarkson.edu/blender/release https://ftp.nluug.nl/pub/graphics/blender/release; do
-            rm -f "$archive"
-            if curl --fail --location --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors --retry-delay 10 \
-                --silent --show-error --output "$archive" "$host/$BLENDER_RELEASE_PATH"; then
-              if echo "$BLENDER_SHA256  $archive" | sha256sum --check --status; then verified="$host"; break; fi
-              echo "Digest mismatch from $host; trying the next mirror" >&2
-            else
-              echo "Download failed from $host; trying the next mirror" >&2
-            fi
-          done
-          test -n "$verified"
-          echo "Verified $BLENDER_RELEASE_PATH from $verified"
+          bash scripts/ci/fetch-blender.sh "$BLENDER_RELEASE_PATH" "$BLENDER_SHA256" "$archive"
           7z x -y -bd -o"$RUNNER_TEMP/blender" "$archive" > /dev/null
           rm -f "$archive"
           root=$(find "$RUNNER_TEMP/blender" -mindepth 1 -maxdepth 1 -type d -name 'blender-*')
@@ -98,6 +90,18 @@ jobs:
           SEMWRIGHT_TEST_BLENDER_ROOT="$BLENDER_ROOT" \
             cargo test --locked -p semwright-driver-blender --test windows_live -- --ignored --nocapture 2>&1 |
             tee verification/blender-windows/render.log
+      - name: Connect a folder of .blend files, use it and disconnect it
+        if: ${{ !cancelled() && env.BLENDER_ROOT != '' }}
+        run: |
+          cargo build --locked \
+            -p semwright-cli --bin semwright \
+            -p semwright-daemon --bin semwrightd \
+            -p semwright-mcp --bin semwright-mcp \
+            -p semwright-plugin-host --bin semwright-sandbox \
+            -p semwright-driver-blender --bin semwright-blender-driver --bin semwright-blender-session-runner
+          SEMWRIGHT_TEST_BLENDER_BIN="$BLENDER_ROOT\\blender.exe" \
+            python -u crates/driver-blender/tools/connect_real.py 2>&1 |
+            tee verification/blender-windows/connect.log
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:

@@ -15,7 +15,7 @@ release_path=$1
 expected=$2
 output=$3
 
-if [[ ! $release_path =~ ^Blender[0-9.]+/blender-[0-9.]+-linux-x64\.tar\.xz$ ]]; then
+if [[ ! $release_path =~ ^Blender[0-9.]+/blender-[0-9.]+-(linux-x64\.tar\.xz|windows-x64\.zip)$ ]]; then
   echo "fetch-blender: unexpected release path: $release_path" >&2
   exit 2
 fi

@@ -201,6 +201,11 @@ fn native_failures(workspace: &Path) -> String {
     report
 }
 
+/// Blender 5.3 compresses the files it saves unless told otherwise.
+fn is_blend(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"BLENDER") || bytes.starts_with(b"\x28\xb5\x2f\xfd")
+}
+
 #[tokio::test]
 #[ignore = "requires an official Windows Blender release and the Windows Driver Host sandbox"]
 async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
@@ -361,7 +366,7 @@ async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
     )
     .await;
     let blend = std::fs::read(workspace.path().join("windows-scene.blend")).unwrap();
-    assert!(blend.starts_with(b"BLENDER"), "save wrote a .blend file");
+    assert!(is_blend(&blend), "save wrote a .blend file");
 
     // Two of these save in no time, and no Blender has the memory to open the file again.
     let still_opens = "driver.blender.file.still_opens";
@@ -435,7 +440,7 @@ async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
     }
     let failures = native_failures(workspace.path());
     assert_eq!(copies.len(), 1, "{copies:?}\n{failures}");
-    assert!(std::fs::read(&copies[0]).unwrap().starts_with(b"BLENDER"));
+    assert!(is_blend(&std::fs::read(&copies[0]).unwrap()));
 
     if let Some(evidence) = std::env::var_os("SEMWRIGHT_TEST_BLENDER_EVIDENCE") {
         let evidence = PathBuf::from(evidence);

@@ -88,7 +88,8 @@ jobs:
             -p semwright-mcp --bin semwright-mcp \
             -p semwright-tui --bin semwright-inspect \
             -p semwright-plugin-host --bin semwright-sandbox \
-            -p semwright-driver-godot --bin semwright-godot-driver
+            -p semwright-driver-godot --bin semwright-godot-driver \
+            -p semwright-driver-blender --bin semwright-blender-driver --bin semwright-blender-session-runner
       - name: Certify Linux package contracts
         run: |
           mkdir -p dist
@@ -103,6 +104,24 @@ jobs:
             --report "dist/build-linux-${{ matrix.arch }}.json"
           python3 scripts/release/certify_deb_install.py \
             --report "dist/certification-linux-${{ matrix.arch }}.json"
+      - name: Connect a folder of .blend files with the installed archive
+        # Blender has no official Linux release for aarch64.
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          sudo apt-get install --no-install-recommends -y \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 libice6 xz-utils
+          bash scripts/dev/ci-driver-bwrap-profile.sh "$RUNNER_TEMP/sandbox-setup.log"
+          bash scripts/ci/fetch-blender.sh Blender5.3/blender-5.3.1-linux-x64.tar.xz \
+            32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe "$RUNNER_TEMP/blender.tar.xz"
+          mkdir "$RUNNER_TEMP/blender" "$RUNNER_TEMP/package"
+          tar -xJf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP/blender"
+          rm -f "$RUNNER_TEMP/blender.tar.xz"
+          tar -xzf dist/semwright-*-x86_64.tar.gz -C "$RUNNER_TEMP/package"
+          bash "$RUNNER_TEMP"/package/*/install.sh
+          BIN_DIR="$HOME/.local/share/semwright/bin" \
+            SEMWRIGHT_TEST_BLENDER_BIN="$RUNNER_TEMP/blender/blender-5.3.1-linux-x64/blender" \
+            python3 -u crates/driver-blender/tools/connect_real.py
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: semwright-v1-linux-${{ matrix.arch }}-${{ github.sha }}
@@ -153,7 +172,8 @@ jobs:
             -p semwright-mcp --bin semwright-mcp \
             -p semwright-tui --bin semwright-inspect \
             -p semwright-plugin-host --bin semwright-sandbox \
-            -p semwright-driver-godot --bin semwright-godot-driver
+            -p semwright-driver-godot --bin semwright-godot-driver \
+            -p semwright-driver-blender --bin semwright-blender-driver --bin semwright-blender-session-runner
       - name: Certify PE architecture and portable ZIP
         run: |
           python scripts/release/portable_package.py \
@@ -183,7 +203,9 @@ jobs:
             -Zip "$zip" -Work "$(cygpath -w "$RUNNER_TEMP/package")" -Prefix "$prefix"
           bin="$prefix\bin"
           ls -l "$(cygpath -u "$bin")"
-          test -f "$(cygpath -u "$bin")/semwright-godot-driver.exe" || { echo 'The package has no semwright-godot-driver.' >&2; exit 1; }
+          for name in semwright-godot-driver semwright-blender-driver semwright-blender-session-runner; do
+            test -f "$(cygpath -u "$bin")/$name.exe" || { echo "The package has no $name." >&2; exit 1; }
+          done
           echo "PACKAGE_BIN_DIR=$bin" >> "$GITHUB_ENV"
       - name: Install pinned Godot 4.7.2
         if: matrix.arch == 'x86_64'
@@ -203,6 +225,18 @@ jobs:
         run: |
           # The log stays out of dist/, which holds only the gated package files.
           BIN_DIR="$PACKAGE_BIN_DIR" python -u crates/driver-godot/tools/connect_real.py
+      - name: Connect a folder of .blend files with the installed package
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -m "$RUNNER_TEMP")
+          bash scripts/ci/fetch-blender.sh Blender5.3/blender-5.3.1-windows-x64.zip \
+            7545c1e6e505297e8ba63d2cd6939daeba6c90c91946a8f6b7ef741e334b8005 "$temp/blender.zip"
+          7z x -y -o"$temp/blender" "$temp/blender.zip" > /dev/null
+          rm -f "$temp/blender.zip"
+          BIN_DIR="$PACKAGE_BIN_DIR" \
+            SEMWRIGHT_TEST_BLENDER_BIN="$temp/blender/blender-5.3.1-windows-x64/blender.exe" \
+            python -u crates/driver-blender/tools/connect_real.py
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: semwright-v1-windows-${{ matrix.arch }}-${{ github.sha }}
@@ -254,7 +288,8 @@ jobs:
             -p semwright-mcp --bin semwright-mcp \
             -p semwright-tui --bin semwright-inspect \
             -p semwright-plugin-host --bin semwright-sandbox \
-            -p semwright-driver-godot --bin semwright-godot-driver
+            -p semwright-driver-godot --bin semwright-godot-driver \
+            -p semwright-driver-blender --bin semwright-blender-driver --bin semwright-blender-session-runner
       - name: Certify Mach-O architecture and portable archive
         run: |
           python3 scripts/release/portable_package.py \
