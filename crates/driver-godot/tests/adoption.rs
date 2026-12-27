@@ -561,6 +561,7 @@ fn protected_paths_are_refused_before_reaching_the_editor() {
 fn every_mutating_file_argument_is_classified() {
     const REFERENCES: &[(&str, &str)] = &[
         ("driver.godot.asset.reimport", "path"),
+        ("driver.godot.asset.reimport_batch", "paths"),
         ("driver.godot.autoload.add", "path"),
         ("driver.godot.project.main_scene", "path"),
         ("driver.godot.scene.open", "path"),
@@ -588,7 +589,7 @@ fn every_mutating_file_argument_is_classified() {
         let properties = entry.capability.descriptor.input_schema["properties"]
             .as_object()
             .unwrap();
-        for key in ["path", "destination"] {
+        for key in ["path", "paths", "destination"] {
             if !properties.contains_key(key) {
                 continue;
             }

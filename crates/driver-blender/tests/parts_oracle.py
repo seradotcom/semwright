@@ -380,6 +380,15 @@ case("driver.blender.semantic.object.create", lambda: {"name": "Rug", "collectio
 case(SET, prop("materials", "Oak", "diffuse_color", [1.0, 0.0, 0.0, 1.0]), set_property, ["Study Table"])
 case(SET, prop("materials", "Oak", "metallic", 0.5), set_property, ["Study Table"])
 case(SET, prop("images", "Picture", "use_fake_user", True), set_property, ["Spare"])
+def picture_file():
+    D.images["Picture"].filepath_raw = str(workspace / "picture.png")
+    D.images["Picture"].file_format = "PNG"
+    D.images["Picture"].save()
+    D.images["Picture"].source = "FILE"
+
+
+case("driver.blender.image.pack", lambda: {"image_ref": ref("images", "Picture"), "allow_shared": True},
+     lambda a: store.image_pack(**a), ["Spare"], setup=picture_file)
 case("driver.blender.semantic.datablock.remove", lambda: {"ref": ref("materials", "Oak")},
      lambda a: D.materials.remove(D.materials["Oak"]), ["Study Table"])
 case("driver.blender.mesh.triangulate", lambda: {"object_ref": ref("objects", "Attic Chair")},

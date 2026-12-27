@@ -74,6 +74,10 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   out on a busy Windows computer, because it had to wait for the rest of the browser to start.
 - MLT: the read-only check that a finished MP4 kept its captions accepts up to 96 captions, before 8,
   and also looks at the middle of each one.
+- Windows: Semwright and its drivers start when other programs have access to `AppData`, such as an
+  installed desktop app or a sandbox account that may read. Semwright closes its own settings folder
+  to them. Settings that another account can change are still refused, and the message now says which
+  account has that access.
 - Windows: the one-command installer stops with an error when `semwright setup` fails, instead of
   saying that Semwright is ready.
 - Blender: an effect plan no longer looks complete when it could not see a change. Custom
@@ -229,6 +233,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Godot 4.8 is certified on Linux next to 4.7.2.
+- Godot: `driver.godot.asset.reimport_batch` imports up to 32 files in one pass, also files that were
+  just copied into the project. It says which of them Godot could import.
 - `driver.godot.adoption.scan` and `driver.blender.adoption.scan` return large projects in pages
   with `offset` and `next_offset`. A Blender file with thousands of datablocks failed when many
   entries were requested, and entries past the limit could not be read. The default page is now
@@ -270,6 +276,15 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - A permission given for the task ends when its client asks for nothing for 30 minutes, also when the
   client stays open.
 - LibreOffice: asking for a sheet or cell that does not exist no longer makes LibreOffice start again.
+- Blender: new read-only commands about geometry. `driver.blender.mesh.audit` finds modeling faults and
+  stretched UV layers, `driver.blender.mesh.geometry.read` returns the vertices, edges and faces of a
+  mesh, and `driver.blender.object.distance` measures the gap between two mesh Objects and says if they
+  touch, cross or one is inside the other. It does not work out modifiers, constraints or animation.
+- Blender: new command `driver.blender.image.pack` keeps an image file of the workspace inside the
+  .blend, so the scene still has it when the file is moved or shared. When several Objects show the
+  image, the change needs `allow_shared: true`.
+- Blender: a small PNG with hundreds of compressed texts no longer closes Blender when it is loaded.
+  `driver.blender.asset.load` refuses a PNG with more than 16 of them.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
@@ -548,6 +563,7 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   card on Windows and Linux, and a system window on macOS. A broker started by `semwright-mcp`,
   including the Claude Desktop bundle, uses it, so approvals work with any MCP client. The answer never travels over IPC or MCP.
   When no window can be shown, everything that needs an approval is refused.
+  The broker commands that Semwright prints include `--approval-dialog`.
 - Driver SDK: a Host-mediated tool can declare a heavier workload in its manifest (address
   reservation, CPU seconds and largest file). Browser renderers reserve more addresses at
   startup than the default limit, so they could not run before. Network and file access do not

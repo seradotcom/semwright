@@ -4,6 +4,7 @@ extends RefCounted
 const EditorOps = preload("res://addons/semwright/ops/editor_ops.gd")
 const MAX_DEPENDENCIES := 512
 const MAX_IMPORT_PARAMS := 128
+const MAX_REIMPORT_FILES := 32
 
 static func inspect(ctx, args: Dictionary) -> Dictionary:
     var path := str(args.get("path", ""))
@@ -57,6 +58,50 @@ static func reimport(ctx, args: Dictionary) -> Dictionary:
     fs.reimport_files(PackedStringArray([path]))
     ctx._revision += 1
     return ctx.with_lost_settings(ctx._mutation_result(true, [path], "Reimport asset"))
+
+# Reimports several files in one pass. Files copied into the project since the last scan are added
+# to the editor's index first, so they do not need a rescan of the whole project. Every path is
+# checked before anything is imported.
+static func reimport_batch(ctx, args: Dictionary) -> Dictionary:
+    var conflict = ctx._check_expect(args)
+    if not conflict.is_empty():
+        return conflict
+    var raw = args.get("paths", [])
+    if not (raw is Array) or raw.is_empty() or raw.size() > MAX_REIMPORT_FILES:
+        return ctx._error("invalid_argument", "paths must list 1 to %d files" % MAX_REIMPORT_FILES)
+    var paths := PackedStringArray()
+    for value in raw:
+        var path := str(value)
+        if not ctx._safe_res(path) or path != path.simplify_path():
+            return ctx._error("invalid_argument", "asset path must be a canonical res:// path")
+        if path in paths:
+            return ctx._error("invalid_argument", "asset path is listed twice: " + path)
+        if not FileAccess.file_exists(path):
+            return ctx._error("not_found", "asset source does not exist: " + path)
+        paths.append(path)
+    var fs := EditorInterface.get_resource_filesystem()
+    if EditorOps.is_importing(fs) or fs.is_scanning():
+        return ctx._error("unavailable", "resource filesystem is busy")
+    for path in paths:
+        if fs.get_filesystem_path(path.get_base_dir()) == null:
+            return ctx._error("conflict", "the editor has not seen this folder yet, run assets.rescan first: " + path.get_base_dir())
+    var applied := not bool(args.get("dry_run", false))
+    if applied:
+        for path in paths:
+            fs.update_file(path)
+        fs.reimport_files(paths)
+        ctx._revision += 1
+    var result: Dictionary = ctx._mutation_result(applied, Array(paths), "Reimport assets" if applied else "dry-run")
+    # Godot reports a failed import only in its own log, so say what each file has now.
+    var imports: Array = []
+    for path in paths:
+        imports.append({
+            "path": path,
+            "resource_exists": ResourceLoader.exists(path),
+            "import_sidecar": FileAccess.file_exists(path + ".import"),
+        })
+    result["imports"] = imports
+    return ctx.with_lost_settings(result) if applied else result
 
 static func import_inspect(ctx, args: Dictionary) -> Dictionary:
     var path := str(args.get("path", ""))

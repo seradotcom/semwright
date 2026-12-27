@@ -383,7 +383,7 @@ impl Approver for NoApprover {
     async fn approve(&self, _: Approval, _: CancellationToken) -> Result<ApprovalAnswer> {
         Err(Error::new(
             ErrorCode::ConsentRequired,
-            "A trusted operator must approve this action in the broker's foreground console; no approval API is exposed",
+            "This action needs a person's approval, but this broker was started without an approval window or could not open one. The person can start it with --approval-dialog, or with --approval-console in a terminal",
         ))
     }
 }

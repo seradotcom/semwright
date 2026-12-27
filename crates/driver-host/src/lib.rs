@@ -1618,6 +1618,7 @@ fn seal_verified_tool(path: &Path, digest: &str, name: &str, state: &Path) -> Re
         .write(true)
         .create_new(true)
         .open(&staged_path)?;
+    semwright_platform_services::protect_owner_only_file(&staged_path)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
@@ -4106,6 +4107,7 @@ impl DriverProvider {
                 .write(true)
                 .create_new(true)
                 .open(&staged_path)?;
+            semwright_platform_services::protect_owner_only_file(&staged_path)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);

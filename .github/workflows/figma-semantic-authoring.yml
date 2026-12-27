@@ -7,6 +7,16 @@ defaults:
 
 on:
   workflow_call:
+    inputs:
+      certify_all:
+        description: 'Run every job for the calling workflow exact candidate'
+        required: false
+        type: boolean
+        default: false
+      candidate_sha:
+        description: 'Exact candidate SHA; required when certify_all=true'
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
       certify_all:

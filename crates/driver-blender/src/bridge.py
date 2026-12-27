@@ -30,6 +30,7 @@ from semwright_blender_runtime.semantic import SemanticError, SemanticStore  # n
 from semwright_blender_runtime import semantic as semantic_module  # noqa: E402
 from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa: E402
 from semwright_blender_runtime.operations import ProfessionalOperations  # noqa: E402
+from semwright_blender_runtime.inspection import GeometryInspection  # noqa: E402
 from semwright_blender_runtime.parts import Parts  # noqa: E402
 from semwright_blender_runtime.still_opens import StillOpens  # noqa: E402
 
@@ -37,6 +38,7 @@ commands = Commands(bpy, workspace)
 semantic = SemanticStore(bpy, commands.workspace.root)
 authoring = AuthoringRuntime(bpy, commands, semantic)
 operations = ProfessionalOperations(bpy, semantic)
+inspection = GeometryInspection(bpy, semantic)
 parts = Parts(bpy, semantic)
 still_opens = StillOpens(bpy, commands, parts, runtime)
 
@@ -605,6 +607,10 @@ def dispatch(command, args):
         if set(args) != {"root", "path", "name"}:
             raise CommandError("InvalidArgument", "Asset load requires root, path and name")
         return semantic.asset_load(args["root"], args["path"], args["name"])
+    if command == "driver.blender.image.pack":
+        if set(args) - {"allow_shared"} != {"image_ref"}:
+            raise CommandError("InvalidArgument", "Image pack requires image_ref")
+        return semantic.image_pack(args["image_ref"], allow_shared=allow_shared_arg(args))
     if command == "driver.blender.semantic.object.create":
         if not set(args).issubset({"name", "data_ref", "collection_ref"}) or "name" not in args:
             raise CommandError("InvalidArgument", "Semantic Object create requires name")
@@ -641,6 +647,18 @@ def dispatch(command, args):
         if set(args) != {"mesh_ref"}:
             raise CommandError("InvalidArgument", "Mesh summary requires mesh_ref")
         return semantic.mesh_summary(args["mesh_ref"])
+    if command == "driver.blender.mesh.audit":
+        if "mesh_ref" not in args or set(args) - {"mesh_ref", "tolerance"}:
+            raise CommandError("InvalidArgument", "Mesh audit requires mesh_ref")
+        return inspection.mesh_audit(**args)
+    if command == "driver.blender.mesh.geometry.read":
+        if not {"mesh_ref", "domain"} <= set(args) or set(args) - {"mesh_ref", "domain", "offset", "limit"}:
+            raise CommandError("InvalidArgument", "Mesh geometry read requires mesh_ref and domain")
+        return inspection.mesh_geometry_read(**args)
+    if command == "driver.blender.object.distance":
+        if not {"a_ref", "b_ref"} <= set(args) or set(args) - {"a_ref", "b_ref", "tolerance", "base_shape"}:
+            raise CommandError("InvalidArgument", "Object distance requires a_ref and b_ref")
+        return inspection.object_distance(**args)
     if command == "driver.blender.mesh.geometry.initialize":
         if set(args) != {"mesh_ref", "vertices", "edges", "faces"}:
             raise CommandError("InvalidArgument", "Mesh geometry initialize requires mesh_ref, vertices, edges and faces")

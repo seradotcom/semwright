@@ -7,11 +7,14 @@ collections or executable text. Richer domains are layered on top with dedicated
 from __future__ import annotations
 
 import base64
+import hashlib
+import io
 import json
 import math
 import os
 import re
 import stat
+import struct
 from pathlib import Path
 
 
@@ -20,6 +23,12 @@ MAX_TEXT = 2048
 MAX_ITEMS = 256
 MAX_ARRAY = 32
 REF_PREFIX = "blender-rna/v1"
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".exr", ".hdr"}
+MAX_PACKED_IMAGE = 64 * 1024 * 1024
+MAX_DECODED_IMAGE = 512 * 1024 * 1024
+MAX_HEADER_STEPS = 65_536
+MAX_PNG_CHUNKS = 262_144
+MAX_PNG_COMPRESSED_TEXTS = 16
 
 # Owner-visible persistent authoring roots. Runtime/window-manager/preferences/text/script data are
 # intentionally absent because they cross ambient UI/configuration or executable-code boundaries.
@@ -458,6 +467,128 @@ def canonical_existing(path):
     if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise OSError("path is a reparse point")
     return path
+
+
+def _require_few_texts(stream):
+    """Refuse a PNG with many compressed texts. Blender unpacks all of them, each up to 8 MB, and a
+    small file can hold enough of them to fill the memory. Other files pass."""
+    if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+        return
+    at, texts = 8, 0
+    for _step in range(MAX_PNG_CHUNKS):
+        stream.seek(at)
+        header = stream.read(8)
+        if len(header) < 8 or header[4:] == b"IEND":
+            return
+        length = int.from_bytes(header[:4], "big")
+        if header[4:] == b"iTXt":
+            # A name of up to 79 bytes, its end, and then whether the text is compressed.
+            name, end, rest = stream.read(min(length, 81)).partition(b"\0")
+            texts += not end or rest[:1] != b"\0"
+        else:
+            texts += header[4:] == b"zTXt"
+        if texts > MAX_PNG_COMPRESSED_TEXTS:
+            raise SemanticError("ResourceExhausted", "PNG file has too many compressed texts")
+        at += 12 + length
+    raise SemanticError("ResourceExhausted", "PNG file has too many pieces")
+
+
+def _decoded_size(data):
+    """Bytes that Blender needs for the pixels of an image file, from what its header declares.
+
+    The kind of file is taken from its contents, as Blender does. ValueError when it is none of these.
+    """
+    def unpack(form, at):
+        return struct.unpack_from(form, data, at)
+
+    def size(width, height, pixel):
+        if width <= 0 or height <= 0:
+            raise ValueError("no size")
+        return width * height * pixel
+
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        width, height, depth = unpack(">IIB", 16)
+        return size(width, height, 16 if depth > 8 else 4)
+    if data.startswith(b"\xff\xd8"):
+        at = 2
+        for _step in range(MAX_HEADER_STEPS):
+            marker, = unpack(">H", at)
+            if not 0xFF01 <= marker <= 0xFFFF:
+                raise ValueError("no marker")
+            if marker == 0xFFFF:  # Fill byte
+                at += 1
+            elif marker == 0xFF01 or 0xFFD0 <= marker <= 0xFFD8:
+                at += 2
+            elif 0xFFC0 <= marker <= 0xFFCF and marker not in {0xFFC4, 0xFFC8, 0xFFCC}:
+                height, width = unpack(">HH", at + 5)
+                return size(width, height, 4)
+            elif marker in {0xFFD9, 0xFFDA}:
+                raise ValueError("no frame")
+            else:
+                at += 2 + max(2, unpack(">H", at + 2)[0])
+        raise ValueError("header is too long")
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        kind = data[12:16]
+        if kind == b"VP8X":
+            low_w, high_w, low_h, high_h = unpack("<HBHB", 24)
+            width, height = 1 + low_w + (high_w << 16), 1 + low_h + (high_h << 16)
+        elif kind == b"VP8L":
+            bits, = unpack("<I", 21)
+            width, height = 1 + (bits & 0x3FFF), 1 + (bits >> 14 & 0x3FFF)
+        elif kind == b"VP8 ":
+            width, height = (value & 0x3FFF for value in unpack("<HH", 26))
+        else:
+            raise ValueError("no frame")
+        return size(width, height, 4)
+    if data.startswith(b"BM"):
+        header, width, height = unpack("<Iii", 14)
+        if header < 40:
+            raise ValueError("old header")
+        return size(width, abs(height), 4)
+    if data[:4] in {b"II*\0", b"MM\0*"}:
+        order = "<" if data.startswith(b"II") else ">"
+        first, = unpack(order + "I", 4)
+        tags = {}
+        for at in range(first + 2, first + 2 + 12 * unpack(order + "H", first)[0], 12):
+            tag, kind, count = unpack(order + "HHI", at)
+            if tag not in {256, 257, 277, 322, 323}:
+                continue
+            # Blender's library also reads other forms, and takes one of several.
+            if kind not in {3, 4} or count != 1 or tag in tags:
+                raise ValueError("size is not plain")
+            tags[tag], = unpack(order + ("H" if kind == 3 else "I"), at + 8)
+        # Tiles can be larger than the picture they are cut from.
+        width, height = max(tags[256], tags.get(322, 0)), max(tags[257], tags.get(323, 0))
+        return size(width, height, 4 * max(4, tags.get(277, 1)))
+    if data.startswith(b"\x76\x2f\x31\x01"):
+        version, = unpack("<I", 4)
+        if version & 0x1800:
+            raise ValueError("deep data or several parts")
+        at, width, height, channels = 8, 0, 0, 0
+        for _step in range(MAX_HEADER_STEPS):
+            if data[at] == 0:
+                return size(width, height, 4 * max(4, channels))
+            name_end = data.index(b"\0", at)
+            type_end = data.index(b"\0", name_end + 1)
+            length, = unpack("<I", type_end + 1)
+            name, at = data[at:name_end], type_end + 5
+            if name in {b"dataWindow", b"displayWindow"}:
+                left, top, right, bottom = unpack("<iiii", at)
+                width, height = max(width, right - left + 1), max(height, bottom - top + 1)
+            elif name == b"tiles":
+                across, down = unpack("<II", at)
+                width, height = max(width, across), max(height, down)
+            elif name == b"channels":
+                channels = max(channels, length // 18)  # The shortest entry: a name of one letter and 16 bytes.
+            at += length
+        raise ValueError("header is too long")
+    if data.startswith((b"#?RADIANCE", b"#?RGBE")):
+        start = data.index(b"\n\n") + 2
+        line = data[start:data.index(b"\n", start, start + 64)].split()
+        if len(line) != 4 or line[0] not in {b"-Y", b"+Y"} or line[2] not in {b"+X", b"-X"}:
+            raise ValueError("no size")
+        return size(int(line[3]), int(line[1]), 16)
+    raise ValueError("unknown kind")
 
 
 class SemanticStore:
@@ -912,9 +1043,65 @@ class SemanticStore:
             raise SemanticError("PolicyDenied", "Asset escaped the workspace root") from error
         return resolved, metadata.st_size
 
+    def image_pack(self, image_ref):
+        """Keep the file of an Image inside the document. The file must be in the workspace."""
+        root, name, path, image = self._resolve(image_ref)
+        if root != "images" or path:
+            raise SemanticError("InvalidArgument", "Image pack requires a ref to an Image")
+        if image.source != "FILE" or image.type != "IMAGE" or image.is_multiview:
+            raise SemanticError("Unsupported", "Only Images that show one file can be packed")
+        if image.packed_file is not None:
+            raise SemanticError("Conflict", "Image is already packed")
+        if image.is_dirty:
+            raise SemanticError("Conflict", "Image has painted changes that its file does not have")
+        if image.filepath.startswith("//") and not self.bpy.data.filepath:
+            raise SemanticError("Conflict", "The Image file is relative to the document; save the document first")
+        try:
+            # Compared as text: the checks below follow no links, and neither does this.
+            relative = Path(os.path.normpath(self.bpy.path.abspath(image.filepath))).relative_to(self.workspace)
+        except ValueError as error:
+            raise SemanticError("PolicyDenied", "Image file is outside the workspace") from error
+        source, size = self._asset_path(relative.as_posix(), IMAGE_EXTENSIONS)
+        if size > MAX_PACKED_IMAGE:
+            raise SemanticError("ResourceExhausted", "Image file is too large to pack")
+        try:
+            # The file can be another one by now, so what was opened is checked again.
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(source, flags), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                    raise SemanticError("PolicyDenied", "Asset must be a single-link regular file")
+                data = stream.read(MAX_PACKED_IMAGE + 1)
+        except OSError as error:
+            raise SemanticError("BackendFailed", "Image file could not be read") from error
+        if not data or len(data) > MAX_PACKED_IMAGE:
+            raise SemanticError("ResourceExhausted", "Image file is empty or too large to pack")
+        _require_few_texts(io.BytesIO(data))
+        # A small file can declare a picture that is too large for any Blender to hold.
+        try:
+            decoded = _decoded_size(data)
+        except (struct.error, ValueError, LookupError) as error:
+            raise SemanticError("Unsupported", "Image file is damaged or of a kind that cannot be packed") from error
+        if decoded > MAX_DECODED_IMAGE:
+            raise SemanticError("ResourceExhausted", "Image has too many pixels to pack")
+        # Blender gets the bytes read here, so it does not open the path a second time.
+        image.pack(data=data, data_len=len(data))
+        image.reload()
+        shown = all(image.size)
+        # The size decodes the picture. Kept, the pixels of a few dozen pictures fill the memory.
+        image.buffers_free()
+        if image.packed_file is None or image.packed_file.size != len(data) or not shown:
+            if image.packed_file is not None:
+                image.unpack(method="REMOVE")
+            self.changed()
+            raise SemanticError("Unsupported", "Blender cannot show the image file")
+        self.changed()
+        return {"ref": self._ref(root, name, path), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                "users": image.users, "changed": True, "generation": self.generation}
+
     def asset_load(self, root, relative, name):
         loaders = {
-            "images": {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".exr", ".hdr"},
+            "images": IMAGE_EXTENSIONS,
             "sounds": {".wav", ".flac", ".ogg", ".mp3"},
             "fonts": {".ttf", ".otf"},
             "movieclips": {".mp4", ".mov", ".avi", ".mkv", ".webm", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"},
@@ -933,6 +1120,12 @@ class SemanticStore:
         loader = getattr(collection, "load", None)
         if not callable(loader):
             raise SemanticError("Unsupported", "Blender does not expose a loader for this asset root")
+        if root in {"images", "movieclips"}:
+            try:
+                with path.open("rb") as stream:
+                    _require_few_texts(stream)
+            except OSError as error:
+                raise SemanticError("BackendFailed", "Asset file could not be read") from error
         loaded = None
         try:
             try:
@@ -4638,7 +4831,7 @@ WRITE_TARGET_METHODS = (
     "vertex_group_weights_remove", "shape_key_add", "shape_key_remove", "spline_add",
     "spline_remove", "modifier_add", "modifier_remove", "constraint_add", "constraint_remove",
     "keyframe_insert", "keyframe_delete", "node_add", "node_remove", "node_link", "node_unlink",
-    "property_set", "property_reset",
+    "property_set", "property_reset", "image_pack",
 )
 
 
@@ -4664,7 +4857,7 @@ SHARED_HINTS = {
 # Generic writes into the content of the ID that their first ref resolves into.
 SHARED_GUARD_METHODS = (
     "property_set", "property_reset", "relation_set", "relation_link", "relation_unlink",
-    "node_add", "node_remove", "node_link", "node_unlink",
+    "node_add", "node_remove", "node_link", "node_unlink", "image_pack",
 )
 # Writes guarded only when they land outside the ID that the reference names, with the RNA property
 # that each one changes.

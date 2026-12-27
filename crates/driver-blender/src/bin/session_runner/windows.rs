@@ -51,6 +51,7 @@ const EXPORT_SCOPE_PY: &str =
     include_str!("../../../../../adapters/blender/semwright_blender/export_scope.py");
 const SEMANTIC_PY: &str = include_str!("../../semantic.py");
 const OPERATIONS_PY: &str = include_str!("../../operations.py");
+const INSPECTION_PY: &str = include_str!("../../inspection.py");
 const PARTS_PY: &str = include_str!("../../parts.py");
 const STILL_OPENS_PY: &str = include_str!("../../still_opens.py");
 const COMMANDS_PY: &str =
@@ -256,6 +257,7 @@ fn stage_runtime(scratch: &Path) -> io::Result<Staged> {
     write_private(&package.join("validation.py"), VALIDATION_PY.as_bytes())?;
     write_private(&package.join("semantic.py"), SEMANTIC_PY.as_bytes())?;
     write_private(&package.join("operations.py"), OPERATIONS_PY.as_bytes())?;
+    write_private(&package.join("inspection.py"), INSPECTION_PY.as_bytes())?;
     write_private(&package.join("parts.py"), PARTS_PY.as_bytes())?;
     write_private(&package.join("still_opens.py"), STILL_OPENS_PY.as_bytes())?;
     write_private(
