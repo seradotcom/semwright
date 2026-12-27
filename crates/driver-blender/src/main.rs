@@ -1697,7 +1697,7 @@ fn inspection_capabilities() -> Vec<Capability> {
             json!({"type":"object","properties":{
                 "ref":semantic_ref_schema(),"tolerance":{"type":"number"},
                 "vertices":count(),"edges":count(),"faces":count(),"triangles":count(),"ngons":count(),"pieces":count(),
-                "closed":{"type":"boolean","description":"Every edge that a face uses joins exactly two faces, and no edge is without a face"},
+                "closed":{"type":"boolean","description":"Every edge that a face uses joins exactly two faces"},
                 "findings":{"type":"array","maxItems":16,"items":{"type":"object","properties":{
                     "code":{"type":"string","maxLength":64},
                     "severity":{"enum":["warning","info"]},

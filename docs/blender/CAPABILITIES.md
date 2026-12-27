@@ -118,7 +118,7 @@ material itself and the data keeps its own. If shared data has no slot yet, it g
 - MetaBall elements.
 - Movie Tracking objects/tracks/markers.
 - Scoped workspace asset loading, and `driver.blender.image.pack` to keep an Image file of the
-  workspace (up to 64 MiB) inside the .blend. It refuses files outside the workspace, links, and an
+  workspace (up to 64 MiB, and 512 MiB of pixels) inside the .blend. It refuses files outside the workspace, links, and an
   Image that two or more Objects show unless `allow_shared` is set.
 - Render settings, still render and scoped .blend open/save.
 

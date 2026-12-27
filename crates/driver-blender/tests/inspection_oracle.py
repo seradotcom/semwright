@@ -103,6 +103,10 @@ def test_audit():
     assert found["edges_without_faces"]["count"] == 1 and found["loose_vertices"]["first"] == [5], found
     assert result["pieces"] == 3, result
 
+    pinned = mesh("Pinned", CORNERS + [(5, 5, 5)], SIDES, [(0, 8)])
+    result, found = audit(pinned)
+    assert result["closed"] and set(found) == {"edges_without_faces"}, (result, found)
+
     strip = mesh("Strip", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 0, 0.00005), (0, 1, 0), (2, 1, 0.3), (2, 0, 0)],
                  [(0, 1, 2), (3, 4, 5, 6), (6, 5, 4, 3)])
     result, found = audit(strip)

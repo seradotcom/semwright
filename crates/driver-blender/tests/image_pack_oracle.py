@@ -117,6 +117,54 @@ refused("Conflict", shared)
 assert shared.packed_file is None
 assert store.image_pack(store._ref("images", shared.name), allow_shared=True)["changed"] and color(shared) == [1, 1, 1]
 
+# Every kind that can be packed, as Blender writes it. What the header declares is what Blender shows.
+SETTINGS = bpy.context.scene.render.image_settings
+for kind, suffix, depth, pixel in (
+        ("PNG", "png", "8", 4), ("PNG", "png", "16", 16), ("JPEG", "jpg", "8", 4), ("WEBP", "webp", "8", 4),
+        ("BMP", "bmp", "8", 4), ("TIFF", "tif", "8", 16), ("TIFF", "tif", "16", 16), ("OPEN_EXR", "exr", "16", 16),
+        ("OPEN_EXR", "exr", "32", 16), ("HDR", "hdr", "32", 16)):
+    path = workspace / f"kind-{depth}.{suffix}"
+    drawn = bpy.data.images.new("Drawn", 37, 21, float_buffer=depth != "8")
+    SETTINGS.file_format, SETTINGS.color_depth = kind, depth
+    drawn.save_render(str(path))
+    assert semantic._decoded_size(path.read_bytes()) == 37 * 21 * pixel, (kind, depth)
+    held = bpy.data.images.load(str(path))
+    assert store.image_pack(store._ref("images", held.name))["changed"] and tuple(held.size) == (37, 21), kind
+
+
+# Small files that declare a picture no Blender can hold, and files that are cut short.
+def declares(suffix, body):
+    path = workspace / f"huge.{suffix}"
+    path.write_bytes(body)
+    return bpy.data.images.load(str(path))
+
+
+def replaced(name, old, new):
+    body = (workspace / name).read_bytes()
+    assert old in body, name
+    return body.replace(old, new, 1)
+
+
+small, large = struct.pack(">II", 37, 21), struct.pack(">II", 60000, 60000)
+refused("ResourceExhausted", declares("png", replaced("kind-8.png", small, large)))
+refused("ResourceExhausted", declares("jpg", replaced("kind-8.jpg", struct.pack(">HH", 21, 37), struct.pack(">HH", 60000, 60000))))
+refused("ResourceExhausted", declares("bmp", replaced("kind-8.bmp", struct.pack("<ii", 37, 21), struct.pack("<ii", 60000, -60000))))
+refused("ResourceExhausted", declares("exr", replaced("kind-32.exr", struct.pack("<iiii", 0, 0, 36, 20), struct.pack("<iiii", 0, 0, 59999, 59999))))
+refused("ResourceExhausted", declares("hdr", replaced("kind-32.hdr", b"-Y 21 +X 37", b"-Y 60000 +X 60000")))
+refused("ResourceExhausted", declares("webp", b"RIFF\x16\0\0\0WEBPVP8X\n\0\0\0\0\0\0\0" + b"\xff\xff\0" * 2))
+refused("ResourceExhausted", declares("tif", b"II*\0\x08\0\0\0\x02\0" + struct.pack("<HHIIHHII", 256, 4, 1, 60000, 257, 4, 1, 60000)))
+# The name does not decide what a file is.
+refused("ResourceExhausted", declares("jpg", replaced("kind-8.png", small, large)))
+for name in ("kind-8.png", "kind-8.jpg", "kind-8.webp", "kind-8.bmp", "kind-8.tif", "kind-32.exr", "kind-32.hdr"):
+    body = (workspace / name).read_bytes()
+    for length in range(1, 24):
+        try:
+            semantic._decoded_size(body[:length])
+        except (struct.error, ValueError, IndexError):
+            continue
+        raise AssertionError((name, length))
+refused("Unsupported", declares("png", (workspace / "kind-8.png").read_bytes()[:20]))
+
 generated = bpy.data.images.new("Generated", 4, 4)
 refused("Unsupported", generated)
 painted = bpy.data.images.load(str(png(workspace / "painted.png", (9, 9, 9))))

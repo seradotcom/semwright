@@ -13,6 +13,7 @@ import math
 import os
 import re
 import stat
+import struct
 from pathlib import Path
 
 
@@ -23,6 +24,7 @@ MAX_ARRAY = 32
 REF_PREFIX = "blender-rna/v1"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".exr", ".hdr"}
 MAX_PACKED_IMAGE = 64 * 1024 * 1024
+MAX_DECODED_IMAGE = 512 * 1024 * 1024
 
 # Owner-visible persistent authoring roots. Runtime/window-manager/preferences/text/script data are
 # intentionally absent because they cross ambient UI/configuration or executable-code boundaries.
@@ -461,6 +463,96 @@ def canonical_existing(path):
     if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise OSError("path is a reparse point")
     return path
+
+
+def _decoded_size(data):
+    """Bytes that Blender needs for the pixels of an image file, from what its header declares.
+
+    The kind of file is taken from its contents, as Blender does. ValueError when it is none of these.
+    """
+    def unpack(form, at):
+        return struct.unpack_from(form, data, at)
+
+    def size(width, height, pixel):
+        if width <= 0 or height <= 0:
+            raise ValueError("no size")
+        return width * height * pixel
+
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        width, height, depth = unpack(">IIB", 16)
+        return size(width, height, 16 if depth > 8 else 4)
+    if data.startswith(b"\xff\xd8"):
+        at = 2
+        while True:
+            marker, = unpack(">H", at)
+            if not 0xFF01 <= marker <= 0xFFFF:
+                raise ValueError("no marker")
+            if marker == 0xFFFF:  # Fill byte
+                at += 1
+            elif marker == 0xFF01 or 0xFFD0 <= marker <= 0xFFD8:
+                at += 2
+            elif 0xFFC0 <= marker <= 0xFFCF and marker not in {0xFFC4, 0xFFC8, 0xFFCC}:
+                height, width = unpack(">HH", at + 5)
+                return size(width, height, 4)
+            elif marker in {0xFFD9, 0xFFDA}:
+                raise ValueError("no frame")
+            else:
+                at += 2 + max(2, unpack(">H", at + 2)[0])
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        kind = data[12:16]
+        if kind == b"VP8X":
+            low_w, high_w, low_h, high_h = unpack("<HBHB", 24)
+            width, height = 1 + low_w + (high_w << 16), 1 + low_h + (high_h << 16)
+        elif kind == b"VP8L":
+            bits, = unpack("<I", 21)
+            width, height = 1 + (bits & 0x3FFF), 1 + (bits >> 14 & 0x3FFF)
+        elif kind == b"VP8 ":
+            width, height = (value & 0x3FFF for value in unpack("<HH", 26))
+        else:
+            raise ValueError("no frame")
+        return size(width, height, 4)
+    if data.startswith(b"BM"):
+        header, width, height = unpack("<Iii", 14)
+        if header < 40:
+            raise ValueError("old header")
+        return size(width, abs(height), 4)
+    if data[:4] in {b"II*\0", b"MM\0*"}:
+        order = "<" if data.startswith(b"II") else ">"
+        first, = unpack(order + "I", 4)
+        tags = {}
+        for at in range(first + 2, first + 2 + 12 * unpack(order + "H", first)[0], 12):
+            tag, kind, _count = unpack(order + "HHI", at)
+            if kind in {3, 4}:
+                tags.setdefault(tag, unpack(order + ("H" if kind == 3 else "I"), at + 8)[0])
+        # Tiles can be larger than the picture they are cut from.
+        width, height = max(tags[256], tags.get(322, 0)), max(tags[257], tags.get(323, 0))
+        return size(width, height, 4 * max(4, tags.get(277, 1)))
+    if data.startswith(b"\x76\x2f\x31\x01"):
+        version, = unpack("<I", 4)
+        if version & 0x1800:
+            raise ValueError("deep data or several parts")
+        at, width, height, channels = 8, 0, 0, 0
+        while data[at] != 0:
+            name_end = data.index(b"\0", at)
+            type_end = data.index(b"\0", name_end + 1)
+            length, = unpack("<I", type_end + 1)
+            name, at = data[at:name_end], type_end + 5
+            if name in {b"dataWindow", b"displayWindow"}:
+                left, top, right, bottom = unpack("<iiii", at)
+                width, height = max(width, right - left + 1), max(height, bottom - top + 1)
+            elif name == b"tiles":
+                across, down = unpack("<II", at)
+                width, height = max(width, across), max(height, down)
+            elif name == b"channels":
+                channels = length // 18  # The shortest entry: a name of one letter and 16 bytes.
+            at += length
+        return size(width, height, 4 * max(4, channels))
+    if data.startswith((b"#?RADIANCE", b"#?RGBE")):
+        line = data[data.index(b"\n\n") + 2:][:64].split(b"\n")[0].split()
+        if len(line) != 4 or line[0] not in {b"-Y", b"+Y"} or line[2] not in {b"+X", b"-X"}:
+            raise ValueError("no size")
+        return size(int(line[3]), int(line[1]), 16)
+    raise ValueError("unknown kind")
 
 
 class SemanticStore:
@@ -926,6 +1018,8 @@ class SemanticStore:
             raise SemanticError("Conflict", "Image is already packed")
         if image.is_dirty:
             raise SemanticError("Conflict", "Image has painted changes that its file does not have")
+        if image.filepath.startswith("//") and not self.bpy.data.filepath:
+            raise SemanticError("Conflict", "The Image file is relative to the document; save the document first")
         try:
             # Compared as text: the checks below follow no links, and neither does this.
             relative = Path(os.path.normpath(self.bpy.path.abspath(image.filepath))).relative_to(self.workspace)
@@ -946,6 +1040,13 @@ class SemanticStore:
             raise SemanticError("BackendFailed", "Image file could not be read") from error
         if not data or len(data) > MAX_PACKED_IMAGE:
             raise SemanticError("ResourceExhausted", "Image file is empty or too large to pack")
+        # A small file can declare a picture that is too large for any Blender to hold.
+        try:
+            decoded = _decoded_size(data)
+        except (struct.error, ValueError, IndexError) as error:
+            raise SemanticError("Unsupported", "Image file is damaged or of a kind that cannot be packed") from error
+        if decoded > MAX_DECODED_IMAGE:
+            raise SemanticError("ResourceExhausted", "Image has too many pixels to pack")
         # Blender gets the bytes read here, so it does not open the path a second time.
         image.pack(data=data, data_len=len(data))
         image.reload()
