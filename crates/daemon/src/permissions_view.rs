@@ -8,10 +8,11 @@ use crate::project_card::{REMEMBER, shown, shown_folder};
 use semwright_core::Broker;
 use semwright_core::project_policy::{SeenApp, app_label};
 use semwright_policy::{
-    AppAccess, Change, Effect, Guarantee, INTEGRATED_NOTICE, Loaded, Never, ProjectPolicy, Rule,
-    RuleState, Setting,
+    AppAccess, Change, Effect, INTEGRATED_NOTICE, Loaded, Never, ProjectPolicy, Rule, RuleState,
+    Setting,
 };
 use semwright_types::{Error, Result};
+use std::collections::BTreeSet;
 
 /// A rule unused for this long is flagged for review.
 pub const REVIEW_AFTER_DAYS: u64 = 30;
@@ -127,9 +128,28 @@ pub enum RowKey {
 /// How a line is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
+    /// The project's name, with the buttons that change project.
+    Title,
     Heading,
     Text,
     Note,
+    /// One permission or rule: its text at the left, its buttons at the right.
+    Row,
+    /// In the bar that stays at the bottom: what happened, or what is not saved yet.
+    Bar,
+    BarNote,
+}
+
+/// How a line's buttons are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    Buttons,
+    /// The first button is the usual one.
+    Primary,
+    /// One of these is current.
+    Choices,
+    /// On when its only button is selected.
+    Switch,
 }
 
 /// A button on a line. `selected` marks the row's current setting.
@@ -144,6 +164,9 @@ pub struct Button {
 pub struct Line {
     pub text: String,
     pub kind: LineKind,
+    /// Smaller text under a row's.
+    pub detail: String,
+    pub press: Press,
     pub buttons: Vec<Button>,
 }
 
@@ -172,6 +195,9 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Screen {
     pub title: String,
+    /// Tells one page from another. A surface shows a new page from its top, and its buttons
+    /// wait until it could be read.
+    pub page: String,
     pub lines: Vec<Line>,
 }
 
@@ -181,13 +207,26 @@ impl Screen {
     }
 }
 
-fn line(kind: LineKind, text: impl Into<String>) -> Line {
+pub(crate) fn line(kind: LineKind, text: impl Into<String>) -> Line {
     Line {
         text: text.into(),
         kind,
+        detail: String::new(),
+        press: Press::Buttons,
         buttons: Vec::new(),
     }
 }
+
+fn buttons(kind: LineKind, text: impl Into<String>, press: Press, buttons: Vec<Button>) -> Line {
+    Line {
+        press,
+        buttons,
+        ..line(kind, text)
+    }
+}
+
+/// The title bar's text, on every page.
+pub(crate) const TITLE: &str = "Semwright permissions";
 
 fn button(label: &str, action: Action) -> Button {
     Button {
@@ -205,8 +244,9 @@ fn setting_label(setting: Setting) -> &'static str {
     }
 }
 
-/// Rows in display order, grouped.
-const GROUPS: [(&str, &[Effect]); 5] = [
+/// Rows in display order, grouped. The last group is [`Guarantee::VisualInteraction`], which
+/// [`SCREEN_NOTE`] says in the window's words.
+const GROUPS: [(&str, &[Effect]); 4] = [
     (
         "Files",
         &[
@@ -217,15 +257,15 @@ const GROUPS: [(&str, &[Effect]); 5] = [
             Effect::OutsideProject,
         ],
     ),
-    ("Output", &[Effect::Render, Effect::Export]),
-    ("Screen", &[Effect::HandOverImage]),
+    ("Render and export", &[Effect::Render, Effect::Export]),
     (
-        "Code, publishing and extensions",
+        "Code and publishing",
         &[Effect::RunCode, Effect::Publish, Effect::Install],
     ),
     (
-        "Sharing the desktop with you",
+        SCREEN,
         &[
+            Effect::HandOverImage,
             Effect::Clipboard,
             Effect::TakeFocus,
             Effect::PointerInput,
@@ -234,41 +274,38 @@ const GROUPS: [(&str, &[Effect]); 5] = [
     ),
 ];
 
+const SCREEN: &str = "Screen, mouse and keyboard";
+const SCREEN_NOTE: &str =
+    "Semwright controls which window these reach, but knows little about what they do there.";
+
 fn effect_text(effect: Effect) -> &'static str {
     match effect {
-        Effect::CreateFile => "Create new files in the project",
-        Effect::ModifyFile => "Change existing files",
-        Effect::OverwriteFile => "Overwrite files",
+        Effect::CreateFile => "Create files",
+        Effect::ModifyFile => "Change files",
+        Effect::OverwriteFile => "Replace files",
         Effect::DeleteFile => "Delete files",
-        Effect::OutsideProject => "Reach outside the project folder",
+        Effect::OutsideProject => "Use files outside this project",
         Effect::Render => "Render",
         Effect::Export => "Export",
-        Effect::HandOverImage => "Hand a screen image to the agent",
+        Effect::HandOverImage => "Send screenshots to the agent",
         Effect::RunCode => "Run code",
         Effect::Publish => "Publish",
         Effect::Install => "Install extensions",
         Effect::Clipboard => "Use the clipboard",
-        Effect::TakeFocus => "Bring a window to the front",
-        Effect::PointerInput => "Move the pointer and click",
+        Effect::TakeFocus => "Bring windows to the front",
+        Effect::PointerInput => "Move and click the mouse",
         Effect::KeyboardInput => "Type on the keyboard",
     }
 }
 
-/// The guarantee a row can back. Rows about the screen and desktop input are visual
-/// interaction; the rest are decided on typed operations.
-pub fn row_guarantee(key: &RowKey) -> Guarantee {
+/// What a row is about, as the window says it.
+fn row_text(key: &RowKey) -> String {
     match key {
-        RowKey::Effect(
-            Effect::HandOverImage
-            | Effect::Clipboard
-            | Effect::TakeFocus
-            | Effect::PointerInput
-            | Effect::KeyboardInput,
-        ) => Guarantee::VisualInteraction,
-        RowKey::Look(Some(app)) | RowKey::Edit(Some(app)) if is_program(app) => {
-            Guarantee::VisualInteraction
-        }
-        _ => Guarantee::TypedOperation,
+        RowKey::Look(None) => "Look at other apps".into(),
+        RowKey::Edit(None) => "Make changes in other apps".into(),
+        RowKey::Look(Some(app)) => format!("Look at {}", app_name(app)),
+        RowKey::Edit(Some(app)) => format!("Make changes in {}", app_name(app)),
+        RowKey::Effect(effect) => effect_text(*effect).into(),
     }
 }
 
@@ -383,25 +420,21 @@ pub fn remove_program(policy: &mut ProjectPolicy, app: &str) -> Result<()> {
     policy.validate()
 }
 
-fn row(policy: &ProjectPolicy, key: RowKey, text: &str) -> Line {
+fn row(policy: &ProjectPolicy, key: RowKey) -> Line {
     let current = setting_of(policy, &key);
-    let guarantee = row_guarantee(&key);
     let mut choices = vec![Setting::Ask, Setting::Deny];
     if allows_allow(&key) {
         choices.insert(0, Setting::Allow);
     }
-    Line {
-        text: format!("{text}  ·  {}", guarantee.label()),
-        kind: LineKind::Text,
-        buttons: choices
-            .into_iter()
-            .map(|setting| Button {
-                label: setting_label(setting).into(),
-                selected: setting == current,
-                action: Action::Set(key.clone(), setting),
-            })
-            .collect(),
-    }
+    let choices = choices
+        .into_iter()
+        .map(|setting| Button {
+            label: setting_label(setting).into(),
+            selected: setting == current,
+            action: Action::Set(key.clone(), setting),
+        })
+        .collect();
+    buttons(LineKind::Row, row_text(&key), Press::Choices, choices)
 }
 
 fn ago(now: u64, then: u64) -> String {
@@ -420,64 +453,65 @@ pub fn needs_review(rule: &Rule, now: u64) -> bool {
     now.saturating_sub(since) >= REVIEW_AFTER_DAYS * DAY
 }
 
-fn rule_lines(rule: &Rule, now: u64) -> Vec<Line> {
-    let state = match rule.state {
-        RuleState::Active => "Active",
-        RuleState::Suspended => "Suspended",
-        RuleState::Review => "Review",
+fn rule_line(rule: &Rule, now: u64) -> Line {
+    let mut detail = match rule.last_used {
+        Some(last) if rule.uses == 1 => format!("Used once, {}.", ago(now, last)),
+        Some(last) => format!("Used {} times, last {}.", rule.uses, ago(now, last)),
+        None => "Never used.".into(),
     };
-    let used = match rule.last_used {
-        Some(last) => format!("used {} times, last {}", rule.uses, ago(now, last)),
-        None => "never used".into(),
-    };
-    let mut meta = format!("{state} · {used} · {}", Guarantee::TypedOperation.label());
+    match rule.state {
+        RuleState::Active => {}
+        RuleState::Suspended => detail.insert_str(0, "Suspended. "),
+        RuleState::Review => detail.insert_str(0, "Stopped. "),
+    }
     if let Some(reason) = &rule.stopped_because {
-        meta.push_str(&format!(" · {}", shown(reason)));
+        detail.push_str(&format!(" {}.", shown(reason.trim_end_matches('.'))));
     }
     if rule.state == RuleState::Active && needs_review(rule, now) {
-        meta.push_str(&format!(
-            " · unused for {REVIEW_AFTER_DAYS} days, review it"
-        ));
+        detail.push_str(" Do you still need it?");
     }
-    let mut buttons = Vec::new();
+    let mut actions = Vec::new();
     match rule.state {
-        RuleState::Active => buttons.push(button("Suspend", Action::Suspend(rule.id.clone()))),
-        RuleState::Suspended => buttons.push(button("Resume", Action::Resume(rule.id.clone()))),
+        RuleState::Active => actions.push(button("Suspend", Action::Suspend(rule.id.clone()))),
+        RuleState::Suspended => actions.push(button("Resume", Action::Resume(rule.id.clone()))),
         // It is written for the earlier version of the integration, so it cannot work again.
-        RuleState::Review => meta.push_str(&format!(
-            ". To allow this again, choose \"{REMEMBER}\" the next time Semwright asks, and revoke this rule"
+        RuleState::Review => detail.push_str(&format!(
+            " To allow this again, choose \"{REMEMBER}\" the next time Semwright asks, and revoke this rule."
         )),
     }
-    buttons.push(button("Revoke", Action::Revoke(rule.id.clone())));
-    vec![
-        Line {
-            text: shown(&rule.describe()),
-            kind: LineKind::Text,
-            buttons,
-        },
-        line(LineKind::Note, meta),
-    ]
+    actions.push(button("Revoke", Action::Revoke(rule.id.clone())));
+    Line {
+        detail,
+        ..buttons(
+            LineKind::Row,
+            shown(&rule.describe()),
+            Press::Buttons,
+            actions,
+        )
+    }
 }
 
-/// The short summary shown when the window opens.
-pub fn summary(policy: &ProjectPolicy, now: u64) -> String {
-    let active = policy
-        .rules
-        .iter()
-        .filter(|rule| rule.state == RuleState::Active);
-    let in_use = active
-        .clone()
-        .filter(|rule| !needs_review(rule, now))
-        .count();
-    let unused = active.filter(|rule| needs_review(rule, now)).count();
-    let changed = policy
-        .rules
-        .iter()
-        .filter(|rule| rule.state == RuleState::Review)
-        .count();
-    format!(
-        "{in_use} rules in use, {unused} unused for {REVIEW_AFTER_DAYS} days, {changed} waiting for review after an integration changed."
-    )
+/// How the remembered rules are doing, leaving out what there is none of.
+fn summary(policy: &ProjectPolicy, now: u64) -> String {
+    let count = |wanted: &dyn Fn(&Rule) -> bool| policy.rules.iter().filter(|r| wanted(r)).count();
+    let active = |rule: &Rule| rule.state == RuleState::Active;
+    [
+        (count(&|r| active(r) && !needs_review(r, now)), "in use"),
+        (
+            count(&|r| active(r) && needs_review(r, now)),
+            "not used for 30 days",
+        ),
+        (count(&|r| r.state == RuleState::Suspended), "suspended"),
+        (
+            count(&|r| r.state == RuleState::Review),
+            "stopped by an update",
+        ),
+    ]
+    .iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// The window's state between presses: which project is shown and unsaved row edits.
@@ -489,7 +523,7 @@ pub struct Editor {
     pub draft: Option<(ProjectPolicy, ProjectPolicy)>,
     /// The project as the window shows it now. A press decides about this and nothing newer.
     pub seen: Option<Loaded>,
-    /// The result of the last action, shown at the top.
+    /// The result of the last action, shown in the bar at the bottom.
     pub message: Option<String>,
 }
 
@@ -508,86 +542,80 @@ impl Editor {
             self.index = self.projects.len().saturating_sub(1);
         }
         let mut lines = Vec::new();
-        if let Some(message) = &self.message {
-            lines.push(line(LineKind::Note, shown(message)));
-        }
+        let mut bar: Vec<Line> = self
+            .message
+            .iter()
+            .map(|message| line(LineKind::Bar, shown(message)))
+            .collect();
         let Some(project) = self.project().map(str::to_string) else {
             lines.push(line(
                 LineKind::Text,
                 "No project has permissions yet. Semwright asks how to start the first time an agent works in a project.",
             ));
             lines.push(line(LineKind::Note, INTEGRATED_NOTICE));
+            lines.append(&mut bar);
             return Screen {
-                title: "Semwright permissions".into(),
+                title: TITLE.into(),
+                page: String::new(),
                 lines,
             };
         };
-        let mut switcher = line(
-            LineKind::Note,
-            format!("Project {} of {}", self.index + 1, self.projects.len()),
-        );
-        if self.projects.len() > 1 {
-            switcher.buttons = vec![
-                button("Previous", Action::PreviousProject),
-                button("Next", Action::NextProject),
-            ];
-        }
-        lines.push(switcher);
         self.seen = None;
         let loaded = match backend.load(&project) {
             Ok(loaded) => loaded,
             Err(error) => {
+                lines.extend(self.title_lines(&project, None));
                 lines.push(line(
                     LineKind::Text,
                     format!(
-                        "The policy of {project} cannot be read: {}",
+                        "These permissions cannot be read: {}",
                         shown(&error.to_string())
                     ),
                 ));
+                lines.append(&mut bar);
                 return Screen {
-                    title: format!("Semwright permissions: {project}"),
+                    title: TITLE.into(),
+                    page: project,
                     lines,
                 };
             }
         };
-        if let Some(problem) = backend.working_problem(&project) {
-            lines.push(line(
+        self.seen = Some(loaded.clone());
+        let ignored = backend.working_problem(&project).map(|problem| {
+            line(
                 LineKind::Note,
                 format!("The edited policy file is ignored: {}", shown(&problem)),
-            ));
-        }
-        self.seen = Some(loaded.clone());
-        let title;
+            )
+        });
+        let mut page = project.clone();
         match loaded {
             Loaded::Missing => {
-                title = format!("Semwright permissions: {project}");
-                lines.push(line(LineKind::Text, "This project has no policy."));
+                lines.extend(self.title_lines(&project, None));
+                lines.extend(ignored);
+                lines.push(line(LineKind::Text, "This project has no permissions yet."));
             }
             Loaded::Pending {
                 active,
                 proposed,
                 changes,
             } => {
-                title = format!("Semwright permissions: {}", shown(&proposed.name));
+                page.push_str(" pending");
+                lines.extend(self.title_lines(&shown(&proposed.name), Some(&proposed)));
+                lines.extend(ignored);
                 lines.push(line(LineKind::Heading, "Changes waiting for you"));
-                lines.push(line(
-                    LineKind::Text,
-                    "These changes add authority. Nothing changes until you confirm them.",
-                ));
+                lines.push(line(LineKind::Note, "Nothing changes until you confirm."));
                 lines.extend(change_lines(&changes));
-                let mut decide = line(LineKind::Text, "");
-                decide.buttons = vec![button("Confirm changes", Action::ConfirmPending)];
+                let mut decide = vec![button("Confirm changes", Action::ConfirmPending)];
                 if active.is_some() {
-                    decide
-                        .buttons
-                        .push(button("Keep current policy", Action::KeepCurrent));
+                    decide.push(button("Keep current", Action::KeepCurrent));
                 }
-                lines.push(decide);
-                lines.push(line(LineKind::Heading, "Proposed policy"));
+                lines.push(buttons(LineKind::Text, "", Press::Primary, decide));
+                lines.push(line(LineKind::Heading, "With these changes"));
                 lines.extend(policy_lines(&proposed, now, false, &[]));
             }
             Loaded::Confirmed(confirmed) => {
-                title = format!("Semwright permissions: {}", shown(&confirmed.name));
+                lines.extend(self.title_lines(&shown(&confirmed.name), Some(&confirmed)));
+                lines.extend(ignored);
                 let edited = match &self.draft {
                     Some((base, draft)) if base.digest().ok() == confirmed.digest().ok() => {
                         draft.clone()
@@ -600,32 +628,48 @@ impl Editor {
                 if let Some(reason) = &confirmed.held {
                     lines.push(line(
                         LineKind::Heading,
-                        format!(
-                            "On hold: {}. Every operation asks until you confirm the policy again.",
-                            shown(reason)
-                        ),
+                        format!("On hold: {}", shown(reason)),
                     ));
-                    let mut again = line(LineKind::Text, "");
-                    again.buttons = vec![button("Confirm again", Action::Save)];
-                    lines.push(again);
+                    lines.push(buttons(
+                        LineKind::Text,
+                        "Every operation asks until you confirm these permissions again.",
+                        Press::Primary,
+                        vec![button("Confirm again", Action::Save)],
+                    ));
                 }
                 if self.draft.is_some() {
-                    lines.push(line(LineKind::Heading, "Unsaved changes"));
-                    lines.extend(change_lines(&confirmed.changes_to(&edited)));
-                    lines.extend(unchanged_rows(&confirmed, &edited));
-                    let mut save = line(LineKind::Text, "");
-                    save.buttons = vec![
-                        button("Save changes", Action::Save),
-                        button("Discard", Action::Discard),
-                    ];
-                    lines.push(save);
+                    bar.extend(unsaved_lines(&confirmed, &edited));
                 }
                 lines.extend(policy_lines(&edited, now, true, &backend.seen_apps()));
             }
         }
         lines.push(line(LineKind::Heading, "Outside Semwright"));
         lines.push(line(LineKind::Note, INTEGRATED_NOTICE));
-        Screen { title, lines }
+        lines.append(&mut bar);
+        Screen {
+            title: TITLE.into(),
+            page,
+            lines,
+        }
+    }
+
+    /// The project's name, its folder, and the way to the other projects.
+    fn title_lines(&self, name: &str, policy: Option<&ProjectPolicy>) -> Vec<Line> {
+        let mut lines = vec![line(LineKind::Title, name)];
+        if let Some(policy) = policy {
+            lines.push(line(LineKind::Note, shown_folder(&policy.root)));
+        }
+        if self.projects.len() > 1 {
+            lines[0].buttons = vec![
+                button("Previous", Action::PreviousProject),
+                button("Next", Action::NextProject),
+            ];
+            lines.push(line(
+                LineKind::Note,
+                format!("Project {} of {}", self.index + 1, self.projects.len()),
+            ));
+        }
+        lines
     }
 
     /// Apply the action behind a real click. Returns the screen to show next.
@@ -774,39 +818,107 @@ fn changed() -> Error {
 fn change_lines(changes: &[Change]) -> Vec<Line> {
     changes
         .iter()
-        .map(|change| {
-            line(
-                LineKind::Text,
-                if change.widens {
-                    format!("Adds authority: {}", shown(&change.text))
-                } else {
-                    shown(&change.text)
-                },
-            )
+        .map(|change| Line {
+            detail: if change.widens {
+                "Allows more than now".into()
+            } else {
+                String::new()
+            },
+            ..line(LineKind::Row, shown(&change.text))
         })
         .collect()
 }
 
-/// Applications whose rows were added or removed without changing what is allowed, which the
-/// list of changes leaves out. Without these lines the owner would save something unsaid.
-fn unchanged_rows(confirmed: &ProjectPolicy, edited: &ProjectPolicy) -> Vec<Line> {
-    let mut lines = Vec::new();
-    let mut compare = |from: &ProjectPolicy, to: &ProjectPolicy, what: &str| {
-        for (app, access) in &to.apps {
-            let other = &from.other_apps;
-            if !from.apps.contains_key(app)
-                && (access.look, access.edit) == (other.look, other.edit)
-            {
-                lines.push(line(
-                    LineKind::Text,
-                    format!("{}: {what}; what it allows stays the same", app_name(app)),
-                ));
-            }
-        }
+/// How many unsaved changes the bar names. The rows above show all of them.
+const NAMED_CHANGES: usize = 3;
+
+/// The bar while something is not saved: how much, what, and the two ways out.
+fn unsaved_lines(confirmed: &ProjectPolicy, edited: &ProjectPolicy) -> Vec<Line> {
+    let edits = edits(confirmed, edited);
+    let count = match edits.len() {
+        1 => "1 change not saved".to_string(),
+        count => format!("{count} changes not saved"),
     };
-    compare(confirmed, edited, "gets its own rows");
-    compare(edited, confirmed, "loses its own rows");
+    let mut lines = vec![buttons(
+        LineKind::Bar,
+        count,
+        Press::Primary,
+        vec![
+            button("Save", Action::Save),
+            button("Discard", Action::Discard),
+        ],
+    )];
+    let left_out = edits.len().saturating_sub(NAMED_CHANGES);
+    lines.extend(
+        edits
+            .into_iter()
+            .take(NAMED_CHANGES)
+            .map(|edit| line(LineKind::BarNote, edit)),
+    );
+    if left_out > 0 {
+        lines.push(line(LineKind::BarNote, format!("And {left_out} more")));
+    }
     lines
+}
+
+/// What the owner changed in this window, in the words of its rows. Only what the window can
+/// edit: anything else never gets into a draft.
+fn edits(confirmed: &ProjectPolicy, edited: &ProjectPolicy) -> Vec<String> {
+    let mut found = Vec::new();
+    let apps: BTreeSet<&String> = confirmed.apps.keys().chain(edited.apps.keys()).collect();
+    for app in apps {
+        // Said even when it changes nothing that is allowed, or the owner would save
+        // something unsaid.
+        match (
+            confirmed.apps.contains_key(app),
+            edited.apps.contains_key(app),
+        ) {
+            (false, true) => found.push(format!("{}: gets its own choices", app_name(app))),
+            (true, false) => found.push(format!(
+                "{}: follows the choices for other apps",
+                app_name(app)
+            )),
+            _ => {}
+        }
+    }
+    let rows = edited
+        .apps
+        .keys()
+        .chain(confirmed.apps.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .flat_map(|app| {
+            [
+                RowKey::Look(Some(app.clone())),
+                RowKey::Edit(Some(app.clone())),
+            ]
+        })
+        .chain([RowKey::Look(None), RowKey::Edit(None)])
+        .chain(
+            GROUPS
+                .iter()
+                .flat_map(|(_, effects)| effects.iter().map(|effect| RowKey::Effect(*effect))),
+        );
+    for key in rows {
+        let (old, new) = (setting_of(confirmed, &key), setting_of(edited, &key));
+        if old != new {
+            found.push(format!(
+                "{}: {} instead of {}",
+                row_text(&key),
+                setting_label(new),
+                setting_label(old)
+            ));
+        }
+    }
+    for never in confirmed.never.symmetric_difference(&edited.never) {
+        let state = if edited.never.contains(never) {
+            "on"
+        } else {
+            "off"
+        };
+        found.push(format!("{}: {state}", never_text(never)));
+    }
+    found
 }
 
 /// The negative rules Semwright can enforce, always offered, in this order.
@@ -835,57 +947,15 @@ pub fn never_text(never: &Never) -> String {
     }
 }
 
-/// What a negative rule can promise: the same as the row about the same thing.
-fn never_guarantee(never: &Never) -> Guarantee {
-    match never {
-        Never::Clipboard => row_guarantee(&RowKey::Effect(Effect::Clipboard)),
-        Never::App(app) => row_guarantee(&RowKey::Edit(Some(app.clone()))),
-        Never::Command(command)
-            if [
-                "ui.",
-                "input.",
-                "pointer.",
-                "screen.",
-                "clipboard.",
-                "window.",
-            ]
-            .iter()
-            .any(|family| command.starts_with(family)) =>
-        {
-            Guarantee::VisualInteraction
-        }
-        Never::Delete
-        | Never::Overwrite
-        | Never::OutsideProject
-        | Never::Publish
-        | Never::RunCode
-        | Never::Install
-        | Never::Command(_) => Guarantee::TypedOperation,
-    }
-}
-
 fn never_line(policy: &ProjectPolicy, never: Never) -> Line {
     let on = policy.never.contains(&never);
-    Line {
-        text: format!(
-            "{}  ·  {}",
-            never_text(&never),
-            never_guarantee(&never).label()
-        ),
-        kind: LineKind::Text,
-        buttons: vec![
-            Button {
-                label: "On".into(),
-                selected: on,
-                action: Action::SetNever(never.clone(), true),
-            },
-            Button {
-                label: "Off".into(),
-                selected: !on,
-                action: Action::SetNever(never, false),
-            },
-        ],
-    }
+    let text = never_text(&never);
+    let switch = Button {
+        label: if on { "On" } else { "Off" }.into(),
+        selected: on,
+        action: Action::SetNever(never, !on),
+    };
+    buttons(LineKind::Row, text, Press::Switch, vec![switch])
 }
 
 /// Rows for programs without a driver, then the programs operations touched that have no row
@@ -899,41 +969,36 @@ fn program_lines(policy: &ProjectPolicy, seen: &[SeenApp]) -> Vec<Line> {
     if programs.is_empty() && unlisted.is_empty() {
         return Vec::new();
     }
+    let program = |name: String, app: &str, label: &str, action: Action| Line {
+        detail: program_path(app),
+        ..buttons(
+            LineKind::Row,
+            name,
+            Press::Buttons,
+            vec![button(label, action)],
+        )
+    };
     let mut lines = vec![
         line(LineKind::Heading, "Programs without a driver"),
         line(
             LineKind::Note,
-            "Semwright sees these through their windows and UI elements. Changes in them are typed or clicked like a person would, so they always ask or are denied.",
+            "Semwright clicks and types in these like a person, so a change always asks or is denied.",
         ),
     ];
     for app in programs {
-        let name = app_name(app);
-        let mut title = line(LineKind::Text, format!("{name}  ({})", program_path(app)));
-        title.buttons = vec![button("Remove rows", Action::RemoveProgram(app.clone()))];
-        lines.push(title);
-        lines.push(row(
-            policy,
-            RowKey::Look(Some(app.clone())),
-            &format!("{name}: look"),
-        ));
-        lines.push(row(
-            policy,
-            RowKey::Edit(Some(app.clone())),
-            &format!("{name}: change"),
-        ));
+        let remove = Action::RemoveProgram(app.clone());
+        lines.push(program(app_name(app), app, "Remove", remove));
+        lines.push(row(policy, RowKey::Look(Some(app.clone()))));
+        lines.push(row(policy, RowKey::Edit(Some(app.clone()))));
     }
     if !unlisted.is_empty() {
         lines.push(line(
             LineKind::Note,
-            "Used since Semwright started, now under \"Other applications\":",
+            "Used since Semwright started. These follow the choices for other apps.",
         ));
         for seen in unlisted {
-            let mut entry = line(
-                LineKind::Text,
-                format!("{}  ({})", shown(&seen.label), program_path(&seen.app)),
-            );
-            entry.buttons = vec![button("Add rows", Action::AddProgram(seen.app.clone()))];
-            lines.push(entry);
+            let add = Action::AddProgram(seen.app.clone());
+            lines.push(program(shown(&seen.label), &seen.app, "Add", add));
         }
     }
     lines
@@ -948,14 +1013,14 @@ fn program_path(app: &str) -> String {
     )
 }
 
-/// The "Never" section: fixed choices, one per listed application, then any other negative
-/// rule the policy file holds (which can only be turned off here).
+/// The negative rules: fixed choices, one per listed application, then any other rule the
+/// policy file holds (which can only be turned off here).
 fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
     let mut lines = vec![
-        line(LineKind::Heading, "Never"),
+        line(LineKind::Heading, "Always blocked"),
         line(
             LineKind::Note,
-            "A rule here wins over every row, remembered rule, permission and approval. It applies to commands whose effect Semwright knows: clicks and typing in an application follow the rows above, unless a rule says never to use that program.",
+            "These win over every choice above. They don't recognise the same thing done with clicks and typing.",
         ),
     ];
     for never in NEVER_CHOICES {
@@ -971,65 +1036,56 @@ fn never_lines(policy: &ProjectPolicy) -> Vec<Line> {
             lines.push(never_line(policy, never.clone()));
         }
     }
-    lines.push(line(LineKind::Note, INTEGRATED_NOTICE));
     lines
 }
 
 fn policy_lines(policy: &ProjectPolicy, now: u64, editable: bool, seen: &[SeenApp]) -> Vec<Line> {
-    let mut lines = vec![
-        line(
-            LineKind::Note,
-            format!("Folder: {}", shown_folder(&policy.root)),
-        ),
-        line(LineKind::Note, summary(policy, now)),
-        line(LineKind::Heading, "Applications"),
-    ];
+    let mut lines = vec![line(LineKind::Heading, "Apps")];
     for app in policy.apps.keys().filter(|app| !is_program(app)) {
-        lines.push(row(
-            policy,
-            RowKey::Look(Some(app.clone())),
-            &format!("{}: look", shown(app)),
-        ));
-        lines.push(row(
-            policy,
-            RowKey::Edit(Some(app.clone())),
-            &format!("{}: change", shown(app)),
-        ));
+        lines.push(row(policy, RowKey::Look(Some(app.clone()))));
+        lines.push(row(policy, RowKey::Edit(Some(app.clone()))));
     }
+    lines.push(row(policy, RowKey::Look(None)));
+    lines.push(row(policy, RowKey::Edit(None)));
     lines.extend(program_lines(policy, seen));
-    lines.push(row(policy, RowKey::Look(None), "Other applications: look"));
-    lines.push(row(
-        policy,
-        RowKey::Edit(None),
-        "Other applications: change",
-    ));
     for (heading, effects) in GROUPS {
         lines.push(line(LineKind::Heading, heading));
+        if heading == SCREEN {
+            lines.push(line(LineKind::Note, SCREEN_NOTE));
+        }
         for effect in effects {
-            lines.push(row(policy, RowKey::Effect(*effect), effect_text(*effect)));
+            lines.push(row(policy, RowKey::Effect(*effect)));
         }
     }
-    lines.push(line(
-        LineKind::Note,
-        "Deleting, running code, publishing and installing can only ask or be denied.",
-    ));
     lines.extend(never_lines(policy));
     lines.push(line(LineKind::Heading, "Remembered rules"));
-    if policy.rules.is_empty() {
-        lines.push(line(
-            LineKind::Note,
-            "None yet. Choose \"Remember for this project\" on an approval to add one.",
-        ));
-    }
+    lines.push(line(
+        LineKind::Note,
+        if policy.rules.is_empty() {
+            format!("None yet. Choose \"{REMEMBER}\" when Semwright asks to add one.")
+        } else {
+            summary(policy, now)
+        },
+    ));
     for rule in &policy.rules {
-        lines.extend(rule_lines(rule, now));
+        lines.push(rule_line(rule, now));
     }
     if !editable {
-        for line in &mut lines {
-            line.buttons.clear();
-        }
+        lines.iter_mut().for_each(read_only);
     }
     lines
+}
+
+/// Say a row's current setting instead of offering its choices.
+fn read_only(line: &mut Line) {
+    if matches!(line.press, Press::Choices | Press::Switch)
+        && let Some(current) = line.buttons.iter().find(|b| b.selected)
+    {
+        line.detail = current.label.clone();
+    } else if line.press == Press::Switch {
+        line.detail = "Off".into();
+    }
+    line.buttons.clear();
 }
 
 #[cfg(test)]
@@ -1037,7 +1093,6 @@ pub(crate) mod tests {
     use super::*;
     use semwright_policy::{ProjectRequest, ProjectStore};
     use semwright_types::Risk;
-    use std::collections::BTreeSet;
     use std::sync::Mutex;
 
     /// A backend over a real store, without a broker.
@@ -1177,7 +1232,7 @@ pub(crate) mod tests {
         let dir = private_dir();
         let backend = backend(&dir);
         let screen = Editor::default().screen(&backend, NOW);
-        let (index, rule) = find(&screen, "driver.blender.export.gltf");
+        let (_, rule) = find(&screen, "driver.blender.export.gltf");
         assert_eq!(
             rule.buttons
                 .iter()
@@ -1185,18 +1240,67 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             vec!["Suspend", "Revoke"]
         );
-        let meta = &screen.lines[index + 1].text;
-        assert!(meta.contains("Active"));
-        assert!(meta.contains("used 3 times, last 35 days ago"));
-        assert!(meta.contains("Typed operation"));
-        assert!(meta.contains("review it"));
-        assert!(
-            find(&screen, "rules in use")
-                .1
-                .text
-                .starts_with("0 rules in use, 1 unused")
+        assert_eq!(
+            rule.detail,
+            "Used 3 times, last 35 days ago. Do you still need it?"
         );
+        find(&screen, "1 not used for 30 days");
         assert!(find(&screen, "can still").1.kind == LineKind::Note);
+    }
+
+    #[test]
+    fn the_window_has_no_dot_separators_and_no_technical_labels() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let mut editor = Editor::default();
+        editor.screen(&backend, NOW);
+        let edit = Action::Set(RowKey::Effect(Effect::ModifyFile), Setting::Allow);
+        let screen = editor.press(&backend, &edit, NOW);
+        for line in &screen.lines {
+            for text in [&line.text, &line.detail] {
+                assert!(!text.contains(['\u{b7}', '\u{2022}']), "{text}");
+                assert!(!text.contains("Typed operation"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_names_every_kind_of_edit() {
+        let dir = private_dir();
+        let backend = backend(&dir);
+        let saved = backend.confirmed("robot").unwrap();
+        let mut draft = saved.clone();
+        assert!(edits(&saved, &draft).is_empty());
+        let mut keys = vec![
+            RowKey::Look(None),
+            RowKey::Edit(None),
+            RowKey::Look(Some("blender".into())),
+            RowKey::Edit(Some("blender".into())),
+        ];
+        keys.extend(
+            GROUPS
+                .iter()
+                .flat_map(|(_, effects)| effects.iter().map(|effect| RowKey::Effect(*effect))),
+        );
+        for key in &keys {
+            let other = match setting_of(&saved, key) {
+                Setting::Deny => Setting::Ask,
+                _ => Setting::Deny,
+            };
+            set_row(&mut draft, key, other).unwrap();
+        }
+        draft.never.extend(NEVER_CHOICES);
+        // Every row and rule the window offers is said, as many as the policy counts.
+        let said = edits(&saved, &draft);
+        assert_eq!(said.len(), keys.len() + NEVER_CHOICES.len());
+        assert_eq!(said.len(), saved.changes_to(&draft).len());
+        let bar = unsaved_lines(&saved, &draft);
+        assert_eq!(bar[0].text, format!("{} changes not saved", said.len()));
+        assert_eq!(bar.len(), 2 + NAMED_CHANGES);
+        assert_eq!(
+            bar.last().unwrap().text,
+            format!("And {} more", said.len() - NAMED_CHANGES)
+        );
     }
 
     const NOTEPAD: &str = r"exe:c:\windows\system32\notepad.exe";
@@ -1216,8 +1320,9 @@ pub(crate) mod tests {
         });
         let mut editor = Editor::default();
         let screen = editor.screen(&backend, NOW);
-        let (index, offer) = find(&screen, "notepad.exe  (c:\\windows\\system32\\notepad.exe)");
-        assert_eq!(buttons(offer), ["Add rows"]);
+        let (index, offer) = find(&screen, "notepad.exe");
+        assert_eq!(offer.detail, "c:\\windows\\system32\\notepad.exe");
+        assert_eq!(buttons(offer), ["Add"]);
         assert!(find(&screen, "Programs without a driver").1.kind == LineKind::Heading);
 
         // Adding drafts Ask for both rows; nothing is saved yet.
@@ -1233,13 +1338,12 @@ pub(crate) mod tests {
                 .apps
                 .contains_key(NOTEPAD)
         );
-        let (_, look) = find(&screen, "notepad.exe: look");
+        let (_, look) = find(&screen, "Look at notepad.exe");
         assert_eq!(buttons(look), ["Allow", "Ask", "Deny"]);
-        assert!(look.text.contains(Guarantee::VisualInteraction.label()));
-        let (_, change) = find(&screen, "notepad.exe: change");
+        let (_, change) = find(&screen, "Make changes in notepad.exe");
         assert_eq!(buttons(change), ["Ask", "Deny"]);
         assert!(change.buttons[0].selected);
-        assert!(find(&screen, "Never use notepad.exe").1.buttons.len() == 2);
+        assert!(find(&screen, "Never use notepad.exe").1.press == Press::Switch);
 
         // Allowing changes is refused even when asked for directly.
         let mut draft = backend.confirmed("robot").unwrap();
@@ -1263,7 +1367,7 @@ pub(crate) mod tests {
             screen
                 .lines
                 .iter()
-                .any(|line| buttons(line).contains(&"Save changes"))
+                .any(|line| buttons(line).contains(&"Save"))
         );
         editor.press(&backend, &Action::Save, NOW);
         let saved = backend.confirmed("robot").unwrap();
@@ -1272,10 +1376,7 @@ pub(crate) mod tests {
 
         // Removing the rows puts the program back under "Other applications" and offers it again.
         let screen = editor.press(&backend, &Action::RemoveProgram(NOTEPAD.into()), NOW);
-        assert_eq!(
-            buttons(find(&screen, "c:\\windows\\system32\\notepad.exe)").1),
-            ["Add rows"]
-        );
+        assert_eq!(buttons(find(&screen, "notepad.exe").1), ["Add"]);
         assert!(remove_program(&mut draft, "blender").is_err());
     }
 
@@ -1287,11 +1388,11 @@ pub(crate) mod tests {
         let screen = editor.screen(&backend, NOW);
         for never in NEVER_CHOICES {
             let (_, row) = find(&screen, &never_text(&never));
-            assert_eq!(row.buttons[1].label, "Off");
-            assert!(row.buttons[1].selected);
+            assert_eq!(buttons(row), ["Off"]);
+            assert!(!row.buttons[0].selected);
         }
         let (index, app) = find(&screen, "Never use blender");
-        assert!(app.buttons[1].selected);
+        assert!(!app.buttons[0].selected);
         let on = screen.action(index, 0).unwrap().clone();
         let screen = editor.press(&backend, &on, NOW);
         assert!(find(&screen, "Never use blender").1.buttons[0].selected);
@@ -1309,7 +1410,7 @@ pub(crate) mod tests {
             .find_map(|(line, item)| {
                 item.buttons
                     .iter()
-                    .position(|b| b.label == "Save changes")
+                    .position(|b| b.label == "Save")
                     .map(|button| (line, button))
             })
             .unwrap();
@@ -1336,8 +1437,8 @@ pub(crate) mod tests {
         let screen = editor.screen(&backend, NOW);
         let (index, row) = find(&screen, "Never run driver.blender.render");
         assert!(row.buttons[0].selected);
-        assert_eq!(row.buttons[1].label, "Off");
-        let off = screen.action(index, 1).unwrap().clone();
+        assert_eq!(buttons(row), ["On"]);
+        let off = screen.action(index, 0).unwrap().clone();
         editor.press(&backend, &off, NOW);
         editor.press(&backend, &Action::Save, NOW);
         let Loaded::Confirmed(saved) = backend.load("robot").unwrap() else {
@@ -1347,24 +1448,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn negative_rules_say_what_they_can_recognise() {
+    fn what_semwright_cannot_know_is_said_where_it_applies() {
         let dir = private_dir();
         let backend = backend(&dir);
         let screen = Editor::default().screen(&backend, NOW);
-        assert!(find(&screen, "clicks and typing").1.kind == LineKind::Note);
-        for (text, guarantee) in [
-            ("Never delete", Guarantee::TypedOperation),
-            ("Never publish", Guarantee::TypedOperation),
-            ("Never use blender", Guarantee::TypedOperation),
-            ("Never use the clipboard", Guarantee::VisualInteraction),
-        ] {
-            let row = find(&screen, text).1;
-            assert_eq!(row.text, format!("{text}  ·  {}", guarantee.label()));
+        for heading in ["Always blocked", SCREEN] {
+            let (index, _) = find(&screen, heading);
+            assert!(screen.lines[index + 1].kind == LineKind::Note);
         }
-        assert_eq!(
-            never_guarantee(&Never::Command("ui.invoke".into())),
-            Guarantee::VisualInteraction
-        );
+        // The rows about the screen and the desktop are the ones under that note, and no others.
+        let visual = [
+            Effect::HandOverImage,
+            Effect::Clipboard,
+            Effect::TakeFocus,
+            Effect::PointerInput,
+            Effect::KeyboardInput,
+        ];
+        for (heading, effects) in GROUPS {
+            for effect in effects {
+                assert_eq!(visual.contains(effect), heading == SCREEN);
+            }
+        }
     }
 
     #[test]
@@ -1374,15 +1478,9 @@ pub(crate) mod tests {
         let screen = Editor::default().screen(&backend, NOW);
         let (_, delete) = find(&screen, "Delete files");
         assert!(delete.buttons.iter().all(|b| b.label != "Allow"));
-        let (_, create) = find(&screen, "Create new files");
+        let (_, create) = find(&screen, "Create files");
         assert_eq!(create.buttons[0].label, "Allow");
         assert!(create.buttons[0].selected);
-        assert!(
-            find(&screen, "Move the pointer")
-                .1
-                .text
-                .contains("Visual interaction")
-        );
         let mut policy = match backend.load("robot").unwrap() {
             Loaded::Confirmed(policy) => *policy,
             _ => unreachable!(),
@@ -1403,7 +1501,7 @@ pub(crate) mod tests {
         let backend = backend(&dir);
         let mut editor = Editor::default();
         let screen = editor.screen(&backend, NOW);
-        let (index, modify) = find(&screen, "Change existing files");
+        let (index, modify) = find(&screen, "Change files");
         let allow = modify
             .buttons
             .iter()
@@ -1412,14 +1510,17 @@ pub(crate) mod tests {
         let action = screen.action(index, allow).unwrap().clone();
         let screen = editor.press(&backend, &action, NOW);
         assert!(backend.calls.lock().unwrap().is_empty());
-        let (save_line, _) = find(&screen, "Unsaved changes");
-        let save = screen.lines[save_line + 1..]
+        let (save_line, _) = find(&screen, "1 change not saved");
+        let save = screen.lines[save_line..]
             .iter()
-            .find_map(|line| line.buttons.iter().find(|b| b.label == "Save changes"))
+            .find_map(|line| line.buttons.iter().find(|b| b.label == "Save"))
             .unwrap()
             .action
             .clone();
-        assert!(screen.lines[save_line + 1].text.contains("Adds authority"));
+        assert_eq!(
+            screen.lines[save_line + 1].text,
+            "Change files: Allow instead of Ask"
+        );
         editor.press(&backend, &save, NOW);
         assert_eq!(*backend.calls.lock().unwrap(), vec!["confirm"]);
         let Loaded::Confirmed(saved) = backend.load("robot").unwrap() else {
@@ -1436,27 +1537,22 @@ pub(crate) mod tests {
         let mut editor = Editor::default();
         editor.screen(&backend, NOW);
         let screen = editor.press(&backend, &Action::AddProgram(paint.clone()), NOW);
-        let (index, _) = find(&screen, "Unsaved changes");
+        let (index, _) = find(&screen, "1 change not saved");
         assert_eq!(
             screen.lines[index + 1].text,
-            "paint.exe: gets its own rows; what it allows stays the same"
+            "paint.exe: gets its own choices"
         );
-        // A row that does change something is in the list of changes instead.
+        // A row that does change something is said too.
         let deny = Action::Set(RowKey::Look(Some(paint.clone())), Setting::Deny);
         let screen = editor.press(&backend, &deny, NOW);
-        assert!(
-            !screen
-                .lines
-                .iter()
-                .any(|l| l.text.contains("its own rows;"))
-        );
-        assert!(screen.lines[index + 1].text.contains("ask becomes deny"));
+        find(&screen, "2 changes not saved");
+        find(&screen, "Look at paint.exe: Deny instead of Ask");
 
         editor.press(&backend, &Action::Discard, NOW);
         editor.press(&backend, &Action::AddProgram(paint.clone()), NOW);
         editor.press(&backend, &Action::Save, NOW);
         let screen = editor.press(&backend, &Action::RemoveProgram(paint), NOW);
-        find(&screen, "paint.exe: loses its own rows");
+        find(&screen, "paint.exe: follows the choices for other apps");
     }
 
     #[test]
@@ -1466,11 +1562,11 @@ pub(crate) mod tests {
         let mut editor = Editor::default();
         editor.screen(&backend, NOW);
         let screen = editor.press(&backend, &Action::Suspend("r1".into()), NOW);
-        let (index, _) = find(&screen, "driver.blender.export.gltf");
-        assert!(screen.lines[index + 1].text.starts_with("Suspended"));
+        let (_, rule) = find(&screen, "driver.blender.export.gltf");
+        assert!(rule.detail.starts_with("Suspended. "));
         let screen = editor.press(&backend, &Action::Resume("r1".into()), NOW);
-        let (index, _) = find(&screen, "driver.blender.export.gltf");
-        assert!(screen.lines[index + 1].text.starts_with("Active"));
+        let (_, rule) = find(&screen, "driver.blender.export.gltf");
+        assert!(rule.detail.starts_with("Used"));
         let screen = editor.press(&backend, &Action::Revoke("r1".into()), NOW);
         assert!(
             !screen
@@ -1494,10 +1590,12 @@ pub(crate) mod tests {
         let screen = editor.screen(&backend, NOW);
         assert_eq!(editor.projects, vec!["film", "robot"]);
         assert!(find(&screen, "Changes waiting for you").1.kind == LineKind::Heading);
-        let (_, create) = find(&screen, "Create new files");
+        let (_, create) = find(&screen, "Create files");
         assert!(create.buttons.is_empty());
+        assert_eq!(create.detail, "Allow");
+        assert_eq!(find(&screen, "Never delete").1.detail, "Off");
         let screen = editor.press(&backend, &Action::ConfirmPending, NOW);
-        assert!(find(&screen, "Confirmed.").1.kind == LineKind::Note);
+        assert!(find(&screen, "Confirmed.").1.kind == LineKind::Bar);
         assert!(matches!(
             backend.load("film").unwrap(),
             Loaded::Confirmed(_)
@@ -1517,7 +1615,7 @@ pub(crate) mod tests {
         proposed.effects.insert(Effect::ModifyFile, Setting::Allow);
         backend.store.propose(&proposed).unwrap();
         let screen = editor.press(&backend, &Action::ConfirmPending, NOW);
-        assert!(find(&screen, "look again").1.kind == LineKind::Note);
+        assert!(find(&screen, "look again").1.kind == LineKind::Bar);
         assert!(matches!(
             backend.load("film").unwrap(),
             Loaded::Pending { active: None, .. }
@@ -1542,7 +1640,7 @@ pub(crate) mod tests {
         let mut used = backend.confirmed("robot").unwrap();
         used.rules[0].uses += 1;
         backend.store.save_narrowing(&used).unwrap();
-        find(&editor.screen(&backend, NOW), "Unsaved changes");
+        find(&editor.screen(&backend, NOW), "1 change not saved");
         // The rule is revoked elsewhere before the owner saves: it must not come back.
         backend.revoke("robot", "r1").unwrap();
         let screen = editor.press(&backend, &Action::Save, NOW);
@@ -1562,10 +1660,10 @@ pub(crate) mod tests {
         backend.store.confirm(&policy).unwrap();
         let mut editor = Editor::default();
         let screen = editor.screen(&backend, NOW);
-        let (index, rule) = find(&screen, "driver.blender.export.gltf");
+        let (_, rule) = find(&screen, "driver.blender.export.gltf");
         let labels: Vec<_> = rule.buttons.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(labels, ["Revoke"]);
-        assert!(screen.lines[index + 1].text.contains(REMEMBER));
+        assert!(rule.detail.contains(REMEMBER));
         editor.press(&backend, &Action::Resume("r1".into()), NOW);
         assert_eq!(backend.confirmed("robot").unwrap(), policy);
     }
@@ -1618,13 +1716,16 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let screen = editor.screen(&backend, NOW);
-        find(&screen, r"On hold: moved\u{202e}.");
-        find(&screen, r"stopped\u{202e}");
+        find(&screen, r"On hold: moved\u{202e}");
+        let (_, rule) = find(&screen, "driver.blender.export.gltf");
+        assert!(rule.detail.contains(r"stopped\u{202e}"));
         let screen = Editor::default().screen(&backend, NOW);
-        assert_eq!(screen.title, r"Semwright permissions: Film\u{202e}");
-        find(&screen, r"Folder: /film\u{200b}");
+        find(&screen, r"Film\u{202e}");
+        find(&screen, r"/film\u{200b}");
         for line in &screen.lines {
-            assert!(!line.text.contains(['\u{202e}', '\u{200b}', '\u{2066}']));
+            for text in [&line.text, &line.detail] {
+                assert!(!text.contains(['\u{202e}', '\u{200b}', '\u{2066}']));
+            }
         }
     }
 }

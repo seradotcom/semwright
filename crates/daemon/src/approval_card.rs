@@ -613,10 +613,11 @@ pub mod linux {
 #[cfg(target_os = "windows")]
 pub mod windows {
     use super::*;
-    use crate::permissions_view::{LineKind, Screen};
+    use crate::permissions_view::{LineKind, Press, Screen};
     use crate::permissions_window::{PanelEvent, PanelSurface, PermissionsWindow};
     use semwright_platform_services::{
-        CardContent, DesktopEvent, DesktopSurface, Indicator, PanelButton, PanelLine, PanelStyle,
+        CardContent, DesktopEvent, DesktopSurface, Indicator, PanelButton, PanelLine, PanelPage,
+        PanelPress, PanelStyle,
     };
     use std::sync::OnceLock;
 
@@ -657,11 +658,22 @@ pub mod windows {
                 .iter()
                 .map(|line| PanelLine {
                     style: match line.kind {
+                        LineKind::Title => PanelStyle::Title,
                         LineKind::Heading => PanelStyle::Heading,
                         LineKind::Text => PanelStyle::Text,
                         LineKind::Note => PanelStyle::Note,
+                        LineKind::Row => PanelStyle::Row,
+                        LineKind::Bar => PanelStyle::Bar,
+                        LineKind::BarNote => PanelStyle::BarNote,
                     },
                     text: line.text.clone(),
+                    detail: line.detail.clone(),
+                    press: match line.press {
+                        Press::Buttons => PanelPress::Buttons,
+                        Press::Primary => PanelPress::Primary,
+                        Press::Choices => PanelPress::Choices,
+                        Press::Switch => PanelPress::Switch,
+                    },
                     buttons: line
                         .buttons
                         .iter()
@@ -672,9 +684,12 @@ pub mod windows {
                         .collect(),
                 })
                 .collect();
-            self.0
-                .0
-                .show_panel(revision, &screen.title, lines, activate);
+            let page = PanelPage {
+                key: screen.page.clone(),
+                title: screen.title.clone(),
+                lines,
+            };
+            self.0.0.show_panel(revision, page, activate);
         }
         fn close(&self) {
             self.0.0.close_panel();

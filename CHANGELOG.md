@@ -169,6 +169,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - The permissions window lists programs without a driver that a project's operations reached
   and can give each one its own rows: looking can be allowed, asked about or denied; changes can
   only ask or be denied. See the permissions window (`docs/permissions.md`).
+- On Windows, an action on a control that is no longer there fails at once. Before, Semwright asked
+  about it first, and it failed after the answer.
 - On Windows, **Permissions…** in the tray menu opens a window to review and change each
   project's permissions: policy rows, remembered rules with their last use (unused for 30 days
   is marked for review), suspend, resume and revoke, and changes that wait for confirmation.

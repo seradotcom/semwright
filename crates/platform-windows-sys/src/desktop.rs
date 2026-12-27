@@ -23,16 +23,15 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW,
         CreatePen, CreateRectRgn, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
         DT_END_ELLIPSIS, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
-        DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetMonitorInfoW,
-        GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, LineTo,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MoveToEx, PAINTSTRUCT, PS_SOLID,
-        ReleaseDC, RoundRect, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor,
-        TRANSPARENT, UpdateWindow,
+        DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetMonitorInfoW, HDC, HFONT,
+        HGDIOBJ, InvalidateRect, LOGFONTW, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromRect, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY,
+        SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
     },
     System::{
         LibraryLoader::GetModuleHandleW, SystemServices::MK_LBUTTON, Threading::GetCurrentProcessId,
@@ -40,7 +39,7 @@ use windows_sys::Win32::{
     UI::{
         Controls::WM_MOUSELEAVE,
         HiDpi::{
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
             SetThreadDpiAwarenessContext, SystemParametersInfoForDpi,
         },
         Input::KeyboardAndMouse::{
@@ -55,30 +54,31 @@ use windows_sys::Win32::{
             AppendMenuW, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
             DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx,
             GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
-            GetWindowThreadProcessId, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-            IDI_INFORMATION, IDI_WARNING, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer,
-            LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED,
-            LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-            MSLLHOOKSTRUCT, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
-            RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE,
-            SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-            SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-            TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED,
-            WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
-            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-            WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+            GetWindowThreadProcessId, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
+            KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
+            LLMHF_LOWER_IL_INJECTED, LoadCursorW, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR,
+            MF_STRING, MSG, MSLLHOOKSTRUCT, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+            RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON,
+            SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos,
+            SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+            WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
+            WS_POPUP,
         },
     },
 };
 
 mod look;
+mod mark;
 mod panel;
 use look::{CardFonts, Icon, Theme, arrange, draw_mark, program_icon, round_window, rounded};
 use panel::{Panel, PanelCommand};
-pub use panel::{PanelButton, PanelLine, PanelStyle};
+pub use panel::{PanelButton, PanelLine, PanelPage, PanelPress, PanelStyle};
 
 /// What the person did on the surface. Delivered on the UI thread: handlers must not block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +141,6 @@ const CARD_WIDTH: i32 = 420;
 /// Height of the label that says how many more questions wait.
 const BADGE: i32 = 22;
 const MARGIN: i32 = 16;
-const PADDING: i32 = 16;
 /// The card's own spacing.
 const CARD_PADDING: i32 = 20;
 const MARK: i32 = 16;
@@ -160,11 +159,6 @@ const PANEL_DEFAULT: i32 = 640;
 const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     red as u32 | (green as u32) << 8 | (blue as u32) << 16
 }
-const BACKGROUND: COLORREF = rgb(250, 250, 250);
-const TEXT: COLORREF = rgb(28, 28, 28);
-const MUTED: COLORREF = rgb(96, 96, 96);
-const BUTTON_FILL: COLORREF = rgb(255, 255, 255);
-const BUTTON_EDGE: COLORREF = rgb(160, 160, 160);
 
 /// What a card says. Every string is drawn as plain text; the caller has already made any
 /// text it did not write itself safe to show.
@@ -307,14 +301,13 @@ impl Desktop {
         self.send(Command::Hide { id });
     }
 
-    /// Show the permissions panel with `lines`, replacing what it shows. Presses report
+    /// Show the permissions panel with `page`, replacing what it shows. Presses report
     /// `revision`, so a press on content that was since replaced can be ignored. `activate`
     /// brings it to the front; leave it false when the panel opens without the person asking.
-    pub fn show_panel(&self, revision: u64, title: &str, lines: Vec<PanelLine>, activate: bool) {
+    pub fn show_panel(&self, revision: u64, page: PanelPage, activate: bool) {
         self.send(Command::Panel(PanelCommand::Show {
             revision,
-            title: title.to_owned(),
-            lines,
+            page,
             activate,
         }));
     }
@@ -341,12 +334,6 @@ impl Drop for Desktop {
     }
 }
 
-struct Fonts {
-    dpi: u32,
-    normal: HFONT,
-    bold: HFONT,
-}
-
 /// The font Windows uses for messages, at `dpi`.
 fn message_font(dpi: u32) -> LOGFONTW {
     let mut metrics = NONCLIENTMETRICSW {
@@ -365,35 +352,6 @@ fn message_font(dpi: u32) -> LOGFONTW {
         )
     };
     metrics.lfMessageFont
-}
-
-impl Fonts {
-    fn new(dpi: u32) -> Self {
-        let mut regular = message_font(dpi);
-        let mut heavy = regular;
-        heavy.lfWeight = 700;
-        heavy.lfHeight = regular.lfHeight * 6 / 5;
-        regular.lfQuality = 5; // CLEARTYPE_QUALITY
-        heavy.lfQuality = 5;
-        // SAFETY: valid LOGFONTW values copied from the system metrics.
-        unsafe {
-            Self {
-                dpi,
-                normal: CreateFontIndirectW(&regular),
-                bold: CreateFontIndirectW(&heavy),
-            }
-        }
-    }
-}
-
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        // SAFETY: fonts created by this struct and no longer selected into any DC.
-        unsafe {
-            DeleteObject(self.normal as HGDIOBJ);
-            DeleteObject(self.bold as HGDIOBJ);
-        }
-    }
 }
 
 struct Card {
@@ -569,6 +527,8 @@ struct Ui {
     card: Option<Card>,
     panel_window: HWND,
     panel: Option<Panel>,
+    /// The icons of the panel's title bar and taskbar button.
+    panel_icons: Vec<Icon>,
     /// Where the person last dragged a card, for the next ones. Kept until the broker ends.
     moved_to: Option<POINT>,
     fonts: Option<CardFonts>,
@@ -802,6 +762,7 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
             card: None,
             panel_window,
             panel: None,
+            panel_icons: Vec::new(),
             moved_to: None,
             fonts: None,
             theme: look::LIGHT,
@@ -835,21 +796,6 @@ fn run(handler: Handler, commands: Arc<Mutex<VecDeque<Command>>>, ready: mpsc::S
     UI.with(|cell| cell.borrow_mut().take());
 }
 
-fn icon(indicator: Indicator) -> HICON {
-    let name = match indicator {
-        Indicator::Idle | Indicator::Working => {
-            if indicator == Indicator::Idle {
-                IDI_APPLICATION
-            } else {
-                IDI_INFORMATION
-            }
-        }
-        Indicator::Waiting | Indicator::Paused => IDI_WARNING,
-    };
-    // SAFETY: a predefined system icon.
-    unsafe { LoadIconW(std::ptr::null_mut(), name) }
-}
-
 /// Add, update or remove the tray icon.
 fn tray(message: u32) {
     let Some((host, tooltip, indicator)) =
@@ -857,13 +803,19 @@ fn tray(message: u32) {
     else {
         return;
     };
+    // SAFETY: a plain query on the host window this thread owns.
+    let dpi = unsafe { GetDpiForWindow(host) }.max(96);
+    // SAFETY: a plain query of a system size.
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+    // The notification area copies the icon.
+    let icon = mark::mark_icon(size, indicator);
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: host,
         uID: TRAY_ID,
         uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
         uCallbackMessage: WM_TRAY,
-        hIcon: icon(indicator),
+        hIcon: icon.as_ref().map_or(std::ptr::null_mut(), Icon::handle),
         ..Default::default()
     };
     fill(&mut data.szTip, &tooltip);
@@ -1123,20 +1075,24 @@ fn hover(window: HWND, inside: bool) {
     .flatten()
     .is_some();
     if changed {
-        let mut track = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: window,
-            dwHoverTime: 0,
-        };
-        // SAFETY: this window and a structure whose size is set.
-        unsafe {
-            if inside {
-                TrackMouseEvent(&mut track);
-            }
-            InvalidateRect(window, std::ptr::null(), 0);
+        if inside {
+            leave_reported(window);
         }
+        // SAFETY: this window.
+        unsafe { InvalidateRect(window, std::ptr::null(), 0) };
     }
+}
+
+/// Have Windows tell `window` when the mouse leaves it.
+fn leave_reported(window: HWND) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    // SAFETY: this window and a structure whose size is set.
+    unsafe { TrackMouseEvent(&mut track) };
 }
 
 /// The person let go of the card. If it ended partly off the screen, or on a monitor with

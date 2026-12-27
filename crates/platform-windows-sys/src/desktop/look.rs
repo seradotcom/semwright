@@ -4,7 +4,10 @@ use super::*;
 use std::path::Path;
 use windows_sys::Win32::{
     Graphics::{
-        Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+        Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
+        },
         Gdi::{
             BS_SOLID, BeginPath, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
             COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleBitmap,
@@ -55,6 +58,14 @@ pub(super) struct Theme {
     pub warning: COLORREF,
     pub warning_text: COLORREF,
     pub details: COLORREF,
+    /// Behind the bar at the bottom of the permissions window.
+    pub bar: COLORREF,
+    /// The current one of a row's choices.
+    pub chosen: COLORREF,
+    pub chosen_text: COLORREF,
+    /// The line under the current choice, and a switch that is on.
+    pub mark: COLORREF,
+    pub on_mark: COLORREF,
 }
 
 /// The colors of Windows' own dialogs, with its default accent.
@@ -80,6 +91,11 @@ pub(super) const LIGHT: Theme = Theme {
     warning: rgb(255, 244, 206),
     warning_text: rgb(122, 75, 0),
     details: rgb(246, 246, 246),
+    bar: rgb(249, 249, 249),
+    chosen: rgb(255, 255, 255),
+    chosen_text: rgb(27, 27, 27),
+    mark: rgb(0, 103, 192),
+    on_mark: rgb(255, 255, 255),
 };
 
 pub(super) const DARK: Theme = Theme {
@@ -104,6 +120,11 @@ pub(super) const DARK: Theme = Theme {
     warning: rgb(67, 53, 25),
     warning_text: rgb(255, 213, 138),
     details: rgb(36, 36, 36),
+    bar: rgb(26, 26, 26),
+    chosen: rgb(69, 69, 69),
+    chosen_text: rgb(255, 255, 255),
+    mark: rgb(96, 205, 255),
+    on_mark: rgb(4, 38, 58),
 };
 
 impl Theme {
@@ -137,6 +158,11 @@ impl Theme {
                 warning: window,
                 warning_text: text,
                 details: window,
+                bar: window,
+                chosen: highlight,
+                chosen_text: highlight_text,
+                mark: highlight,
+                on_mark: highlight_text,
             };
         }
         if light_apps() { LIGHT } else { DARK }
@@ -182,6 +208,21 @@ fn light_apps() -> bool {
     status != 0 || value != 0
 }
 
+/// Give an ordinary window's title bar the dark colors, or the light ones back. Windows
+/// versions without them keep their own.
+pub(super) fn dark_title(window: HWND, dark: bool) {
+    let dark = i32::from(dark);
+    // SAFETY: this thread's window and a value of the stated size.
+    unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+}
+
 /// Ask Windows 11 to round the window and give it a shadow. False on older versions, where the
 /// card draws its own edge.
 pub(super) fn round_window(window: HWND) -> bool {
@@ -197,6 +238,49 @@ pub(super) fn round_window(window: HWND) -> bool {
     }
 }
 
+/// Makes `base` in a height, in 96-DPI pixels, and a weight.
+fn sizes_of(base: LOGFONTW, dpi: u32) -> impl Fn(i32, i32) -> HFONT {
+    move |height, weight| {
+        let mut font = base;
+        font.lfHeight = -scale(height, dpi);
+        font.lfWeight = weight;
+        font.lfQuality = 5; // CLEARTYPE_QUALITY
+        // SAFETY: a valid LOGFONTW copied from the system metrics.
+        unsafe { CreateFontIndirectW(&font) }
+    }
+}
+
+/// The permissions window's fonts for one scale.
+pub(super) struct PanelFonts {
+    pub dpi: u32,
+    pub title: HFONT,
+    pub heading: HFONT,
+    pub text: HFONT,
+    pub small: HFONT,
+}
+
+impl PanelFonts {
+    pub fn new(dpi: u32) -> Self {
+        let font = sizes_of(message_font(dpi), dpi);
+        Self {
+            dpi,
+            title: font(24, 600),
+            heading: font(14, 600),
+            text: font(14, 400),
+            small: font(12, 400),
+        }
+    }
+}
+
+impl Drop for PanelFonts {
+    fn drop(&mut self) {
+        for font in [self.title, self.heading, self.text, self.small] {
+            // SAFETY: fonts created by this struct and no longer selected into any DC.
+            unsafe { DeleteObject(font as HGDIOBJ) };
+        }
+    }
+}
+
 /// The card's fonts for one scale, all in the person's Windows message typeface.
 pub(super) struct CardFonts {
     pub dpi: u32,
@@ -208,15 +292,7 @@ pub(super) struct CardFonts {
 
 impl CardFonts {
     pub fn new(dpi: u32) -> Self {
-        let base = message_font(dpi);
-        let font = |height: i32, weight: i32| {
-            let mut font = base;
-            font.lfHeight = -scale(height, dpi);
-            font.lfWeight = weight;
-            font.lfQuality = 5; // CLEARTYPE_QUALITY
-            // SAFETY: a valid LOGFONTW copied from the system metrics.
-            unsafe { CreateFontIndirectW(&font) }
-        };
+        let font = sizes_of(message_font(dpi), dpi);
         Self {
             dpi,
             title: font(18, 600),
@@ -247,28 +323,80 @@ pub(super) fn rounded(
 ) {
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
     smoothed(dc, rect, behind, |memory, scale| {
-        // SAFETY: a valid DC; the brush and pen are created, deselected and deleted here.
-        unsafe {
-            let brush = CreateSolidBrush(fill);
-            let pen = CreatePen(PS_SOLID, scale, edge);
-            let previous_brush = SelectObject(memory, brush as HGDIOBJ);
-            let previous_pen = SelectObject(memory, pen as HGDIOBJ);
-            let half = scale / 2;
-            RoundRect(
-                memory,
-                half,
-                half,
-                width * scale - half + 1,
-                height * scale - half + 1,
-                2 * radius * scale,
-                2 * radius * scale,
-            );
-            SelectObject(memory, previous_brush);
-            SelectObject(memory, previous_pen);
-            DeleteObject(brush as HGDIOBJ);
-            DeleteObject(pen as HGDIOBJ);
-        }
+        round_rect(memory, scale, [0, 0, width, height], radius, fill, edge);
     });
+}
+
+/// [`rounded`] for a large box: only the corners are smoothed, so scrolling stays quick.
+pub(super) fn rounded_box(
+    dc: HDC,
+    rect: &RECT,
+    radius: i32,
+    fill: COLORREF,
+    edge: COLORREF,
+    behind: COLORREF,
+) {
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let side = radius + 1;
+    if width < 2 * side || height < 2 * side {
+        return rounded(dc, rect, radius, fill, edge, behind);
+    }
+    fill_rect(dc, *rect, edge);
+    let inside = RECT {
+        left: rect.left + 1,
+        top: rect.top + 1,
+        right: rect.right - 1,
+        bottom: rect.bottom - 1,
+    };
+    fill_rect(dc, inside, fill);
+    for (x, y) in [
+        (0, 0),
+        (width - side, 0),
+        (0, height - side),
+        (width - side, height - side),
+    ] {
+        let corner = RECT {
+            left: rect.left + x,
+            top: rect.top + y,
+            right: rect.left + x + side,
+            bottom: rect.top + y + side,
+        };
+        smoothed(dc, &corner, behind, |memory, scale| {
+            round_rect(
+                memory,
+                scale,
+                [-x, -y, width - x, height - y],
+                radius,
+                fill,
+                edge,
+            );
+        });
+    }
+}
+
+/// A rounded rectangle with left, top, right and bottom `at`, all of it enlarged by `scale`.
+fn round_rect(memory: HDC, scale: i32, at: [i32; 4], radius: i32, fill: COLORREF, edge: COLORREF) {
+    // SAFETY: a valid DC; the brush and pen are created, deselected and deleted here.
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, scale, edge);
+        let previous_brush = SelectObject(memory, brush as HGDIOBJ);
+        let previous_pen = SelectObject(memory, pen as HGDIOBJ);
+        let half = scale / 2;
+        RoundRect(
+            memory,
+            at[0] * scale + half,
+            at[1] * scale + half,
+            at[2] * scale - half + 1,
+            at[3] * scale - half + 1,
+            2 * radius * scale,
+            2 * radius * scale,
+        );
+        SelectObject(memory, previous_brush);
+        SelectObject(memory, previous_pen);
+        DeleteObject(brush as HGDIOBJ);
+        DeleteObject(pen as HGDIOBJ);
+    }
 }
 
 /// Draw enlarged on a scratch bitmap filled with `behind`, then scale it down into `rect`.
@@ -437,6 +565,11 @@ pub(super) struct Icon(HICON);
 unsafe impl Send for Icon {}
 
 impl Icon {
+    /// Take over `icon`, unless it is null.
+    pub fn owned(icon: HICON) -> Option<Self> {
+        (!icon.is_null()).then_some(Self(icon))
+    }
+
     pub fn handle(&self) -> HICON {
         self.0
     }
