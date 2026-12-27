@@ -80,6 +80,8 @@ const OPERATIONS_PY: &str = include_str!("operations.py");
 #[cfg(test)]
 const PARTS_PY: &str = include_str!("parts.py");
 #[cfg(test)]
+const INSPECTION_PY: &str = include_str!("inspection.py");
+#[cfg(test)]
 const BRIDGE_PY: &str = include_str!("bridge.py");
 
 fn curated_capabilities() -> Result<Vec<Capability>> {
@@ -659,6 +661,18 @@ fn semantic_capabilities() -> Vec<Capability> {
                 "name":{"type":"string","maxLength":128},"bytes":{"type":"integer","minimum":0,"maximum":536870912},
                 "path":{"type":"string","maxLength":4096},"changed":{"const":true},"generation":{"type":"integer","minimum":1}
             },"required":["ref","root","name","bytes","path","changed","generation"],"additionalProperties":false}),
+            Risk::MutatingReversible,
+            Idempotency::NonIdempotent,
+        ),
+        semantic_descriptor(
+            "driver.blender.image.pack",
+            "Keep the file of an Image inside the .blend, so that the scene still has it when the file is moved or shared. The file must be in the owner-granted workspace and is read again. Blender does not save an Image with 0 users",
+            json!({"type":"object","properties":{"image_ref":semantic_ref_schema(),"allow_shared":allow_shared.clone()},"required":["image_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{
+                "ref":semantic_ref_schema(),"bytes":{"type":"integer","minimum":1,"maximum":67108864},
+                "sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"users":{"type":"integer","minimum":0},
+                "changed":{"const":true},"generation":{"type":"integer","minimum":1}
+            },"required":["ref","bytes","sha256","users","changed","generation"],"additionalProperties":false}),
             Risk::MutatingReversible,
             Idempotency::NonIdempotent,
         ),
@@ -1667,6 +1681,89 @@ fn adoption_capability() -> Capability {
     capability
 }
 
+/// Read-only geometry questions, answered in `inspection.py` with bounded work.
+fn inspection_capabilities() -> Vec<Capability> {
+    const TIMEOUT_MS: u64 = 120_000;
+    let count = || json!({"type":"integer","minimum":0});
+    let point = || json!({"anyOf":[{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},{"type":"null"}]});
+    let mut values = vec![
+        semantic_descriptor(
+            "driver.blender.mesh.audit",
+            "Check a mesh for modeling faults: open edges, faces turned the wrong way, repeated or empty faces, vertices in the same place, loose parts, and UV layers that are empty or stretched. Measures the base mesh in its own units, without modifiers or Object scale",
+            json!({"type":"object","properties":{
+                "mesh_ref":semantic_ref_schema(),
+                "tolerance":{"type":"number","minimum":0.0000001,"maximum":1000,"default":0.0001,"description":"Points nearer than this count as the same place, and faces thinner than this as having no area"}
+            },"required":["mesh_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{
+                "ref":semantic_ref_schema(),"tolerance":{"type":"number"},
+                "vertices":count(),"edges":count(),"faces":count(),"triangles":count(),"ngons":count(),"pieces":count(),
+                "closed":{"type":"boolean","description":"Every edge that a face uses joins exactly two faces, and no edge is without a face"},
+                "findings":{"type":"array","maxItems":16,"items":{"type":"object","properties":{
+                    "code":{"type":"string","maxLength":64},
+                    "severity":{"enum":["warning","info"]},
+                    "element":{"enum":["vertex","edge","face"]},
+                    "count":count(),
+                    "first":{"type":"array","maxItems":8,"items":count()},
+                    "note":{"type":"string","maxLength":256}
+                },"required":["code","severity","element","count","first","note"],"additionalProperties":false}},
+                "uv_layers":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
+                    "name":{"type":"string","maxLength":256},
+                    "faces_without_area":count(),"broken_corners":count(),"corners_outside_the_unit_square":count(),
+                    "stretched_triangles":{"type":"integer","minimum":0,"description":"Triangles where the texture is drawn over 4 times longer in one direction than in the other"},
+                    "worst_stretch":{"type":["number","null"]}
+                },"required":["name","faces_without_area","broken_corners","corners_outside_the_unit_square","stretched_triangles","worst_stretch"],"additionalProperties":false}}
+            },"required":["ref","tolerance","vertices","edges","faces","triangles","ngons","pieces","closed","findings","uv_layers"],"additionalProperties":false}),
+            Risk::ReadOnly,
+            Idempotency::ReadOnly,
+        ),
+        semantic_descriptor(
+            "driver.blender.mesh.geometry.read",
+            "Read the vertices, edges or faces of a base mesh, one page at a time, in the form that mesh.geometry.replace accepts",
+            json!({"type":"object","properties":{
+                "mesh_ref":semantic_ref_schema(),
+                "domain":{"enum":["vertices","edges","faces"]},
+                "offset":{"type":"integer","minimum":0,"maximum":2147483647,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000}
+            },"required":["mesh_ref","domain"],"additionalProperties":false}),
+            json!({"type":"object","properties":{
+                "ref":semantic_ref_schema(),"domain":{"enum":["vertices","edges","faces"]},
+                "offset":count(),"total":count(),
+                "items":{"type":"array","maxItems":1000,"items":{"type":"array","minItems":2,"maxItems":8000,"items":{"type":"number"}}},
+                "next_offset":{"type":["integer","null"],"minimum":0}
+            },"required":["ref","domain","offset","total","items","next_offset"],"additionalProperties":false}),
+            Risk::ReadOnly,
+            Idempotency::ReadOnly,
+        ),
+        semantic_descriptor(
+            "driver.blender.object.distance",
+            "Measure how far apart the surfaces of two Objects are, and say if they touch, cross or one holds the other. Uses mesh Objects where they are placed, with parents and scale, in Blender units. Refuses an Object with visible modifiers or shape keys unless base_shape is true, and one placed by a constraint, animation, driver or simulation",
+            json!({"type":"object","properties":{
+                "a_ref":semantic_ref_schema(),"b_ref":semantic_ref_schema(),
+                "tolerance":{"type":"number","minimum":0.000001,"maximum":1000,"default":0.0001,"description":"Surfaces nearer than this touch, and crossings shallower than this count as touching"},
+                "base_shape":{"type":"boolean","default":false,"description":"Measure the meshes without their modifiers and shape keys"}
+            },"required":["a_ref","b_ref"],"additionalProperties":false}),
+            json!({"type":"object","properties":{
+                "a_ref":semantic_ref_schema(),"b_ref":semantic_ref_schema(),
+                "relation":{"enum":["apart","touching","crossing","inside","unknown"],"description":"Crossing also covers solids that share space with flush sides. Inside means that one is within the other, flush sides included"},
+                "settled":{"type":"boolean","description":"False when the work limit was reached before the relation was certain"},
+                "tolerance":{"type":"number"},
+                "precision":{"type":"number","description":"Rounding error of the measurement at this scale"},
+                "distance":{"type":"number","minimum":0},
+                "distance_at_least":{"type":"number","minimum":0,"description":"Equal to distance unless the work limit was reached"},
+                "inside":{"enum":["a_in_b","b_in_a",null],"description":"A whole separate part of one is within the closed surface of the other"},
+                "inside_checked":{"type":"boolean","description":"False when it is not known whether one holds the other"},
+                "point_a":point(),"point_b":point()
+            },"required":["a_ref","b_ref","relation","settled","tolerance","precision","distance","distance_at_least","inside","inside_checked","point_a","point_b"],"additionalProperties":false}),
+            Risk::ReadOnly,
+            Idempotency::ReadOnly,
+        ),
+    ];
+    for value in &mut values {
+        value.descriptor.timeout_ms = TIMEOUT_MS;
+    }
+    values
+}
+
 /// One fixed professional operation. The operator, its context and every argument outside the
 /// typed schema are fixed inside the Blender runtime (`operations.py`); nothing here selects an
 /// operator by name.
@@ -2005,6 +2102,7 @@ fn capabilities() -> Result<Vec<Capability>> {
     let mut values = curated_capabilities()?;
     values.extend(introspection_capabilities());
     values.extend(semantic_capabilities());
+    values.extend(inspection_capabilities());
     values.extend(operation_capabilities());
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
@@ -3464,6 +3562,30 @@ mod tests {
             assert!(
                 follows_a_reference || PARTS_PY.contains(&format!("\"{name}\"")),
                 "parts.py does not know what {name} changes"
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_questions_only_read() {
+        for capability in inspection_capabilities() {
+            let descriptor = &capability.descriptor;
+            assert_eq!(descriptor.risk, Risk::ReadOnly, "{}", descriptor.name);
+            assert!(BRIDGE_PY.contains(&format!("command == \"{}\"", descriptor.name)));
+            jsonschema::validator_for(&descriptor.input_schema).unwrap();
+            jsonschema::validator_for(&descriptor.output_schema).unwrap();
+        }
+        for token in [
+            "bpy.ops",
+            "bpy.data",
+            "foreach_set",
+            "eval(",
+            "exec(",
+            "open(",
+        ] {
+            assert!(
+                !INSPECTION_PY.contains(token),
+                "inspection.py contains {token}"
             );
         }
     }

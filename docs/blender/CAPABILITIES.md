@@ -1,6 +1,6 @@
 # Blender semantic capabilities
 
-The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The driver exposes **172 Blender capabilities total**: semantic/introspection/authoring descriptors, 16 fixed professional operations and the curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
+The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The driver exposes **183 Blender capabilities total**: semantic/introspection/authoring descriptors, 3 geometry questions, 16 fixed professional operations and the curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
 
 ## Generic semantic substrate
 
@@ -117,7 +117,9 @@ material itself and the data keeps its own. If shared data has no slot yet, it g
 - Hair Curves add/remove/resize/reorder/type mutation.
 - MetaBall elements.
 - Movie Tracking objects/tracks/markers.
-- Scoped workspace asset loading.
+- Scoped workspace asset loading, and `driver.blender.image.pack` to keep an Image file of the
+  workspace (up to 64 MiB) inside the .blend. It refuses files outside the workspace, links, and an
+  Image that two or more Objects show unless `allow_shared` is set.
 - Render settings, still render and scoped .blend open/save.
 
 The original curated scene/object/material/render/file capabilities remain for ergonomic common cases. RNA/operator/add-on introspection remains bounded and read-only; it does not grant generic operator execution.
@@ -162,6 +164,37 @@ Shared rules:
 - Results return refreshed refs plus before/after vertex, edge and face counts where geometry changes.
 
 `crates/driver-blender/tests/operations_oracle.py` verifies every operation against real Blender 4.5 in CI.
+
+## Geometry questions
+
+Three read-only commands answer what counts of vertices and faces cannot. They change nothing in the
+file and work inside fixed limits.
+
+- `driver.blender.mesh.audit` lists what is wrong with a base Mesh, in its own units and without
+  modifiers: open edges, edges with more than two faces, faces turned against their neighbours or
+  looking inward, repeated, bent or empty faces, vertices in the same place, loose edges and vertices,
+  and coordinates that are not numbers. Each finding has a count and its first eight elements. For
+  every UV layer it reports faces without area, corners outside the unit square and stretched
+  triangles.
+- `driver.blender.mesh.geometry.read` returns vertices, edges or faces in pages of up to 1,000, in the
+  form that `mesh.geometry.replace` accepts.
+- `driver.blender.object.distance` measures the gap between the surfaces of two mesh Objects where they
+  are placed, with parents and scale. It says if they are `apart`, `touching`, `crossing`
+  or one is `inside` the other, and returns the closest points. Surfaces nearer than `tolerance`
+  touch. Aligned solids that share space are `crossing` even when their sides are flush. An open
+  surface has no inside.
+
+None of them makes Blender work the scene out: a scene can be too heavy for that, and Blender would
+close with the unsaved work in it. So `object.distance` refuses an Object with visible modifiers or
+shape keys, unless `base_shape: true` asks for the mesh without them, and one that is placed by a
+constraint, an animation, a driver or a simulation. A question ends after 60 seconds.
+
+Very dense surfaces can reach the work limit. The answer then has `settled: false`, and
+`distance_at_least` and `distance` hold the range that is certain. A relation that is not certain is
+`unknown`.
+
+`crates/driver-blender/tests/inspection_oracle.py` checks the answers against shapes whose result is
+known, in real Blender.
 
 ## Collection GLB export
 

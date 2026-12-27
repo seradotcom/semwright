@@ -7,6 +7,7 @@ collections or executable text. Richer domains are layered on top with dedicated
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -20,6 +21,8 @@ MAX_TEXT = 2048
 MAX_ITEMS = 256
 MAX_ARRAY = 32
 REF_PREFIX = "blender-rna/v1"
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".exr", ".hdr"}
+MAX_PACKED_IMAGE = 64 * 1024 * 1024
 
 # Owner-visible persistent authoring roots. Runtime/window-manager/preferences/text/script data are
 # intentionally absent because they cross ambient UI/configuration or executable-code boundaries.
@@ -912,9 +915,52 @@ class SemanticStore:
             raise SemanticError("PolicyDenied", "Asset escaped the workspace root") from error
         return resolved, metadata.st_size
 
+    def image_pack(self, image_ref):
+        """Keep the file of an Image inside the document. The file must be in the workspace."""
+        root, name, path, image = self._resolve(image_ref)
+        if root != "images" or path:
+            raise SemanticError("InvalidArgument", "Image pack requires a ref to an Image")
+        if image.source != "FILE" or image.type != "IMAGE" or image.is_multiview:
+            raise SemanticError("Unsupported", "Only Images that show one file can be packed")
+        if image.packed_file is not None:
+            raise SemanticError("Conflict", "Image is already packed")
+        if image.is_dirty:
+            raise SemanticError("Conflict", "Image has painted changes that its file does not have")
+        try:
+            # Compared as text: the checks below follow no links, and neither does this.
+            relative = Path(os.path.normpath(self.bpy.path.abspath(image.filepath))).relative_to(self.workspace)
+        except ValueError as error:
+            raise SemanticError("PolicyDenied", "Image file is outside the workspace") from error
+        source, size = self._asset_path(relative.as_posix(), IMAGE_EXTENSIONS)
+        if size > MAX_PACKED_IMAGE:
+            raise SemanticError("ResourceExhausted", "Image file is too large to pack")
+        try:
+            # The file can be another one by now, so what was opened is checked again.
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(source, flags), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                    raise SemanticError("PolicyDenied", "Asset must be a single-link regular file")
+                data = stream.read(MAX_PACKED_IMAGE + 1)
+        except OSError as error:
+            raise SemanticError("BackendFailed", "Image file could not be read") from error
+        if not data or len(data) > MAX_PACKED_IMAGE:
+            raise SemanticError("ResourceExhausted", "Image file is empty or too large to pack")
+        # Blender gets the bytes read here, so it does not open the path a second time.
+        image.pack(data=data, data_len=len(data))
+        image.reload()
+        if image.packed_file is None or image.packed_file.size != len(data) or not all(image.size):
+            if image.packed_file is not None:
+                image.unpack(method="REMOVE")
+            self.changed()
+            raise SemanticError("Unsupported", "Blender cannot show the image file")
+        self.changed()
+        return {"ref": self._ref(root, name, path), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                "users": image.users, "changed": True, "generation": self.generation}
+
     def asset_load(self, root, relative, name):
         loaders = {
-            "images": {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".exr", ".hdr"},
+            "images": IMAGE_EXTENSIONS,
             "sounds": {".wav", ".flac", ".ogg", ".mp3"},
             "fonts": {".ttf", ".otf"},
             "movieclips": {".mp4", ".mov", ".avi", ".mkv", ".webm", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"},
@@ -4638,7 +4684,7 @@ WRITE_TARGET_METHODS = (
     "vertex_group_weights_remove", "shape_key_add", "shape_key_remove", "spline_add",
     "spline_remove", "modifier_add", "modifier_remove", "constraint_add", "constraint_remove",
     "keyframe_insert", "keyframe_delete", "node_add", "node_remove", "node_link", "node_unlink",
-    "property_set", "property_reset",
+    "property_set", "property_reset", "image_pack",
 )
 
 
@@ -4664,7 +4710,7 @@ SHARED_HINTS = {
 # Generic writes into the content of the ID that their first ref resolves into.
 SHARED_GUARD_METHODS = (
     "property_set", "property_reset", "relation_set", "relation_link", "relation_unlink",
-    "node_add", "node_remove", "node_link", "node_unlink",
+    "node_add", "node_remove", "node_link", "node_unlink", "image_pack",
 )
 # Writes guarded only when they land outside the ID that the reference names, with the RNA property
 # that each one changes.

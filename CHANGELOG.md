@@ -270,6 +270,13 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - A permission given for the task ends when its client asks for nothing for 30 minutes, also when the
   client stays open.
 - LibreOffice: asking for a sheet or cell that does not exist no longer makes LibreOffice start again.
+- Blender: new read-only commands about geometry. `driver.blender.mesh.audit` finds modeling faults and
+  stretched UV layers, `driver.blender.mesh.geometry.read` returns the vertices, edges and faces of a
+  mesh, and `driver.blender.object.distance` measures the gap between two mesh Objects and says if they
+  touch, cross or one is inside the other. It does not work out modifiers, constraints or animation.
+- Blender: new command `driver.blender.image.pack` keeps an image file of the workspace inside the
+  .blend, so the scene still has it when the file is moved or shared. When several Objects show the
+  image, the change needs `allow_shared: true`.
 - Blender: `driver.blender.semantic.relation.single_user` gives one Object, material slot, group node
   or animation data its own copy of the shared datablock it points to, and leaves the other users on
   the original. Before, the shared data guard could refuse a change to a Light, Text or Mesh used by
