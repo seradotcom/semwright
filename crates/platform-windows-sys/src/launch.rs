@@ -1,7 +1,7 @@
 #[cfg(target_arch = "aarch64")]
 use crate::pe::IMAGE_FILE_MACHINE_AMD64;
 use crate::{
-    identity::current_user_sid_bytes,
+    identity::{current_user_sid_bytes, sid_string},
     job::ProcessJob,
     pe::{
         PeArchitecture, architecture_file, require_native_architecture,
@@ -57,11 +57,11 @@ use windows::Win32::{
         Isolation::{
             CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
         },
-        NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        WinBuiltinAdministratorsSid, WinCapabilityInternetClientSid, WinCreatorOwnerRightsSid,
-        WinLocalSystemSid,
+        LookupAccountSidW, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
+        SID_NAME_USE, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinAdministratorsSid,
+        WinCapabilityInternetClientSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
         WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
             WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
@@ -337,6 +337,57 @@ fn sid_matches(sid: PSID, expected: &[u8]) -> bool {
     unsafe { EqualSid(sid, PSID(expected.as_ptr().cast_mut().cast())).is_ok() }
 }
 
+/// The bytes of a SID that belongs to a live security descriptor.
+fn sid_bytes<'a>(sid: PSID) -> &'a [u8] {
+    if sid.is_invalid() {
+        return &[];
+    }
+    // SAFETY: the caller keeps the descriptor that owns this SID alive while it uses the bytes,
+    // and GetLengthSid returns the length of that SID.
+    unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize) }
+}
+
+/// Whether a SID is the one Windows gives to a single installed app package, as in
+/// `S-1-15-3-` and the seven numbers of the package. Some desktop apps add it to `AppData`.
+///
+/// It never lets another account in. For a contained app Windows grants only what the user may
+/// do as well, and a packaged app outside a container already runs as the user. SIDs that many
+/// apps share, such as all packages or a named capability, have another shape and do not count.
+/// Neither do `S-1-15-2-` package SIDs, which Semwright gives to the drivers it contains.
+fn is_one_app_package(sid: &[u8]) -> bool {
+    const REVISION_COUNT_AND_AUTHORITY: [u8; 8] = [1, 8, 0, 0, 0, 0, 0, 15];
+    const CAPABILITY: [u8; 4] = 3u32.to_le_bytes();
+    sid.len() == 8 + 8 * 4 && sid[..8] == REVISION_COUNT_AND_AUTHORITY && sid[8..12] == CAPABILITY
+}
+
+/// The account or app a SID stands for, for the owner to recognise it.
+fn principal_name(sid: PSID) -> String {
+    let mut name = [0u16; 256];
+    let mut domain = [0u16; 256];
+    let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+    let mut kind = SID_NAME_USE::default();
+    // SAFETY: the SID is alive and both buffers are writable for the lengths passed.
+    let found = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    let text = |buffer: &[u16], len: u32| {
+        String::from_utf16_lossy(&buffer[..(len as usize).min(buffer.len())])
+    };
+    match found {
+        Ok(()) if domain_len == 0 => text(&name, name_len),
+        Ok(()) => format!("{}\\{}", text(&domain, domain_len), text(&name, name_len)),
+        Err(_) => sid_string(sid).unwrap_or_else(|_| "unknown".into()),
+    }
+}
+
 fn untrusted_acl_restricted_mask(private_data: bool, directory: bool) -> u32 {
     // FILE_GENERIC_WRITE also contains READ_CONTROL and SYNCHRONIZE, which
     // occur in ordinary read-only ACEs. Check its write-specific bits instead.
@@ -361,12 +412,24 @@ fn untrusted_acl_restricted_mask(private_data: bool, directory: bool) -> u32 {
     restricted
 }
 
+/// What only the owner may do with a file or folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerOnly {
+    /// Read and change it.
+    Access,
+    /// Change it. Others may read it.
+    Change,
+    /// As `Change`, but one installed app package may change it too: see `is_one_app_package`.
+    ChangeOrApp,
+}
+
 fn verify_trusted_file_acl(
     file: &File,
     kind: &str,
-    private_data: bool,
+    owner_only: OwnerOnly,
     directory: bool,
 ) -> Result<()> {
+    let private_data = owner_only == OwnerOnly::Access;
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -493,13 +556,19 @@ fn verify_trusted_file_acl(
             let trusted_owner_rights = owner_rights
                 .as_ref()
                 .is_some_and(|expected| sid_matches(sid, expected));
-            if !trusted.iter().any(|expected| sid_matches(sid, expected)) && !trusted_owner_rights {
-                return Err(Error::new(
-                    ErrorCode::PermissionDenied,
-                    format!(
-                        "Windows {kind} DACL grants restricted rights to an untrusted principal"
-                    ),
-                ));
+            let accepted_app =
+                owner_only == OwnerOnly::ChangeOrApp && is_one_app_package(sid_bytes(sid));
+            if !trusted.iter().any(|expected| sid_matches(sid, expected))
+                && !trusted_owner_rights
+                && !accepted_app
+            {
+                let mut message = format!(
+                    "Windows {kind} DACL grants restricted rights to an untrusted principal"
+                );
+                if directory {
+                    message.push_str(&format!(" ({})", principal_name(sid)));
+                }
+                return Err(Error::new(ErrorCode::PermissionDenied, message));
             }
             continue;
         }
@@ -642,7 +711,7 @@ fn read_verified_private_data_file(
             "Windows private data source identity changed during validation",
         ));
     }
-    verify_trusted_file_acl(&file, "private data file", true, false)?;
+    verify_trusted_file_acl(&file, "private data file", OwnerOnly::Access, false)?;
     let size = (u64::from(before.nFileSizeHigh) << 32) | u64::from(before.nFileSizeLow);
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
@@ -701,7 +770,7 @@ pub fn read_owner_private_data_file(path: &Path, max_bytes: u64) -> Result<Vec<u
 /// it holds a local path.
 fn refused_folder(reason: &str, folder: &Path) -> String {
     format!(
-        "{reason}: \"{}\". Choose a folder that other accounts cannot read or change, such as a new one directly in your user folder",
+        "{reason}: \"{}\". Remove that access in the folder's Properties, under Security, or choose a folder that other accounts cannot read or change, such as a new one directly in your user folder",
         folder.display()
     )
 }
@@ -713,6 +782,77 @@ pub struct PrivateSetupDirectory {
 }
 
 pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirectory> {
+    retain_setup_directory(path, OwnerOnly::Access)
+}
+
+/// How much `close_own_directory` goes through. Semwright's settings hold a few files.
+const MAX_OWN_ENTRIES: usize = 1_024;
+const MAX_OWN_DEPTH: usize = 8;
+
+/// Close Semwright's own settings folder, and what is in it, to everyone but the owner.
+///
+/// It is created with the access of `AppData`, which other programs extend: a sandbox group that
+/// may read, or an app package. Only what no other account could have changed is closed, so this
+/// never makes someone else's settings look like the owner's. Never use it on a folder that the
+/// owner selected.
+pub(crate) fn close_own_directory(path: &Path) -> Result<()> {
+    if verify_trusted_file_acl(
+        &open_for_acl(path)?,
+        "settings folder",
+        OwnerOnly::Access,
+        true,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    let _above = retain_setup_directory(path, OwnerOnly::ChangeOrApp)?;
+    close_entries(path, MAX_OWN_DEPTH, &mut MAX_OWN_ENTRIES.clone())
+}
+
+fn open_for_acl(path: &Path) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0);
+    Ok(options.open(path)?)
+}
+
+/// The folder goes last: once it is closed, everything in it already was.
+fn close_entries(folder: &Path, depth: usize, left: &mut usize) -> Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if depth == 0 || *left == 0 {
+            return Err(Error::new(
+                ErrorCode::ResourceExhausted,
+                "The settings folder holds too much to close it to other accounts",
+            ));
+        }
+        *left -= 1;
+        // Open while it is closed, so that nothing else can take its place.
+        let file = open_for_acl(&path)?;
+        let found = info(&file)?;
+        let directory = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        if found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || (!directory && found.nNumberOfLinks != 1)
+        {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "The settings folder holds a link, which cannot be closed to other accounts",
+            ));
+        }
+        verify_trusted_file_acl(&file, "settings", OwnerOnly::ChangeOrApp, directory)?;
+        if directory {
+            close_entries(&path, depth - 1, left)?;
+        } else {
+            crate::paths::ensure_owner_only_file(&path)?;
+        }
+    }
+    crate::paths::ensure_owner_only_directory(folder)
+}
+
+fn retain_setup_directory(path: &Path, selected: OwnerOnly) -> Result<PrivateSetupDirectory> {
     crate::paths::validate_private_data_directory(path)?;
     let mut ancestors = path.ancestors().collect::<Vec<_>>();
     ancestors.reverse();
@@ -748,7 +888,12 @@ pub fn retain_private_setup_directory(path: &Path) -> Result<PrivateSetupDirecto
         // The volume anchor is retained against deletion/rename; its owner and
         // DACL belong to the system rather than to the selected setup folder.
         if index != 0 {
-            verify_trusted_file_acl(&file, "setup directory", index + 1 == count, true).map_err(
+            let owner_only = if index + 1 == count {
+                selected
+            } else {
+                OwnerOnly::ChangeOrApp
+            };
+            verify_trusted_file_acl(&file, "setup directory", owner_only, true).map_err(
                 |mut error| {
                     error.message = refused_folder(&error.message, ancestor);
                     error
@@ -788,7 +933,7 @@ fn verify_windows_executable(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     let mut file = options.open(path)?;
     let before = info(&file)?;
-    verify_trusted_file_acl(&file, "executable", false, false)?;
+    verify_trusted_file_acl(&file, "executable", OwnerOnly::Change, false)?;
     if before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || before.nNumberOfLinks != 1
         || before.nFileSizeHigh != 0
@@ -3222,6 +3367,145 @@ mod verifier_tests {
         let private = untrusted_acl_restricted_mask(true, true);
         assert_ne!(private & FILE_READ_DATA.0, 0);
         assert_ne!(private & GENERIC_READ.0, 0);
+    }
+
+    /// A folder with the given access list above a private one, as `AppData` is above the settings.
+    fn private_folder_below(above: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("AppData");
+        let private = parent.join("Semwright").join("config");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("daemon.toml"), b"max_sessions = 4\n").unwrap();
+        let user = crate::identity::current_user_sid().unwrap();
+        let own = format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{user})");
+        let shared = format!("{own}{above}");
+        for (path, access) in [
+            (parent.clone(), &shared),
+            (parent.join("Semwright"), &shared),
+            (private.clone(), &own),
+            (private.join("daemon.toml"), &own),
+        ] {
+            crate::paths::set_fixture_acl(&path, access);
+        }
+        (temp, private)
+    }
+
+    const ONE_APP: &str =
+        "S-1-15-3-1111111111-2222222222-3333333333-444444444-555555555-666666666-777777777";
+
+    #[test]
+    fn an_installed_app_with_access_to_the_folders_above_does_not_stop_semwright() {
+        // What a packaged desktop app leaves on AppData: on the folder and on what is inside it.
+        let (_temp, private) =
+            private_folder_below(&format!("(A;;FA;;;{ONE_APP})(A;OICIIO;GA;;;{ONE_APP})"));
+        retain_private_setup_directory(&private).unwrap();
+        let settings = read_owner_private_data_file(&private.join("daemon.toml"), 4096).unwrap();
+        assert_eq!(settings, b"max_sessions = 4\n");
+    }
+
+    #[test]
+    fn anyone_else_who_can_change_a_folder_above_is_refused_by_name() {
+        for principal in [
+            "S-1-1-0",                       // everyone
+            "S-1-5-32-545",                  // users of this computer
+            "S-1-5-21-1-2-3-1001",           // another account
+            "S-1-15-2-1",                    // every app package
+            "S-1-15-2-2",                    // every restricted app package
+            "S-1-15-3-1",                    // a capability many apps have
+            "S-1-15-3-1024-1-2-3-4-5-6-7-8", // a named capability
+            "S-1-15-2-1111111111-2222222222-3333333333-444444444-555555555-666666666-777777777",
+        ] {
+            let (temp, private) = private_folder_below(&format!("(A;;FA;;;{principal})"));
+            let error = retain_private_setup_directory(&private)
+                .err()
+                .unwrap_or_else(|| panic!("{principal} was accepted above the settings"));
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            let folder = temp.path().join("AppData").display().to_string();
+            assert!(error.message.contains(&folder), "{}", error.message);
+            assert!(
+                error.message.contains("untrusted principal ("),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn no_app_may_reach_the_private_folder_or_the_settings() {
+        for target in ["", "daemon.toml"] {
+            for rights in ["FA", "FR"] {
+                let (_temp, private) = private_folder_below("");
+                let user = crate::identity::current_user_sid().unwrap();
+                crate::paths::set_fixture_acl(
+                    &private.join(target),
+                    &format!("D:P(A;;GA;;;SY)(A;;GA;;;{user})(A;;{rights};;;{ONE_APP})"),
+                );
+                let error = read_owner_private_data_file(&private.join("daemon.toml"), 4096)
+                    .expect_err("an app could reach the settings");
+                assert_eq!(error.code, ErrorCode::PermissionDenied, "{target} {rights}");
+            }
+        }
+    }
+
+    /// Settings as an earlier version left them: open to whoever may use `AppData`.
+    fn inherited_settings(inherited: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let (temp, config) = private_folder_below("");
+        let drivers = config.join("drivers");
+        std::fs::create_dir(&drivers).unwrap();
+        std::fs::write(drivers.join("one.toml"), b"one").unwrap();
+        let user = crate::identity::current_user_sid().unwrap();
+        for path in [
+            config.join("daemon.toml"),
+            drivers.join("one.toml"),
+            drivers,
+            config.clone(),
+        ] {
+            crate::paths::set_fixture_acl(
+                &path,
+                &format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user}){inherited}"),
+            );
+        }
+        (temp, config)
+    }
+
+    #[test]
+    fn settings_that_others_could_only_read_are_closed_and_then_used() {
+        // A sandbox group that may read, and the app package that has full control of AppData.
+        let (_temp, config) =
+            inherited_settings(&format!("(A;;0x1200a9;;;S-1-5-32-545)(A;;FA;;;{ONE_APP})"));
+        let settings = config.join("daemon.toml");
+        let manifest = config.join("drivers").join("one.toml");
+        assert!(read_owner_private_data_file(&settings, 4096).is_err());
+        close_own_directory(&config).unwrap();
+        assert_eq!(
+            read_owner_private_data_file(&settings, 4096).unwrap(),
+            b"max_sessions = 4\n"
+        );
+        assert_eq!(
+            read_owner_private_data_file(&manifest, 4096).unwrap(),
+            b"one"
+        );
+        std::fs::write(config.join("later.toml"), b"later").unwrap();
+        read_owner_private_data_file(&config.join("later.toml"), 4096).unwrap();
+        close_own_directory(&config).unwrap();
+    }
+
+    #[test]
+    fn settings_that_another_account_could_change_are_never_taken_as_the_owners() {
+        for target in ["", "daemon.toml", "drivers", r"drivers\one.toml"] {
+            let (_temp, config) = inherited_settings("(A;;0x1200a9;;;S-1-5-32-545)");
+            let user = crate::identity::current_user_sid().unwrap();
+            crate::paths::set_fixture_acl(
+                &config.join(target),
+                &format!("D:P(A;;FA;;;SY)(A;;FA;;;{user})(A;;0x1301bf;;;S-1-5-32-545)"),
+            );
+            let error = close_own_directory(&config)
+                .err()
+                .unwrap_or_else(|| panic!("{target:?} was taken as the owner's"));
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            read_owner_private_data_file(&config.join("daemon.toml"), 4096)
+                .expect_err("the settings were used");
+        }
     }
 
     #[test]

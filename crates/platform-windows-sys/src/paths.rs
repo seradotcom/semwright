@@ -328,6 +328,8 @@ fn paths_with_selected_root(
     for path in [&paths.runtime, &paths.state, &paths.config, &paths.cache] {
         ensure_private_directory(path)?;
     }
+    // If it cannot be closed, whoever reads the settings refuses them and says why.
+    let _ = crate::launch::close_own_directory(&paths.config);
     Ok(paths)
 }
 
@@ -339,6 +341,34 @@ pub fn paths() -> Result<PlatformPaths> {
             known_folder(&FOLDERID_RoamingAppData)?,
         ))
     })
+}
+
+/// Replace the access list of a folder or file that a test owns.
+#[cfg(test)]
+pub(crate) fn set_fixture_acl(path: &Path, sddl: &str) {
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: test fixture input and descriptor output live for the conversion call.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .unwrap();
+    let descriptor = OwnedSecurityDescriptor(descriptor);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: path and descriptor stay live while updating this test-owned path.
+    unsafe {
+        windows::Win32::Security::SetFileSecurityW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.0,
+        )
+    }
+    .ok()
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -364,30 +394,7 @@ mod tests {
 
     fn set_non_inheritable_fixture_acl(path: &Path) {
         let sid = crate::identity::current_user_sid().unwrap();
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: test fixture input and descriptor output live for the conversion call.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &sddl,
-                SDDL_REVISION_1,
-                &mut descriptor,
-                None,
-            )
-        }
-        .unwrap();
-        let descriptor = OwnedSecurityDescriptor(descriptor);
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: path and descriptor stay live while updating this test-owned directory.
-        unsafe {
-            windows::Win32::Security::SetFileSecurityW(
-                windows::core::PCWSTR(wide.as_ptr()),
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor.0,
-            )
-        }
-        .ok()
-        .unwrap();
+        set_fixture_acl(path, &format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
     }
 
     #[test]
@@ -432,6 +439,28 @@ mod tests {
             crate::launch::retain_private_setup_directory(path).unwrap();
         }
         assert_eq!(acl(&root), before, "root ACL must remain unchanged");
+    }
+
+    #[test]
+    fn default_settings_folder_is_closed_to_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = crate::identity::current_user_sid().unwrap();
+        // The user's own folder, where a sandbox group may read.
+        let (local, roaming) = default_folders(temp.path());
+        std::fs::create_dir(&roaming).unwrap();
+        set_fixture_acl(
+            &roaming,
+            &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})(A;OICI;0x1200a9;;;S-1-5-32-545)"),
+        );
+        let config = roaming.join("Semwright").join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = config.join("daemon.toml");
+        std::fs::write(&settings, b"max_sessions = 4\n").unwrap();
+        assert!(crate::launch::read_owner_private_data_file(&settings, 4096).is_err());
+        let paths =
+            paths_with_selected_root(None, || Ok((local.clone(), roaming.clone()))).unwrap();
+        assert_eq!(paths.config, config);
+        crate::launch::read_owner_private_data_file(&settings, 4096).unwrap();
     }
 
     #[test]

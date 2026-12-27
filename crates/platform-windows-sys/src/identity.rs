@@ -66,7 +66,7 @@ fn token_user_sid(token: HANDLE) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn sid_string(sid: windows::Win32::Security::PSID) -> Result<String> {
+pub(crate) fn sid_string(sid: windows::Win32::Security::PSID) -> Result<String> {
     if sid.is_invalid() {
         return Err(Error::new(ErrorCode::BackendFailed, "SID is invalid"));
     }
