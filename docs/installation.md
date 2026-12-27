@@ -213,6 +213,13 @@ On Windows, the daemon reads owner configuration and referenced driver or plugin
 from private, non-reparse directories and single-link files with trusted owner and ACLs. The
 verified file is read through the same handle; a public or writable-by-others owner file is
 refused rather than silently changing its ACL. Keep these files in an owner-private location.
+The one exception is Semwright's own `%APPDATA%\Semwright\config`: it is closed to everyone but the
+owner and the system when no other account could have changed it, because `AppData` may let other
+programs' accounts read.
+A folder above them is refused too when another account, or a group of apps, can change it. The
+access that Windows records for one installed app package, as some desktop apps add to `AppData`, is
+accepted there and on installed programs, because it admits no other account. Programs are still
+compared with their pinned digest. It is not accepted on the private folder or the files.
 
 On Windows, an owner can select the broker's data root by setting `SEMWRIGHT_DATA_DIR` to an
 existing absolute owner-private directory before starting Semwright. Runtime, state, config and

@@ -74,6 +74,10 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   out on a busy Windows computer, because it had to wait for the rest of the browser to start.
 - MLT: the read-only check that a finished MP4 kept its captions accepts up to 96 captions, before 8,
   and also looks at the middle of each one.
+- Windows: Semwright and its drivers start when other programs have access to `AppData`, such as an
+  installed desktop app or a sandbox account that may read. Semwright closes its own settings folder
+  to them. Settings that another account can change are still refused, and the message now says which
+  account has that access.
 - Windows: the one-command installer stops with an error when `semwright setup` fails, instead of
   saying that Semwright is ready.
 - Blender: an effect plan no longer looks complete when it could not see a change. Custom
