@@ -276,13 +276,9 @@ async fn private_portal_fixture_rotates_restore_token_and_grants_clipboard() {
     let bus = PrivateBus::start();
     let fixture = Arc::new(StdMutex::new(FixtureState::default()));
     let builder = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
         .name(DEST)
-        .unwrap()
         .serve_at(PATH, RemoteFixture(fixture.clone()))
-        .unwrap()
-        .serve_at(PATH, ClipboardFixture(fixture.clone()))
-        .unwrap();
+        .serve_at(PATH, ClipboardFixture(fixture.clone()));
     let _server = builder.build().await.unwrap();
 
     let root = tempfile::tempdir().unwrap();
@@ -391,13 +387,9 @@ async fn private_portal_notify_text_is_paced_and_complete() {
     let bus = PrivateBus::start();
     let fixture = Arc::new(StdMutex::new(FixtureState::default()));
     let builder = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
         .name(DEST)
-        .unwrap()
         .serve_at(PATH, RemoteFixture(fixture.clone()))
-        .unwrap()
-        .serve_at(PATH, ClipboardFixture(fixture.clone()))
-        .unwrap();
+        .serve_at(PATH, ClipboardFixture(fixture.clone()));
     let _server = builder.build().await.unwrap();
 
     let root = tempfile::tempdir().unwrap();
@@ -451,13 +443,9 @@ async fn private_portal_notify_text_cancellation_stops_after_complete_characters
     let bus = PrivateBus::start();
     let fixture = Arc::new(StdMutex::new(FixtureState::default()));
     let builder = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
         .name(DEST)
-        .unwrap()
         .serve_at(PATH, RemoteFixture(fixture.clone()))
-        .unwrap()
-        .serve_at(PATH, ClipboardFixture(fixture.clone()))
-        .unwrap();
+        .serve_at(PATH, ClipboardFixture(fixture.clone()));
     let _server = builder.build().await.unwrap();
 
     let root = tempfile::tempdir().unwrap();
@@ -560,8 +548,8 @@ impl RevokingPortal {
 async fn private_portal_revocation_during_pending_start_cannot_report_granted() {
     let bus = PrivateBus::start();
     let fixture = Arc::new(PendingStartRevocation::default());
-    let server = zbus::connection::Builder::address(bus.address.as_str()).unwrap()
-        .name(DEST).unwrap().serve_at(PATH, RevokingPortal(fixture.clone())).unwrap()
+    let server = zbus::connection::Builder::address(bus.address.as_str())
+        .name(DEST).serve_at(PATH, RevokingPortal(fixture.clone()))
         .build().await.unwrap();
     let root = tempfile::tempdir().unwrap();
     let portal = Arc::new(Portal::new_for_test(root.path().join("artifacts"), root.path().join("state"), bus.address.clone()).unwrap());
