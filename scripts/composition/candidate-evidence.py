@@ -21,7 +21,7 @@ def validate(value:dict)->dict:
     need(isinstance(value,dict),"candidate evidence root must be an object")
     need(value.get("schema_version")==1,"schema_version must be 1")
     for field in ("candidate_sha","composition_sha","audio_sha","composition_composition_c0_sha"): sha(value.get(field),field)
-    need(value.get("composition_composition_c0_sha")=="26602e4b25929be869d69ef28fef4dd9713180d7","unexpected C0 contract SHA")
+    need(value.get("composition_composition_c0_sha")=="68c404b5411723e945570339ddd15f8aa034556c","unexpected C0 contract SHA")
     for field in ("combined_candidate","audio_ready_for_integration","ready_for_demo_production",
                   "figma_required_for_workflow","r16_closed","promotional_video_created"):
         need(isinstance(value.get(field),bool),f"{field} must be boolean")
