@@ -10,7 +10,7 @@ traversal, symlink races, spoofed local endpoints and excessive output/resource 
 
 The broker is trusted code; MCP clients and observed application content are untrusted
 intent/data. Plugins are separate, less-trusted processes. A user grants selected rights
-through owner-controlled configuration and a separate operator console. The model must
+through owner-controlled configuration and Semwright's own approval window or console. The model must
 not be able to supply its own affirmative confirmation.
 
 ## Implemented defenses in source

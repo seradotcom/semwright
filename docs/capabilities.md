@@ -11,9 +11,8 @@ catalog cursors rather than silently mixing provider generations.
 `semwright capabilities describe blender.material.create` adds full input/output schemas.
 `semwright capabilities execute <id> --args-json '{...}'` uses the existing broker
 execution path, exactly like `semwright execute`. There is no independent permission
-system in discovery. MCP keeps all eight original gateway tools and adds only
-`capabilities_search` and `capabilities_describe`; the total is ten, not one tool per
-application command. Original `commands search/describe` remain compatible.
+system in discovery. MCP offers twelve fixed tools, `capabilities_search` and
+`capabilities_describe` among them, not one tool per application command. Original `commands search/describe` remain compatible.
 
 Every entry includes source kind, provider, version, deterministic descriptor SHA-256,
 application identity, tags and an explicit untrusted-metadata label. Plugin metadata is

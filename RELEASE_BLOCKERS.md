@@ -1,5 +1,8 @@
 # Release blockers — 0.9.0-dev.1
 
+> **Historical record of the initial v1 work.** For version 1.1.0, see the [changelog](CHANGELOG.md) and the
+> [release notes](https://github.com/seradotcom/semwright/releases/tag/v1.1.0).
+
 > **Current admission policy (2026-10-03):** see [staging and publication policy](docs/release-policy.md).
 > R16 is CLOSED. R06/R18 residuals remain OPEN/deferred post-v1 certification, not initial-v1
 > admission blockers. Staging is separate from public publication; the latter remains

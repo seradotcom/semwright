@@ -11,10 +11,11 @@ The portable bundle contains:
 | `semwright-mcp` | MCP frontend for compatible agent clients |
 | `semwright-inspect` | read-only terminal UI / inspector |
 | `semwright-sandbox` | platform isolation helper or fail-closed compatibility sentinel |
+| `semwright-godot-driver` | Godot driver, used by `semwright godot connect` |
 
 Application integrations have their own runtime requirements and evidence. Third-party applications, optional driver packages, and models are **not** silently downloaded by core setup.
 
-> Download the matching bundle and `SHA256SUMS` from [Semwright v1.1.0](https://github.com/seradotcom/semwright/releases/tag/v1.1.0). Public downloads activate after the final release gates pass. Verify the checksum before extracting a bundle.
+> Download the matching bundle and `SHA256SUMS` from [Semwright v1.1.0](https://github.com/seradotcom/semwright/releases/tag/v1.1.0). Verify the checksum before extracting a bundle.
 
 ## Fastest path: one command
 
@@ -125,6 +126,10 @@ In another terminal:
 
 Start with the observe-only policy. Live desktop/application access may require explicit OS consent or Semwright grants; setup never fabricates those approvals.
 
+A broker started this way has nowhere to ask you, so actions that need an approval are refused. Add
+`--approval-dialog` to get Semwright's approval window. A broker started by your AI app already uses it.
+See [permissions](permissions.md).
+
 ## 3. Connect an agent through MCP
 
 Setup creates `mcp-client.json` with the exact installed `semwright-mcp` path:
@@ -146,7 +151,7 @@ in a project folder you choose. It works the same on Windows, macOS and Linux:
 semwright blender detect
 semwright blender install-addon
 semwright blender setup --workspace <project folder>
-semwrightd --config <path to daemon.toml>   # restart the broker in a terminal
+semwrightd --config <path to daemon.toml> --approval-dialog   # restart the broker in a terminal
 semwright blender launch
 semwright blender first-task
 ```

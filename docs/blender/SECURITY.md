@@ -1,7 +1,7 @@
 # Blender semantic driver security
 
 The Blender semantic driver owns a private `--background --factory-startup --disable-autoexec`
-process inside DriverProvider's Bubblewrap + Landlock sandbox. Network access remains disabled and
+process inside DriverProvider's sandbox: Bubblewrap + Landlock on Linux, AppContainer and a Job Object on Windows. Network access remains disabled and
 the only writable application mount is the owner-granted workspace.
 
 ## Semantic authority

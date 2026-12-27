@@ -1,7 +1,8 @@
 # MCP frontend
 
-`semwright-mcp` uses the official `rmcp` 3.4.0 SDK over stdio. It contains no independent
-desktop execution logic: all tool calls go through a broker Unix session. The SDK owns protocol
+`semwright-mcp` uses the official `rmcp` 3.13.0 SDK over stdio. It contains no independent
+desktop execution logic: all tool calls go through a local broker session
+(a Unix socket on Linux and macOS, a named pipe on Windows). The SDK owns protocol
 negotiation, framing, cancellation reception and the MCP Tasks wire contract; Semwright maps those
 requests back to its session-scoped broker jobs.
 
@@ -13,17 +14,20 @@ asynchronous execution and is usable only by clients that negotiated
 informational and do not substitute for authorization.
 
 ```json
-{"mcpServers":{"semwright":{"command":"/home/YOUR_USER/.local/bin/semwright-mcp","args":["--socket","/run/user/YOUR_UID/semwright/broker.sock"]}}}
+{"mcpServers":{"semwright":{"command":"/home/YOUR_USER/.local/bin/semwright-mcp","args":["--start-broker"]}}}
 ```
 
-Replace paths/UID; do not paste illustrative values. The broker must already be running.
+`semwright connect <app>` writes this entry for you; by hand, replace the path. `--start-broker` starts the
+broker when none answers; without it the broker must already be running. `--socket` chooses another endpoint,
+and `--part` gives the session [only its part of a document](permissions.md#giving-a-task-part-of-a-document).
 Both processes must share a login UID and runtime. For a private fake session use the fake
 socket explicitly; never mistake a fixture response for observation of your desktop.
 
 `--session-file` enables an explicitly shared private ticket; otherwise the server keeps
 its session in-process. When the server ends, that session ends too, and the applications open in
-it close without saving. A session with a ticket file stays for 30 minutes, so that another server
-can return to it. Tickets do not grant more capabilities and cannot approve sensitive
+it close. The Blender driver first keeps a
+[copy of unsaved work](../crates/driver-blender/README.md#copies-of-unsaved-work).
+A session with a ticket file stays for 30 minutes, so that another server can return to it. Tickets do not grant more capabilities and cannot approve sensitive
 commands. Do not put tickets or browser debug endpoints in model prompts. Stdio stdout is
 reserved for MCP; human diagnostics go to stderr.
 

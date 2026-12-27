@@ -1,6 +1,6 @@
 # Figma Bridge on Windows
 
-This procedure requires a build containing the Windows approval-console and Host-loopback changes. The original 1.0.0 release does not implement Windows foreground approval. Installing that release again does not add these changes.
+This procedure needs Semwright 1.1.0 or later. Version 1.0.0 cannot ask for approvals on Windows.
 
 The Figma plugin connects to the Host's IPv4 loopback listener on port 38471. The sandboxed driver consumes the Host-selected Named Pipe, preserving the AppContainer boundary with `network=false`. No loopback exemption, firewall change or ambient Internet capability is required. Cloud REST operations require separate credentials and explicit network authority; this procedure configures the Plugin API route only.
 
@@ -27,13 +27,13 @@ This entry belongs before `[policy]` or any other table header. Keep `driver_net
 
 ## Start and pair
 
-Stop the previous broker normally, then start the updated broker in a dedicated foreground PowerShell window:
+Stop the previous broker normally, then start it in a dedicated foreground PowerShell window. To answer on Semwright's [approval card](../permissions.md#the-approval-card-windows-and-linux) instead of typing in this window, use `--approval-dialog` in place of `--approval-console`:
 
 ```powershell
 & 'C:\path\to\semwrightd.exe' --config "$env:APPDATA\Semwright\config\daemon.toml" --approval-console
 ```
 
-Keep that window open. Services, detached processes and windowless consoles are refused when `--approval-console` is selected. Approval reads `CONIN$` and writes `CONOUT$`; redirected stdin, MCP and Named Pipe requests cannot provide the affirmative response. Each request gets a fresh challenge, an exact ASCII answer and a 120-second deadline. Application text is escaped and buffered responses are discarded on exit.
+Keep that window open. With `--approval-console`, services, detached processes and windowless consoles are refused. Approval reads `CONIN$` and writes `CONOUT$`; redirected stdin, MCP and Named Pipe requests cannot provide the affirmative response. Each request gets a fresh challenge, an exact ASCII answer and a five-minute deadline. Application text is escaped and buffered responses are discarded on exit.
 
 Build `crates/driver-figma/plugin` with `npm ci --ignore-scripts` and `npm run build`. In Figma Desktop, import its `manifest.json` through Plugins > Development > Import plugin from manifest, open a disposable file, then run **Semwright Figma Bridge**.
 
@@ -63,6 +63,6 @@ The helper does not broaden the default observe policy. Existing mutation and Se
 
 ## Automated evidence
 
-The Windows platform workflow runs detached-startup rejection and a hidden, fixture-owned console against a `--fake` broker. It checks redirected-stdin rejection, exact approval, whitespace/Unicode/length rejection, challenge replay rejection, cancellation without dispatch and stale buffered-input cleanup. The 120-second expiry path is implemented but not exercised by this bounded fixture. The Figma authoring workflow installs the production driver into a private directory, launches it through AppContainer with network disabled, authenticates an independent fake plugin through Host loopback and verifies an observable semantic mutation.
+The Windows platform workflow runs detached-startup rejection and a hidden, fixture-owned console against a `--fake` broker. It checks redirected-stdin rejection, exact approval, whitespace/Unicode/length rejection, challenge replay rejection, cancellation without dispatch and stale buffered-input cleanup. The expiry path is implemented but not exercised by this bounded fixture. The Figma authoring workflow installs the production driver into a private directory, launches it through AppContainer with network disabled, authenticates an independent fake plugin through Host loopback and verifies an observable semantic mutation.
 
 These fixtures do not certify a real Figma account, plugin UI, document or unlocked interactive desktop. Real application acceptance remains a separate disposable-file check.

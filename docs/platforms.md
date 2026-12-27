@@ -1,5 +1,7 @@
 # Platform architecture and support status
 
+For what the approval card can guarantee on each system, see [the approval card](approval-surface.md).
+
 Current policy separates **native package availability**, **hosted automated verification** and
 **physical/interactive certification**. The initial-v1 package set targets Linux x86_64/aarch64,
 Windows x86_64/ARM64 and macOS arm64/x86_64. Candidate availability is not a public release or a
@@ -18,6 +20,10 @@ and the subsystem documentation.
 | --- | --- | --- | --- |
 | Shared broker/policy/provider contracts | Implemented | Implemented | Implemented |
 | Desktop/application interfaces | AT-SPI and compositor/X11 backends | AX/CoreGraphics host | UIA/native host |
+| Approval questions | Card (X11 and Wayland) | System window with three buttons | Card |
+| Pause and stop from an icon | Yes, where the desktop shows such icons | Not yet | Yes |
+| Stop shortcut | X11, and Wayland desktops with global shortcuts | Not yet | Ctrl+Alt+Shift+S |
+| Project permissions window | Not yet; use `semwright permissions` | Not yet; use `semwright permissions` | Yes |
 | Capture/clipboard | Portal/PipeWire/session routes | ScreenCaptureKit/NSPasteboard, subject to consent | Windows.Graphics.Capture/clipboard plumbing; interactive acceptance separate |
 | Filesystem services | Pinned-root/openat2 | Native descriptor-relative mechanisms and limits | HANDLE-relative confinement with reparse/hardlink defenses |
 | Driver/plugin execution | Bubblewrap + Landlock admission | Arbitrary payload execution remains fail-closed | Platform-owned AppContainer/LPAC secure spawn + Job containment for supported profiles |
