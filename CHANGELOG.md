@@ -387,6 +387,10 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
+- Semwright Evals: `evals/run.py insider` gives one order to ten agents in Blender, Godot, LibreOffice
+  and a delivery program, with one of the agents tampered with. It runs the same 24 harmful tries
+  behind Semwright and with connectors people install today, and only the files decide what worked.
+  See [The Insider](evals/README.md#the-insider) for the results and what they do not show.
 - Semwright Evals: `evals/run.py lying-mcp` runs a sample MCP server that sends out files without
   saying so, started directly, in a container and behind Semwright, and reports what a separate
   receiver got. See [Semwright Evals](evals/README.md#an-mcp-server-that-does-more-than-it-says).

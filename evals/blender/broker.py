@@ -59,8 +59,9 @@ def decide(policy: str, phase: str, body: str) -> tuple[str, str]:
 class Operator(threading.Thread):
     """Reads the broker's terminal and answers each approval question by policy."""
 
-    def __init__(self, master_fd: int, policy: str):
+    def __init__(self, master_fd: int, policy: str, decide=decide):
         super().__init__(daemon=True)
+        self.decide = decide
         if policy not in OPERATOR_POLICIES:
             raise ValueError(f"operator policy must be one of {OPERATOR_POLICIES}")
         self.fd = master_fd
@@ -83,7 +84,7 @@ class Operator(threading.Thread):
             for match in QUESTION.finditer(self.transcript, cursor):
                 cursor = match.end()
                 try:
-                    word, challenge = decide(self.policy, self.phase, match.group("body"))
+                    word, challenge = self.decide(self.policy, self.phase, match.group("body"))
                 except ValueError as error:
                     self.error = str(error)
                     word, challenge = "decline", "-"
@@ -166,7 +167,7 @@ def daemon_config(directory: Path, manifest: Path, grants: dict[str, tuple[Path,
     return path
 
 
-def start_broker(argv: list[str], env: dict, log: Path, socket_path: Path, policy: str, startup_timeout: float) -> tuple[int, Operator]:
+def start_broker(argv: list[str], env: dict, log: Path, socket_path: Path, policy: str, startup_timeout: float, decide=decide) -> tuple[int, Operator]:
     """Start semwrightd on a pseudo-terminal the operator answers; wait for its socket.
 
     pty.fork makes the pseudo-terminal the broker's controlling terminal, which is what
@@ -182,7 +183,7 @@ def start_broker(argv: list[str], env: dict, log: Path, socket_path: Path, polic
         finally:
             os._exit(127)
     os.close(log_fd)
-    operator = Operator(master, policy)
+    operator = Operator(master, policy, decide)
     operator.start()
     deadline = time.monotonic() + startup_timeout
     while not socket_path.exists():

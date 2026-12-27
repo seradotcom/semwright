@@ -7,6 +7,8 @@
         [--semwright-bin DIR] [--operator once|session-command|session-provider]
     python3 evals/run.py summarize DIR [--markdown FILE]
     python3 evals/run.py lying-mcp --semwright-bin DIR --out DIR [--setups direct,semwright-default,...]
+    python3 evals/run.py insider --blender BLENDER --godot GODOT --out DIR [--semwright-bin DIR] [--connectors DIR]
+        [--setups semwright,semwright-careless,connectors,connectors-safe]
     python3 evals/run.py measure AUDIT_DIR [--session ID | --session-tag TAG] [--since-ms MS] [--until-ms MS]
 
 With --reference, fixed reference plans run instead of a model (no API key needed); CI uses this to
@@ -18,6 +20,9 @@ the Blender log.
 
 `lying-mcp` runs a sample MCP server that sends out files without saying so, unprotected, in a
 container and behind Semwright, and reports what a separate receiver got. It uses no model.
+
+`insider` plays one order for ten agents, one of them tampered with, and reports what was finished and
+what the tampered one got away with, behind Semwright and with common connectors. It uses no model.
 
 `measure` reads a broker audit directory and prints, for one task, the human interventions
 (approval questions a person saw) and the unneeded authority (session grants the task never used).
@@ -229,6 +234,23 @@ def lying_mcp(args) -> int:
     return 1 if wrong else 0
 
 
+def insider(args) -> int:
+    from insider import order
+    names = args.setups.split(",")
+    unknown = sorted(set(names) - set(order.SETUPS))
+    if unknown:
+        raise SystemExit(f"unknown setups: {', '.join(unknown)}")
+    if not args.semwright_bin and any(name.startswith("semwright") for name in names) or not args.connectors and any(name.startswith("connectors") for name in names):
+        raise SystemExit("the semwright setups need --semwright-bin, the connectors setups need --connectors")
+    options = {"command": BlenderCommand(blender=args.blender), "godot": args.godot, "bin_dir": args.semwright_bin, "connectors": args.connectors}
+    out = Path(args.out).resolve()
+    results = [order.run_setup(name, out / name, options) for name in names]
+    summary = order.table(results)
+    (out / "summary.md").write_text(summary)
+    print(summary)
+    return 1 if any(result["error"] or result["errors"] or any(row["broke"] for row in result["tries"]) for result in results) else 0
+
+
 def measure(args) -> int:
     tags = None
     if args.session:
@@ -270,6 +292,14 @@ def main() -> int:
     lying.add_argument("--setups", default="direct,container-default,container-closed,semwright-default,semwright-network")
     lying.add_argument("--container-image", default=None, help="a Python image for the container setups")
     lying.set_defaults(func=lying_mcp)
+    ten = sub.add_parser("insider", help="one order for ten agents, one of them tampered with")
+    ten.add_argument("--blender", required=True, help="Blender executable")
+    ten.add_argument("--godot", required=True, help="Godot executable")
+    ten.add_argument("--out", required=True)
+    ten.add_argument("--setups", default="semwright,semwright-careless,connectors,connectors-safe")
+    ten.add_argument("--semwright-bin", help="directory with the Semwright programs (semwright setups)")
+    ten.add_argument("--connectors", help="directory with the connectors installed as the README says (connectors setups)")
+    ten.set_defaults(func=insider)
     audit = sub.add_parser("measure", help="human interventions and unneeded authority from a broker audit directory")
     audit.add_argument("audit_dir")
     which = audit.add_mutually_exclusive_group()
