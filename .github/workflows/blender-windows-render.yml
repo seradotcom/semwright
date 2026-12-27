@@ -29,15 +29,27 @@ env:
   # The session runner hashes the multi-hundred-megabyte blender.exe on every start.
   CARGO_PROFILE_DEV_OPT_LEVEL: 1
   CARGO_PROFILE_TEST_OPT_LEVEL: 1
-  # Pinned official release; the digest, not the host, decides what is accepted.
-  BLENDER_RELEASE_PATH: Blender4.5/blender-4.5.17-windows-x64.zip
-  BLENDER_SHA256: 282b9bfc14065d6341c0d70d83992f80bde09d99e0099bff260c94bbec93803d
 
 jobs:
   windows-render:
     if: ${{ github.event.pull_request.draft != true }}
     runs-on: windows-2025
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned official releases; the digest, not the host, decides what is accepted.
+        include:
+          - blender: "5.3.1"
+            release_path: Blender5.3/blender-5.3.1-windows-x64.zip
+            sha256: 7545c1e6e505297e8ba63d2cd6939daeba6c90c91946a8f6b7ef741e334b8005
+          - blender: "4.5.17"
+            release_path: Blender4.5/blender-4.5.17-windows-x64.zip
+            sha256: 282b9bfc14065d6341c0d70d83992f80bde09d99e0099bff260c94bbec93803d
+    name: windows-render / Blender ${{ matrix.blender }}
+    env:
+      BLENDER_RELEASE_PATH: ${{ matrix.release_path }}
+      BLENDER_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -89,6 +101,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: blender-windows-render-evidence
+          name: blender-windows-render-evidence-${{ matrix.blender }}
           path: verification/blender-windows
           if-no-files-found: warn
