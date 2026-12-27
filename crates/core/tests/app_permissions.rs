@@ -243,6 +243,19 @@ async fn a_control_without_a_name_still_asks() {
     );
 }
 
+#[tokio::test]
+async fn nobody_is_asked_about_a_control_that_is_gone() {
+    let f = Fixture::new();
+    let export = control(&f, "Export").await;
+    f.desktop.disappear("export");
+    let result = f
+        .call("ui.invoke", json!({"ref":export,"action":"click"}))
+        .await;
+    assert_eq!(result.error.unwrap().code, ErrorCode::StaleReference);
+    assert_eq!(f.asked(), 0);
+    assert_eq!(f.desktop.invocations(), 0);
+}
+
 /// The person's pause, as a host would report it.
 #[derive(Default)]
 struct Pause {
