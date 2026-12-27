@@ -35,16 +35,31 @@ define_class!(
 
     impl Choices {
         // SAFETY: an action takes the item that sent it and returns nothing.
-        #[unsafe(method(togglePause:))]
-        fn toggle_pause(&self, _item: &NSMenuItem) {
-            with_ui(|ui| ui.emit(DesktopEvent::TogglePause));
+        #[unsafe(method(pauseAgent:))]
+        fn pause_agent(&self, _item: &NSMenuItem) {
+            with_ui(|ui| ui.emit(DesktopEvent::Pause));
         }
+        // SAFETY: as above.
+        #[unsafe(method(resumeAgent:))]
+        fn resume_agent(&self, _item: &NSMenuItem) {
+            with_ui(|ui| ui.emit(DesktopEvent::Resume));
+        }
+        // SAFETY: as above.
         #[unsafe(method(stopAll:))]
         fn stop_all(&self, _item: &NSMenuItem) {
             with_ui(|ui| ui.emit(DesktopEvent::Stop));
         }
     }
 );
+
+/// What the item that pauses or resumes does, matching [`pause_label`].
+fn pause_action(paused: bool) -> Sel {
+    if paused {
+        sel!(resumeAgent:)
+    } else {
+        sel!(pauseAgent:)
+    }
+}
 
 /// Dropping it takes the icon out of the menu bar.
 pub(crate) struct Tray {
@@ -77,7 +92,7 @@ impl Tray {
         };
         let summary = entry("", None);
         summary.setEnabled(false);
-        let pause = entry(pause_label(false), Some(sel!(togglePause:)));
+        let pause = entry(pause_label(false), Some(pause_action(false)));
         let stop = if shortcut {
             format!("{STOP_LABEL} ({STOP_SHORTCUT})").replace("Alt", "Option")
         } else {
@@ -107,6 +122,9 @@ impl Tray {
         self.summary.setTitle(&summary);
         self.pause
             .setTitle(&NSString::from_str(pause_label(status.paused)));
+        // SAFETY: both actions are methods of `Choices`, the item's target, with an action's
+        // signature.
+        unsafe { self.pause.setAction(Some(pause_action(status.paused))) };
         let Some(button) = self.item.button(self.mtm) else {
             return;
         };

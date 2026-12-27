@@ -1,9 +1,9 @@
 # Approval card on macOS and Linux
 
 `crates/approval-surface` draws Semwright's approval card on macOS and Linux with the same
-layout and rules as the card on Windows, and colors and buttons like each system's own dialogs. **The broker does not use it yet**: until it
-does, macOS and Linux keep the approval window described in
-[permissions](permissions.md).
+layout and rules as the card on Windows, and colors and buttons like each system's own dialogs.
+**The broker uses it on Linux.** On macOS it does not yet, and keeps the approval window described
+in [permissions](permissions.md).
 
 On every system the card never takes the keyboard focus, offers no button another program could
 press through the accessibility interface, waits 0.7 seconds before its buttons work, and counts
@@ -28,9 +28,10 @@ different program that already controls the pointer could press a button.
 
 On Wayland the desktop owns the shortcuts: it asks the person, who can choose other keys, and
 `Desktop::shortcut` returns the ones they chose. It returns nothing once the desktop ends the
-shortcut, and the broker can then ask again. Recent desktops only ask for programs they know by
-name, so Semwright's packages have to install a `io.github.seradotcom.Semwright.desktop` file
-before this works there. They do not yet.
+shortcut, and the broker then asks again. Desktops only keep shortcuts for programs they know by
+name. The broker writes the `io.github.seradotcom.Semwright.desktop` file they look for, and tells
+the portal that name, which needs xdg-desktop-portal 1.20 or later. With an older portal, such as
+the one in Ubuntu 24.04, the desktop is not asked and there is no shortcut on Wayland.
 
 On GNOME `Desktop::reports_person_input` turns false while GNOME's service does not answer, and the
 surface keeps trying.
@@ -44,16 +45,16 @@ paused or waiting for an answer. Its menu pauses, resumes and stops agent work.
   Ubuntu includes. `Desktop::status_icon_placed` reports whether a panel took it.
 - **A choice in the menu is not proof of a person.** On Linux any program in the session can send
   one, and on macOS any program with the accessibility permission. Pausing and stopping this way
-  only make Semwright do less. The broker has to allow for it before "Resume" undoes a pause, and
-  pausing and resuming have to become separate events first: today both arrive as one toggle.
+  only make Semwright do less. "Resume" arrives as an event of its own, and on Linux the broker
+  answers it with a card that asks the person.
 
 ## Limits
 
 These hold even where clicks can be told apart:
 
 - **Semwright's own pointer must stay still on every system while a card is open.** Moving the
-  pointer under a person's click needs no forged click. The broker has to ensure this before it
-  uses the card.
+  pointer under a person's click needs no forged click. The broker runs nothing else while a
+  permission question is open, and holds desktop control while it asks whether to resume.
 - **X11 does not isolate programs.** Any program in the session can move the card, draw over it, or
   move the pointer as the person clicks.
 - **Something can cover the card and let clicks through.** On X11 a window that ignores the mouse
@@ -63,7 +64,11 @@ These hold even where clicks can be told apart:
 ## What has been tested
 
 - **X11:** automated tests on a real X server, with real and forged clicks.
-- **Wayland:** automated tests on Sway without a screen. KDE Plasma: not tested.
+- **The broker with the card:** automated tests on X11 and on KDE Plasma's own compositor (KWin
+  5.27): answering, declining, waiting while a person uses the mouse, and on X11 also pausing,
+  resuming, stopping and losing the display. Tried by hand-written scripts on a whole Plasma 5.27
+  desktop, with its panel and the icon's menu, and on GNOME's compositor.
+- **Wayland:** automated tests on Sway without a screen.
 - **GNOME:** automated tests on GNOME's own compositor (Mutter) without a screen: the card's
   clicks, focus and dark mode, and noticing a person. The shortcut and the status icon's menu are
   tested against a stand-in for the desktop's side, not against GNOME's own windows.

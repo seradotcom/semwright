@@ -822,7 +822,7 @@ fn fully_read(snapshot: &StateSnapshot) -> bool {
     snapshot.complete && snapshot.ids.iter().all(|entry| entry.complete)
 }
 
-/// Best-effort discard of unverified in-memory changes so a later save cannot persist them.
+/// Best-effort discard of in-memory changes so a later save cannot persist them.
 async fn discard_changes(bridge: &dyn EffectBridge, path: &str) {
     let _ = open(bridge, path).await;
 }
@@ -902,8 +902,16 @@ fn uncertain(error: &Error) -> bool {
 }
 
 /// Derive the typed plan that turns `base` into `target`, by replaying candidate changes on an
-/// in-memory copy of `base`. Nothing is saved. The driver's open document is replaced.
+/// in-memory copy of `base`. Nothing is saved. The driver's open document is replaced by `base`.
 pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result<EffectPlanReport> {
+    let report = replay(bridge, base, target).await;
+    if !report.as_ref().is_err_and(uncertain) {
+        discard_changes(bridge, base).await;
+    }
+    report
+}
+
+async fn replay(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result<EffectPlanReport> {
     open(bridge, base).await?;
     let initial = read_state(bridge, &[]).await?;
     open(bridge, target).await?;
@@ -1759,6 +1767,11 @@ mod replay_tests {
             bridge.file("shadow/base.blend"),
             base_doc(),
             "planning never saves"
+        );
+        assert_eq!(
+            *bridge.open.lock().unwrap(),
+            base_doc(),
+            "planning leaves none of its changes in the open document"
         );
 
         let applied = apply(

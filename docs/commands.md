@@ -21,10 +21,10 @@ for many backends at this stage; strengthening them is a release gate.
 | `recipe.list` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.validate` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.run` | `desktop.observe` | mutating | 300000 ms | core |
-| `governed.blender.propose` | `governed.blender` | mutating | 300000 ms | core |
-| `governed.blender.apply` | `governed.blender` | mutating | 300000 ms | core |
-| `governed.blender.adopt` | `governed.blender` | destructive | 300000 ms | core |
-| `governed.blender.discard` | `governed.blender` | mutating | 10000 ms | core |
+| `governed.propose` | `governed` | mutating | 300000 ms | core |
+| `governed.apply` | `governed` | mutating | 300000 ms | core |
+| `governed.adopt` | `governed` | destructive | 300000 ms | core |
+| `governed.discard` | `governed` | mutating | 10000 ms | core |
 | `app.list` | `app.observe` | read_only | 10000 ms | atspi, macos, windows |
 | `app.launch` | `app.launch` | code_execution | 10000 ms | system |
 | `app.close` | `app.close`, `window.manage` | destructive | 10000 ms | sway, hyprland, gnome, kwin, x11 |
@@ -401,9 +401,9 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 }
 ```
 
-## `governed.blender.propose`
+## `governed.propose`
 
-Run the configured Blender MCP code tool on a shadow copy of a workspace .blend, then express its effect as typed changes plus declared opaque residue. The real file is not modified.
+Run a governed profile's MCP code tool on a shadow copy of a workspace document, then express its effect as typed changes plus declared opaque residue through the profile's effect adapter, or as one whole-document change when the profile has none. The real file is not modified.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -411,10 +411,16 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 {
   "type": "object",
   "properties": {
-    "blend": {
+    "profile": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "document": {
       "type": "string",
       "maxLength": 1024,
-      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*[.]blend$"
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./ -]*$"
     },
     "code": {
       "type": "string",
@@ -423,16 +429,17 @@ Idempotency: `non_idempotent`. Dry run: `false`.
     }
   },
   "required": [
-    "blend",
+    "profile",
+    "document",
     "code"
   ],
   "additionalProperties": false
 }
 ```
 
-## `governed.blender.apply`
+## `governed.apply`
 
-Replay a proposed plan's typed changes on the real .blend through the Blender driver; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.
+Replay a proposed plan's typed changes on the real document through the profile's effect adapter; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -461,9 +468,9 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 }
 ```
 
-## `governed.blender.adopt`
+## `governed.adopt`
 
-Replace the real .blend with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.
+Replace the real document with the frozen shadow result of a proposed plan, including opaque changes, after checking the real file is unchanged; reads the file back to verify.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -488,9 +495,9 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 }
 ```
 
-## `governed.blender.discard`
+## `governed.discard`
 
-Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the shadow directory.
+Forget a proposed plan so it can no longer be applied or adopted. Shadow files remain in the profile's shadow directory.
 
 Idempotency: `idempotent`. Dry run: `false`.
 
@@ -1413,7 +1420,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `pointer.click`
 
-Click the current pointer position; requires an explicit live window reference.
+Click the current pointer position; requires an explicit live window reference. On Windows the pointer must still be where an earlier pointer.move, pointer.click_at or pointer.drag of the same session left it.
 
 Idempotency: `non_idempotent`. Dry run: `true`.
 

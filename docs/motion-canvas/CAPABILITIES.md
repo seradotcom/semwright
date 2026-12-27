@@ -26,7 +26,7 @@ Driver identity: `driver:motion-canvas`. Protocol catalog count: **25**. The cat
 | `render.plan` | read_only / read_only | Validate exact bounded frame range/resolution/alpha plan. |
 | `render.start` | mutating_reversible / non_idempotent | Start a session-bound Host-owned runtime-tool job after source fingerprint verification. |
 | `render.execute` | mutating_reversible / non_idempotent | Execute the same bounded Host-owned renderer under Protocol v7 progress/artifact/cooperative-cancellation context. |
-| `render.status` | read_only / read_only | Return the observed Host job phase only; no invented percentage. |
+| `render.status` | read_only / read_only | Return the observed Host job phase only; no invented percentage. Reads `rendering` while the finished frames are being checked. |
 | `render.cancel` | mutating_reversible / idempotent | Cancel the session-bound Host-owned render job. |
 | `render.result` | read_only / read_only | Return validated artifact metadata for a terminal job. |
 

@@ -8,7 +8,7 @@ mod=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(mod)
 def base():
     return {
       "schema_version":1,"candidate_sha":"a"*40,"composition_sha":"b"*40,"audio_sha":"c"*40,
-      "composition_composition_c0_sha":"26602e4b25929be869d69ef28fef4dd9713180d7",
+      "composition_composition_c0_sha":"68c404b5411723e945570339ddd15f8aa034556c",
       "combined_candidate":False,"audio_ready_for_integration":False,
       "ready_for_demo_production":False,"ready_for":[],
       "not_ready_for":["audio-ready revision pending"],

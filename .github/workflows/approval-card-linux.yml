@@ -8,11 +8,17 @@ on:
     branches: [main]
     paths:
       - 'crates/approval-surface/**'
+      - 'crates/daemon/src/approval_card.rs'
+      - 'crates/daemon/src/safety.rs'
+      - 'crates/daemon/tests/approval_card_linux.rs'
       - '.github/workflows/approval-card-linux.yml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/approval-surface/**'
+      - 'crates/daemon/src/approval_card.rs'
+      - 'crates/daemon/src/safety.rs'
+      - 'crates/daemon/tests/approval_card_linux.rs'
       - '.github/workflows/approval-card-linux.yml'
   workflow_dispatch:
 permissions:
@@ -29,7 +35,7 @@ jobs:
   displays:
     if: ${{ github.event.pull_request.draft != true && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,9 +51,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb xserver-xephyr xwayland weston sway foot grim fonts-dejavu-core \
-            mutter dbus
+            mutter kwin-wayland dbus libpipewire-0.3-dev pkg-config
       - name: Build
-        run: cargo test --locked -p semwright-approval-surface --no-run
+        run: |
+          cargo test --locked -p semwright-approval-surface --no-run
+          cargo test --locked -p semwright-daemon --test approval_card_linux --no-run
       - name: X11
         run: >-
           timeout --signal=TERM --kill-after=5s 120s
@@ -72,4 +80,9 @@ jobs:
         run: >-
           timeout --signal=TERM --kill-after=5s 120s
           cargo test --locked -p semwright-approval-surface --test session_services
+          -- --ignored --nocapture --test-threads=1
+      - name: The broker on X11 and Plasma
+        run: >-
+          timeout --signal=TERM --kill-after=5s 180s
+          cargo test --locked -p semwright-daemon --test approval_card_linux
           -- --ignored --nocapture --test-threads=1

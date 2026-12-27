@@ -7,7 +7,8 @@ Run with: blender --background --factory-startup --disable-autoexec --python-exi
 Opening a file and saving it, twice, must leave everything where its owner had it: the workspaces,
 what each editor shows, the scene and view layer they were working in, and the datablocks that
 nothing but an editor uses. When Blender reports a problem with a file, the answer must be true: either
-the open scene is still there, or the file is open.
+the open scene is still there, or the file is open. A save must not work the scene out: one that is too
+heavy would close Blender before anything is written.
 """
 import shutil
 import sys
@@ -95,6 +96,29 @@ def problems(folder):
     run.seen.close()
 
 
+def saved_as_it_is(folder):
+    bpy.ops.wm.read_factory_settings()
+    run = Commands(bpy, str(folder))
+    worked_out = []
+    bpy.app.handlers.depsgraph_update_pre.append(lambda scene, *_: worked_out.append(scene.name))
+    cube = D.objects["Cube"]
+    subdivision = cube.modifiers.new("Heavy", "SUBSURF")
+    for number in range(200):
+        subdivision.levels = 2 + number % 2
+        run("blender.file.save", {"path": "heavy.blend"})
+        try:
+            run.write_copy(str(folder / "missing" / "copy.blend"))
+            raise AssertionError("a file was written into a folder that does not exist")
+        except CommandError as error:
+            assert error.file_refusal == "not_written", error
+    assert bpy.context.scene.name not in worked_out, worked_out
+    assert [scene.name for scene in D.scenes] == [bpy.context.scene.name] == ["Scene"]
+    run.seen.close()
+    bpy.ops.wm.open_mainfile(filepath=str(folder / "heavy.blend"))
+    assert D.objects["Cube"].modifiers["Heavy"].levels == 3
+    assert [scene.name for scene in D.scenes] == ["Scene"]
+
+
 folder = Path(tempfile.mkdtemp(prefix="semwright-files-")).resolve(strict=True)
 try:
     path = folder / "kitchen.blend"
@@ -112,6 +136,7 @@ try:
         after = contents(path)
         assert after == before, (before, after)
     problems(folder)
+    saved_as_it_is(folder)
 finally:
     shutil.rmtree(folder)
 print("file commands oracle passed on Blender", bpy.app.version_string)

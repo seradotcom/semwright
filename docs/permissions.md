@@ -55,12 +55,12 @@ for ordinary mutations. The broker asks the person at the desktop in one of two 
 
 - `--approval-dialog`: a broker-owned desktop window with the buttons **Approve once**,
   **Approve for this session** (only when a session permission is offered) and **Decline**.
-  Windows uses a task dialog, macOS `osascript`, and Linux `zenity` from `/usr/bin` in a
-  graphical session. Closing the window, Escape, or no answer within five minutes declines.
+  macOS uses `osascript`. Windows and Linux show each question as a card instead; see
+  [the approval card](#the-approval-card-windows-and-linux). When the card cannot start they use a
+  task dialog on Windows and `zenity` from `/usr/bin` on Linux. Closing the window, Escape, or no answer within five minutes declines.
   **Approve for this session** issues the narrowest permission, `session-command`. A broker
   started automatically by `semwright-mcp` uses this mode. If the host cannot show the window
   (no graphical session, no `zenity`), the broker still starts, and every approval is refused.
-  On Windows the question appears as a card instead; see [the approval card](#the-approval-card-windows).
 - `--approval-console`: run the daemon **in the foreground** and type the exact challenge on
   its terminal. This mode also offers `session-provider`.
 
@@ -77,21 +77,32 @@ The approval itself stays inside the broker process. Other broker I/O,
 including Semwright's own desktop input, is blocked while the question is open, so an agent
 cannot use Semwright to answer it. No `confirmed:true`, `--yes` or recipe input substitutes for
 this decision, and an MCP elicitation response can only decline. A tool outside Semwright that controls the same
-desktop could still press the window's buttons on macOS and Linux; use the console mode when that matters. A
+desktop could still press the window's buttons on macOS, and on Linux in a Wayland session or in
+the `zenity` window; use the console mode when that matters. A
 systemd user service has no approval console and returns `ConsentRequired`.
 
-### The approval card (Windows)
+### The approval card (Windows and Linux)
 
-On Windows, `--approval-dialog` shows each question as a card in the center of the primary
-screen. Drag it by any part that is not a button to move it; the next cards appear where you
+On Windows and Linux, `--approval-dialog` shows each question as a card in the center of the
+screen. This section describes Windows; [on Linux](#the-card-on-linux) lists what differs there. Drag it by any part that is not a button to move it; the next cards appear where you
 left it, until the broker restarts. The card never takes keyboard focus, so typing in another
 app is never interrupted and a keystroke can never answer it.
 
+- **A plain sentence first.** The card looks like a Windows dialog, in light, dark or
+  high-contrast mode. It names the program, shows its icon and says what the agent wants to do,
+  such as `Press "Save" in Notepad?`. **Details** holds the rest: the exact command and arguments,
+  and what each longer-lasting choice keeps. It starts open whenever the sentence does not say
+  everything the request carries, or when a name had to be shortened or cleaned, and then it lists
+  the original name; a question about a whole application starts closed, and its
+  details name the first step. Actions that delete, run code, show private information or change
+  permissions carry a warning, and no button is highlighted. Program and control names come from
+  the programs themselves, so they are shortened and stripped of characters that could restyle or
+  reorder the text.
 - **One card at a time.** Questions wait in arrival order; the card shows how many more are
-  waiting. A shown card waits five minutes for an answer, then declines. Time in the queue does
-  not count toward those five minutes, but the broker ends every request ten and a half minutes
-  after it starts. A queued question whose request is cancelled leaves the queue
-  without a card. Only a visible card is recorded in `approval.shown`.
+  waiting, and the time left on its Decline button. A shown card waits five minutes for an
+  answer, then declines. Time in the queue does not count toward those five minutes, but the broker ends every
+  request ten and a half minutes after it starts. A queued question whose request is cancelled
+  leaves the queue without a card. Only a visible card is recorded in `approval.shown`.
 - **Only real clicks answer.** A button counts only when Windows reports a real mouse press and
   release over it, with no other window covering it. The button is taken from where that click
   happened, never from a window message. Synthetic input from any program (`SendInput`, Semwright's own included),
@@ -106,7 +117,8 @@ app is never interrupted and a keystroke can never answer it.
   session permissions. It also ends an active [unattended run](unattended.md): changes stay
   refused until the owner closes it. Open applications stay open, such as the agent's Blender,
   until its chat ends. One that is still working has 10 seconds to finish, then it is closed and
-  its unsaved changes are lost; its next command says so. A stop does not undo what was already
+  its unsaved changes are lost; its next command says so. The same goes for one whose chat ended
+  while it was working. A stop does not undo what was already
   written. The chat can go on, but it has to ask for every session permission again. It stays in
   its project, with the rules remembered there and any limit it works under. A pause set from the
   menu stays set after a stop. If another program owns the shortcut, the broker logs a warning,
@@ -121,12 +133,51 @@ app is never interrupted and a keystroke can never answer it.
   permission you took back meanwhile is refused. A recipe step that waits longer than its own
   timeout ends without acting. Only real input counts; the broker records that
   input happened, never which key or where you typed.
+- **Your mouse stays yours.** On Windows, `pointer.click` presses wherever the pointer is, so it
+  runs only while the pointer is exactly where the same session left it. If you moved it, even
+  without pressing anything, the click is refused. A `pointer.click` that would need a question on
+  the card is refused without asking, because answering would move the pointer.
+  `pointer.click_at` carries its position and can ask. `pointer.scroll` still scrolls wherever the
+  pointer is.
 
 The card cannot be answered from the keyboard or with assistive technology, because it accepts
 only real clicks. Use the console mode when that matters.
 
 If the card cannot start (for example Windows refuses the input hook), the broker falls back
 to the modal approval window.
+
+### The card on Linux
+
+The card, its queue, the five minutes and the stop work as on Windows, on X11 and on Wayland. What
+the desktop itself offers differs, and [the approval card on macOS and Linux](approval-surface.md)
+says what each one can guarantee.
+
+- **Real clicks.** On X11 only clicks from an input device answer. Wayland does not say where a
+  click came from, so there a different program that already controls the pointer could press a
+  button. Semwright's own input stays still while a question is open.
+- **Status icon.** Its menu has **Pause agent** and **Stop all agent work**, which act at once. Any
+  program in the session can choose a menu item, so **Resume agent** opens a card, and only its
+  **Resume** button ends the pause. GNOME shows such icons only with an extension.
+- **Stop shortcut.** Ctrl+Alt+Shift+S on X11. On Wayland the desktop asks the person once and may
+  give other keys. That needs xdg-desktop-portal 1.20 or later and a desktop with global shortcuts,
+  such as GNOME 48; without them there is no shortcut and the icon's menu is the way to stop. When
+  there is neither, the broker logs a warning. For the desktop to know who asks, the broker writes
+  `io.github.seradotcom.Semwright.desktop` in `~/.local/share/applications`. It does not appear in
+  menus, and can be deleted once Semwright is removed.
+- **Pause while you use the computer.** Works on X11, GNOME, and Wayland desktops that report idle
+  time. On Wayland the desktop does not say who made the input, so while an agent types or moves the
+  pointer, and for 0.6 seconds after, the person is not noticed.
+- **`pointer.click`** presses wherever the pointer is, so one that needs a question is refused
+  without asking, as on Windows. There is no `pointer.click_at` on Linux: use `ui.invoke` or a
+  driver.
+- **Not on Linux yet:** the card that asks how a new project starts, the permissions window, and the
+  program's icon on the card, which shows its initial instead.
+
+If the display is lost, for example because the desktop's compositor restarted, the open question
+ends without an answer and later ones use `zenity`, the one that ends a pause too. The status icon,
+and a stop shortcut given by a Wayland desktop, still pause and stop. What is gone until the broker
+is restarted: the card, the X11 shortcut, and waiting while you use the computer, so an agent with
+permission can type or click while you do. The broker logs a warning when this happens.
 
 ## Last-resort pixel route (Windows)
 
@@ -689,7 +740,9 @@ Before a change of that application runs, the broker looks at what it reaches:
 - When the broker cannot tell, you are asked too. That is always the case for a change that does
   not go through the driver of that application:
   - the built-in `blender.*` commands, which work in the Blender you have open, and the
-    `governed.blender.*` ones;
+    `governed.*` ones, placed in the application of their profile's adapter; a profile without
+    an adapter, or with one for an application that has no parts, names none, so its changes ask
+    whatever part the session has;
   - the application's window, and typing, clicking or closing a window when Semwright cannot name
     the program behind it, which on Linux and macOS is always the case;
   - an imported MCP tool or a plugin, whatever it is for, because nothing says which application
@@ -717,6 +770,15 @@ agent may set one for itself; it can only drop places from it afterwards, also a
 work. If the server cannot set the part, it runs nothing. `permissions.check` reports these changes
 as `unknown`, because what they reach is only known when they run.
 `driver.blender.semantic.outside` answers it for Blender without making the change.
+
+In Blender, a change can stay inside the part and still take the project from everybody: a scene
+that saves in a second can be too heavy for any Blender to open. So before a task with a part saves
+over a file, a second Blender with the same limits opens a copy and plays the scenes that the task
+can have changed, which takes about a second for an ordinary scene. If it cannot in 25 seconds, you
+are asked before the file is replaced; in an unattended run nothing is saved. A scene that was
+already too much for that Blender without the change cannot be compared, so each save of it asks.
+The check looks at some frames of a scene, not at every one, so it cannot catch
+every case. `driver.blender.file.still_opens` answers it without saving.
 
 A part holds the session that has it and nothing else. Another client, a session without a part,
 or a program that the agent can run outside Semwright is not limited by it, so give every task that

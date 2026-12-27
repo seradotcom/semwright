@@ -14,12 +14,12 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 OWNED = ("crates/effect-conformance/", "scripts/effects/", "docs/effects/")
 WORKFLOW = ".github/workflows/effect-conformance.yml"
-COMPOSITION_CONTRACT = "26602e4b25929be869d69ef28fef4dd9713180d7"
-DEFAULT_BASE = "a6b5bebbb022ae1e29c2b8e1ec3d4358cee7fb35"
-DEPENDENCY_VERSION = 7
-COMPOSITION_COMPONENT_SOURCE = "8fa191250ae68274182570c65f067f7a60f85625"
-PROJECT_GRAPH_COMPONENT_SOURCE = "c948068ed87fefb5874e02a16da744d5fed49e0d"
-HOST_COMPONENT_SOURCE = "c948068ed87fefb5874e02a16da744d5fed49e0d"
+COMPOSITION_CONTRACT = "68c404b5411723e945570339ddd15f8aa034556c"
+DEFAULT_BASE = "ca5465f12fefaa02646ca649b2d4c6b82eff0428"
+DEPENDENCY_VERSION = 8
+COMPOSITION_COMPONENT_SOURCE = "9c180e86209a4e7bf6071c04f3a093bc5a965c73"
+PROJECT_GRAPH_COMPONENT_SOURCE = "51998eb9fc342a0a23988b8338a3c75675b11713"
+HOST_COMPONENT_SOURCE = "730c096f1027c7b8a79eb62d1b57fe8b9399b71c"
 
 
 def git(*args):
@@ -80,7 +80,7 @@ def build(source, base, output):
                 "composition_component_source": COMPOSITION_COMPONENT_SOURCE,
                 "project_graph_component_source": PROJECT_GRAPH_COMPONENT_SOURCE,
                 "host_component_source": HOST_COMPONENT_SOURCE,
-                "main_baseline_sha": "b736d41b61c4a4146c9e75c16796e251b025e69f",
+                "main_baseline_sha": "008477d62b13a092604854c8fff4c4ce9ce1d01b",
                 "files": {name: sha(data) for name, data in files.items()},
                 "lock_sha256": sha(lock), "workspace_sha256": sha(workspace), "patch_sha256": sha(patch),
                 "reconstruction": "git apply --check and byte-for-byte source comparison passed",

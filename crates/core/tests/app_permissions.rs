@@ -66,6 +66,9 @@ impl Fixture {
         Self::with_grants(SessionGrantConfig::default())
     }
     fn with_grants(session_grants: SessionGrantConfig) -> Self {
+        Self::with_policy(session_grants, true)
+    }
+    fn with_policy(session_grants: SessionGrantConfig, confirm_mutations: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
         let desktop = Arc::new(FakeDesktop::new());
@@ -73,7 +76,8 @@ impl Fixture {
         let broker = Broker::new(
             Policy::new(PolicyConfig {
                 profile: Profile::Desktop,
-                confirm_mutations: true,
+                allow: ["input.pointer".to_string()].into(),
+                confirm_mutations,
                 session_grants,
                 ..Default::default()
             })
@@ -245,6 +249,8 @@ struct Pause {
     paused: AtomicBool,
     changed: Notify,
     waits: AtomicUsize,
+    /// Each start (`true`) and end of an agent's own input.
+    own_input: std::sync::Mutex<Vec<bool>>,
 }
 impl Pause {
     fn set(&self, paused: bool) {
@@ -259,6 +265,9 @@ impl Pause {
 }
 #[async_trait]
 impl DesktopHold for Pause {
+    fn own_input(&self, active: bool) {
+        self.own_input.lock().unwrap().push(active);
+    }
     fn clear(&self) -> bool {
         !self.paused.load(Ordering::SeqCst)
     }
@@ -532,4 +541,34 @@ async fn a_project_that_closed_during_the_wait_stops_the_action() {
     let ended = within(held).await.unwrap();
     assert_eq!(ended.error.unwrap().code, ErrorCode::PolicyDenied);
     assert_eq!(f.desktop.invocations(), done_before);
+}
+
+#[tokio::test]
+async fn a_click_at_the_pointer_is_never_asked_about_on_the_card() {
+    for confirm in [false, true] {
+        let f = Fixture::with_policy(SessionGrantConfig::default(), confirm);
+        let windows = f.call("window.list", json!({})).await.data.unwrap();
+        let click = json!({"ref":windows["windows"][0]["ref"],"button":"left"});
+        let code = |result: Envelope| result.error.unwrap().code;
+        // The click got through: this fixture's desktop has no input consent.
+        let reached = ErrorCode::ConsentRequired;
+        assert_eq!(code(f.call("pointer.click", click.clone()).await), reached);
+        let asked = f.asked();
+        assert_eq!(asked, usize::from(confirm));
+        // The answer on the card would move the pointer. A click that needs none goes on.
+        let hold = Arc::new(Pause::default());
+        f.broker.configure_desktop_hold(hold.clone()).unwrap();
+        let expected = if confirm {
+            ErrorCode::StaleReference
+        } else {
+            reached
+        };
+        assert_eq!(code(f.call("pointer.click", click).await), expected);
+        assert_eq!(f.asked(), asked);
+        // The host hears of input when it is sent, so that it is not taken for the person's.
+        let told: &[bool] = if confirm { &[] } else { &[true, false] };
+        assert_eq!(*hold.own_input.lock().unwrap(), told);
+        f.act("ui.invoke", "Export").await;
+        assert_eq!(*hold.own_input.lock().unwrap(), told);
+    }
 }

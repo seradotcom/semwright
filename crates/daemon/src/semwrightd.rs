@@ -384,8 +384,8 @@ async fn run(args: Args) -> Result<()> {
         if let Some(window) = &permissions_window {
             window.attach(semwright_daemon::permissions_view::broker_backend(&broker));
         }
-        if let Some(governed) = &config.governed_blender {
-            broker.configure_governed_blender(governed.clone())?;
+        if !config.governed.is_empty() {
+            broker.configure_governed(config.governed.clone())?;
         }
         for path in &config.plugins {
             broker.install_manifest(config::manifest(path)?)?;
@@ -750,8 +750,8 @@ mod data_root_grant_tests {
     }
 }
 
-/// The broker's own approval surface. On Windows, a card that never takes focus, with a tray
-/// indicator, pause and a stop shortcut; it falls back to the modal window if the card cannot
+/// The broker's own approval surface. On Windows and Linux, a card that never takes focus, with a
+/// status icon, pause and a stop shortcut; it falls back to the modal window if the card cannot
 /// start. Elsewhere, the modal approval window.
 struct DesktopApprover {
     approver: Arc<dyn Approver>,
@@ -776,6 +776,23 @@ fn desktop_approver() -> Result<DesktopApprover> {
                     safety: Some(safety),
                     project_setup: Some(card),
                     permissions: Some(started.permissions),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "approval card unavailable; using the approval window");
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let safety = Arc::new(Safety::default());
+        match semwright_daemon::approval_card::linux::start(safety.clone()) {
+            Ok(approver) => {
+                return Ok(DesktopApprover {
+                    approver,
+                    safety: Some(safety),
+                    project_setup: None,
+                    permissions: None,
                 });
             }
             Err(error) => {

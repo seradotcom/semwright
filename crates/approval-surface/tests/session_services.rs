@@ -155,7 +155,24 @@ impl Shortcuts {
     }
 }
 
+/// Where a portal is told who asks.
+struct Registry;
+
+#[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+impl Registry {
+    fn register(&self, application: &str, _options: HashMap<String, Value<'_>>) {
+        assert_eq!(application, "io.github.seradotcom.Semwright");
+    }
+}
+
 fn portal(refuses: &Arc<AtomicBool>) -> Connection {
+    let portal = older_portal(refuses);
+    portal.object_server().at(PORTAL, Registry).unwrap();
+    portal
+}
+
+/// A portal without a register, as before version 1.20.
+fn older_portal(refuses: &Arc<AtomicBool>) -> Connection {
     let shortcuts = Shortcuts {
         refuses: refuses.clone(),
         ..Default::default()
@@ -266,6 +283,13 @@ fn services_that_fail_are_reported_and_tried_again() {
     // The portal leaves, and another takes its place.
     shortcuts.close().unwrap();
     wait_until("the end of the shortcut", || desktop.shortcut().is_none());
+    let older = older_portal(&refuses);
+    refuses.store(true, Ordering::Relaxed);
+    desktop.request_shortcut();
+    sleep(Duration::from_millis(300));
+    // It was not even asked, so nobody sees a window about a shortcut that cannot work.
+    assert!(refuses.swap(false, Ordering::Relaxed));
+    older.close().unwrap();
     let _shortcuts = portal(&refuses);
     get_shortcut(&desktop);
 

@@ -22,9 +22,13 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio_util::sync::CancellationToken;
 
 const MAX_JOBS: usize = 64;
+/// How long one request waits for the check of finished frames. Far below the 30 seconds a
+/// request may last, because other requests wait for the driver meanwhile.
+const CHECK_WAIT: Duration = Duration::from_secs(5);
 const HOST_TOOL: &str = "motion-node";
 const RENDER_HELPER: &str = include_str!("../../../integrations/motion-canvas/runtime/render.mjs");
 const RUNTIME_MOUNT: &str = "runtime";
@@ -237,6 +241,8 @@ pub struct JobView {
 struct Job {
     view: JobView,
     host_job: Option<RuntimeToolJob>,
+    /// Present once the Host reported a finished render. Turns true when its frames are checked.
+    checked: Option<watch::Receiver<bool>>,
     source_sha256: String,
     failure_code: Option<ErrorCode>,
     authoring: bool,
@@ -347,6 +353,7 @@ impl RenderManager {
                 Job {
                     view: view.clone(),
                     host_job: None,
+                    checked: None,
                     source_sha256: snapshot.source_sha256.clone(),
                     failure_code: None,
                     authoring: snapshot.project.authoring.is_some(),
@@ -402,15 +409,26 @@ impl RenderManager {
             if !active(&job.view.state) {
                 return Ok(job.view.clone());
             }
-            job.host_job.clone().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unavailable,
-                    "Render job is still waiting for Host start acknowledgement",
-                )
-            })?
+            // The Host hands over a finished job once. After that only the check is left.
+            if job.checked.is_some() {
+                None
+            } else {
+                Some(job.host_job.clone().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "Render job is still waiting for Host start acknowledgement",
+                    )
+                })?)
+            }
+        };
+        let Some(host_job) = host_job else {
+            return self.wait_checked(job_ref, &context.cancellation()).await;
         };
         match context.runtime_tool_job_status(&host_job).await {
-            Ok(status) => self.apply_host_status(job_ref, status).await,
+            Ok(status) => {
+                self.apply_host_status(job_ref, status).await?;
+                self.wait_checked(job_ref, &context.cancellation()).await
+            }
             Err(error) if error.code == ErrorCode::NotFound => {
                 let guard = self.jobs.lock().await;
                 if let Some(job) = guard.get(job_ref)
@@ -422,6 +440,35 @@ impl RenderManager {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The current view, after waiting a short time for a check that is running. Reading every
+    /// frame of a long film can take longer than one request may last, and the driver answers one
+    /// request at a time, so a caller that asks too early sees the job as still rendering.
+    async fn wait_checked(
+        &self,
+        job_ref: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<JobView> {
+        let checked = {
+            let guard = self.jobs.lock().await;
+            let job = guard
+                .get(job_ref)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown render job"))?;
+            job.checked.clone()
+        };
+        if let Some(mut checked) = checked {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {}
+                _ = tokio::time::timeout(CHECK_WAIT, checked.wait_for(|done| *done)) => {}
+            }
+        }
+        let guard = self.jobs.lock().await;
+        guard
+            .get(job_ref)
+            .map(|job| job.view.clone())
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown render job"))
     }
 
     pub async fn cancel_host(
@@ -437,6 +484,10 @@ impl RenderManager {
             if !active(&job.view.state) {
                 return Ok(job.view.clone());
             }
+            // Nothing is left to stop: the renderer ended and its frames are being checked.
+            if job.checked.is_some() {
+                return Ok(job.view.clone());
+            }
             job.host_job.clone().ok_or_else(|| {
                 Error::new(
                     ErrorCode::Unavailable,
@@ -445,7 +496,8 @@ impl RenderManager {
             })?
         };
         let status = context.cancel_runtime_tool_job(&host_job).await?;
-        self.apply_host_status(job_ref, status).await
+        self.apply_host_status(job_ref, status).await?;
+        self.wait_checked(job_ref, &context.cancellation()).await
     }
 
     pub async fn result_host(
@@ -473,7 +525,7 @@ impl RenderManager {
             let job = guard
                 .get(job_ref)
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown render job"))?;
-            if !active(&job.view.state) {
+            if !active(&job.view.state) || job.checked.is_some() {
                 return Ok(job.view.clone());
             }
             (
@@ -516,37 +568,18 @@ impl RenderManager {
                 output: tool_output,
             } => match validate_host_result(&tool_output) {
                 Ok(()) => {
-                    let validation_output = output.clone();
-                    let validation_plan = plan.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        validate_artifacts(
-                            &validation_output,
-                            &validation_plan,
-                            authoring,
-                            &render_input_digest,
+                    return self
+                        .check_artifacts(
+                            job_ref,
+                            ArtifactCheck {
+                                output,
+                                plan,
+                                authoring,
+                                render_input_digest,
+                                tool_output,
+                            },
                         )
-                    })
-                    .await
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::BackendFailed,
-                            "Render artifact validation worker failed",
-                        )
-                    })? {
-                        Ok(artifact) => JobView {
-                            state: RenderState::Succeeded,
-                            error: None,
-                            artifact: Some(artifact),
-                            ..current
-                        },
-                        Err(error) => JobView {
-                            state: RenderState::Failed,
-                            failure_class: renderer_failure_class(&tool_output.stdout)
-                                .or_else(|| renderer_stderr_failure_class(&tool_output.stderr)),
-                            error: Some(error.message),
-                            ..current
-                        },
-                    }
+                        .await;
                 }
                 Err(error) => JobView {
                     state: RenderState::Failed,
@@ -567,6 +600,71 @@ impl RenderManager {
             job.view = next;
         }
         Ok(job.view.clone())
+    }
+
+    /// Check the finished frames in the background and store the outcome in the job.
+    async fn check_artifacts(&self, job_ref: &str, check: ArtifactCheck) -> Result<JobView> {
+        let (done, checked) = watch::channel(false);
+        let view = {
+            let mut guard = self.jobs.lock().await;
+            let job = guard
+                .get_mut(job_ref)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown render job"))?;
+            if !active(&job.view.state) || job.checked.is_some() {
+                return Ok(job.view.clone());
+            }
+            job.view.state = RenderState::Rendering;
+            job.checked = Some(checked);
+            job.view.clone()
+        };
+        let jobs = self.jobs.clone();
+        let job_ref = job_ref.to_owned();
+        let current = view.clone();
+        tokio::spawn(async move {
+            let next = tokio::task::spawn_blocking(move || check.view(current)).await;
+            if let Some(job) = jobs.lock().await.get_mut(&job_ref) {
+                job.view = next.unwrap_or_else(|_| JobView {
+                    state: RenderState::Failed,
+                    error: Some("Render artifact validation worker failed".into()),
+                    ..job.view.clone()
+                });
+            }
+            let _ = done.send(true);
+        });
+        Ok(view)
+    }
+}
+
+struct ArtifactCheck {
+    output: PathBuf,
+    plan: RenderPlan,
+    authoring: bool,
+    render_input_digest: String,
+    tool_output: ToolExecutionOutput,
+}
+
+impl ArtifactCheck {
+    fn view(self, current: JobView) -> JobView {
+        match validate_artifacts(
+            &self.output,
+            &self.plan,
+            self.authoring,
+            &self.render_input_digest,
+        ) {
+            Ok(artifact) => JobView {
+                state: RenderState::Succeeded,
+                error: None,
+                artifact: Some(artifact),
+                ..current
+            },
+            Err(error) => JobView {
+                state: RenderState::Failed,
+                failure_class: renderer_failure_class(&self.tool_output.stdout)
+                    .or_else(|| renderer_stderr_failure_class(&self.tool_output.stderr)),
+                error: Some(error.message),
+                ..current
+            },
+        }
     }
 }
 
@@ -1668,6 +1766,7 @@ mod runtime_path_tests {
                     },
                     failure_code: None,
                     host_job: None,
+                    checked: None,
                     authoring: false,
                     render_input_digest: "b".repeat(64),
                     plan: serde_json::from_value(json!({"renderer":"motion-canvas-core-renderer-v3.17.2","project_duration_ms":34,"width":32,"height":32,"fps":30,"first_frame":0,"end_frame_exclusive":1,"frame_count":1,"alpha":false,"color_space":"srgb","timeout_ms":1000})).unwrap(),
@@ -1708,6 +1807,88 @@ mod runtime_path_tests {
     }
 
     #[tokio::test]
+    async fn a_running_check_reads_as_rendering_and_ends_in_its_outcome() {
+        let output = tempfile::tempdir().unwrap();
+        let manager = RenderManager::new(false, output.path().to_owned());
+        let job_ref = "job:test-check".to_owned();
+        let (done, checked) = watch::channel(false);
+        let rendering = JobView {
+            job_ref: job_ref.clone(),
+            state: RenderState::Rendering,
+            failure_class: None,
+            host_failure: None,
+            error: None,
+            artifact: None,
+        };
+        manager.jobs.lock().await.insert(
+            job_ref.clone(),
+            Job {
+                source_sha256: "a".repeat(64),
+                view: rendering.clone(),
+                failure_code: None,
+                host_job: None,
+                checked: Some(checked),
+                authoring: false,
+                render_input_digest: "b".repeat(64),
+                plan: serde_json::from_value(json!({"renderer":"motion-canvas-core-renderer-v3.17.2","project_duration_ms":34,"width":32,"height":32,"fps":30,"first_frame":0,"end_frame_exclusive":1,"frame_count":1,"alpha":false,"color_space":"srgb","timeout_ms":1000})).unwrap(),
+                output: output.path().to_owned(),
+            },
+        );
+
+        // Neither a long check nor a caller that gives up holds the driver past the bound.
+        let started = std::time::Instant::now();
+        let view = manager
+            .wait_checked(&job_ref, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(view.state, RenderState::Rendering);
+        assert!(started.elapsed() >= CHECK_WAIT);
+        assert!(started.elapsed() < CHECK_WAIT * 2);
+        let gone = CancellationToken::new();
+        gone.cancel();
+        let started = std::time::Instant::now();
+        let view = manager.wait_checked(&job_ref, &gone).await.unwrap();
+        assert_eq!(view.state, RenderState::Rendering);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A second Host status cannot start another check of the same frames.
+        let finished = || RuntimeToolJobStatus::Succeeded {
+            output: ToolExecutionOutput {
+                exit_code: 0,
+                stdout: br#"{"ok":true}"#.to_vec(),
+                stderr: vec![],
+            },
+        };
+        manager
+            .apply_host_status(&job_ref, finished())
+            .await
+            .unwrap();
+        assert!(
+            !*manager.jobs.lock().await[&job_ref]
+                .checked
+                .as_ref()
+                .unwrap()
+                .borrow()
+        );
+
+        // The outcome belongs to the job, whoever asks for it and whenever.
+        manager.jobs.lock().await.get_mut(&job_ref).unwrap().checked = None;
+        drop(done);
+        let view = manager
+            .apply_host_status(&job_ref, finished())
+            .await
+            .unwrap();
+        assert_eq!(view.state, RenderState::Rendering);
+        let view = manager
+            .wait_checked(&job_ref, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(view.state, RenderState::Failed, "no frames were rendered");
+        assert!(view.artifact.is_none());
+        assert!(view.error.is_some());
+    }
+
+    #[tokio::test]
     async fn render_failure_code_stays_private_but_is_preserved_for_execute_context() {
         let manager = RenderManager::new(false, PathBuf::from("/tmp/not-used"));
         let job_ref = "job:test".to_owned();
@@ -1726,6 +1907,7 @@ mod runtime_path_tests {
                 view: public.clone(),
                 failure_code: Some(ErrorCode::ResourceExhausted),
                 host_job: None,
+                checked: None,
                 authoring: false,
                 render_input_digest: "b".repeat(64),
                 plan: serde_json::from_value(json!({"renderer":"motion-canvas-core-renderer-v3.17.2","project_duration_ms":34,"width":32,"height":32,"fps":30,"fps_denominator":1,"first_frame":0,"end_frame_exclusive":1,"frame_count":1,"alpha":false,"color_space":"srgb","timeout_ms":1000})).unwrap(),
@@ -1829,6 +2011,7 @@ mod runtime_path_tests {
                     },
                     failure_code: None,
                     host_job: None,
+                    checked: None,
                     authoring: false,
                     render_input_digest: "b".repeat(64),
                     plan: serde_json::from_value(json!({"renderer":"motion-canvas-core-renderer-v3.17.2","project_duration_ms":34,"width":32,"height":32,"fps":30,"first_frame":0,"end_frame_exclusive":1,"frame_count":1,"alpha":false,"color_space":"srgb","timeout_ms":1000})).unwrap(),

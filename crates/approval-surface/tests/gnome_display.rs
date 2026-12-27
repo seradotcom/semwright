@@ -62,6 +62,16 @@ impl Settings {
 
 struct Shortcuts;
 
+/// Where a portal is told who asks.
+struct Registry;
+
+#[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+impl Registry {
+    fn register(&self, application: &str, _options: HashMap<String, Value<'_>>) {
+        assert_eq!(application, "io.github.seradotcom.Semwright");
+    }
+}
+
 /// What a request answers with, sent as a portal does.
 async fn answer(
     connection: &zbus::Connection,
@@ -329,6 +339,8 @@ fn the_card_works_on_gnome_and_uses_its_services() {
         .unwrap()
         .serve_at(PORTAL, Shortcuts)
         .unwrap()
+        .serve_at(PORTAL, Registry)
+        .unwrap()
         .name("org.freedesktop.portal.Desktop")
         .unwrap()
         .build()
@@ -387,7 +399,8 @@ fn the_card_works_on_gnome_and_uses_its_services() {
     assert!(events.try_iter().any(|e| e == DesktopEvent::PersonInput));
     sleep(Duration::from_millis(2600));
     let _ = events.try_iter().count();
-    desktop.own_input();
+    desktop.own_input(true);
+    desktop.own_input(false);
     hands.go(30, 30);
     sleep(Duration::from_millis(900));
     assert_eq!(events.try_iter().collect::<Vec<_>>(), []);
@@ -471,10 +484,7 @@ fn the_card_works_on_gnome_and_uses_its_services() {
     assert_eq!(presses(&events), []);
     icon.click(pause);
     icon.click(stop);
-    assert_eq!(
-        presses(&events),
-        [DesktopEvent::TogglePause, DesktopEvent::Stop]
-    );
+    assert_eq!(presses(&events), [DesktopEvent::Pause, DesktopEvent::Stop]);
     // Paused: the same place now resumes, and a late click on the old item does nothing.
     desktop.set_status("Semwright: Paused", Indicator::Paused, true);
     let labels = icon.labels();
@@ -482,7 +492,7 @@ fn the_card_works_on_gnome_and_uses_its_services() {
     icon.click(pause);
     assert_eq!(presses(&events), []);
     icon.click(labels[2].0);
-    assert_eq!(presses(&events), [DesktopEvent::TogglePause]);
+    assert_eq!(presses(&events), [DesktopEvent::Resume]);
 
     // The panel ends, and another takes its place.
     panel.close().unwrap();
