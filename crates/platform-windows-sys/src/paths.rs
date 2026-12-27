@@ -152,6 +152,42 @@ pub fn ensure_owner_only_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Leave an open file or folder to the current user and LocalSystem, as the functions around this
+/// one do for a path. The handle needs `WRITE_DAC`.
+pub(crate) fn close_to_others(file: &std::fs::File, directory: bool) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let failed = || {
+        Error::new(
+            ErrorCode::PermissionDenied,
+            "Windows settings could not be closed to other accounts",
+        )
+    };
+    let sid = crate::identity::current_user_sid()?;
+    let inherit = if directory { "OICI" } else { "" };
+    let sddl = HSTRING::from(format!("D:P(A;{inherit};GA;;;SY)(A;{inherit};GA;;;{sid})"));
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the SDDL input is live and the returned descriptor is LocalAlloc-owned.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|_| failed())?;
+    let descriptor = OwnedSecurityDescriptor(descriptor);
+    // SAFETY: the file owns a live handle and the descriptor lives through the call.
+    unsafe {
+        windows::Win32::Security::SetKernelObjectSecurity(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.0,
+        )
+    }
+    .map_err(|_| failed())
+}
+
 /// Protect a single broker-owned ticket or lock file before any secret bytes
 /// are read or written. Directory inheritance alone does not protect a file
 /// that was already present before the directory was hardened.
@@ -329,7 +365,9 @@ fn paths_with_selected_root(
         ensure_private_directory(path)?;
     }
     // If it cannot be closed, whoever reads the settings refuses them and says why.
-    let _ = crate::launch::close_own_directory(&paths.config);
+    if let Err(error) = crate::launch::close_own_directory(&paths.config) {
+        tracing::warn!("The settings folder is still open to others: {error}");
+    }
     Ok(paths)
 }
 

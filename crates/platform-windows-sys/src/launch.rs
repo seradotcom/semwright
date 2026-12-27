@@ -417,10 +417,9 @@ fn untrusted_acl_restricted_mask(private_data: bool, directory: bool) -> u32 {
 enum OwnerOnly {
     /// Read and change it.
     Access,
-    /// Change it. Others may read it.
+    /// Change it. Others may read it, and one installed app package may change it too: see
+    /// `is_one_app_package`.
     Change,
-    /// As `Change`, but one installed app package may change it too: see `is_one_app_package`.
-    ChangeOrApp,
 }
 
 fn verify_trusted_file_acl(
@@ -557,7 +556,7 @@ fn verify_trusted_file_acl(
                 .as_ref()
                 .is_some_and(|expected| sid_matches(sid, expected));
             let accepted_app =
-                owner_only == OwnerOnly::ChangeOrApp && is_one_app_package(sid_bytes(sid));
+                owner_only == OwnerOnly::Change && is_one_app_package(sid_bytes(sid));
             if !trusted.iter().any(|expected| sid_matches(sid, expected))
                 && !trusted_owner_rights
                 && !accepted_app
@@ -795,61 +794,86 @@ const MAX_OWN_DEPTH: usize = 8;
 /// may read, or an app package. Only what no other account could have changed is closed, so this
 /// never makes someone else's settings look like the owner's. Never use it on a folder that the
 /// owner selected.
+///
+/// Everything is checked before anything changes, and it changes through the handles that were
+/// checked. The folder goes last, so a start that stops halfway is repeated by the next one.
 pub(crate) fn close_own_directory(path: &Path) -> Result<()> {
-    if verify_trusted_file_acl(
-        &open_for_acl(path)?,
-        "settings folder",
-        OwnerOnly::Access,
-        true,
-    )
-    .is_ok()
-    {
+    let is_closed = |folder: &File| {
+        verify_trusted_file_acl(folder, "settings folder", OwnerOnly::Access, true).is_ok()
+    };
+    if is_closed(&open_folder(path, FILE_GENERIC_READ.0)?) {
         return Ok(());
     }
-    let _above = retain_setup_directory(path, OwnerOnly::ChangeOrApp)?;
-    close_entries(path, MAX_OWN_DEPTH, &mut MAX_OWN_ENTRIES.clone())
+    let _above = retain_setup_directory(path, OwnerOnly::Change)?;
+    let folder = open_folder(path, (FILE_GENERIC_READ | WRITE_DAC).0)?;
+    if !check_own_entry(&folder)? {
+        return Err(Error::invalid("The settings folder is not a folder"));
+    }
+    let mut entries = Vec::new();
+    hold_own_entries(&folder, path, MAX_OWN_DEPTH, &mut entries)?;
+    for (entry, directory) in &entries {
+        crate::paths::close_to_others(entry, *directory)?;
+    }
+    crate::paths::close_to_others(&folder, true)
 }
 
-fn open_for_acl(path: &Path) -> Result<File> {
+fn open_folder(path: &Path, access: u32) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options
-        .read(true)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0);
     Ok(options.open(path)?)
 }
 
-/// The folder goes last: once it is closed, everything in it already was.
-fn close_entries(folder: &Path, depth: usize, left: &mut usize) -> Result<()> {
-    for entry in std::fs::read_dir(folder)? {
+/// Whether an entry of the settings folder is a folder. Fails if it is a link, or if another
+/// account could have changed it.
+fn check_own_entry(entry: &File) -> Result<bool> {
+    let found = info(entry)?;
+    let directory = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    if found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || (!directory && found.nNumberOfLinks != 1)
+    {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "The settings folder holds a link, which cannot be closed to other accounts",
+        ));
+    }
+    verify_trusted_file_acl(entry, "settings", OwnerOnly::Change, directory)?;
+    Ok(directory)
+}
+
+/// Check what is inside `folder` and keep it open, each folder after its own entries.
+///
+/// `path` only gives the names. Each entry is opened from the handle of its folder, so a folder
+/// that turns into a link meanwhile leads nowhere else.
+fn hold_own_entries(
+    folder: &File,
+    path: &Path,
+    depth: usize,
+    held: &mut Vec<(File, bool)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(path)? {
         let path = entry?.path();
-        if depth == 0 || *left == 0 {
+        if depth == 0 || held.len() == MAX_OWN_ENTRIES {
             return Err(Error::new(
                 ErrorCode::ResourceExhausted,
                 "The settings folder holds too much to close it to other accounts",
             ));
         }
-        *left -= 1;
-        // Open while it is closed, so that nothing else can take its place.
-        let file = open_for_acl(&path)?;
-        let found = info(&file)?;
-        let directory = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-        if found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-            || (!directory && found.nNumberOfLinks != 1)
-        {
-            return Err(Error::new(
-                ErrorCode::PermissionDenied,
-                "The settings folder holds a link, which cannot be closed to other accounts",
-            ));
-        }
-        verify_trusted_file_acl(&file, "settings", OwnerOnly::ChangeOrApp, directory)?;
+        let (file, directory) =
+            crate::filesystem::open_entry_for_acl(folder, path.file_name().unwrap_or_default())
+                .and_then(|file| check_own_entry(&file).map(|directory| (file, directory)))
+                .map_err(|mut error| {
+                    error.message = format!("{}: \"{}\"", error.message, path.display());
+                    error
+                })?;
         if directory {
-            close_entries(&path, depth - 1, left)?;
-        } else {
-            crate::paths::ensure_owner_only_file(&path)?;
+            hold_own_entries(&file, &path, depth - 1, held)?;
         }
+        held.push((file, directory));
     }
-    crate::paths::ensure_owner_only_directory(folder)
+    Ok(())
 }
 
 fn retain_setup_directory(path: &Path, selected: OwnerOnly) -> Result<PrivateSetupDirectory> {
@@ -891,7 +915,7 @@ fn retain_setup_directory(path: &Path, selected: OwnerOnly) -> Result<PrivateSet
             let owner_only = if index + 1 == count {
                 selected
             } else {
-                OwnerOnly::ChangeOrApp
+                OwnerOnly::Change
             };
             verify_trusted_file_acl(&file, "setup directory", owner_only, true).map_err(
                 |mut error| {
@@ -3499,12 +3523,103 @@ mod verifier_tests {
                 &config.join(target),
                 &format!("D:P(A;;FA;;;SY)(A;;FA;;;{user})(A;;0x1301bf;;;S-1-5-32-545)"),
             );
+            let before = access_lists(&config);
             let error = close_own_directory(&config)
                 .err()
                 .unwrap_or_else(|| panic!("{target:?} was taken as the owner's"));
             assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert_eq!(access_lists(&config), before, "{target:?}");
             read_owner_private_data_file(&config.join("daemon.toml"), 4096)
                 .expect_err("the settings were used");
+        }
+    }
+
+    /// The access lists of a folder and everything in it.
+    fn access_lists(folder: &Path) -> String {
+        let output = std::process::Command::new("icacls")
+            .arg(folder)
+            .arg("/t")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "the access lists were not read");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_link_in_the_settings_is_refused_and_nothing_changes_on_either_side() {
+        let (temp, config) = inherited_settings("(A;;0x1200a9;;;S-1-5-32-545)");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("other.txt"), b"other").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(config.join("linked"))
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture junction creation failed");
+        let before = (access_lists(&config), access_lists(&outside));
+        let error = close_own_directory(&config).expect_err("the link was followed");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!((access_lists(&config), access_lists(&outside)), before);
+    }
+
+    #[test]
+    fn a_folder_that_becomes_a_link_after_it_was_opened_leads_nowhere_else() {
+        let (temp, config) = inherited_settings("(A;;0x1200a9;;;S-1-5-32-545)");
+        let drivers = config.join("drivers");
+        let folder = open_folder(&drivers, (FILE_GENERIC_READ | WRITE_DAC).0).unwrap();
+        // The names come from another folder, as they would through a link.
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("other.txt"), b"other").unwrap();
+        let mut held = Vec::new();
+        hold_own_entries(&folder, &outside, MAX_OWN_DEPTH, &mut held)
+            .expect_err("an entry of another folder was opened");
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn settings_that_a_program_is_writing_are_closed_once_it_ends() {
+        let (_temp, config) = inherited_settings("(A;;0x1200a9;;;S-1-5-32-545)");
+        let before = access_lists(&config);
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(config.join("daemon.toml"))
+            .unwrap();
+        close_own_directory(&config).expect_err("closed around a writer");
+        assert_eq!(access_lists(&config), before);
+        drop(writer);
+        close_own_directory(&config).unwrap();
+        read_owner_private_data_file(&config.join("daemon.toml"), 4096).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_one_installed_app_could_change_runs_and_any_other_is_refused() {
+        let source = std::env::current_exe().unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("driver.exe");
+        std::fs::copy(&source, &path).unwrap();
+        let user = crate::identity::current_user_sid().unwrap();
+        let grant = |principal: &str| {
+            crate::paths::set_fixture_acl(
+                &path,
+                &format!("D:P(A;;FA;;;SY)(A;;FA;;;{user})(A;;FA;;;{principal})"),
+            );
+        };
+        grant(ONE_APP);
+        assert_eq!(WindowsVerifier.verify(&path, &digest).unwrap(), bytes);
+        // The app could change it, so what it holds is still compared with the pinned digest.
+        assert!(WindowsVerifier.verify(&path, &"0".repeat(64)).is_err());
+        for principal in ["S-1-1-0", "S-1-5-32-545", "S-1-15-2-1", "S-1-15-3-1"] {
+            grant(principal);
+            let error = WindowsVerifier
+                .verify(&path, &digest)
+                .err()
+                .unwrap_or_else(|| panic!("{principal} could change the program"));
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
         }
     }
 

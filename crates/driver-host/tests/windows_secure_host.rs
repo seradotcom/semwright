@@ -141,13 +141,46 @@ fn manifest(executable: PathBuf) -> Manifest {
 
 #[tokio::test]
 async fn secure_windows_driver_host_roundtrips_protocol_v2() {
-    let source = PathBuf::from(env!("CARGO_BIN_EXE_semwright-driver-fixture"));
     let binary_dir = tempfile::tempdir().expect("fixture directory");
-    let executable = binary_dir.path().join("driver.exe");
-    std::fs::copy(&source, &executable).expect("copy driver fixture");
-    harden_fixture(&executable);
-
     let state = tempfile::tempdir().expect("driver state");
+    let executable = binary_dir.path().join("driver.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_semwright-driver-fixture"), &executable)
+        .expect("copy driver fixture");
+    harden_fixture(&executable);
+    ping_through_driver_host(executable, &state).await;
+}
+
+/// Semwright installed under `AppData` after a packaged desktop app got full control there: the
+/// programs and the broker's state inherit that access.
+#[tokio::test]
+async fn secure_windows_driver_starts_from_folders_that_an_installed_app_may_change() {
+    let above = tempfile::tempdir().expect("folder above");
+    harden_fixture(above.path());
+    for grant in [
+        format!("{}:(OI)(CI)(F)", std::env::var("USERNAME").unwrap()),
+        "*S-1-15-3-1111111111-2222222222-3333333333-444444444-555555555-666666666-777777777:(OI)(CI)(F)"
+            .into(),
+    ] {
+        let status = std::process::Command::new("icacls")
+            .arg(above.path())
+            .args(["/grant", &grant])
+            .status()
+            .expect("run icacls");
+        assert!(status.success(), "fixture grant must succeed");
+    }
+    let bin = above.path().join("Programs");
+    std::fs::create_dir(&bin).expect("program folder");
+    let executable = bin.join("driver.exe");
+    std::fs::write(
+        &executable,
+        std::fs::read(env!("CARGO_BIN_EXE_semwright-driver-fixture")).expect("read fixture"),
+    )
+    .expect("install driver fixture");
+    let state = tempfile::tempdir_in(above.path()).expect("driver state");
+    ping_through_driver_host(executable, &state).await;
+}
+
+async fn ping_through_driver_host(executable: PathBuf, state: &tempfile::TempDir) {
     let helper = std::env::current_exe().expect("current test executable");
     let provider = DriverProvider::connect(manifest(executable), state.path(), &helper, &[], false)
         .await

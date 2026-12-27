@@ -40,7 +40,7 @@ use windows::{
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
             FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
             FILE_TYPE_DISK, FILE_WRITE_DATA, FileDispositionInfo, GetFileInformationByHandle,
-            GetFileType, SYNCHRONIZE, SetFileInformationByHandle,
+            GetFileType, SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -316,6 +316,20 @@ fn nt_open_relative(
     }
     // SAFETY: successful NtCreateFile returned a fresh HANDLE owned by the caller.
     Ok(unsafe { File::from_raw_handle(raw.0) })
+}
+
+/// Open an entry of a folder that is already open, to check its access list and to replace it.
+/// It cannot be replaced while it is open, and the open fails if a program has it open to write.
+pub(crate) fn open_entry_for_acl(folder: &File, name: &OsStr) -> Result<File> {
+    nt_open_relative(
+        folder,
+        name,
+        FILE_GENERIC_READ | WRITE_DAC,
+        NT_FILE_OPEN,
+        NTCREATEFILE_CREATE_OPTIONS(0),
+        FILE_SHARE_READ,
+        "Windows settings entry could not be opened",
+    )
 }
 
 fn validate_directory(file: &File, root_volume: u32) -> Result<()> {

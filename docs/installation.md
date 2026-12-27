@@ -217,8 +217,9 @@ The one exception is Semwright's own `%APPDATA%\Semwright\config`: it is closed 
 owner and the system when no other account could have changed it, because `AppData` may let other
 programs' accounts read.
 A folder above them is refused too when another account, or a group of apps, can change it. The
-access that Windows records for one installed app package, as some desktop apps add to `AppData`, is accepted
-there, because it admits no other account; it is not accepted on the private folder or the files.
+access that Windows records for one installed app package, as some desktop apps add to `AppData`, is
+accepted there and on installed programs, because it admits no other account. Programs are still
+compared with their pinned digest. It is not accepted on the private folder or the files.
 
 On Windows, an owner can select the broker's data root by setting `SEMWRIGHT_DATA_DIR` to an
 existing absolute owner-private directory before starting Semwright. Runtime, state, config and
