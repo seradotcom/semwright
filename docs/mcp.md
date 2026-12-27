@@ -73,3 +73,28 @@ be added to the same plan (`mixed`). `escalation.ladder` lists the eligible rout
 explicit escalation would follow. Nothing in it runs on its own: after a failure the agent plans or
 executes the next route itself, under the same rules as above. CLI: `semwright route plan --intent
 text.set --target-json '{"app":"figma","name":"Title"}' --value-json '"Launch day"'`.
+
+## MCP and Semwright
+
+[**Model Context Protocol (MCP)**](https://modelcontextprotocol.io/docs/learn/architecture) defines how an AI application connects to servers that expose tools, resources and prompts. The server implements what its tools actually do.
+
+**Semwright provides the application runtime behind those calls:** application integrations, permissions, object references, bounded jobs and execution evidence. Its MCP frontend lets your existing agent use that runtime.
+
+| Component | Role |
+| --- | --- |
+| **MCP** | The communication protocol for discovering and calling tools, and exchanging context. |
+| **An MCP server** | A program that exposes tools and context using that protocol. |
+| **Semwright** | An application execution runtime, reachable through its MCP server or directly through CLI and Recipes. |
+
+```mermaid
+flowchart TB
+  Agent["Your AI agent"] <-->|MCP| Frontend["Semwright MCP frontend"]
+  Frontend <--> Runtime["Semwright runtime: permissions, objects and audit"]
+  CLI["CLI / Recipes"] --> Runtime
+  Runtime <--> Drivers["Application integrations"]
+  Drivers <--> Blender["Blender"]
+  Drivers <--> Browser["Chromium"]
+  Drivers <--> Documents["LibreOffice"]
+```
+
+**They work together.** Use MCP to connect your agent; use Semwright to discover and run supported application operations through a shared execution and permission model. An MCP server can implement permissions and application logic of its own; Semwright supplies that runtime across its integrations.
