@@ -192,6 +192,7 @@ constraint, an animation, a driver or a simulation.
 
 A question ends after about 10 seconds, because everybody else who uses that Blender waits meanwhile.
 `mesh.audit` then answers with an error, which can happen near the largest meshes it takes.
+Nothing limits how often one agent repeats a heavy question, so the others can keep waiting.
 
 Very dense surfaces can reach the work limit. The answer then has `settled: false`, and
 `distance_at_least` and `distance` hold the range that is certain. A relation that is not certain is
