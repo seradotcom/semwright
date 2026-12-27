@@ -101,8 +101,8 @@ for them before the change, so an operation that reports success is one that sur
   with other settings, Godot erases what the scene had changed on it the next time it saves the
   scene. `scene.save` is refused instead, and so is `editor.run.start`, because Godot saves the open
   scenes before it runs the project. The refusal names the nodes and the file that no longer has
-  them, and the scene file keeps its settings. `scene.open`, `scene.reload` and `asset.reimport`
-  report the same in `lost_settings`. Bring the nodes back to keep the settings, or lose them with
+  them, and the scene file keeps its settings. `scene.open`, `scene.reload`, `asset.reimport` and
+  `asset.reimport_batch` report the same in `lost_settings`. Bring the nodes back to keep the settings, or lose them with
   `scene.save.drop_lost`, which takes the `count` that was reported and always needs approval. It
   counts entries: a node that is gone is one, however many settings the scene has for it, and so is
   a property that is gone from a node that is still there. Godot follows a renamed node by its id,

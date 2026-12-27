@@ -229,6 +229,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - Blender: GLB export checks materials that an Object holds itself, like those of its Mesh, so a
   texture outside the workspace is refused in both cases.
 - Godot 4.8 is certified on Linux next to 4.7.2.
+- Godot: `driver.godot.asset.reimport_batch` imports up to 32 files in one pass, also files that were
+  just copied into the project. It says which of them Godot could import.
 - `driver.godot.adoption.scan` and `driver.blender.adoption.scan` return large projects in pages
   with `offset` and `next_offset`. A Blender file with thousands of datablocks failed when many
   entries were requested, and entries past the limit could not be read. The default page is now

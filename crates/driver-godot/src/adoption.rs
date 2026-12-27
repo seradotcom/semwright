@@ -1530,6 +1530,7 @@ pub fn scan(project: &str, root: &Path, offset: usize, max_entries: usize) -> Re
                     "asset.import.inspect",
                     "asset.import.configure",
                     "asset.reimport",
+                    "asset.reimport_batch",
                 ]);
                 entry
             } else {
@@ -1537,9 +1538,9 @@ pub fn scan(project: &str, root: &Path, offset: usize, max_entries: usize) -> Re
                     res(path),
                     "asset",
                     "opaque",
-                    "Asset has not been imported by the editor yet; open the project in Godot or run assets.rescan",
+                    "Asset has not been imported by the editor yet; open the project in Godot, or run asset.reimport_batch or assets.rescan",
                 );
-                entry.ops = prefixed(&["assets.rescan"]);
+                entry.ops = prefixed(&["asset.reimport_batch", "assets.rescan"]);
                 entry
             }
         } else {

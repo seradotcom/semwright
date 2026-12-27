@@ -21,6 +21,36 @@ fn initial_catalog_is_strict_and_digests_are_stable() {
 }
 
 #[test]
+fn reimport_batch_takes_a_bounded_list_of_project_files() {
+    let catalog = Catalog::load().unwrap();
+    let batch = catalog.get("driver.godot.asset.reimport_batch").unwrap();
+    let single = catalog.get("driver.godot.asset.reimport").unwrap();
+    assert!(batch.mutation);
+    assert_eq!(
+        batch.capability.descriptor.risk,
+        single.capability.descriptor.risk
+    );
+    let request = |paths| {
+        json!({"session":"a".repeat(32),"paths":paths,
+            "expect":{"revision":1,"fingerprint":"b".repeat(64)},"dry_run":false})
+    };
+    let files = |count: usize| {
+        (0..count)
+            .map(|i| format!("res://props/{i}.glb"))
+            .collect::<Vec<_>>()
+    };
+    batch.validate_input(&request(json!(files(32)))).unwrap();
+    for refused in [
+        json!([]),
+        json!(files(33)),
+        json!(["res://a.glb", "res://a.glb"]),
+        json!(["/etc/passwd"]),
+    ] {
+        assert!(batch.validate_input(&request(refused)).is_err());
+    }
+}
+
+#[test]
 fn all_driver_schemas_fit_external_registry_budget() {
     let catalog = Catalog::load().unwrap();
     for capability in catalog.capabilities() {
@@ -320,7 +350,7 @@ fn catalog_plugin_routes_have_editor_handlers() {
     let catalog = Catalog::load().unwrap();
     let plugin = include_str!("../../../integrations/godot/addons/semwright/plugin.gd");
     let names = catalog.names_for(Route::Plugin);
-    assert_eq!(names.len(), 180);
+    assert_eq!(names.len(), 181);
     for name in names {
         let op = name.strip_prefix("driver.godot.").unwrap();
         let marker = format!("\"{op}\": return ");
@@ -335,11 +365,11 @@ fn catalog_plugin_routes_have_editor_handlers() {
 fn catalog_routes_partition_the_full_surface() {
     let catalog = Catalog::load().unwrap();
     assert_eq!(catalog.names_for(Route::Local).len(), 4);
-    assert_eq!(catalog.names_for(Route::Plugin).len(), 180);
+    assert_eq!(catalog.names_for(Route::Plugin).len(), 181);
     assert_eq!(catalog.names_for(Route::Runner).len(), 6);
     assert_eq!(catalog.names_for(Route::Authoring).len(), 8);
     assert_eq!(catalog.names_for(Route::AuthoringRunner).len(), 4);
-    assert_eq!(catalog.capabilities().len(), 202);
+    assert_eq!(catalog.capabilities().len(), 203);
 }
 
 #[test]
