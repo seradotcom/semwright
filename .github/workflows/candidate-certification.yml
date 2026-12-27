@@ -141,6 +141,9 @@ jobs:
     needs: [verify, godot]
     if: ${{ always() && !cancelled() && needs.verify.result == 'success' && (needs.verify.outputs.motion == 'true') }}
     uses: ./.github/workflows/motion-canvas.yml
+    with:
+      certify_all: true
+      candidate_sha: ${{ inputs.source_sha }}
 
   obs:
     needs: [verify, motion]
@@ -156,6 +159,9 @@ jobs:
     needs: [verify, blender]
     if: ${{ always() && !cancelled() && needs.verify.result == 'success' && (needs.verify.outputs.figma_semantic == 'true') }}
     uses: ./.github/workflows/figma-semantic-authoring.yml
+    with:
+      certify_all: true
+      candidate_sha: ${{ inputs.source_sha }}
 
   driver_session:
     needs: [verify, figma]
