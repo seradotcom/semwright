@@ -44,7 +44,7 @@ jobs:
         with:
           persist-credentials: false
       - id: cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/windows-node
           key: windows-node-x64-${{ hashFiles('packaging/windows-node/**') }}
@@ -58,7 +58,7 @@ jobs:
         name: Record the Node digest
         run: echo "node_sha256=$(sha256sum "$RUNNER_TEMP/windows-node/node.exe" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       # The cache can be evicted between jobs; hand the exact binary to the render job.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-node-x64
           path: ${{ runner.temp }}/windows-node/node.exe
@@ -79,13 +79,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: motion-canvas-windows-render
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22.22.0'
           cache: npm
@@ -102,7 +102,7 @@ jobs:
       - name: Probe exact runtime outside the sandbox
         working-directory: integrations/motion-canvas/runtime
         run: npm run probe
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: windows-node-x64
           path: ${{ runner.temp }}/windows-node
@@ -126,7 +126,7 @@ jobs:
         run: |
           cargo test --locked -p semwright-driver-motion-canvas --test windows_live -- --ignored --nocapture 2>&1 |
             tee verification/motion-canvas-windows/render.log
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: motion-canvas-windows-render-evidence

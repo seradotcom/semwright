@@ -60,7 +60,7 @@ jobs:
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
@@ -95,7 +95,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
           GRAPH_SELECTOR: ${{ steps.suite.outputs.selector }}
         run: python3 scripts/project-graph/run-suite.py "$GRAPH_SELECTOR"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: project-graph-${{ github.sha }}-${{ github.run_attempt }}
