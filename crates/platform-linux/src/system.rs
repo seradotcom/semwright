@@ -16,10 +16,7 @@ use tokio::{
     process::{Child, Command},
     sync::Mutex,
 };
-use zbus::{
-    Connection, Proxy,
-    zvariant::{OwnedObjectPath, OwnedValue},
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
 struct Process {
     child: Child,
     pidfd: OwnedFd,
@@ -338,7 +335,7 @@ impl Backend for System {
                             arg_str(args, "summary")?,
                             args["body"].as_str().unwrap_or(""),
                             Vec::<String>::new(),
-                            HashMap::<String, OwnedValue>::new(),
+                            HashMap::<String, OwnedVariant>::new(),
                             5000i32,
                         ),
                     )

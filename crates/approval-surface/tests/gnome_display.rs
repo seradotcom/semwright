@@ -18,11 +18,11 @@ use std::{
 };
 use x11rb::protocol::xproto::{ConnectionExt, ImageFormat, MapState};
 use zbus::{
-    blocking::{Connection, Proxy, connection::Builder, proxy::Builder as ProxyBuilder},
+    Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy, Variant, block_on,
+    connection::Builder,
     message::Header,
     object_server::SignalEmitter,
-    proxy::CacheProperties,
-    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
+    proxy::{Builder as ProxyBuilder, CacheProperties},
 };
 
 const SCREEN: (i32, i32) = (1280, 800);
@@ -54,9 +54,9 @@ struct Settings;
 
 #[zbus::interface(name = "org.freedesktop.portal.Settings")]
 impl Settings {
-    fn read(&self, place: &str, key: &str) -> Value<'static> {
+    fn read(&self, place: &str, key: &str) -> Variant<'static> {
         assert_eq!((place, key), ("org.freedesktop.appearance", "color-scheme"));
-        Value::Value(Box::new(Value::U32(1)))
+        Variant::Variant(Box::new(Variant::U32(1)))
     }
 }
 
@@ -67,17 +67,17 @@ struct Registry;
 
 #[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
 impl Registry {
-    fn register(&self, application: &str, _options: HashMap<String, Value<'_>>) {
+    fn register(&self, application: &str, _options: HashMap<String, Variant<'_>>) {
         assert_eq!(application, "io.github.seradotcom.Semwright");
     }
 }
 
 /// What a request answers with, sent as a portal does.
 async fn answer(
-    connection: &zbus::Connection,
+    connection: &Connection,
     header: &Header<'_>,
-    options: &HashMap<String, Value<'_>>,
-    results: HashMap<&str, Value<'_>>,
+    options: &HashMap<String, Variant<'_>>,
+    results: HashMap<&str, Variant<'_>>,
 ) -> OwnedObjectPath {
     let caller = header.sender().unwrap().trim_start_matches(':');
     let token: &str = options["handle_token"].downcast_ref().unwrap();
@@ -96,14 +96,14 @@ async fn answer(
     place
 }
 
-type Wanted<'a> = Vec<(String, HashMap<String, Value<'a>>)>;
+type Wanted<'a> = Vec<(String, HashMap<String, Variant<'a>>)>;
 
 #[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
 impl Shortcuts {
     async fn create_session(
         &self,
-        options: HashMap<String, Value<'_>>,
-        #[zbus(connection)] connection: &zbus::Connection,
+        options: HashMap<String, Variant<'_>>,
+        #[zbus(connection)] connection: &Connection,
         #[zbus(header)] header: Header<'_>,
     ) -> OwnedObjectPath {
         let results = HashMap::from([("session_handle", SESSION.into())]);
@@ -114,15 +114,15 @@ impl Shortcuts {
         session: ObjectPath<'_>,
         shortcuts: Wanted<'_>,
         _window: &str,
-        options: HashMap<String, Value<'_>>,
-        #[zbus(connection)] connection: &zbus::Connection,
+        options: HashMap<String, Variant<'_>>,
+        #[zbus(connection)] connection: &Connection,
         #[zbus(header)] header: Header<'_>,
     ) -> OwnedObjectPath {
         assert_eq!(session.as_str(), SESSION);
         let (id, details) = &shortcuts[0];
         let keys: &str = details["preferred_trigger"].downcast_ref().unwrap();
         assert_eq!((id.as_str(), keys), ("stop", "CTRL+ALT+SHIFT+s"));
-        let shown = HashMap::from([("trigger_description", Value::from("Super+F9"))]);
+        let shown = HashMap::from([("trigger_description", Variant::from("Super+F9"))]);
         let results = HashMap::from([("shortcuts", vec![("stop", shown)].into())]);
         answer(connection, &header, &options, results).await
     }
@@ -132,7 +132,7 @@ impl Shortcuts {
         session: ObjectPath<'_>,
         id: &str,
         time: u64,
-        options: HashMap<&str, Value<'_>>,
+        options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<()>;
 }
 
@@ -152,34 +152,30 @@ struct Icon<'a> {
     menu: Proxy<'a>,
 }
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 
 impl<'a> Icon<'a> {
     fn new(bus: &Connection, name: String) -> Self {
-        let item: Proxy<'_> = ProxyBuilder::new(bus)
+        let item = ProxyBuilder::new(bus)
             .destination(name.clone())
-            .unwrap()
             .path("/StatusNotifierItem")
-            .unwrap()
             .interface("org.kde.StatusNotifierItem")
-            .unwrap()
-            .cache_properties(CacheProperties::No)
-            .build()
-            .unwrap();
-        let menu: OwnedObjectPath = item.get_property("Menu").unwrap();
-        let menu = Proxy::new(bus, name, menu, "com.canonical.dbusmenu").unwrap();
+            .cache_properties(CacheProperties::No);
+        let item: Proxy<'_> = block_on(item.build()).unwrap();
+        let menu: OwnedObjectPath = block_on(item.get_property("Menu")).unwrap();
+        let menu = block_on(Proxy::new(bus, name, menu, "com.canonical.dbusmenu")).unwrap();
         Self { item, menu }
     }
     /// The number and label of each item. The line between them has no label.
     fn labels(&self) -> Vec<(i32, String)> {
         let names: &[&str] = &[];
-        let (_, (root, _, items)): (u32, (i32, Properties, Vec<OwnedValue>)) =
-            self.menu.call("GetLayout", &(0, -1, names)).unwrap();
+        let (_, (root, _, items)): (u32, (i32, Properties, Vec<OwnedVariant>)) =
+            block_on(self.menu.call("GetLayout", &(0, -1, names))).unwrap();
         assert_eq!(root, 0);
         items
             .into_iter()
             .map(|item| {
-                let (number, about, _): (i32, Properties, Vec<OwnedValue>) =
+                let (number, about, _): (i32, Properties, Vec<OwnedVariant>) =
                     item.try_into().unwrap();
                 let label = about
                     .get("label")
@@ -189,8 +185,8 @@ impl<'a> Icon<'a> {
             .collect()
     }
     fn click(&self, item: i32) {
-        let event = (item, "clicked", Value::from(0), 0u32);
-        self.menu.call::<_, _, ()>("Event", &event).unwrap();
+        let event = (item, "clicked", Variant::from(0), 0u32);
+        block_on(self.menu.call::<_, _, ()>("Event", &event)).unwrap();
     }
 }
 
@@ -221,11 +217,12 @@ struct Hands(Proxy<'static>);
 impl Hands {
     fn new(bus: &Connection) -> Self {
         let name = "org.gnome.Mutter.RemoteDesktop";
-        let desktop = Proxy::new(bus, name, "/org/gnome/Mutter/RemoteDesktop", name).unwrap();
-        let session: OwnedObjectPath = desktop.call("CreateSession", &()).unwrap();
-        let hands =
-            Proxy::new(bus, name, session, "org.gnome.Mutter.RemoteDesktop.Session").unwrap();
-        hands.call::<_, _, ()>("Start", &()).unwrap();
+        let desktop = Proxy::new(bus, name, "/org/gnome/Mutter/RemoteDesktop", name);
+        let desktop = block_on(desktop).unwrap();
+        let session: OwnedObjectPath = block_on(desktop.call("CreateSession", &())).unwrap();
+        let hands = Proxy::new(bus, name, session, "org.gnome.Mutter.RemoteDesktop.Session");
+        let hands = block_on(hands).unwrap();
+        block_on(hands.call::<_, _, ()>("Start", &())).unwrap();
         Self(hands)
     }
     fn go(&self, x: i32, y: i32) {
@@ -233,14 +230,13 @@ impl Hands {
             let moved = self
                 .0
                 .call::<_, _, ()>("NotifyPointerMotionRelative", &step);
-            moved.unwrap();
+            block_on(moved).unwrap();
             sleep(Duration::from_millis(60));
         }
     }
     fn button(&self, down: bool) {
-        self.0
-            .call::<_, _, ()>("NotifyPointerButton", &(0x110i32, down))
-            .unwrap();
+        let button = (0x110i32, down);
+        block_on(self.0.call::<_, _, ()>("NotifyPointerButton", &button)).unwrap();
         sleep(Duration::from_millis(60));
     }
     fn click(&self, (x, y): (i32, i32)) {
@@ -250,9 +246,8 @@ impl Hands {
     }
     fn key(&self, code: u32) {
         for down in [true, false] {
-            self.0
-                .call::<_, _, ()>("NotifyKeyboardKeycode", &(code, down))
-                .unwrap();
+            let key = (code, down);
+            block_on(self.0.call::<_, _, ()>("NotifyKeyboardKeycode", &key)).unwrap();
             sleep(Duration::from_millis(30));
         }
     }
@@ -333,30 +328,25 @@ fn the_card_works_on_gnome_and_uses_its_services() {
         std::env::set_var("XAUTHORITY", folder.join(access));
         std::env::set_var("DISPLAY", display);
     }
-    let portal = Builder::session()
-        .unwrap()
-        .serve_at(PORTAL, Settings)
-        .unwrap()
-        .serve_at(PORTAL, Shortcuts)
-        .unwrap()
-        .serve_at(PORTAL, Registry)
-        .unwrap()
-        .name("org.freedesktop.portal.Desktop")
-        .unwrap()
-        .build()
-        .unwrap();
-    let client = Connection::session().unwrap();
+    let portal = block_on(
+        Builder::session()
+            .serve_at(PORTAL, Settings)
+            .serve_at(PORTAL, Shortcuts)
+            .serve_at(PORTAL, Registry)
+            .name("org.freedesktop.portal.Desktop")
+            .build(),
+    )
+    .unwrap();
+    let client = block_on(Connection::session()).unwrap();
     let hands = wait_for("remote control", || {
-        client
-            .call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "GetNameOwner",
-                &"org.gnome.Mutter.RemoteDesktop",
-            )
-            .ok()
-            .map(|_| Hands::new(&client))
+        let owner = client.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &"org.gnome.Mutter.RemoteDesktop",
+        );
+        block_on(owner).ok().map(|_| Hands::new(&client))
     });
 
     // Another program, which writes down each line typed into it.
@@ -415,11 +405,11 @@ fn the_card_works_on_gnome_and_uses_its_services() {
             ObjectPath::try_from(session).unwrap(),
             id,
             0u64,
-            HashMap::<&str, Value<'_>>::new(),
+            HashMap::<&str, Variant<'_>>::new(),
         );
         let interface = "org.freedesktop.portal.GlobalShortcuts";
         let sent = portal.emit_signal(None::<&str>, PORTAL, interface, "Activated", &body);
-        sent.unwrap();
+        block_on(sent).unwrap();
     };
     press("/another/session", "stop");
     press(SESSION, "another");
@@ -428,14 +418,14 @@ fn the_card_works_on_gnome_and_uses_its_services() {
     assert_eq!(presses(&events), [DesktopEvent::Stop]);
     // They change the keys later, then take them away.
     for keys in ["Super+F10", ""] {
-        let details = HashMap::from([("trigger_description", Value::from(keys))]);
+        let details = HashMap::from([("trigger_description", Variant::from(keys))]);
         let body = (
             ObjectPath::try_from(SESSION).unwrap(),
             vec![("stop", details)],
         );
         let interface = "org.freedesktop.portal.GlobalShortcuts";
         let sent = portal.emit_signal(None::<&str>, PORTAL, interface, "ShortcutsChanged", &body);
-        sent.unwrap();
+        block_on(sent).unwrap();
         let expected = (!keys.is_empty()).then(|| keys.to_owned());
         wait_for("the new keys", || {
             (desktop.shortcut() == expected).then_some(())
@@ -445,27 +435,27 @@ fn the_card_works_on_gnome_and_uses_its_services() {
     // The status icon, once there is a panel for it.
     assert!(!desktop.status_icon_placed());
     let (offered, offers) = std::sync::mpsc::sync_channel(4);
-    let panel = Builder::session()
-        .unwrap()
-        .serve_at("/StatusNotifierWatcher", Watcher(offered))
-        .unwrap()
-        .name("org.kde.StatusNotifierWatcher")
-        .unwrap()
-        .build()
-        .unwrap();
+    let panel = block_on(
+        Builder::session()
+            .serve_at("/StatusNotifierWatcher", Watcher(offered))
+            .name("org.kde.StatusNotifierWatcher")
+            .build(),
+    )
+    .unwrap();
     let icon = Icon::new(
         &client,
         offers.recv_timeout(Duration::from_secs(5)).unwrap(),
     );
     wait_for("the icon", || desktop.status_icon_placed().then_some(()));
-    let pictures = || -> Vec<(i32, i32, Vec<u8>)> { icon.item.get_property("IconPixmap").unwrap() };
+    let pictures =
+        || -> Vec<(i32, i32, Vec<u8>)> { block_on(icon.item.get_property("IconPixmap")).unwrap() };
     let idle = pictures();
     assert!(
         idle.iter()
             .all(|(w, h, data)| data.len() as i32 == w * h * 4)
     );
     desktop.set_status("Semwright: Agent_working", Indicator::Working, false);
-    let title: String = icon.item.get_property("Title").unwrap();
+    let title: String = block_on(icon.item.get_property("Title")).unwrap();
     assert_eq!(title, "Semwright: Agent_working");
     assert_ne!(pictures(), idle);
     let labels = icon.labels();
@@ -495,19 +485,18 @@ fn the_card_works_on_gnome_and_uses_its_services() {
     assert_eq!(presses(&events), [DesktopEvent::Resume]);
 
     // The panel ends, and another takes its place.
-    panel.close().unwrap();
+    block_on(panel.close()).unwrap();
     wait_for("the end of the panel", || {
         (!desktop.status_icon_placed()).then_some(())
     });
     let (offered, offers) = std::sync::mpsc::sync_channel(4);
-    let _panel = Builder::session()
-        .unwrap()
-        .serve_at("/StatusNotifierWatcher", Watcher(offered))
-        .unwrap()
-        .name("org.kde.StatusNotifierWatcher")
-        .unwrap()
-        .build()
-        .unwrap();
+    let _panel = block_on(
+        Builder::session()
+            .serve_at("/StatusNotifierWatcher", Watcher(offered))
+            .name("org.kde.StatusNotifierWatcher")
+            .build(),
+    )
+    .unwrap();
     offers.recv_timeout(Duration::from_secs(5)).unwrap();
 
     desktop.show_card(

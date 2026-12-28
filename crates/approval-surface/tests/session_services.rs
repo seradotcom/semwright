@@ -18,10 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{
-    blocking::{Connection, connection::Builder},
-    fdo,
-    message::Header,
-    zvariant::{OwnedObjectPath, Value},
+    Connection, OwnedObjectPath, Variant, block_on, connection::Builder, fdo, message::Header,
 };
 
 const PORTAL: &str = "/org/freedesktop/portal/desktop";
@@ -88,13 +85,10 @@ impl QuietMonitor {
 }
 
 fn monitor(monitor: impl zbus::object_server::Interface) -> Connection {
-    let bus = Builder::session().unwrap();
-    bus.serve_at("/org/gnome/Mutter/IdleMonitor/Core", monitor)
-        .unwrap()
-        .name("org.gnome.Mutter.IdleMonitor")
-        .unwrap()
-        .build()
-        .unwrap()
+    let bus = Builder::session()
+        .serve_at("/org/gnome/Mutter/IdleMonitor/Core", monitor)
+        .name("org.gnome.Mutter.IdleMonitor");
+    block_on(bus.build()).unwrap()
 }
 
 /// A portal that refuses the first shortcut and any session name it has seen before.
@@ -105,11 +99,11 @@ struct Shortcuts {
 }
 
 async fn answer(
-    bus: &zbus::Connection,
+    bus: &Connection,
     header: &Header<'_>,
-    options: &HashMap<String, Value<'_>>,
+    options: &HashMap<String, Variant<'_>>,
     refused: bool,
-    results: HashMap<&str, Value<'_>>,
+    results: HashMap<&str, Variant<'_>>,
 ) -> OwnedObjectPath {
     let caller = header.sender().unwrap().trim_start_matches(':');
     let token: &str = options["handle_token"].downcast_ref().unwrap();
@@ -127,8 +121,8 @@ async fn answer(
 impl Shortcuts {
     async fn create_session(
         &mut self,
-        options: HashMap<String, Value<'_>>,
-        #[zbus(connection)] bus: &zbus::Connection,
+        options: HashMap<String, Variant<'_>>,
+        #[zbus(connection)] bus: &Connection,
         #[zbus(header)] header: Header<'_>,
     ) -> fdo::Result<OwnedObjectPath> {
         let token: &str = options["session_handle_token"].downcast_ref().unwrap();
@@ -142,13 +136,13 @@ impl Shortcuts {
     async fn bind_shortcuts(
         &self,
         _session: OwnedObjectPath,
-        _shortcuts: Vec<(String, HashMap<String, Value<'_>>)>,
+        _shortcuts: Vec<(String, HashMap<String, Variant<'_>>)>,
         _window: &str,
-        options: HashMap<String, Value<'_>>,
-        #[zbus(connection)] bus: &zbus::Connection,
+        options: HashMap<String, Variant<'_>>,
+        #[zbus(connection)] bus: &Connection,
         #[zbus(header)] header: Header<'_>,
     ) -> OwnedObjectPath {
-        let keys = HashMap::from([("trigger_description", Value::from("Super+F9"))]);
+        let keys = HashMap::from([("trigger_description", Variant::from("Super+F9"))]);
         let results = HashMap::from([("shortcuts", vec![("stop", keys)].into())]);
         let refused = self.refuses.swap(false, Ordering::Relaxed);
         answer(bus, &header, &options, refused, results).await
@@ -160,14 +154,14 @@ struct Registry;
 
 #[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
 impl Registry {
-    fn register(&self, application: &str, _options: HashMap<String, Value<'_>>) {
+    fn register(&self, application: &str, _options: HashMap<String, Variant<'_>>) {
         assert_eq!(application, "io.github.seradotcom.Semwright");
     }
 }
 
 fn portal(refuses: &Arc<AtomicBool>) -> Connection {
     let portal = older_portal(refuses);
-    portal.object_server().at(PORTAL, Registry).unwrap();
+    block_on(portal.object_server().at(PORTAL, Registry)).unwrap();
     portal
 }
 
@@ -177,14 +171,10 @@ fn older_portal(refuses: &Arc<AtomicBool>) -> Connection {
         refuses: refuses.clone(),
         ..Default::default()
     };
-    Builder::session()
-        .unwrap()
+    let bus = Builder::session()
         .serve_at(PORTAL, shortcuts)
-        .unwrap()
-        .name("org.freedesktop.portal.Desktop")
-        .unwrap()
-        .build()
-        .unwrap()
+        .name("org.freedesktop.portal.Desktop");
+    block_on(bus.build()).unwrap()
 }
 
 /// Ask until the shortcut is there, as a refusal leaves no trace.
@@ -237,12 +227,12 @@ fn services_that_fail_are_reported_and_tried_again() {
     noticed();
 
     // Nor does losing the monitor while waiting for a signal that will never come.
-    watched.close().unwrap();
+    block_on(watched.close()).unwrap();
     let quiet = monitor(QuietMonitor);
     wait_until("the quiet", || desktop.reports_person_input());
     sleep(Duration::from_millis(500));
     assert!(desktop.reports_person_input());
-    quiet.close().unwrap();
+    block_on(quiet.close()).unwrap();
     wait_until("the report", || !desktop.reports_person_input());
     let _watched = monitor(working());
     noticed();
@@ -260,17 +250,12 @@ fn services_that_fail_are_reported_and_tried_again() {
 
     // The desktop closes the session.
     let session = |number: u32| format!("{PORTAL}/session/test/semwright_{number}");
-    let details = HashMap::<&str, Value<'_>>::new();
+    let details = HashMap::<&str, Variant<'_>>::new();
     let close = |number| {
+        let (session, details) = (session(number), (&details,));
         let interface = "org.freedesktop.portal.Session";
-        let closed = shortcuts.emit_signal(
-            None::<&str>,
-            session(number).as_str(),
-            interface,
-            "Closed",
-            &(&details,),
-        );
-        closed.unwrap();
+        let closed = shortcuts.emit_signal(None::<&str>, &*session, interface, "Closed", &details);
+        block_on(closed).unwrap();
     };
     // Another one's end is not this one's.
     close(0);
@@ -281,7 +266,7 @@ fn services_that_fail_are_reported_and_tried_again() {
     get_shortcut(&desktop);
 
     // The portal leaves, and another takes its place.
-    shortcuts.close().unwrap();
+    block_on(shortcuts.close()).unwrap();
     wait_until("the end of the shortcut", || desktop.shortcut().is_none());
     let older = older_portal(&refuses);
     refuses.store(true, Ordering::Relaxed);
@@ -289,7 +274,7 @@ fn services_that_fail_are_reported_and_tried_again() {
     sleep(Duration::from_millis(300));
     // It was not even asked, so nobody sees a window about a shortcut that cannot work.
     assert!(refuses.swap(false, Ordering::Relaxed));
-    older.close().unwrap();
+    block_on(older.close()).unwrap();
     let _shortcuts = portal(&refuses);
     get_shortcut(&desktop);
 

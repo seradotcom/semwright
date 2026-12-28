@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::sync::{
     Arc, Mutex as StdMutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
-use zbus::{Connection, Proxy, zvariant::OwnedObjectPath};
+use zbus::{Connection, OwnedObjectPath, Proxy};
 
 type Object = (String, OwnedObjectPath);
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
@@ -574,7 +575,7 @@ impl Atspi {
             ));
         }
         let connection = dbus(
-            dbus(zbus::connection::Builder::address(address.as_str()))?
+            zbus::connection::Builder::address(address.as_str())
                 .build()
                 .await,
         )?;
@@ -623,11 +624,12 @@ impl Atspi {
             let rule = dbus(
                 zbus::MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
-                    .interface(interface),
-            )?
-            .build();
+                    .interface(interface)
+                    .build(),
+            )?;
             streams.push(dbus(
-                zbus::MessageStream::for_match_rule(rule, connection, Some(1024)).await,
+                zbus::MessageStream::for_match_rule(rule, connection, NonZeroUsize::new(1024))
+                    .await,
             )?);
         }
         let categories: &[&str] = if self.noble_legacy_guard {
@@ -709,11 +711,11 @@ impl Atspi {
         o: &'a Object,
         interface: &'a str,
     ) -> Result<Proxy<'a>> {
-        let builder = dbus(zbus::proxy::Builder::<Proxy<'a>>::new(c).destination(o.0.as_str()))?;
-        let builder = dbus(builder.path(o.1.as_str()))?;
-        let builder = dbus(builder.interface(interface))?;
         dbus(
-            builder
+            zbus::proxy::Builder::<Proxy<'a>>::new(c)
+                .destination(o.0.as_str())
+                .path(o.1.as_str())
+                .interface(interface)
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build()
                 .await,

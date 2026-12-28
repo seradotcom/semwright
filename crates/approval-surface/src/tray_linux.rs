@@ -10,6 +10,7 @@ use crate::{
     services::Shortcut,
     tray::{STOP_LABEL, Status, pause_label},
 };
+use futures_util::StreamExt;
 use std::{
     collections::HashMap,
     sync::{
@@ -18,11 +19,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
 };
-use zbus::{
-    blocking::{Connection, Proxy},
-    interface,
-    zvariant::{ObjectPath, OwnedValue, StructureBuilder, Value},
-};
+use zbus::{Connection, ObjectPath, OwnedVariant, Proxy, Structure, Variant, block_on, interface};
 
 const ITEM: &str = "/StatusNotifierItem";
 const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
@@ -67,8 +64,8 @@ impl Shared {
         [SUMMARY, LINE, self.toggle(), STOP]
     }
 
-    fn properties(&self, item: i32) -> HashMap<&'static str, Value<'static>> {
-        let label = |label: String| HashMap::from([("label", Value::from(plain(&label)))]);
+    fn properties(&self, item: i32) -> HashMap<&'static str, Variant<'static>> {
+        let label = |label: String| HashMap::from([("label", Variant::from(plain(&label)))]);
         match item {
             SUMMARY => {
                 let mut summary = label(self.status().summary.clone());
@@ -131,37 +128,37 @@ impl Tray {
     }
 
     /// Offer the icon to the panel, and again to each one that takes its place.
-    pub fn keep_placed(&self, bus: &Connection) -> zbus::Result<()> {
-        // Inside `block_on`, because the first object starts a task on zbus's own runtime.
-        zbus::block_on(async {
-            let server = bus.inner().object_server();
-            server.at(ITEM, Item(self.shared.clone())).await?;
-            server.at(MENU, Menu(self.shared.clone())).await
-        })?;
-        let watcher = Proxy::new(bus, WATCHER, "/StatusNotifierWatcher", WATCHER)?;
-        // Not `receive_owner_changed`: its iterator panics when it is dropped outside zbus's
-        // runtime, as it is here.
+    pub async fn keep_placed(&self, bus: &Connection) -> zbus::Result<()> {
+        let server = bus.object_server();
+        server.at(ITEM, Item(self.shared.clone())).await?;
+        server.at(MENU, Menu(self.shared.clone())).await?;
+        let watcher = Proxy::new(bus, WATCHER, "/StatusNotifierWatcher", WATCHER).await?;
         let names = Proxy::new(
             bus,
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
-        )?;
-        let owners = names.receive_signal_with_args("NameOwnerChanged", &[(0, WATCHER)])?;
+        )
+        .await?;
+        let mut owners = names
+            .receive_signal_with_args("NameOwnerChanged", &[(0, WATCHER)])
+            .await?;
         let name = bus.unique_name().map(|name| name.to_string());
         let name = name.unwrap_or_default();
-        let offer = || {
-            let taken = watcher.call_method("RegisterStatusNotifierItem", &name);
+        let offer = async || {
+            let taken = watcher
+                .call_method("RegisterStatusNotifierItem", &name)
+                .await;
             self.shared.placed.store(taken.is_ok(), Ordering::Relaxed);
         };
-        offer();
-        for owner in owners {
+        offer().await;
+        while let Some(owner) = owners.next().await {
             let body = owner.body();
             let (_, _, owner): (&str, &str, &str) = body.deserialize()?;
             if owner.is_empty() {
                 self.shared.placed.store(false, Ordering::Relaxed);
             } else {
-                offer();
+                offer().await;
             }
         }
         self.shared.placed.store(false, Ordering::Relaxed);
@@ -178,12 +175,13 @@ pub(crate) fn announce(
     while changes.recv().is_ok() {
         // One reading covers all the changes so far.
         while changes.try_recv().is_ok() {}
-        let signal = |name| bus.emit_signal(None::<&str>, ITEM, ITEM_INTERFACE, name, &());
+        let signal =
+            |name| block_on(bus.emit_signal(None::<&str>, ITEM, ITEM_INTERFACE, name, &()));
         signal("NewIcon")?;
         signal("NewToolTip")?;
         signal("NewTitle")?;
         let body = (revision.load(Ordering::Relaxed), 0i32);
-        bus.emit_signal(None::<&str>, MENU, MENU_INTERFACE, "LayoutUpdated", &body)?;
+        block_on(bus.emit_signal(None::<&str>, MENU, MENU_INTERFACE, "LayoutUpdated", &body))?;
     }
     Ok(())
 }
@@ -281,9 +279,9 @@ impl Item {
 
 struct Menu(Arc<Shared>);
 
-type Properties = HashMap<&'static str, Value<'static>>;
+type Properties = HashMap<&'static str, Variant<'static>>;
 /// An item, its properties, and the items inside it.
-type Layout = (i32, Properties, Vec<Value<'static>>);
+type Layout = (i32, Properties, Vec<Variant<'static>>);
 
 impl Menu {
     fn chosen(&self, item: i32, event: &str) {
@@ -324,12 +322,12 @@ impl Menu {
     fn get_layout(&self, parent: i32, depth: i32, _names: Vec<String>) -> (u32, Layout) {
         let inside = if parent == 0 && depth != 0 {
             let items = self.0.items().into_iter().map(|item| {
-                let item = StructureBuilder::new()
+                let item = Structure::builder()
                     .add_field(item)
                     .add_field(self.0.properties(item))
-                    .add_field(Vec::<Value<'_>>::new())
+                    .add_field(Vec::<Variant<'_>>::new())
                     .build();
-                item.map(Value::from)
+                item.map(Variant::from)
             });
             items.filter_map(Result::ok).collect()
         } else {
@@ -350,16 +348,16 @@ impl Menu {
             .map(|item| (item, self.0.properties(item)))
             .collect()
     }
-    fn get_property(&self, item: i32, name: &str) -> zbus::fdo::Result<Value<'static>> {
+    fn get_property(&self, item: i32, name: &str) -> zbus::fdo::Result<Variant<'static>> {
         self.0
             .properties(item)
             .remove(name)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs("no such property".into()))
     }
-    fn event(&self, item: i32, event: &str, _data: OwnedValue, _time: u32) {
+    fn event(&self, item: i32, event: &str, _data: OwnedVariant, _time: u32) {
         self.chosen(item, event);
     }
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) -> Vec<i32> {
         for (item, event, _, _) in events.iter().take(16) {
             self.chosen(*item, event);
         }

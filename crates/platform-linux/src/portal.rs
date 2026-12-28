@@ -19,10 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Mutex, OnceCell, oneshot},
 };
-use zbus::{
-    Connection, Proxy,
-    zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value as DValue},
-};
+use zbus::{Connection, OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 const DEST: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
@@ -30,15 +27,15 @@ const CLIPBOARD: &str = "org.freedesktop.portal.Clipboard";
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
 const PORTAL_NOTIFY_TEXT_BATCH_SIZE: usize = 4;
 const PORTAL_NOTIFY_TEXT_BATCH_INTERVAL: Duration = Duration::from_millis(8);
-type Options = HashMap<String, OwnedValue>;
+type Options = HashMap<String, OwnedVariant>;
 fn error<T>(r: zbus::Result<T>) -> Result<T> {
     r.map_err(|_| Error::new(ErrorCode::BackendFailed, "Portal D-Bus operation failed"))
 }
-fn option<T>(value: T) -> OwnedValue
+fn option<T>(value: T) -> OwnedVariant
 where
-    T: Into<DValue<'static>>,
+    T: Into<Variant<'static>>,
 {
-    OwnedValue::try_from(value.into()).expect("owned static portal option")
+    OwnedVariant::try_from(value.into()).expect("owned static portal option")
 }
 #[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -375,9 +372,7 @@ impl Portal {
         self.connection
             .get_or_try_init(|| async {
                 if let Some(address) = self.bus_address.as_deref() {
-                    let builder = zbus::connection::Builder::address(address).map_err(|_| {
-                        Error::unavailable("Private portal test bus address is invalid")
-                    })?;
+                    let builder = zbus::connection::Builder::address(address);
                     error(builder.build().await)
                 } else {
                     error(Connection::session().await)

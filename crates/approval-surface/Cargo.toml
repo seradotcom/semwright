@@ -25,7 +25,7 @@ wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
 x11rb = { workspace = true, features = ["randr", "xinput"] }
-zbus = { workspace = true, features = ["blocking-api"] }
+zbus = { workspace = true, features = ["tokio-multithread"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2.workspace = true

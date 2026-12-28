@@ -28,8 +28,7 @@ use std::{
     time::Duration,
 };
 use zbus::{
-    blocking::{Connection, Proxy, connection::Builder, fdo::DBusProxy},
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
+    Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant, block_on, connection::Builder, fdo,
 };
 
 /// A desktop service that does not answer in this time is not waited for.
@@ -61,8 +60,8 @@ fn apart<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
     })
 }
 
-type Options<'a> = HashMap<&'a str, Value<'a>>;
-type Answer = HashMap<String, OwnedValue>;
+type Options<'a> = HashMap<&'a str, Variant<'a>>;
+type Answer = HashMap<String, OwnedVariant>;
 type Bound = Vec<(String, Answer)>;
 
 pub(crate) struct Services {
@@ -77,8 +76,8 @@ pub(crate) struct Services {
 impl Services {
     pub fn connect() -> Option<Self> {
         let connection = apart(|| {
-            let builder = Builder::session().ok()?.method_timeout(PATIENCE);
-            builder.build().ok()
+            let builder = Builder::session().method_timeout(PATIENCE);
+            block_on(builder.build()).ok()
         })??;
         Some(Self {
             connection,
@@ -105,8 +104,10 @@ impl Services {
     /// Follow the desktop's light or dark preference.
     pub fn follow_appearance(&self, card: Line) {
         self.spawn("semwright-theme", move |bus| {
-            introduce(&bus);
-            appearance(&bus, &card)
+            block_on(async {
+                introduce(&bus).await;
+                appearance(&bus, &card).await
+            })
         });
     }
 
@@ -114,11 +115,14 @@ impl Services {
     /// that can be relied on now.
     pub fn watch_activity(&mut self, card: Line, working: Arc<AtomicBool>) {
         let gnome = apart(|| {
-            let bus = DBusProxy::new(&self.connection).ok()?;
-            let gnome = bus.name_has_owner(IDLE_MONITOR.try_into().ok()?).ok()?;
-            let answers = gnome && idle_time(&self.connection).is_ok();
-            working.store(answers, Ordering::Relaxed);
-            Some(gnome)
+            block_on(async {
+                let bus = fdo::DBusProxy::new(&self.connection).await.ok()?;
+                let name = IDLE_MONITOR.try_into().ok()?;
+                let gnome = bus.name_has_owner(name).await.ok()?;
+                let answers = gnome && idle_time(&self.connection).await.is_ok();
+                working.store(answers, Ordering::Relaxed);
+                Some(gnome)
+            })
         });
         if gnome.flatten() != Some(true) {
             return;
@@ -141,7 +145,9 @@ impl Services {
         let (tray, news) = Tray::new(card, shortcut);
         let revision = tray.revision();
         self.tray = Some(tray.clone());
-        self.spawn("semwright-tray", move |bus| tray.keep_placed(&bus));
+        self.spawn("semwright-tray", move |bus| {
+            block_on(tray.keep_placed(&bus))
+        });
         self.spawn("semwright-tray-news", move |bus| {
             announce(&bus, &revision, &news)
         });
@@ -161,7 +167,7 @@ impl Services {
         let tray = self.tray.clone();
         self.spawn("semwright-shortcut", move |bus| {
             // Again each time, because the portal may have been started again since.
-            let known = introduce(&bus);
+            let known = block_on(introduce(&bus));
             let set = |keys| {
                 if let Ok(mut shortcut) = shortcut.lock() {
                     *shortcut = keys;
@@ -174,7 +180,7 @@ impl Services {
             // Without a name the shortcut is never kept, and KDE Plasma 5 opens its settings
             // each time without a place to set it.
             let outcome = if known {
-                zbus::block_on(stop_shortcut(bus.inner(), &card, set))
+                block_on(stop_shortcut(&bus, &card, set))
             } else {
                 Err(failed("the desktop does not know who asks"))
             };
@@ -190,45 +196,49 @@ impl Drop for Services {
     fn drop(&mut self) {
         self.running = None;
         let connection = self.connection.clone();
-        let _ = apart(|| connection.close());
+        let _ = apart(|| block_on(connection.close()));
     }
 }
 
-fn portal<'a>(bus: &Connection, interface: &'a str) -> zbus::Result<Proxy<'a>> {
-    Proxy::new(bus, PORTAL, "/org/freedesktop/portal/desktop", interface)
+async fn portal<'a>(bus: &Connection, interface: &'a str) -> zbus::Result<Proxy<'a>> {
+    Proxy::new(bus, PORTAL, "/org/freedesktop/portal/desktop", interface).await
 }
 
 /// Tell the portal who is asking. False when it cannot be told: portals before 1.20 have no
 /// register, and give their desktop no name for Semwright.
-fn introduce(bus: &Connection) -> bool {
-    let told = portal(bus, "org.freedesktop.host.portal.Registry")
-        .and_then(|registry| registry.call_method("Register", &(APPLICATION, Options::new())));
-    match told {
+async fn introduce(bus: &Connection) -> bool {
+    let told = async {
+        let registry = portal(bus, "org.freedesktop.host.portal.Registry").await?;
+        let who = (APPLICATION, Options::new());
+        registry.call_method("Register", &who).await
+    };
+    match told.await {
         Ok(_) => true,
         // Refused by a register that is there, such as when it already knows.
-        Err(zbus::Error::MethodError(name, _, _)) => !matches!(
-            name.as_str(),
-            "org.freedesktop.DBus.Error.UnknownMethod"
-                | "org.freedesktop.DBus.Error.UnknownInterface"
-                | "org.freedesktop.DBus.Error.UnknownObject"
-                | "org.freedesktop.DBus.Error.ServiceUnknown"
+        Err(zbus::Error::MethodError(..)) => true,
+        Err(zbus::Error::FDO(error)) => !matches!(
+            *error,
+            fdo::Error::UnknownMethod(_)
+                | fdo::Error::UnknownInterface(_)
+                | fdo::Error::UnknownObject(_)
+                | fdo::Error::ServiceUnknown(_)
         ),
         Err(_) => false,
     }
 }
 
-fn appearance(bus: &Connection, card: &Line) -> zbus::Result<()> {
+async fn appearance(bus: &Connection, card: &Line) -> zbus::Result<()> {
     const PLACE: (&str, &str) = ("org.freedesktop.appearance", "color-scheme");
-    let tell = |value: &Value<'_>| card.send(Command::Appearance(scheme(value)));
-    let settings = portal(bus, "org.freedesktop.portal.Settings")?;
+    let tell = |value: &Variant<'_>| card.send(Command::Appearance(scheme(value)));
+    let settings = portal(bus, "org.freedesktop.portal.Settings").await?;
     // Listening first, so no change is missed in between.
-    let changes = settings.receive_signal("SettingChanged")?;
+    let mut changes = settings.receive_signal("SettingChanged").await?;
     // `ReadOne` replaced `Read`, which every version still has.
-    let value: OwnedValue = settings.call("Read", &PLACE)?;
+    let value: OwnedVariant = settings.call("Read", &PLACE).await?;
     tell(&value);
-    for change in changes {
+    while let Some(change) = changes.next().await {
         let body = change.body();
-        let (place, key, value): (&str, &str, Value<'_>) = body.deserialize()?;
+        let (place, key, value): (&str, &str, Variant<'_>) = body.deserialize()?;
         if (place, key) == PLACE {
             tell(&value);
         }
@@ -237,18 +247,18 @@ fn appearance(bus: &Connection, card: &Line) -> zbus::Result<()> {
 }
 
 /// `Read` wraps its answer in one variant more than the change signal does.
-fn scheme(value: &Value<'_>) -> Appearance {
+fn scheme(value: &Variant<'_>) -> Appearance {
     match value {
-        Value::Value(inner) => scheme(inner),
-        Value::U32(1) => Appearance::Dark,
+        Variant::Variant(inner) => scheme(inner),
+        Variant::U32(1) => Appearance::Dark,
         _ => Appearance::Light,
     }
 }
 
 /// Ends when the program that owns `name` now leaves the bus. Signals of the next owner would
 /// arrive as if nothing had happened, but what the last one was asked for is gone.
-async fn left(bus: &zbus::Connection, name: &str) -> zbus::Result<impl Future<Output = ()>> {
-    let names = zbus::fdo::DBusProxy::new(bus).await?;
+async fn left(bus: &Connection, name: &str) -> zbus::Result<impl Future<Output = ()>> {
+    let names = fdo::DBusProxy::new(bus).await?;
     let changes = names
         .receive_name_owner_changed_with_args(&[(0, name)])
         .await?;
@@ -269,25 +279,28 @@ fn failed(why: &str) -> zbus::Error {
     zbus::Error::Failure(why.into())
 }
 
-fn idle_monitor(bus: &Connection) -> zbus::Result<Proxy<'static>> {
+async fn idle_monitor(bus: &Connection) -> zbus::Result<Proxy<'static>> {
     Proxy::new(
         bus,
         IDLE_MONITOR,
         "/org/gnome/Mutter/IdleMonitor/Core",
         IDLE_MONITOR,
     )
+    .await
 }
 
-fn idle_time(bus: &Connection) -> zbus::Result<Duration> {
-    idle_monitor(bus)?
+async fn idle_time(bus: &Connection) -> zbus::Result<Duration> {
+    idle_monitor(bus)
+        .await?
         .call("GetIdletime", &())
+        .await
         .map(Duration::from_millis)
 }
 
 /// Report use until something fails.
 fn activity(bus: &Connection, card: &Line, working: &AtomicBool) -> zbus::Result<()> {
     loop {
-        let idle = idle_time(bus)?;
+        let idle = block_on(idle_time(bus))?;
         working.store(true, Ordering::Relaxed);
         if idle < ACTIVITY_INTERVAL {
             card.send(Command::Activity);
@@ -295,14 +308,13 @@ fn activity(bus: &Connection, card: &Line, working: &AtomicBool) -> zbus::Result
         if idle < QUIET {
             std::thread::sleep(ACTIVITY_INTERVAL);
         } else {
-            let monitor = idle_monitor(bus)?;
-            zbus::block_on(next_use(bus.inner(), monitor.inner()))?;
+            block_on(async { next_use(bus, &idle_monitor(bus).await?).await })?;
         }
     }
 }
 
 /// Wait until someone uses the computer.
-async fn next_use(bus: &zbus::Connection, monitor: &zbus::Proxy<'_>) -> zbus::Result<()> {
+async fn next_use(bus: &Connection, monitor: &Proxy<'_>) -> zbus::Result<()> {
     let mut gone = pin!(left(bus, IDLE_MONITOR).await?);
     let mut fired = monitor.receive_signal("WatchFired").await?;
     let watch: u32 = monitor.call("AddUserActiveWatch", &()).await?;
@@ -318,14 +330,14 @@ async fn next_use(bus: &zbus::Connection, monitor: &zbus::Proxy<'_>) -> zbus::Re
 
 /// Get the shortcut and report it for as long as the desktop keeps it.
 async fn stop_shortcut(
-    bus: &zbus::Connection,
+    bus: &Connection,
     card: &Line,
     set: impl Fn(Option<String>),
 ) -> zbus::Result<()> {
     // Never the same names twice: an earlier session may not have ended yet.
     static REQUESTS: AtomicU32 = AtomicU32::new(0);
     let number = REQUESTS.fetch_add(1, Ordering::Relaxed);
-    let shortcuts = zbus::Proxy::new(
+    let shortcuts = Proxy::new(
         bus,
         PORTAL,
         "/org/freedesktop/portal/desktop",
@@ -350,7 +362,7 @@ async fn stop_shortcut(
             .and_then(|session| session.downcast_ref::<&str>().ok())
             .and_then(|session| OwnedObjectPath::try_from(session).ok())
             .ok_or_else(|| failed("the desktop gave no session"))?;
-        let control = zbus::Proxy::new(
+        let control = Proxy::new(
             bus,
             PORTAL,
             session.clone(),
@@ -369,9 +381,9 @@ async fn stop_shortcut(
 }
 
 async fn keep_shortcut(
-    bus: &zbus::Connection,
-    shortcuts: &zbus::Proxy<'_>,
-    control: &zbus::Proxy<'_>,
+    bus: &Connection,
+    shortcuts: &Proxy<'_>,
+    control: &Proxy<'_>,
     number: u32,
     card: &Line,
     set: impl Fn(Option<String>),
@@ -430,7 +442,7 @@ fn trigger(bound: Bound) -> Option<String> {
 /// Make a portal request and wait for its answer, which comes as a signal. An error when the
 /// person or the desktop refuses.
 async fn ask(
-    bus: &zbus::Connection,
+    bus: &Connection,
     token: &str,
     request: impl AsyncFnOnce(Options<'_>) -> zbus::Result<OwnedObjectPath>,
 ) -> zbus::Result<Answer> {
@@ -440,7 +452,7 @@ async fn ask(
         .unwrap_or_default();
     let caller = name.trim_start_matches(':').replace('.', "_");
     // The place is known before the request, so a quick answer is not missed.
-    let answers = zbus::Proxy::new(
+    let answers = Proxy::new(
         bus,
         PORTAL,
         format!("/org/freedesktop/portal/desktop/request/{caller}/{token}"),

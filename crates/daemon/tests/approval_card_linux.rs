@@ -30,10 +30,7 @@ use x11rb::{
     },
     rust_connection::RustConnection,
 };
-use zbus::{
-    blocking::{Connection, Proxy, connection::Builder},
-    zvariant::{OwnedValue, Value as Variant},
-};
+use zbus::{Connection, OwnedVariant, Proxy, Variant, block_on, connection::Builder};
 
 const SCREEN: &str = "1280x800";
 /// The card's buttons do nothing at first, so that nobody answers what they have not read.
@@ -113,7 +110,7 @@ impl Watcher {
     }
 }
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 
 struct Desk {
     program: RustConnection,
@@ -157,10 +154,12 @@ impl Desk {
     /// The number and label of each item in the status icon's menu.
     fn labels(&self) -> Vec<(i32, String)> {
         let names: &[&str] = &[];
-        let layout = self.menu.call("GetLayout", &(0, -1, names));
-        let (_, (_, _, items)): (u32, (i32, Properties, Vec<OwnedValue>)) = layout.unwrap();
-        let read = |item: OwnedValue| {
-            let (number, about, _): (i32, Properties, Vec<OwnedValue>) = item.try_into().ok()?;
+        let everything = (0, -1, names);
+        let layout = self.menu.call("GetLayout", &everything);
+        let (_, (_, _, items)): (u32, (i32, Properties, Vec<OwnedVariant>)) =
+            block_on(layout).unwrap();
+        let read = |item: OwnedVariant| {
+            let (number, about, _): (i32, Properties, Vec<OwnedVariant>) = item.try_into().ok()?;
             let label: &str = about.get("label")?.downcast_ref().ok()?;
             Some((number, label.to_owned()))
         };
@@ -175,7 +174,7 @@ impl Desk {
             found.map(|(number, _)| *number)
         });
         let event = (item, "clicked", Variant::from(0), 0u32);
-        self.menu.call::<_, _, ()>("Event", &event).unwrap();
+        block_on(self.menu.call::<_, _, ()>("Event", &event)).unwrap();
     }
 
     fn move_window(&self) -> JoinHandle<Envelope> {
@@ -216,14 +215,13 @@ impl Broker {
     /// Start the broker on the display named by one environment variable.
     fn start(folder: &Path, bus: &str, display: (&str, &str)) -> Self {
         let (offered, offers) = sync_channel(4);
-        let panel: Connection = Builder::address(bus)
-            .unwrap()
-            .serve_at("/StatusNotifierWatcher", Watcher(offered))
-            .unwrap()
-            .name("org.kde.StatusNotifierWatcher")
-            .unwrap()
-            .build()
-            .unwrap();
+        let panel: Connection = block_on(
+            Builder::address(bus)
+                .serve_at("/StatusNotifierWatcher", Watcher(offered))
+                .name("org.kde.StatusNotifierWatcher")
+                .build(),
+        )
+        .unwrap();
         let (home, runtime) = (private(&folder.join("home")), private(&folder.join("run")));
         let config = folder.join("daemon.toml");
         std::fs::write(
@@ -260,7 +258,8 @@ impl Broker {
         });
         let icon = offers.recv_timeout(Duration::from_secs(10)).unwrap();
         let menu = "/StatusNotifierItem/Menu";
-        let menu = Proxy::new(&panel, icon, menu, "com.canonical.dbusmenu").unwrap();
+        let menu = Proxy::new(&panel, icon, menu, "com.canonical.dbusmenu");
+        let menu = block_on(menu).unwrap();
         Self {
             process,
             socket,
