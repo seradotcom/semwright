@@ -129,6 +129,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   time, unless `confirm_mutations = true`; deleting things asks first. `semwright blender status` and
   `semwright blender disconnect` show and undo it. The Blender driver is now in every package. See
   `docs/blender.md`.
+- `semwright blender connect` and `semwright godot connect` show what agents will be able to do in the
+  folder, and change nothing before a yes. Scripts pass `--yes`.
 - `semwright godot connect <project folder>` connects an existing Godot 4 project in one command:
   it finds Godot, installs and turns on the add-on, pairs the editor without environment variables,
   starts Semwright, opens the editor and ends with a read-only scan. `semwright godot disconnect`

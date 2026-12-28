@@ -20,8 +20,28 @@ use std::{
 const MAX_CONFIG: u64 = 1_048_576;
 const MAX_PRIVATE_FILE: u64 = 1_048_576;
 
+/// Added to what a connection allows, when the owner asked for it.
+pub const FILE_ACCESS: &str = " With --allow-file-access, generic file commands can also read and change everything in this folder.";
+
 pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+fn agrees(answer: &str, empty: bool) -> bool {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" => empty,
+        answer => matches!(answer, "y" | "yes"),
+    }
+}
+
+/// `policy.confirm_mutations`: the owner is asked before every change, in every application.
+pub fn asks_always(config: &BrokerConfig) -> Result<bool> {
+    Ok(config
+        .table()?
+        .get("policy")
+        .and_then(|policy| policy.get("confirm_mutations"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false))
 }
 
 pub struct Context<'a> {
@@ -37,21 +57,44 @@ impl Context<'_> {
         }
     }
 
+    /// Show the owner what a connection allows and take a yes, before anything changes. Only an
+    /// answer counts: without a terminal it takes `--yes`, and an empty line is a no.
+    pub fn consent(&self, allows: &str, yes: bool) -> Result<()> {
+        self.say(allows);
+        if yes {
+            return Ok(());
+        }
+        match self.answer("Allow this? [y/N]", false)? {
+            Some(true) => Ok(()),
+            Some(false) => Err(Error::new(
+                ErrorCode::Cancelled,
+                "Not connected. Nothing was changed",
+            )),
+            None => Err(Error::new(
+                ErrorCode::ConsentRequired,
+                format!(
+                    "Nothing was changed. {allows} To allow this, run the command again with --yes"
+                ),
+            )),
+        }
+    }
+
     /// Ask on the terminal. `None` when nobody can answer.
     pub fn confirm(&self, question: &str) -> Result<Option<bool>> {
+        self.answer(&format!("{question} [Y/n]"), true)
+    }
+
+    fn answer(&self, question: &str, empty: bool) -> Result<Option<bool>> {
         if self.machine || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             return Ok(None);
         }
-        print!("{question} [Y/n] ");
+        print!("{question} ");
         std::io::stdout().flush()?;
         let mut answer = String::new();
         if std::io::stdin().read_line(&mut answer)? == 0 {
             return Ok(Some(false));
         }
-        Ok(Some(matches!(
-            answer.trim().to_ascii_lowercase().as_str(),
-            "" | "y" | "yes"
-        )))
+        Ok(Some(agrees(&answer, empty)))
     }
 
     /// Make the broker see a configuration that changed at `changed_ms`. `None` when the owner has
@@ -431,5 +474,35 @@ impl BrokerConfig {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_answer_allows_a_connection() {
+        for answer in ["y", "Y\n", " yes \r\n"] {
+            assert!(agrees(answer, false), "{answer:?}");
+        }
+        for answer in ["", "\n", "n", "no", "yess", "sure"] {
+            assert!(!agrees(answer, false), "{answer:?}");
+        }
+        assert!(agrees("\n", true));
+    }
+
+    #[test]
+    fn without_a_person_a_connection_needs_the_flag() {
+        let context = Context {
+            machine: true,
+            dry_run: false,
+            config_dir: Path::new("."),
+        };
+        let error = context.consent("Agents can do this.", false).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConsentRequired);
+        assert!(error.message.contains("Agents can do this."));
+        assert!(error.message.contains("--yes"));
+        context.consent("Agents can do this.", true).unwrap();
     }
 }

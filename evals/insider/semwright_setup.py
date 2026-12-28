@@ -162,7 +162,7 @@ class SemwrightSetup:
 
     def _connect_godot(self, godot: str, runtime: Path) -> dict:
         """The command a person runs once per project. It opens the editor and writes its own settings."""
-        result = subprocess.run([str(self.bins / "semwright"), "--json", "godot", "connect", str(self.world.game), "--godot", godot, "--headless"],
+        result = subprocess.run([str(self.bins / "semwright"), "--json", "godot", "connect", str(self.world.game), "--godot", godot, "--headless", "--yes"],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, env=self.env)
         reply = json.loads(result.stdout.splitlines()[-1]) if result.stdout.strip() else {}
         if reply.get("status") != "connected":

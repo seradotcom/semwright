@@ -914,6 +914,7 @@ mod tests {
         setup.record.projects[1].undo = change.undo.clone();
         let connection = setup.record.projects[1].clone();
         let plan = Plan {
+            asks_always: false,
             editor: None,
             project,
             connection: connection.clone(),

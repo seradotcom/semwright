@@ -169,9 +169,10 @@ would do, and `--json` for a machine-readable result. Details: [Blender](blender
 semwright godot connect <project folder>
 ```
 
-It installs the add-on in the project, pairs and opens the editor, and shows how much of the project
-Semwright understands without changing it. `semwright godot disconnect <project folder>` gives the
-project back as it was. Details: [Godot](godot.md).
+It says what agents will be able to do and waits for your yes. Then it installs the add-on in the
+project, pairs and opens the editor, and shows how much of the project Semwright understands without
+changing it. `semwright godot disconnect <project folder>` gives the project back as it was.
+Details: [Godot](godot.md).
 
 ## What should I install?
 

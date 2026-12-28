@@ -11,8 +11,8 @@ use super::{
 };
 use crate::{
     app_connection::{
-        BrokerConfig, Context, Entries, keep_program, pretty, program, refuse_location,
-        remove_when_released, write_private,
+        BrokerConfig, Context, Entries, FILE_ACCESS, asks_always, keep_program, pretty, program,
+        refuse_location, remove_when_released, write_private,
     },
     escape_terminal_text, local_broker as broker, print_result,
 };
@@ -65,7 +65,8 @@ pub struct Connect {
     /// Blender commands only.
     #[arg(long)]
     allow_file_access: bool,
-    /// Answer yes to the questions of this command, such as restarting a running broker.
+    /// Allow what this command shows, and answer yes to its other questions, such as restarting a
+    /// running broker.
     #[arg(long)]
     yes: bool,
     /// Use this Blender driver program instead of the one installed with Semwright.
@@ -756,24 +757,18 @@ struct Plan {
     asks_always: bool,
 }
 
-/// `policy.confirm_mutations`, which applies to every application.
-fn asks_always(config: &BrokerConfig) -> Result<bool> {
-    Ok(config
-        .table()?
-        .get("policy")
-        .and_then(|policy| policy.get("confirm_mutations"))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false))
-}
-
 impl Plan {
-    /// What the owner allows with this, in the words of the first-time reader.
-    fn allows(&self) -> &'static str {
-        if self.asks_always {
-            "Agents can change and save the .blend files in it. You are asked before each change, as your configuration says (confirm_mutations = true)."
+    /// What the owner allows with this connection.
+    fn allows(&self) -> String {
+        let mut text = if self.asks_always {
+            "Agents will be able to change and save the .blend files in this folder. You are asked before each change, as your configuration says (confirm_mutations = true).".to_owned()
         } else {
-            "Agents can change and save the .blend files in it without asking you each time. Deleting things and saving over another file ask first. To keep a task to its part of a file, start it with `semwright-mcp --part`. To be asked before every change, set confirm_mutations = true under [policy]."
+            "Agents will be able to change and save the .blend files in this folder without asking you each time. Deleting things and saving over another file ask first. To keep a task to its part of a file, start it with `semwright-mcp --part`. To be asked before every change, set confirm_mutations = true under [policy] in daemon.toml.".to_owned()
+        };
+        if self.connection.file_access {
+            text.push_str(FILE_ACCESS);
         }
+        text
     }
 
     fn view(&self, status: &str) -> Value {
@@ -904,9 +899,17 @@ pub(super) async fn connect(context: &Context<'_>, options: &Connect) -> Result<
     ));
     if let Some(earlier) = &plan.earlier {
         context.say(format!(
-            "  ! Agents work on one folder at a time, so they no longer reach {}",
+            "  ! Agents work on one folder at a time, so they will no longer reach {}",
             escape_terminal_text(&earlier.display().to_string())
         ));
+    }
+    // Connecting the same folder again allows nothing new.
+    let allowed = seen.connection.as_ref().is_some_and(|earlier| {
+        earlier.folder == plan.connection.folder
+            && (earlier.file_access || !plan.connection.file_access)
+    });
+    if !allowed {
+        context.consent(&plan.allows(), options.yes)?;
     }
     let created = !plan.connection.folder.exists();
     std::fs::create_dir_all(&plan.connection.folder)?;
@@ -1006,7 +1009,6 @@ pub(super) async fn connect(context: &Context<'_>, options: &Connect) -> Result<
         println!(
             "Connected. Agents work on this folder in a Blender of their own without a window."
         );
-        println!("{}", plan.allows());
         println!("If your AI app does not use Semwright yet, run: semwright connect");
     }
     println!("Undo with: semwright blender disconnect");

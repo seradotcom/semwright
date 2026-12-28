@@ -56,6 +56,19 @@ the add-on.
 
 ## What agents can do
 
+**Agents can change and save this project without asking you each time**: scenes, nodes, resources
+and project settings. Removing things from a scene, writing scripts, and running or exporting the
+project ask first. Changing a shader, or removing an input action or an autoload, does not. The
+command shows this and changes nothing before you say yes. Without a terminal, or with `--json`, it
+stops and needs `--yes`. Connecting the same project again allows nothing new, so it does not ask.
+The question is there so that you know what you allow; a program that can run commands as you can
+also pass `--yes`. You can narrow it:
+
+- Give each task its part, for example with `semwright-mcp --part "godot=res://main.tscn#Shelf"`; see
+  [Giving a task part of a document](permissions.md#giving-a-task-part-of-a-document).
+- To be asked before every change, set `confirm_mutations = true` under `[policy]` in `daemon.toml`
+  and restart Semwright. That applies to every application, not only to Godot.
+
 Agents work through the Godot commands, which know what is protected. The project folder is reserved
 for the Godot driver: generic file commands cannot read or write it. `--allow-file-access` lifts that
 for one project.
@@ -92,7 +105,7 @@ disconnecting the last project removes all of it. If the configuration already l
 you set up by hand, the command stops and changes nothing.
 
 Semwright reads its configuration when it starts, so a running broker has to restart. The command asks
-first; `--yes` answers for you. A broker you started in a terminal or as a service is left alone, and
+first; `--yes` answers that too. A broker you started in a terminal or as a service is left alone, and
 the command says so.
 
 If you move or delete a connected project, Semwright keeps running with your other applications and

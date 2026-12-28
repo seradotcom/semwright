@@ -32,8 +32,11 @@ prints a machine-readable result.
 | `semwright blender disconnect` | Undoes the connection. Your files stay as they are. |
 
 **Agents can change and save the `.blend` files of this folder without asking you each time.** Deleting
-things, such as an object or a modifier, and saving over another file ask first. The command says this
-too, with `--dry-run` and when it finishes. You can narrow it:
+things, such as an object or a modifier, and saving over another file ask first. The command shows
+this and changes nothing before you say yes. Without a terminal, or with `--json`, it stops and needs
+`--yes`. Connecting the same folder again allows nothing new, so it does not ask. The question is
+there so that you know what you allow; a program that can run commands as you can also pass `--yes`.
+You can narrow it:
 
 - Give each task its part of the file, for example with `semwright-mcp --part blender=Attic`. A change
   that reaches anything else asks you first.

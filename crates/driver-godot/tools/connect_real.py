@@ -74,12 +74,16 @@ def main():
         try:
             before = snapshot(project)
             connect = ("godot", "connect", str(project), "--godot", str(GODOT), "--headless")
+            # Nobody can answer here, and silence is not a yes.
+            semwright(*connect, fails="--yes")
+            assert snapshot(project) == before, "the project changed before the owner's yes"
+            assert not owner.configuration.exists(), "the configuration changed before a yes"
             planned = semwright("--dry-run", *connect)
             assert planned["status"] == "would-connect", planned
             assert snapshot(project) == before, "a dry run changed the project"
             assert not owner.configuration.exists(), "a dry run wrote the configuration"
 
-            result = semwright(*connect)
+            result = semwright(*connect, "--yes")
             editor = result["editor_pid"]
             assert result["status"] == "connected", result
             assert result["checks"] is True, result

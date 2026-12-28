@@ -114,15 +114,20 @@ def main():
         original = house.read_bytes()
         agent = None
         try:
-            connect = ("blender", "connect", str(scenes), "--blender", str(BLENDER), "--yes")
+            connect = ("blender", "connect", str(scenes), "--blender", str(BLENDER))
             planned = owner.run("--dry-run", *connect)
             assert planned["status"] == "would-connect" and planned["copy_bytes"] > 0, planned
             assert planned["asks_before_every_change"] is False, planned
             assert not owner.configuration.exists(), "a dry run wrote the configuration"
             assert not private.exists(), "a dry run copied something"
 
+            # Nobody can answer here, and silence is not a yes.
+            owner.run(*connect, fails="--yes")
+            assert not owner.configuration.exists(), "the configuration changed before a yes"
+            assert not private.exists(), "something was copied before the owner's yes"
+
             # The copy is about 1 GB, and Windows checks each file of it.
-            result = owner.run(*connect, timeout=900)
+            result = owner.run(*connect, "--yes", timeout=900)
             assert result["status"] == "connected", result
             version = result["blender"]["version"]
             assert result["blender"]["answered"].startswith(version), result
@@ -172,7 +177,7 @@ def main():
 
             # A driver that does not work in the sandbox stops before anything else changes.
             broken = ("--driver", str(program(BIN, "semwright")))
-            owner.run(*connect, *broken, fails="nothing was changed", timeout=900)
+            owner.run(*connect, "--yes", *broken, fails="nothing was changed", timeout=900)
             assert not private.exists(), "a failed connection left a copy behind"
             assert owner.run("blender", "status")["connection"] is None
             # So is one that keeps the broker from starting, with the owner's settings as they were.
@@ -184,7 +189,7 @@ def main():
             while owner.run("blender", "status")["broker_running"]:
                 assert time.monotonic() < deadline, "the broker did not stop"
                 time.sleep(0.2)
-            owner.run(*connect, fails="The connection was undone", timeout=900)
+            owner.run(*connect, "--yes", fails="The connection was undone", timeout=900)
             assert settings.read_text() == before, "a failed connection changed the settings"
             assert not private.exists(), "a failed connection left a copy behind"
             print(f"connect_real=PASS blender={version}")

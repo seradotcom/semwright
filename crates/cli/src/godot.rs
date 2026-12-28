@@ -4,7 +4,7 @@
 //! the add-on, create the pairing secret, configure the driver and the broker, open the editor
 //! and prove the connection with a scan that only reads. `disconnect` undoes all of it.
 use crate::{
-    app_connection::{BrokerConfig, Context, program, refuse_location},
+    app_connection::{BrokerConfig, Context, FILE_ACCESS, asks_always, program, refuse_location},
     blender::text_at,
     escape_terminal_text, local_broker as broker, print_result,
 };
@@ -100,7 +100,8 @@ pub struct Connect {
     /// Replace a different or edited Semwright add-on. The old folder is kept as a backup.
     #[arg(long)]
     force: bool,
-    /// Answer yes to the questions of this command, such as restarting a running broker.
+    /// Allow what this command shows, and answer yes to its other questions, such as restarting a
+    /// running broker.
     #[arg(long)]
     yes: bool,
     /// Use this Godot driver program instead of the one installed with Semwright.
@@ -440,9 +441,24 @@ struct Plan {
     connection: Connection,
     change: project::Change,
     editor: Option<bool>,
+    /// The owner's configuration asks before every change, in every application.
+    asks_always: bool,
 }
 
 impl Plan {
+    /// What the owner allows with this connection.
+    fn allows(&self) -> String {
+        let mut text = if self.asks_always {
+            "Agents will be able to change and save this project. You are asked before each change, as your configuration says (confirm_mutations = true).".to_owned()
+        } else {
+            "Agents will be able to change and save this project without asking you each time: scenes, nodes, resources and project settings. Removing things from a scene, writing scripts, and running or exporting the project ask first. To keep a task to its part of the project, start it with `semwright-mcp --part`. To be asked before every change, set confirm_mutations = true under [policy] in daemon.toml.".to_owned()
+        };
+        if self.connection.file_access {
+            text.push_str(FILE_ACCESS);
+        }
+        text
+    }
+
     fn view(&self, status: &str) -> Value {
         json!({
             "schema_version": 1,
@@ -469,6 +485,7 @@ impl Plan {
                 "project_godot": if self.change.enables_plugin() { "enable-plugin" } else { "none" },
             },
             "file_access": self.connection.file_access,
+            "asks_before_every_change": self.asks_always,
             "editor_was_open": self.editor,
         })
     }
@@ -543,7 +560,12 @@ async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
         .retain(|project| project.id != connection.id);
     planned.projects.push(connection.clone());
     config.refuse_opened_folders(&store, &planned, Some(&connection.id))?;
+    // Connecting the same project again allows nothing new.
+    let allowed = earlier.as_ref().is_some_and(|earlier| {
+        earlier.id == connection.id && (earlier.file_access || !connection.file_access)
+    });
     let mut plan = Plan {
+        asks_always: asks_always(&config)?,
         editor: editor_open(&project.root),
         project,
         connection,
@@ -564,6 +586,9 @@ async fn connect(context: &Context<'_>, options: &Connect) -> Result<()> {
         escape_terminal_text(&plan.connection.name),
         describe(version)
     ));
+    if !allowed {
+        context.consent(&plan.allows(), options.yes)?;
+    }
     if plan.connection.checks && !detect::signature_accepted(&editor.path).await {
         plan.connection.checks = false;
         context.say(
@@ -885,6 +910,8 @@ fn print_plan(plan: &Plan, version: &GodotVersion, config: &Path) {
         escape_terminal_text(&config.display().to_string())
     );
     println!("  • start or restart Semwright, and open the editor");
+    println!();
+    println!("{}", plan.allows());
 }
 
 fn finish(context: &Context<'_>, plan: &Plan, view: &Value, scan: Option<&Value>) -> Result<()> {
