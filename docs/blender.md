@@ -5,7 +5,7 @@ There are two ways to let agents work in Blender:
 | | [Connect a folder](#connect-a-folder) | [Your open Blender](#your-open-blender-first-task) |
 | --- | --- | --- |
 | Agents work on | the `.blend` files of a folder, each task in a Blender of its own without a window | the scene in the Blender window you have open |
-| Without asking you | agents change and save the files of the folder; deleting things asks first | agents change the open scene; replacing a file, deleting objects and rendering ask first |
+| Without asking you | agents change and save the files of the folder; deleting things asks first | agents change the open scene, render and save new files; deleting objects, opening another file and saving over one ask first |
 | Limits | a task can be kept to its collections with `--part`; data that others share is protected; unsaved work is copied when a task ends | the workspace folder |
 | Systems | Linux and Windows | Linux, Windows and macOS |
 | Starts with | `semwright blender connect <folder>` | `semwright blender install-addon` |
@@ -217,7 +217,7 @@ also when Blender's **Save Versions** preference is 0: `.blend1` has what was th
 first saved, and the session's own versions do not push it out.
 
 The preset does not relax confirmations. Opening a `.blend` over the current scene, saving over an
-existing file, deleting objects and rendering stay destructive, and Semwright asks you to approve
+existing file and deleting objects stay destructive, and Semwright asks you to approve
 them in its own window, or on the broker's terminal with `--approval-console`.
 The exceptions are `driver.blender.file.open` and `driver.blender.file.save_current`, in the driver's own Blender. The first task needs none of them: it
 only adds to the scene, saves a new copy that never replaces a file, and reads that copy back without
