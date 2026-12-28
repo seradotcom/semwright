@@ -9,6 +9,10 @@ on:
     paths:
       - "crates/driver-blender/**"
       - "adapters/blender/**"
+      - "crates/cli/src/blender/**"
+      - "crates/cli/src/app_connection.rs"
+      - "crates/cli/src/local_broker.rs"
+      - "scripts/dev/owner_home.py"
       - "schemas/commands.json"
       - "schemas/builtin-provenance.json"
       - ".github/workflows/blender-semantic.yml"
@@ -235,7 +239,8 @@ jobs:
             --bin semwright-blender-driver --bin semwright-blender-session-runner \
             -p semwright-plugin-host --bin semwright-sandbox \
             -p semwright-cli --bin semwright \
-            -p semwright-daemon --bin semwrightd
+            -p semwright-daemon --bin semwrightd \
+            -p semwright-mcp --bin semwright-mcp
           cargo test --locked -p semwright-driver-blender --bin semwright-blender-driver -- --nocapture
           cargo test --locked -p semwright-driver-blender --lib effect:: -- --nocapture
       - name: Direct framed protocol probe
@@ -259,6 +264,12 @@ jobs:
           set -o pipefail
           BIN_DIR=target/debug scripts/dev/blender-driver-smoke.sh \
             2>&1 | tee verification/blender-semantic/broker-smoke.log
+      - name: Connect a folder of .blend files, use it and disconnect it
+        run: |
+          set -o pipefail
+          SEMWRIGHT_TEST_BLENDER_BIN="$SEMWRIGHT_TEST_BLENDER_ROOT/blender" \
+            python3 -u crates/driver-blender/tools/connect_real.py \
+            2>&1 | tee verification/blender-semantic/connect.log
       - name: Export typed GLB with real Blender
         run: |
           "$SEMWRIGHT_TEST_BLENDER_ROOT/blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \

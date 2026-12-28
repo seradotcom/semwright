@@ -4,7 +4,7 @@ use semwright_protocol::{
     broker_control::{self, BrokerRecord},
 };
 use semwright_types::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -112,13 +112,13 @@ pub async fn find(config: &Path) -> Result<Found> {
     })
 }
 
-/// Why the running broker left the Godot driver off, if it did.
-pub fn driver_problem(record: &BrokerRecord) -> Option<String> {
+/// Why the running broker left a driver off, if it did.
+pub fn driver_problem(record: &BrokerRecord, driver: &str) -> Option<String> {
     record
         .drivers_off
         .iter()
-        .find(|driver| driver.id == super::registration::DRIVER_ID)
-        .map(|driver| driver.reason.clone())
+        .find(|off| off.id == driver)
+        .map(|off| off.reason.clone())
 }
 
 pub async fn stop(record: &BrokerRecord) -> Result<()> {
@@ -183,18 +183,6 @@ pub async fn start(daemon: &Path, config: &Path) -> Result<ipc::Client> {
         }
         return Err(broker_control::did_not_start());
     }
-}
-
-/// Editor of `project` that is connected to the broker now.
-pub async fn paired_editor(client: &mut ipc::Client, project: &str) -> Option<Value> {
-    let answer = ask(client, "driver.godot.session.list", json!({}))
-        .await
-        .ok()?;
-    answer["sessions"]
-        .as_array()?
-        .iter()
-        .find(|session| session["project"] == project)
-        .cloned()
 }
 
 pub fn sibling(name: &str) -> Result<PathBuf> {

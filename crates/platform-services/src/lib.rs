@@ -32,8 +32,10 @@ pub fn input_desktop_locked() -> Option<bool> {
 #[cfg(target_os = "windows")]
 pub use semwright_platform_windows_sys::filesystem::Root;
 
+#[cfg(target_os = "windows")]
+pub use semwright_platform_windows_sys::paths::free_space;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use unix::{current_uid, private_directory, validate_peer};
+pub use unix::{current_uid, free_space, private_directory, validate_peer};
 
 #[cfg(target_os = "windows")]
 pub fn private_directory(path: &Path) -> Result<()> {

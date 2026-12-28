@@ -6,11 +6,13 @@ use super::{
     project::{Undo, sha256},
 };
 use crate::{
-    blender::{
-        self, HostOs, UserEnv, config_header, create_config_parent, looks_absolute, plain_path,
-        read_small, real_path, reject_link, replace_private_file, validate_policy,
+    app_connection::{
+        self, BrokerConfig, Entries, pretty, remove_when_released, write_in_folder, write_private,
     },
-    connect,
+    blender::{
+        self, HostOs, UserEnv, create_config_parent, looks_absolute, plain_path, read_small,
+        real_path,
+    },
 };
 use semwright_driver_sdk::{DriverMount, DriverSecretMount, Manifest, WindowsLpacCapability};
 use semwright_policy::FilesystemGrant;
@@ -32,7 +34,6 @@ const CONFIG_GRANT: &str = "godot-config";
 const GRANT_PREFIX: &str = "godot-connect-";
 /// Limit of the driver.
 const MAX_PROJECTS: usize = 8;
-const MAX_CONFIG: u64 = 1_048_576;
 const MAX_RECORD: u64 = 1_048_576;
 const PORTS: std::ops::Range<u16> = 29_877..29_977;
 const CONFIG_MARKER: &str = "# Godot projects (semwright godot connect): the entries named godot-config and godot-connect-* belong to that command; `semwright godot disconnect` removes them.";
@@ -197,45 +198,6 @@ fn free_port() -> Result<u16> {
         .ok_or_else(|| Error::unavailable("No free local port for the Godot editor connection"))
 }
 
-/// Write a file in a private folder only when its content changes. Returns whether it did.
-///
-/// It keeps the access of its folder. That is how the driver may read its configuration on
-/// Windows: the sandbox gives it the folder, and a file with an access list of its own would not
-/// follow.
-fn write_in_folder(path: &Path, content: &str) -> Result<bool> {
-    if read_small(path, MAX_RECORD)?.as_deref() == Some(content) {
-        return Ok(false);
-    }
-    replace_private_file(path, content)?;
-    Ok(true)
-}
-
-/// The same, for a file that must stay the owner's alone wherever it is.
-fn write_private(path: &Path, content: &str) -> Result<bool> {
-    let changed = write_in_folder(path, content)?;
-    #[cfg(target_os = "windows")]
-    if changed {
-        semwright_platform_services::protect_owner_only_file(path)?;
-    }
-    Ok(changed)
-}
-
-fn pretty(value: &impl Serialize) -> Result<String> {
-    Ok(serde_json::to_string_pretty(value)? + "\n")
-}
-
-/// Remove a folder. Windows keeps the files of a program for a moment after it ends.
-async fn remove_when_released(folder: &Path) {
-    let attempts = if cfg!(target_os = "windows") { 30 } else { 1 };
-    for _ in 0..attempts {
-        let _ = std::fs::remove_dir_all(folder);
-        if !folder.exists() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
 pub struct Store {
     root: PathBuf,
 }
@@ -338,35 +300,8 @@ impl Store {
         write_private(&self.root.join("connections.json"), &pretty(record)?).map(|_| ())
     }
 
-    /// Keep a private copy of a program, named by its content. The broker refuses a program that
-    /// changed since it was reviewed, so an update of Godot or Semwright must not change this one.
     pub fn keep_program(&self, source: &Path, name: &str) -> Result<(PathBuf, String)> {
-        let bytes = std::fs::read(source)?;
-        let digest = sha256(&bytes);
-        let suffix = std::env::consts::EXE_SUFFIX;
-        let path = self
-            .programs()
-            .join(format!("{name}-{}{suffix}", &digest[..16]));
-        let kept = reject_link(&path)?.is_some_and(|metadata| metadata.is_file())
-            && std::fs::read(&path).is_ok_and(|kept| sha256(&kept) == digest);
-        if !kept {
-            let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-            let result = (|| -> Result<()> {
-                std::fs::write(&temporary, &bytes)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&temporary, PermissionsExt::from_mode(0o700))?;
-                }
-                std::fs::rename(&temporary, &path)?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temporary);
-            }
-            result?;
-        }
-        Ok((path, digest))
+        app_connection::keep_program(&self.programs(), source, name)
     }
 
     /// Give a connection its secret and port. A project keeps its secret when it reconnects, and
@@ -496,6 +431,28 @@ impl Store {
             grants.push(grant(project.secret_name(), &secret, false));
         }
         grants
+    }
+
+    /// What the connections need in the broker configuration.
+    fn entries(&self, record: &Record) -> Entries {
+        let grants = if record.active().next().is_some() {
+            self.grants(record, &self.driver_config(), &self.secrets())
+        } else {
+            vec![]
+        };
+        Entries {
+            manifest: self.manifest(),
+            authority: DRIVER_AUTHORITY,
+            added_authority: record.added_authority,
+            grants,
+            open: record
+                .active()
+                .filter(|project| project.file_access)
+                .map(Connection::mount)
+                .collect(),
+            marker: CONFIG_MARKER,
+            owns: |name| name == CONFIG_GRANT || name.starts_with(GRANT_PREFIX),
+        }
     }
 
     /// Start the driver once in its real sandbox, on another port and with its configuration and
@@ -656,45 +613,10 @@ pub fn series_text(version: &GodotVersion) -> String {
 // ---------------------------------------------------------------------------------------
 // Broker configuration
 
-pub struct BrokerConfig {
-    pub path: PathBuf,
-    text: Option<String>,
-}
-
-fn array<'a>(table: &'a mut toml::Table, key: &str) -> Result<&'a mut Vec<toml::Value>> {
-    table
-        .entry(key)
-        .or_insert_with(|| toml::Value::Array(vec![]))
-        .as_array_mut()
-        .ok_or_else(|| {
-            Error::invalid(format!(
-                "`{key}` in the broker configuration must be a list"
-            ))
-        })
-}
-
 impl BrokerConfig {
-    pub fn read(config_dir: &Path) -> Result<Self> {
-        let path = config_dir.join("daemon.toml");
-        let text = read_small(&path, MAX_CONFIG)?;
-        Ok(Self { path, text })
-    }
-
-    fn table(&self) -> Result<toml::Table> {
-        match &self.text {
-            Some(text) => text.parse().map_err(|_| {
-                Error::invalid(format!(
-                    "{} is not valid TOML; fix it before connecting a project",
-                    self.path.display()
-                ))
-            }),
-            None => Ok(toml::Table::new()),
-        }
-    }
-
     /// A Godot driver the owner configured by hand owns the same commands, so both cannot run.
     pub fn refuse_other_driver(&self, store: &Store) -> Result<()> {
-        let mut table = self.table()?;
+        let table = self.table()?;
         let config = store.driver_config();
         let other = table
             .get("policy")
@@ -715,40 +637,21 @@ impl BrokerConfig {
                 ),
             ));
         }
-        let ours = store.manifest();
-        for driver in array(&mut table, "drivers")? {
-            let Some(path) = driver.as_str().map(Path::new).filter(|path| *path != ours) else {
-                continue;
-            };
-            let id = std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .and_then(|manifest| manifest["id"].as_str().map(str::to_owned));
-            if id.as_deref() == Some(DRIVER_ID) {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "The broker configuration already loads another Godot driver: {}. Remove it from `drivers` in {} to let this command manage the connection",
-                        path.display(),
-                        self.path.display()
-                    ),
-                ));
-            }
+        if let Some(path) = self.other_driver(DRIVER_ID, &store.manifest())? {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                format!(
+                    "The broker configuration already loads another Godot driver: {}. Remove it from `drivers` in {} to let this command manage the connection",
+                    path.display(),
+                    self.path.display()
+                ),
+            ));
         }
         Ok(())
     }
 
     pub fn allows_driver(&self) -> Result<bool> {
-        let table = self.table()?;
-        let allow = table
-            .get("policy")
-            .and_then(|policy| policy.get("allow"))
-            .and_then(toml::Value::as_array);
-        Ok(allow.is_some_and(|allow| {
-            allow
-                .iter()
-                .any(|item| item.as_str() == Some(DRIVER_AUTHORITY))
-        }))
+        self.allows(DRIVER_AUTHORITY)
     }
 
     /// Refuse to connect `connection` while another grant would let generic file commands into a
@@ -761,7 +664,7 @@ impl BrokerConfig {
         connecting: Option<&str>,
     ) -> Result<()> {
         let policy: semwright_policy::PolicyConfig = self
-            .with_entries(store, record)?
+            .with(&store.entries(record))?
             .remove("policy")
             .map(toml::Value::try_into)
             .transpose()
@@ -812,132 +715,7 @@ impl BrokerConfig {
 
     /// The configuration with exactly the entries `record` needs, or `None` when it has them.
     pub fn merged(&self, store: &Store, record: &Record) -> Result<Option<String>> {
-        let table = self.with_entries(store, record)?;
-        if table == self.table()? {
-            return Ok(None);
-        }
-        let body = toml::to_string(&table).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Could not serialize the broker configuration",
-            )
-        })?;
-        let mut text = config_header(self.text.as_deref(), CONFIG_MARKER) + "\n" + &body;
-        if record.active().next().is_none() {
-            text = text.replace(&format!("{CONFIG_MARKER}\n"), "");
-        }
-        validate_policy(&text)?;
-        Ok(Some(text))
-    }
-
-    fn with_entries(&self, store: &Store, record: &Record) -> Result<toml::Table> {
-        let mut table = self.table()?;
-        let ours = store.manifest();
-        let ours = ours
-            .to_str()
-            .ok_or_else(|| Error::invalid("The Semwright data folder must be valid Unicode"))?;
-        let wanted = record.active().next().is_some();
-        let drivers = array(&mut table, "drivers")?;
-        let loaded = drivers.iter().any(|driver| driver.as_str() == Some(ours));
-        if wanted && !loaded {
-            drivers.push(ours.into());
-        } else if !wanted {
-            drivers.retain(|driver| driver.as_str() != Some(ours));
-        }
-        if drivers.is_empty() {
-            table.remove("drivers");
-        }
-        let policy = table
-            .entry("policy")
-            .or_insert_with(|| toml::Table::new().into())
-            .as_table_mut()
-            .ok_or_else(|| {
-                Error::invalid("`policy` in the broker configuration must be a table")
-            })?;
-        let is_ours = |name: Option<&toml::Value>| {
-            name.and_then(toml::Value::as_str)
-                .is_some_and(|name| name == CONFIG_GRANT || name.starts_with(GRANT_PREFIX))
-        };
-        let allow = array(policy, "allow")?;
-        let allowed = allow
-            .iter()
-            .any(|item| item.as_str() == Some(DRIVER_AUTHORITY));
-        if wanted && !allowed {
-            allow.push(DRIVER_AUTHORITY.into());
-        } else if !wanted && record.added_authority {
-            allow.retain(|item| item.as_str() != Some(DRIVER_AUTHORITY));
-        }
-        let grants = if wanted {
-            store.grants(record, &store.driver_config(), &store.secrets())
-        } else {
-            vec![]
-        };
-        let filesystem = array(policy, "filesystem")?;
-        filesystem.retain(|grant| !is_ours(grant.get("name")));
-        for grant in &grants {
-            filesystem.push(toml::Value::try_from(grant).map_err(|_| {
-                Error::invalid("The project path cannot be written to the broker configuration")
-            })?);
-        }
-        let shared: BTreeSet<String> = record
-            .active()
-            .filter(|project| project.file_access)
-            .map(Connection::mount)
-            .collect();
-        let reserved = array(policy, "driver_only")?;
-        reserved.retain(|name| !is_ours(Some(name)));
-        reserved.extend(
-            grants
-                .iter()
-                .filter(|grant| !shared.contains(&grant.name))
-                .map(|grant| toml::Value::from(grant.name.clone())),
-        );
-        // An empty list means the same as none.
-        for key in ["allow", "filesystem", "driver_only"] {
-            if array(policy, key)?.is_empty() {
-                policy.remove(key);
-            }
-        }
-        Ok(table)
-    }
-
-    /// Make sure the folder of the configuration exists and only the owner can use it.
-    pub fn prepare(&self) -> Result<()> {
-        let folder = self
-            .path
-            .parent()
-            .ok_or_else(|| Error::invalid("The broker configuration has no folder"))?;
-        create_config_parent(folder)?;
-        semwright_platform_services::private_directory(folder).map_err(|error| {
-            Error::new(
-                error.code,
-                format!("{}: {}", folder.display(), error.message),
-            )
-        })
-    }
-
-    /// Replace the file, keeping a backup of the previous one beside it.
-    pub fn write(&mut self, text: String) -> Result<Option<PathBuf>> {
-        self.prepare()?;
-        let backup = connect::write(&self.path, &text, self.text.as_deref())?;
-        self.text = Some(text);
-        Ok(backup)
-    }
-
-    pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
-    }
-
-    /// Put back a text returned by [`Self::text`] before a change that did not work.
-    pub fn restore(&mut self, text: Option<String>) -> Result<()> {
-        match text {
-            Some(text) => self.write(text).map(|_| ()),
-            None => {
-                std::fs::remove_file(&self.path)?;
-                self.text = None;
-                Ok(())
-            }
-        }
+        self.merged_with(&store.entries(record))
     }
 }
 
@@ -1136,6 +914,7 @@ mod tests {
         setup.record.projects[1].undo = change.undo.clone();
         let connection = setup.record.projects[1].clone();
         let plan = Plan {
+            asks_always: false,
             editor: None,
             project,
             connection: connection.clone(),

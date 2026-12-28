@@ -40,6 +40,8 @@ generate_one semwright-mcp crates/mcp/Cargo.toml
 generate_one semwright-inspect crates/tui/Cargo.toml
 generate_one semwright-sandbox crates/plugin-host/Cargo.toml
 generate_one semwright-godot-driver crates/driver-godot/Cargo.toml
+generate_one semwright-blender-driver crates/driver-blender/Cargo.toml
+generate_one semwright-blender-session-runner crates/driver-blender/Cargo.toml
 
 (
   cd "$OUT"
@@ -49,7 +51,7 @@ generate_one semwright-godot-driver crates/driver-godot/Cargo.toml
 # Generate a second independent copy with the same SOURCE_DATE_EPOCH and prove byte identity.
 SECOND=$(mktemp -d)
 trap 'rm -rf "$SECOND"' EXIT
-for item in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver; do
+for item in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver semwright-blender-driver semwright-blender-session-runner; do
   manifest=
   case "$item" in
     semwright) manifest=crates/cli/Cargo.toml ;;
@@ -58,6 +60,7 @@ for item in semwright semwrightd semwright-mcp semwright-inspect semwright-sandb
     semwright-inspect) manifest=crates/tui/Cargo.toml ;;
     semwright-sandbox) manifest=crates/plugin-host/Cargo.toml ;;
     semwright-godot-driver) manifest=crates/driver-godot/Cargo.toml ;;
+    semwright-blender-driver | semwright-blender-session-runner) manifest=crates/driver-blender/Cargo.toml ;;
   esac
   dir=$(dirname "$manifest")
   rm -f "$dir/$item.cdx" "$dir/$item.cdx.json" "$dir/$item.cdx.xml"
@@ -69,7 +72,7 @@ for item in semwright semwrightd semwright-mcp semwright-inspect semwright-sandb
     --path "$SECOND/$item.cdx.json" --name "$item" --source-commit "$SOURCE_COMMIT"
 done
 
-for item in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver; do
+for item in semwright semwrightd semwright-mcp semwright-inspect semwright-sandbox semwright-godot-driver semwright-blender-driver semwright-blender-session-runner; do
   cmp "$OUT/$item.cdx.json" "$SECOND/$item.cdx.json"
 done
 

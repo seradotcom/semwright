@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
 """Connect a real Godot project with `semwright godot connect`, use it, and disconnect it.
 
-Runs the installed programs as the owner would, in a home folder of its own, and checks that the
-project ends byte for byte as it began. On Linux it needs a user that is not root, because the
-broker refuses to run as root. On Windows the broker of that user must be closed first, because both
-would answer in the same place.
+Runs the installed programs as the owner would, in a home folder of its own (see
+scripts/dev/owner_home.py), and checks that the project ends byte for byte as it began.
 """
 
 import json
 import os
 import pathlib
 import signal
-import subprocess
 import sys
 import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts/dev"))
+
+from owner_home import WINDOWS, OwnerHome  # noqa: E402
+
 BIN = pathlib.Path(os.environ.get("BIN_DIR", ROOT / "target" / "debug")).resolve()
 GODOT = pathlib.Path(os.environ["SEMWRIGHT_TEST_GODOT_BIN"]).resolve()
-WINDOWS = os.name == "nt"
-PROGRAM = BIN / ("semwright.exe" if WINDOWS else "semwright")
 
 SETTINGS = """; Engine configuration file.
 config_version=5
@@ -57,93 +56,34 @@ def stop(pid):
     os.kill(pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)
 
 
-def owner(base):
-    """A home folder of its own: the environment, and the folders of the broker and of Godot."""
-    home = base / "home"
-    home.mkdir(mode=0o700)
-    if not WINDOWS:
-        runtime = base / "runtime"
-        runtime.mkdir(mode=0o700)
-        environment = {
-            "HOME": str(home),
-            "XDG_RUNTIME_DIR": str(runtime),
-            "PATH": "/usr/bin:/bin",
-        }
-        return environment, runtime / "semwright", home / ".config", home / ".local/share/semwright-godot"
-    data = base / "data"
-    data.mkdir()
-    who = subprocess.run(
-        ["whoami", "/user", "/fo", "csv", "/nh"], check=True, capture_output=True, text=True
-    )
-    sid = who.stdout.strip().rsplit(",", 1)[1].strip('"')
-    subprocess.run(
-        ["icacls", str(data), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F",
-         "/grant:r", "*S-1-5-18:(OI)(CI)F"],
-        check=True, capture_output=True,
-    )
-    environment = {
-        **os.environ,
-        "SEMWRIGHT_DATA_DIR": str(data),
-        "USERPROFILE": str(home),
-        "APPDATA": str(home / "Roaming"),
-        "LOCALAPPDATA": str(home / "Local"),
-    }
-    for name in ("Roaming", "Local"):
-        (home / name).mkdir()
-    return environment, data / "runtime", data / "config/daemon.toml", home / "Local/Semwright/godot"
-
-
-def explain(runtime, *folders):
-    """Print what the owner's programs do not say: the broker's log and who may open the files."""
-    log = runtime / "broker-autostart.log"
-    if log.exists():
-        print(log.read_text(errors="replace"), file=sys.stderr)
-    if WINDOWS:
-        for folder in filter(pathlib.Path.exists, folders):
-            subprocess.run(["icacls", str(folder), "/t", "/c"], stdout=sys.stderr, check=False)
-
-
 def main():
     # A program that is still closing can hold a file for a moment on Windows.
     with tempfile.TemporaryDirectory(
         prefix="semwright-connect-", ignore_cleanup_errors=WINDOWS
     ) as folder:
         base = pathlib.Path(folder).resolve()
-        environment, runtime, configuration, private = owner(base)
+        owner = OwnerHome(base, BIN)
+        semwright, execute = owner.run, owner.execute
+        private = owner.data / ("godot" if WINDOWS else "semwright-godot")
         project = base / "game"
         project.mkdir(mode=0o700)
         (project / "project.godot").write_bytes(SETTINGS.encode())
         (project / "main.tscn").write_bytes(SCENE.encode())
 
-        def semwright(*arguments, fails=None):
-            done = subprocess.run(
-                [PROGRAM, "--json", *arguments],
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=240,
-            )
-            if fails:
-                assert done.returncode != 0 and fails in done.stdout + done.stderr, done
-                return None
-            assert done.returncode == 0, done
-            return json.loads(done.stdout)
-
-        def execute(command, arguments):
-            return semwright("execute", command, "--args-json", json.dumps(arguments))["data"]
-
         editor = None
         try:
             before = snapshot(project)
             connect = ("godot", "connect", str(project), "--godot", str(GODOT), "--headless")
+            # Nobody can answer here, and silence is not a yes.
+            semwright(*connect, fails="--yes")
+            assert snapshot(project) == before, "the project changed before the owner's yes"
+            assert not owner.configuration.exists(), "the configuration changed before a yes"
             planned = semwright("--dry-run", *connect)
             assert planned["status"] == "would-connect", planned
             assert snapshot(project) == before, "a dry run changed the project"
-            assert not configuration.exists(), "a dry run wrote the configuration"
+            assert not owner.configuration.exists(), "a dry run wrote the configuration"
 
-            result = semwright(*connect)
+            result = semwright(*connect, "--yes")
             editor = result["editor_pid"]
             assert result["status"] == "connected", result
             assert result["checks"] is True, result
@@ -224,14 +164,12 @@ def main():
                 assert not private.exists()
             print("connect_real=PASS")
         except BaseException:
-            explain(runtime, private, project)
+            owner.explain(private, project)
             raise
         finally:
             if editor:
                 stop(editor)
-            record = runtime / "broker.json"
-            if record.exists():
-                os.kill(json.loads(record.read_text())["pid"], signal.SIGTERM)
+            owner.close()
 
 
 if __name__ == "__main__":

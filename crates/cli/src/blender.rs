@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 
+mod connection;
+
 /// Oldest Blender series the add-on supports.
 pub const MIN_SUPPORTED: Series = Series { major: 4, minor: 2 };
 /// Blender series verified end to end in CI on Windows, macOS and Linux. Other supported series
@@ -84,8 +86,19 @@ pub enum BlenderCommand {
         #[command(flatten)]
         select: Select,
     },
-    /// Copy the embedded add-on into Blender's user add-on folder for the detected version.
-    /// Never touches Blender preferences.
+    /// Let agents work on the .blend files of a folder, in a Blender of their own without a
+    /// window. Undo it with `semwright blender disconnect`. Linux and Windows.
+    Connect(connection::Connect),
+    /// Show the connected folder and whether Semwright can use it.
+    Status,
+    /// Take away the access to the connected folder. Its files stay as they are.
+    Disconnect {
+        /// Restart a running broker without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// For the Blender window you have open: copy the embedded add-on into Blender's user add-on
+    /// folder for the detected version. Never touches Blender preferences.
     InstallAddon {
         #[command(flatten)]
         select: Select,
@@ -799,7 +812,12 @@ pub fn print_detection(value: &Value, machine: bool) -> Result<()> {
         );
     } else {
         println!();
-        println!("Next: semwright blender install-addon");
+        if cfg!(not(target_os = "macos")) {
+            println!("Next, for agents that work on files: semwright blender connect <folder>");
+            println!("Or, for the Blender window you have open: semwright blender install-addon");
+        } else {
+            println!("Next: semwright blender install-addon");
+        }
     }
     Ok(())
 }
@@ -1569,7 +1587,21 @@ pub async fn run_local(
     machine: bool,
     dry_run: bool,
 ) -> Result<bool> {
+    let context = |config_dir| crate::app_connection::Context {
+        machine,
+        dry_run,
+        config_dir,
+    };
     match command {
+        BlenderCommand::Connect(options) => {
+            connection::refuse_macos()?;
+            connection::connect(&context(&config_dir()?), options).await?;
+        }
+        BlenderCommand::Status => connection::status(&context(&config_dir()?)).await?,
+        BlenderCommand::Disconnect { yes } => {
+            connection::refuse_macos()?;
+            connection::disconnect(&context(&config_dir()?), *yes).await?;
+        }
         BlenderCommand::Detect { select } => {
             let detection = detect(select.blender.as_deref()).await?;
             print_detection(&detection.view(), machine)?;

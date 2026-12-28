@@ -129,6 +129,9 @@ the result as a typed 3D-model handoff without granting generic Blender operator
 
 ## Blender runtime authority
 
+`semwright blender connect <folder>` sets up all of this section and the next one; see
+[Connect a folder](../../docs/blender.md#connect-a-folder). Read on to configure the driver by hand.
+
 The deep driver no longer discovers Blender from `/usr/bin`, `/usr/local/bin` or ambient
 `PATH`. The owner must explicitly grant the supported Blender runtime:
 
@@ -192,8 +195,8 @@ command itself has. Windows checks every file of the release the first time, so 
 slowest. If Blender does not start, the reason is in `.semwright-native-failures` inside the
 workspace.
 
-`blender-windows-render.yml` runs this setup with Blender 4.5.17. Blender 5.3 inside the Windows
-sandbox has no run of its own yet.
+`blender-windows-render.yml` runs this setup, and then `semwright blender connect`, with Blender
+5.3.1 and 4.5.17.
 
 ## How long Blender stays open
 

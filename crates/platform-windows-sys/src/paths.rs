@@ -14,13 +14,31 @@ use windows::{
             DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
             SECURITY_ATTRIBUTES,
         },
-        Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
+        Storage::FileSystem::{
+            CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, GetDiskFreeSpaceExW,
+        },
         UI::Shell::{
             FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
         },
     },
     core::{HRESULT, HSTRING, PCWSTR, PWSTR},
 };
+
+/// Bytes the owner can still write where the folder `path` is.
+pub fn free_space(path: &Path) -> Result<u64> {
+    let mut available = 0u64;
+    // SAFETY: the string outlives the call, and the only output points to a live local variable.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(path.as_os_str()),
+            Some(&mut available),
+            None,
+            None,
+        )
+    }
+    .map_err(|_| Error::unavailable("The free space of the disk could not be read"))?;
+    Ok(available)
+}
 
 fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     // SAFETY: documented known-folder GUID, current-user token (None), no retained caller pointers.

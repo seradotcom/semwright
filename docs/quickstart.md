@@ -12,6 +12,7 @@ The portable bundle contains:
 | `semwright-inspect` | read-only terminal UI / inspector |
 | `semwright-sandbox` | platform isolation helper or fail-closed compatibility sentinel |
 | `semwright-godot-driver` | Godot driver, used by `semwright godot connect` |
+| `semwright-blender-driver`, `semwright-blender-session-runner` | Blender driver, used by `semwright blender connect` |
 
 Application integrations have their own runtime requirements and evidence. Third-party applications, optional driver packages, and models are **not** silently downloaded by core setup.
 
@@ -168,9 +169,10 @@ would do, and `--json` for a machine-readable result. Details: [Blender](blender
 semwright godot connect <project folder>
 ```
 
-It installs the add-on in the project, pairs and opens the editor, and shows how much of the project
-Semwright understands without changing it. `semwright godot disconnect <project folder>` gives the
-project back as it was. Details: [Godot](godot.md).
+It says what agents will be able to do and waits for your yes. Then it installs the add-on in the
+project, pairs and opens the editor, and shows how much of the project Semwright understands without
+changing it. `semwright godot disconnect <project folder>` gives the project back as it was.
+Details: [Godot](godot.md).
 
 ## What should I install?
 
