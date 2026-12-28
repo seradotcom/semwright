@@ -5,7 +5,8 @@ There are two ways to let agents work in Blender:
 | | [Connect a folder](#connect-a-folder) | [Your open Blender](#your-open-blender-first-task) |
 | --- | --- | --- |
 | Agents work on | the `.blend` files of a folder, each task in a Blender of its own without a window | the scene in the Blender window you have open |
-| Limits | a task can be kept to its collections with `--part`; data that others share is protected; unsaved work is copied when a task ends | your approvals, and the workspace folder |
+| Without asking you | agents change and save the files of the folder; deleting things asks first | agents change the open scene; replacing a file, deleting objects and rendering ask first |
+| Limits | a task can be kept to its collections with `--part`; data that others share is protected; unsaved work is copied when a task ends | the workspace folder |
 | Systems | Linux and Windows | Linux, Windows and macOS |
 | Starts with | `semwright blender connect <folder>` | `semwright blender install-addon` |
 
@@ -26,12 +27,20 @@ prints a machine-readable result.
 | Command | What it does |
 | --- | --- |
 | `semwright blender detect` | Lists the Blender versions on this computer. |
-| `semwright blender connect <folder>` | Connects a folder. Running it again updates or repairs the connection. |
+| `semwright blender connect <folder>` | Connects a folder. Running it again updates the connection. |
 | `semwright blender status` | Shows the connected folder and whether Semwright can use it. |
 | `semwright blender disconnect` | Undoes the connection. Your files stay as they are. |
 
-Then give each task its part of the file, for example with
-`semwright-mcp --part blender=Attic`. See
+**Agents can change and save the `.blend` files of this folder without asking you each time.** Deleting
+things, such as an object or a modifier, and saving over another file ask first. The command says this
+too, with `--dry-run` and when it finishes. You can narrow it:
+
+- Give each task its part of the file, for example with `semwright-mcp --part blender=Attic`. A change
+  that reaches anything else asks you first.
+- To be asked before every change, set `confirm_mutations = true` under `[policy]` in `daemon.toml`
+  and restart Semwright. That applies to every application, not only to Blender.
+
+Keep a copy of files you cannot replace, or connect a folder that holds copies. See
 [Giving a task part of a document](permissions.md#giving-a-task-part-of-a-document) and, for what
 agents can do, the [Blender driver](../crates/driver-blender/README.md).
 
@@ -45,7 +54,8 @@ agents can do, the [Blender driver](../crates/driver-blender/README.md).
   The packages of Linux distributions and Flatpak spread Blender over the system, so the command
   refuses them and says what to install.
 - **The copy.** It takes about 1 GB, so the command first checks that the disk keeps 2 GB free. An
-  update of your Blender does not change it; run `connect` again to use the new version. Your own
+  update of your Blender does not change it; run `connect` again to use the new version. If the copy
+  is damaged and Blender no longer starts, `disconnect` and connect again to replace it. Your own
   Blender, its settings and its add-ons are not touched, and agents do not get them.
 - **macOS.** The command stops before changing anything, because the sandbox that drivers need does
   not exist there yet. The add-on below works.

@@ -752,9 +752,30 @@ struct Plan {
     /// Bytes that have to be copied, or 0 when the copy is there already.
     copy_bytes: u64,
     earlier: Option<PathBuf>,
+    /// The owner is asked before every change, not only before the sensitive ones.
+    asks_always: bool,
+}
+
+/// `policy.confirm_mutations`, which applies to every application.
+fn asks_always(config: &BrokerConfig) -> Result<bool> {
+    Ok(config
+        .table()?
+        .get("policy")
+        .and_then(|policy| policy.get("confirm_mutations"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false))
 }
 
 impl Plan {
+    /// What the owner allows with this, in the words of the first-time reader.
+    fn allows(&self) -> &'static str {
+        if self.asks_always {
+            "Agents can change and save the .blend files in it. You are asked before each change, as your configuration says (confirm_mutations = true)."
+        } else {
+            "Agents can change and save the .blend files in it without asking you each time. Deleting things and saving over another file ask first. To keep a task to its part of a file, start it with `semwright-mcp --part`. To be asked before every change, set confirm_mutations = true under [policy]."
+        }
+    }
+
     fn view(&self, status: &str) -> Value {
         json!({
             "schema_version": 1,
@@ -768,6 +789,7 @@ impl Plan {
                 "certified": self.connection.certified,
             },
             "copy_bytes": self.copy_bytes,
+            "asks_before_every_change": self.asks_always,
             "file_access": self.connection.file_access,
         })
     }
@@ -848,6 +870,7 @@ pub(super) async fn connect(context: &Context<'_>, options: &Connect) -> Result<
             total_bytes(&entries)
         },
         earlier: earlier.filter(|earlier| *earlier != folder),
+        asks_always: asks_always(&config)?,
         connection: Connection {
             folder,
             file_access: options.allow_file_access,
@@ -910,8 +933,9 @@ pub(super) async fn connect(context: &Context<'_>, options: &Connect) -> Result<
         return Err(Error::new(
             error.code,
             format!(
-                "Blender could not be connected on this computer, so nothing was changed: {}",
-                error.message
+                "Blender could not be connected on this computer, so nothing was changed: {}{}",
+                error.message.trim_end_matches('.'),
+                damaged_copy(&plan)
             ),
         ));
     }
@@ -962,7 +986,11 @@ pub(super) async fn connect(context: &Context<'_>, options: &Connect) -> Result<
             };
             return Err(Error::new(
                 error.code,
-                format!("{}. {outcome}", error.message.trim_end_matches('.')),
+                format!(
+                    "{}. {outcome}{}",
+                    error.message.trim_end_matches('.'),
+                    damaged_copy(&plan)
+                ),
             ));
         }
     }
@@ -976,12 +1004,22 @@ pub(super) async fn connect(context: &Context<'_>, options: &Connect) -> Result<
         );
     } else {
         println!(
-            "Connected. Agents can work on the .blend files in this folder, in a Blender of their own without a window."
+            "Connected. Agents work on this folder in a Blender of their own without a window."
         );
+        println!("{}", plan.allows());
         println!("If your AI app does not use Semwright yet, run: semwright connect");
     }
     println!("Undo with: semwright blender disconnect");
     Ok(())
+}
+
+/// A copy from before is taken as good when its Blender program is. Another damaged file in it shows
+/// only when Blender does not work.
+fn damaged_copy(plan: &Plan) -> &'static str {
+    if plan.copy_bytes > 0 {
+        return "";
+    }
+    ". If this Blender worked before, Semwright's copy of it may be damaged: run `semwright blender disconnect` and connect again to replace it"
 }
 
 /// Make the private copies, and prove that they work together, before anything else changes.
@@ -1105,6 +1143,8 @@ fn print_plan(
         escape_terminal_text(&config.path.display().to_string())
     );
     println!("  • start or restart Semwright, and start Blender once to see that it works");
+    println!();
+    println!("{}", plan.allows());
     Ok(())
 }
 
@@ -1464,6 +1504,15 @@ mod tests {
             toml::from_str::<toml::Table>(&disconnected).unwrap(),
             toml::from_str::<toml::Table>(&original).unwrap()
         );
+    }
+
+    #[test]
+    fn the_owner_reads_what_agents_may_do_without_a_question() {
+        let setup = setup();
+        let always = |text: Option<&str>| asks_always(&config(&setup, text)).unwrap();
+        assert!(!always(None));
+        assert!(!always(Some("[policy]\nconfirm_mutations = false\n")));
+        assert!(always(Some("[policy]\nconfirm_mutations = true\n")));
     }
 
     #[test]

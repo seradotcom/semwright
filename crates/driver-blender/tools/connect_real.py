@@ -117,6 +117,7 @@ def main():
             connect = ("blender", "connect", str(scenes), "--blender", str(BLENDER), "--yes")
             planned = owner.run("--dry-run", *connect)
             assert planned["status"] == "would-connect" and planned["copy_bytes"] > 0, planned
+            assert planned["asks_before_every_change"] is False, planned
             assert not owner.configuration.exists(), "a dry run wrote the configuration"
             assert not private.exists(), "a dry run copied something"
 

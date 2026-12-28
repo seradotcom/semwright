@@ -123,6 +123,12 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   state digests. The question before `governed.adopt` lists them the same way when they
   fit. An operation the list cannot show faithfully, or two opposite changes whose order decides
   the result, makes the question show the raw arguments.
+- One command, `semwright blender connect <folder>`, lets agents work on the `.blend` files of a folder
+  in a Blender of their own, on Linux and Windows. `--part`, the protection of shared data and the
+  copies of unsaved work need nothing else. Agents change and save those files without asking each
+  time, unless `confirm_mutations = true`; deleting things asks first. `semwright blender status` and
+  `semwright blender disconnect` show and undo it. The Blender driver is now in every package. See
+  `docs/blender.md`.
 - `semwright godot connect <project folder>` connects an existing Godot 4 project in one command:
   it finds Godot, installs and turns on the add-on, pairs the editor without environment variables,
   starts Semwright, opens the editor and ends with a read-only scan. `semwright godot disconnect`
