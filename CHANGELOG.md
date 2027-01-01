@@ -410,8 +410,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   `ConsentRequired` and a `deferred` object instead of waiting, and records it as pending for the
   owner. A run never adds authority. It ends on any of its limits and then refuses changes until
   the owner closes it. On Windows, changes to the desktop are deferred while the screen is locked.
-  `run.report` and the report files list what was done, pending and failed. See
-  [Unattended runs](docs/unattended.md).
+  `run.report` and the report files list what was done, pending and failed; `report.md` says in
+  words what each pending operation would change. See [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
 - Semwright Evals: `evals/run.py insider` gives one order to ten agents in Blender, Godot, LibreOffice

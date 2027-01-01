@@ -94,7 +94,10 @@ deferred until it was unlocked, while file writes kept running.
 
 `run.report` returns the report, and the broker keeps it as `report.json` and `report.md` in a
 private directory under its state directory (`unattended/<run>/`). It lists what was done, what
-is pending and why, what failed and whether its outcome is known. While the run collects
+is pending and why, what failed and whether its outcome is known. For each pending operation,
+`report.md` says what the approval question would say, such as what it changes outside the part
+the task was given, and shows the request. Long requests are cut there and complete in
+`report.json`. While the run collects
 deferrals, refusals and failures, the files are rewritten at most every two seconds; a start, an
 end, a stop, a close, every `run.report` and a broker shutdown write them at once.
 
