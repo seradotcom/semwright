@@ -267,6 +267,29 @@ fn split_summary(command: &str, summary: &str) -> (String, String) {
     (String::new(), summary.to_owned())
 }
 
+/// Punctuation outside ASCII and emoji, all visible: the ranges leave out spaces, joiners, soft
+/// hyphens, line separators and text-direction controls.
+fn visible_symbol(character: char) -> bool {
+    matches!(
+        character,
+        '\u{a1}'..='\u{ac}'
+            | '\u{ae}'..='\u{bf}'
+            | '\u{d7}'
+            | '\u{f7}'
+            | '\u{2010}'..='\u{2027}'
+            | '\u{1f300}'..='\u{1f6ff}'
+            | '\u{1f900}'..='\u{1f9ff}'
+    )
+}
+
+/// Characters that count as letters but show nothing.
+fn blank_letter(character: char) -> bool {
+    matches!(
+        character,
+        '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}'
+    )
+}
+
 /// Text from a request or a document, safe inside a Markdown code span: on one line, and without
 /// the characters that end the span or reorder what is shown.
 fn plain(text: &str) -> String {
@@ -274,7 +297,8 @@ fn plain(text: &str) -> String {
         .map(|character| match character {
             '`' => "'".to_owned(),
             ' '..='~' => character.to_string(),
-            other if other.is_alphanumeric() => other.to_string(),
+            other if other.is_alphanumeric() && !blank_letter(other) => other.to_string(),
+            other if visible_symbol(other) => other.to_string(),
             other => other.escape_unicode().to_string(),
         })
         .collect()
@@ -346,8 +370,9 @@ fn markdown(report: &Value) -> String {
                 "" => "This needs your approval.".to_owned(),
                 question => prose(question),
             };
+            // Five spaces keep the details inside the item for numbers of one to three digits.
             out.push_str(&format!(
-                "{}. {question}\n   - Request: {}\n   - Set aside at {}, id `{}`\n",
+                "{}. {question}\n     - Request: {}\n     - Set aside at {}, id `{}`\n",
                 number + 1,
                 code(&request),
                 text(&item["at"]),
@@ -972,7 +997,7 @@ mod tests {
         assert!(
             report.contains(
                 "1. This changes something outside `Hall`, the part this task was given: \
-                 object `Lamp` in `Lights`.\n   - Request: `driver.blender.object.transform {"
+                 object `Lamp` in `Lights`.\n     - Request: `driver.blender.object.transform {"
             ),
             "{report}"
         );
@@ -982,13 +1007,13 @@ mod tests {
             "{report}"
         );
         assert!(
-            report.contains("3. The screen was locked.\n   - Request: `ui.invoke {}`\n"),
+            report.contains("3. The screen was locked.\n     - Request: `ui.invoke {}`\n"),
             "{report}"
         );
         assert!(
             report.contains(
                 "4. Semwright cannot tell whether this stays inside `Hall`, the part this task \
-                 was given.\n   - Request: `governed.adopt {}`\n"
+                 was given.\n     - Request: `governed.adopt {}`\n"
             ),
             "{report}"
         );
@@ -1019,8 +1044,66 @@ mod tests {
         // Every name stays inside its own code span.
         assert_eq!(item[0].matches('`').count(), 4, "{report}");
         assert_eq!(item[1].matches('`').count(), 2, "{report}");
-        assert!(item[1].starts_with("   - Request: `driver.blender.object.delete {"));
+        assert!(item[1].starts_with("     - Request: `driver.blender.object.delete {"));
         assert!(!report.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn details_stay_inside_their_item_past_the_ninth() {
+        let item = ("ui.invoke", "desktop_locked", "\"ui.invoke\" {}");
+        let report = pending_report(&[item; 101]);
+        for number in [1, 9, 10, 99, 100, 101] {
+            let marker = format!("{number}. ");
+            let start = format!("\n{marker}The screen was locked.\n");
+            let details = report.split_once(&start).expect(&start).1;
+            for line in details.lines().take(2) {
+                let indent = line.len() - line.trim_start().len();
+                // Markdown nests a list that starts under the text of its item, by less than
+                // the four more spaces that would make it a code block.
+                assert!(line.trim_start().starts_with("- "), "{line}");
+                assert!((marker.len()..marker.len() + 4).contains(&indent), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn symbols_are_shown_and_invisible_characters_are_not() {
+        let shown = "¿Lámpara “A” – 20° ×2… 💡";
+        assert_eq!(plain(shown), shown);
+        for hidden in [
+            '\n',
+            '\t',
+            '\u{7f}',
+            '\u{85}',
+            '\u{a0}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{e0041}',
+        ] {
+            assert_eq!(
+                plain(&hidden.to_string()),
+                hidden.escape_unicode().to_string()
+            );
+        }
     }
 
     #[test]
