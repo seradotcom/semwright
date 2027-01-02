@@ -30,6 +30,11 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
 - Blender: asking for something that does not exist, such as a mistyped property, object or file name,
   no longer closes Blender. Before, any `NotFound` answer ended the session without saying so, and
   every unsaved change in it was lost.
+- Blender: a managed composition (`driver.blender.composition.*`) with many pieces no longer closes
+  Blender, and with it the work that was not saved, because its answer was too long to send. A long
+  answer now lists the operations or the pieces by name, and `composition.inspect.page` gives the
+  rest. When a composition does stop halfway, also because it was cancelled, Blender first keeps a
+  copy of the open scene in `semwright-recovery`.
 
 ### Other changes
 
@@ -658,6 +663,27 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   target. Route equivalence is declared by Semwright, not by providers; nothing falls back on its own.
 - Report `route_level` and `fidelity` in every execution envelope that selected a route. Shadow-governed
   routes are level 2 with fidelity `typed_after_shadow`, `bulk_after_shadow` or `opaque_adopt`.
+- Blender: a managed composition can be added to a scene with up to 4,096 objects, if reading that scene
+  takes less than 15 seconds. Many different materials reach that limit sooner than many objects do. The
+  scene can also hold materials, curves, constraints or animation that the composition itself could not
+  make. It used to stop at 512 objects, or earlier when their description passed 256 KiB.
+- Blender: a managed composition works in a task that was given part of the file (`--part`). Applying
+  one failed as an invalid request. Everything a new collection holds belongs to the task, and a change
+  to a managed object outside the part asks the owner first, like any other change.
+- Blender: `object.list` gives the first objects of a big scene, with `truncated`, where it used to refuse
+  the whole list from about 800 objects on. `driver.blender.semantic.objects` pages through all of them.
+- Governed Blender plans name their consequences: what the typed changes do to objects that none of them
+  names, such as a lamp that moves with its table or a camera that loses its target. The approval question
+  lists them, and the one for adopting a whole file does too. Simulations, volumes, lighting and frames
+  without keys are not compared. See "Consequences of a plan" in
+  `docs/mcp-federation.md`.
+- New command `governed.select`: make a new plan with only some of the typed changes of another one, with
+  its own result and its own consequences.
+- A governed Blender plan that creates an object puts it directly in the collection where the script left
+  it. Before, the object also stayed in the scene's main collection.
+- Blender: every save says which data Blender left out because nothing uses it, and which outside files,
+  such as pictures, changed since the session first saw them. See "What a save reports" in
+  `docs/blender.md`.
 
 ## 1.0.0
 
