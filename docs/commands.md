@@ -2544,6 +2544,10 @@ Idempotency: `non_idempotent`. Dry run: `true`.
     },
     "animations": {
       "type": "boolean"
+    },
+    "active_only": {
+      "type": "boolean",
+      "description": "Export only the movement that each Object plays now, joined into one animation, instead of one animation for each Action. Other Actions may then stay in the file."
     }
   },
   "required": [

@@ -14,7 +14,7 @@ The driver reuses the existing curated Blender operations under the `driver.blen
 - collection list/create/link;
 - material list/create/assign;
 - typed, collection-scoped GLB export;
-- render settings and PNG render;
+- render settings, PNG render, picture sequences and video;
 - scoped `.blend` open/save;
 - the broader bounded semantic RNA authoring surface documented by the capability catalog.
 
@@ -81,6 +81,13 @@ origin, transform apply, convert to mesh, UV unwrap/pack and texture bake) are e
 typed operations. Each one is reviewed individually in `src/operations.py`; the agent never picks
 the operator, its context or an output path. See `docs/blender/CAPABILITIES.md`.
 
+Seventeen commands work on whole models and whole movements: import a model, build and bind a skeleton,
+write weights, shape keys, attributes and keys in bulk, bake, retarget and measure a movement, keep a
+simulation, and render a sequence or a video. They live in `src/model_import.py`, `src/arrays.py`,
+`src/animation.py` and `src/film.py`, and their schemas in `src/scene_work.rs`. Those that take long are
+Python generators that `src/jobs.py` runs one step at a time, so that the driver reports progress and can
+stop them. See "Whole models and whole movements" in `docs/blender/CAPABILITIES.md`.
+
 `driver.blender.semantic.outside` says what a change would reach outside some collections without
 making it. The broker uses it for tasks that were given a part of the file; see "Giving a task part
 of a document" in `docs/permissions.md`. It lives in `src/parts.py`. A new command that changes
@@ -122,7 +129,8 @@ The command:
 - emits GLB 2.0 only, with cameras/lights/Draco disabled;
 - restores the previous Blender selection and active object;
 - validates the GLB header and bounded artifact size;
-- returns the relative path, SHA-256, byte size and exported object count.
+- returns the relative path, SHA-256, byte size and exported object count;
+- with `active_only`, exports only what each Object plays now, joined into one animation.
 
 The exported capability is tagged `artifact-out:model/3d`, so downstream orchestration can treat
 the result as a typed 3D-model handoff without granting generic Blender operator execution.

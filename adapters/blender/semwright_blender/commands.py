@@ -714,6 +714,11 @@ class Commands:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary)
 
+    def rendered_here(self, target):
+        """Whether the picture at this full path is still the one this session rendered."""
+        state = file_state(target)
+        return state is not None and state == self.rendered.get(target)
+
     def keep_unsaved(self, path):
         """Save the open scene, which came from `path` if from any file, to the recovery folder."""
         folder = self.workspace.root / RECOVERY_FOLDER
@@ -783,7 +788,7 @@ class Commands:
                     raise CommandError("Conflict", "Export collection must include its armature dependencies")
         if bpy.context.mode != "OBJECT":
             raise CommandError("Conflict", "GLB export requires object mode")
-        inspect_export_closure(bpy, self.workspace, collection, args.get("animations", True))
+        inspect_export_closure(bpy, self.workspace, collection, args.get("animations", True), args.get("active_only", False))
         selected = list(bpy.context.selected_objects)
         active = bpy.context.view_layer.objects.active
         scene = bpy.context.scene
@@ -817,7 +822,7 @@ class Commands:
                 filepath=temporary, check_existing=False, export_format="GLB",
                 use_selection=True, export_extras=True, export_cameras=False,
                 export_lights=False, export_animations=args.get("animations", True),
-                export_animation_mode="ACTIONS", export_draco_mesh_compression_enable=False,
+                export_animation_mode="ACTIVE_ACTIONS" if args.get("active_only", False) else "ACTIONS", export_draco_mesh_compression_enable=False,
             )
             if "FINISHED" not in result:
                 raise CommandError("BackendFailed", "GLB export did not finish")

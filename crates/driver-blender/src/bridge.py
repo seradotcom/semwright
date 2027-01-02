@@ -33,6 +33,12 @@ from semwright_blender_runtime.operations import ProfessionalOperations  # noqa:
 from semwright_blender_runtime.inspection import GeometryInspection  # noqa: E402
 from semwright_blender_runtime.parts import Parts  # noqa: E402
 from semwright_blender_runtime.still_opens import StillOpens  # noqa: E402
+from semwright_blender_runtime.commands import publish_new  # noqa: E402
+from semwright_blender_runtime.jobs import Jobs  # noqa: E402
+from semwright_blender_runtime.model_import import ModelImport  # noqa: E402
+from semwright_blender_runtime.arrays import BulkMesh, Numbers  # noqa: E402
+from semwright_blender_runtime.animation import Animation  # noqa: E402
+from semwright_blender_runtime.film import Film  # noqa: E402
 
 commands = Commands(bpy, workspace)
 semantic = SemanticStore(bpy, commands.workspace.root)
@@ -41,6 +47,49 @@ operations = ProfessionalOperations(bpy, semantic)
 inspection = GeometryInspection(bpy, semantic)
 parts = Parts(bpy, semantic)
 still_opens = StillOpens(bpy, commands, parts, runtime)
+jobs = Jobs()
+numbers = Numbers(semantic, commands.workspace, publish_new)
+models = ModelImport(bpy, semantic, runtime)
+bulk = BulkMesh(bpy, semantic, numbers)
+animation = Animation(bpy, semantic, numbers)
+film = Film(bpy, commands)
+
+# Commands on whole models and whole movements: command -> (method, required args, optional args).
+SCENE_COMMANDS = {
+    "driver.blender.armature.build": (animation.armature_build, {"name", "bones"}, {"collection"}),
+    "driver.blender.armature.describe": (animation.armature_describe, {"armature_ref"}, {"offset", "limit"}),
+    "driver.blender.mesh.attribute.write": (bulk.attribute_write, {"mesh_ref", "name"}, {"data_type", "domain", "path", "values"}),
+    "driver.blender.mesh.materials.set": (bulk.materials_set, {"mesh_ref", "material_refs"}, set()),
+    "driver.blender.mesh.array.read": (bulk.read, {"object_ref", "kind", "path"}, {"names"}),
+    "driver.blender.simulation.clear": (animation.simulation_clear, {"object_refs"}, set()),
+    "driver.blender.render.video": (film.video, {"folder", "path", "frame_start", "frame_end", "fps"}, {"step", "name", "quality", "audio"}),
+}
+# The same for those that take long and run one step at a time; see jobs.py.
+STEPPED_COMMANDS = {
+    "driver.blender.model.import": (models.import_model, {"path", "collection"}, {"scale"}),
+    "driver.blender.armature.bind": (animation.armature_bind, {"armature_ref", "mesh_refs"}, {"method"}),
+    "driver.blender.vertex_group.weights.write": (bulk.weights_write, {"object_ref", "groups"}, {"path", "values", "normalize"}),
+    "driver.blender.shape_key.write": (bulk.shape_keys_write, {"object_ref", "names"}, {"path", "values", "mode"}),
+    "driver.blender.animation.write": (animation.write, {"object_ref", "action", "channels", "frames"}, {"path", "values", "interpolation", "keep_outside"}),
+    "driver.blender.animation.bake": (animation.bake, {"object_ref", "action", "frame_start", "frame_end"}, {"step", "bones", "constraints"}),
+    "driver.blender.animation.retarget": (animation.retarget, {"source_ref", "target_ref", "bones", "action", "frame_start", "frame_end"}, {"step", "root", "scale", "match_rest"}),
+    "driver.blender.animation.measure": (animation.measure, {"frame_start", "frame_end"}, {"step", "bones", "pairs", "floor"}),
+    "driver.blender.simulation.bake": (animation.simulation_bake, {"object_refs", "frame_start", "frame_end"}, set()),
+    "driver.blender.render.animation": (film.animation, {"folder", "frame_start", "frame_end"}, {"step", "name", "transparent"}),
+}
+
+
+def scene_call(table, command, args, **extra):
+    method, required, optional = table[command]
+    if not required <= set(args) <= required | optional:
+        raise CommandError("InvalidArgument", "Arguments do not match the schema of the command")
+    return method(**args, **extra)
+
+
+def start_job(args):
+    command, inner, seconds = args["command"], args["args"], args["seconds"]
+    extra = {"seconds": seconds} if command == "driver.blender.render.animation" else {}
+    return jobs.start(command, inner, scene_call(STEPPED_COMMANDS, command, inner, **extra))
 
 
 @bpy.app.handlers.persistent
@@ -520,6 +569,8 @@ def dispatch(command, args):
         return still_opens.ask(args["path"], args.get("replace", False))
     if command in OPERATION_COMMANDS:
         return run_operation(command, args)
+    if command in SCENE_COMMANDS:
+        return scene_call(SCENE_COMMANDS, command, args)
     if command == "driver.blender.semantic.summary":
         if args:
             raise CommandError("InvalidArgument", "Semantic summary accepts no arguments")
@@ -1188,6 +1239,17 @@ def run(request):
         finally:
             if settled:
                 unsaved.settled = semantic.generation
+    if request["command"] == "driver.blender._job.step":
+        jobs.require(request["args"]["job"])
+        with parts.running(jobs.command, jobs.args):
+            return jobs.advance()
+    # Whoever asks for something else no longer waits for the command that was running.
+    stopped = jobs.stop()
+    if request["command"] == "driver.blender._job.stop":
+        return {"stopped": stopped}
+    if request["command"] == "driver.blender._job.start":
+        with parts.running(request["args"]["command"], request["args"]["args"]):
+            return start_job(request["args"])
     with parts.running(request["command"], request["args"]):
         return dispatch(request["command"], request["args"])
 

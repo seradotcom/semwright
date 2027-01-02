@@ -20,6 +20,14 @@ Asset loading accepts only clean workspace-relative paths, allowlisted extension
 regular files below the semantic size ceiling. It resolves the final path under the canonical
 workspace before calling Blender.
 
+Model import follows the same path rules. Blender's own importers read a private copy that is alone in
+its folder, so paths inside a model lead nowhere, and pictures that stay outside it are dropped. The
+size, node and picture limits of a GLB are checked before Blender sees it, and a GLB that refers to
+another file is refused; for the other formats the limits are checked on what was read, and what is over
+them is removed. These importers are native and Python code of Blender that parses files from others, so
+the sandbox is what contains a fault in them. Arrays come from `.npy` files read as plain numbers, never
+with Python objects.
+
 ## Explicit non-capabilities
 
 There is no generic Python execution, generic operator invocation, shell command, arbitrary

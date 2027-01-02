@@ -1,6 +1,6 @@
 # Blender semantic capabilities
 
-The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The driver exposes **183 Blender capabilities total**: semantic/introspection/authoring descriptors, 3 geometry questions, 16 fixed professional operations and the curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
+The catalog deliberately avoids one tool per Blender property. Broad coverage comes from typed RNA refs plus focused lifecycle overlays. The driver exposes **200 Blender capabilities total**: semantic/introspection/authoring descriptors, 3 geometry questions, 16 fixed professional operations, 17 commands on whole models and movements, and the curated operations, with no name overlap. Most Blender breadth is still behind the generic semantic substrate rather than one tool per RNA property.
 
 ## Generic semantic substrate
 
@@ -201,6 +201,77 @@ Very dense surfaces can reach the work limit. The answer then has `settled: fals
 `crates/driver-blender/tests/inspection_oracle.py` checks the answers against shapes whose result is
 known, in real Blender.
 
+## Whole models and whole movements
+
+Seventeen commands work on a model or a movement as a whole, where the semantic commands work on one
+property, bone or key. With them an agent can make a figure act: bring it in or build it, give it a
+skeleton and a face, move it, check the movement, and render it.
+
+| Capability | What it does |
+| --- | --- |
+| `driver.blender.model.import` | Bring a `.glb`, `.fbx`, `.obj`, `.ply`, `.stl` or `.bvh` of the workspace into a new collection, with its materials, skeletons, weights, shape keys and Actions. Says what came and how large it is |
+| `driver.blender.armature.build` | Make a skeleton from a list of up to 1,024 bones |
+| `driver.blender.armature.describe` | List bones with their parents and rest pose |
+| `driver.blender.armature.bind` | Make up to 64 meshes follow a skeleton, with automatic weights, envelopes or the weights they have. Says how many vertices no bone moves |
+| `driver.blender.mesh.materials.set` | Give a mesh its materials, one for each slot |
+| `driver.blender.mesh.attribute.write` | Write an attribute of every vertex, edge, face or corner, such as positions, colours or `material_index` |
+| `driver.blender.vertex_group.weights.write` | Write the weights of every vertex in up to 1,024 groups |
+| `driver.blender.shape_key.write` | Write up to 512 shape keys |
+| `driver.blender.mesh.array.read` | Write an attribute, the weights or the shape keys to a new `.npy` file |
+| `driver.blender.animation.write` | Write keys for up to 4,096 channels: bones, shape keys, constraint influence, the Object, and its data, such as the lens of a camera |
+| `driver.blender.animation.bake` | Turn what constraints, inverse kinematics and parents do into plain keys |
+| `driver.blender.animation.retarget` | Make a skeleton move like another with other names, rest pose and size |
+| `driver.blender.animation.measure` | For each frame: where bones are, how close two meshes come and if they cross, and how far a mesh is from the floor |
+| `driver.blender.simulation.bake` / `.clear` | Keep, or forget, the result of cloth, soft bodies and particles |
+| `driver.blender.render.animation` | Render frames as numbered `.png` pictures |
+| `driver.blender.render.video` | Join such pictures, and a sound if wanted, into an `.mp4` or `.webm` |
+
+**Many numbers.** The commands that write arrays take up to 50,000 numbers in the call as `values`, or
+a NumPy `.npy` file of the workspace as `path`. A file holds plain numbers only, up to 64 million; one
+with Python objects is refused.
+
+**Time.** Ten of them can take long: the import, `armature.bind`, the two that write weights and shape
+keys, `animation.*`, `simulation.bake` and `render.animation`. They run in steps of about a second,
+report their progress and stop between two steps when they are cancelled. One that is cancelled, fails
+or has no time left (five minutes for a call) puts back what it changed. What Blender does in one piece
+cannot be stopped in the middle: reading a file, the weights of one mesh, or one picture. A render
+longer than one call keeps its pictures and returns `complete: false` with the `next_frame` to go on
+from. `render.video` is one step.
+
+**What is kept.** `animation.write`, `.bake` and `.retarget` put the movement in an Action of its own.
+The Action that the Object played before stays in the file, and it can be put back with
+`semantic.relation.set` on the Object's `animation_data`, or layered with `nla.track.add` and
+`nla.strip.add`. `animation.write` only replaces keys when it is given the Action that the Object plays.
+
+**Files from others.** `model.import` copies the file, alone, to a private folder before it is read, so
+it cannot make Blender open another file. Pictures that are not inside it are left out and counted in
+`dropped_textures`. It takes files up to 512 MiB (`.glb`) or 256 MiB, 4 million vertices, 16,384 nodes
+and 256 pictures. An import that is refused leaves nothing.
+
+`crates/driver-blender/tests/scene_work_oracle.py` checks each command against results that are known,
+and `scene_work_calls.py` makes a small figure with nothing but commands, both in real Blender.
+
+### Recipes
+
+- **A hand that holds something for a while.** Add a `CHILD_OF` constraint to the thing with
+  `constraint.add`, set its `target` to the skeleton and its `subtarget` to the bone, and key its
+  influence with `animation.write`: `channels: [{"constraint": "Held"}]`, `interpolation: "CONSTANT"`.
+  For a hand or a foot that has to reach a place, do the same with an `IK` constraint of the pose bone
+  (`pose_constraint.add`) and a channel with `bone` and `constraint`. `animation.bake` then turns both
+  into plain keys, which a `.glb` needs.
+- **A camera.** Create it with `semantic.datablock.create` and `semantic.object.create`, set it as the
+  `camera` of the Scene, turn on `use_dof` in its `dof`, and key `lens` and `dof.focus_distance` with
+  `data: true`. Lights work the same way.
+- **Only the shadow on a clear background.** Set `is_shadow_catcher` on the floor and render with
+  Cycles and `transparent: true`.
+- **One picture at a frame.** `render.animation` with the same `frame_start` and `frame_end`.
+- **Flat shading with an outline, in Cycles.** A material with a `ShaderNodeBsdfToon`, `Smooth` at 0. For
+  the outline, a second material and a `SOLIDIFY` modifier with a negative `thickness`, `offset` -1,
+  `use_flip_normals` and `material_offset` 1, so that a shell in the second material surrounds the mesh.
+  That material mixes black emission with a transparent shader where either `Backfacing` (Geometry) or
+  `Is Shadow Ray` (Light Path) is 1. `scene_work_calls.py` has every call. EEVEE can use
+  `ShaderNodeShaderToRGB` instead, but it needs a graphics card, which the sandbox does not give.
+
 ## Collection GLB export
 
 `driver.blender.export.glb` exports an explicitly named collection of meshes,
@@ -209,7 +280,10 @@ armature dependencies must be in the collection. Instancers are rejected because
 the native exporter expands them beyond the selected object set and object budget.
 Textures outside the workspace are refused, both in materials of the Mesh and in materials that an
 Object's slot holds itself.
-Animation is enabled by default.
+Animation is enabled by default, with the Actions of Objects and of their shape keys. Each Action
+becomes an animation of its own, and every Action of the file has to belong to the collection. Pass
+`active_only: true` to export only what each Object plays now, body and face together in one animation;
+other Actions may then stay in the file.
 The fixed exporter returns SHA-256, byte size and object count; it restores editor
 selection and refuses existing outputs. It does not expose generic operators or
 exporter scripts. Filesystem confinement has the same trusted-workspace race

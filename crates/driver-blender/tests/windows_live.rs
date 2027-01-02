@@ -368,6 +368,22 @@ async fn real_blender_session_renders_and_saves_inside_windows_sandbox() {
     let blend = std::fs::read(workspace.path().join("windows-scene.blend")).unwrap();
     assert!(is_blend(&blend), "save wrote a .blend file");
 
+    // A model read from a private folder, a sequence in a folder of its own, and a video.
+    std::fs::write(
+        workspace.path().join("plate.obj"),
+        "o Plate\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n",
+    )
+    .unwrap();
+    let plate = json!({"path":"plate.obj","collection":"Plate"});
+    let plate = must(&provider, &caps, "driver.blender.model.import", plate).await;
+    assert_eq!(plate["counts"]["vertices"], 4);
+    let film = json!({"folder":"film","frame_start":1,"frame_end":2});
+    let film = must(&provider, &caps, "driver.blender.render.animation", film).await;
+    assert_eq!(film["pictures"], 2);
+    let video = json!({"folder":"film","path":"film.mp4","frame_start":1,"frame_end":2,"fps":24});
+    let video = must(&provider, &caps, "driver.blender.render.video", video).await;
+    assert_eq!(video["pictures"], 2);
+
     // Two of these save in no time, and no Blender has the memory to open the file again.
     let still_opens = "driver.blender.file.still_opens";
     let project = json!({"path":"windows-scene.blend"});

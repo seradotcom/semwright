@@ -17,6 +17,7 @@ use std::{
 };
 
 mod authoring_runtime;
+mod scene_work;
 
 use semwright_driver_blender::{BLENDER_STARTUP_LIMIT, effect};
 
@@ -35,9 +36,24 @@ const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
 /// families gated by the runtime feature probe instead of a fixed version list.
 const MINIMUM_BLENDER_VERSION: [u64; 3] = [4, 2, 0];
 /// Operation families and the probed Blender API each one needs (see `features()` in bridge.py).
-const RUNTIME_FEATURES: [(&str, &str, &str); 7] = [
+const RUNTIME_FEATURES: [(&str, &str, &str); 10] = [
     (
         "driver.blender.action.",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.animation.write",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.animation.bake",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.animation.retarget",
         "layered_actions",
         "layered Actions with slots",
     ),
@@ -2104,6 +2120,7 @@ fn capabilities() -> Result<Vec<Capability>> {
     values.extend(semantic_capabilities());
     values.extend(inspection_capabilities());
     values.extend(operation_capabilities());
+    values.extend(scene_work::capabilities()?);
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
     values.push(adoption_capability());
@@ -2907,6 +2924,13 @@ impl Driver for BlenderDriver {
                 session: &session,
             };
             execute_effect(&channel, command, args).await
+        } else if scene_work::is_stepped(command) {
+            let channel = EffectSession {
+                context: &context,
+                session: &session,
+            };
+            let until = started + Duration::from_millis(capability.descriptor.timeout_ms);
+            scene_work::run(&channel, command, args, until).await
         } else {
             Self::exchange(
                 &context,
@@ -3557,7 +3581,7 @@ mod tests {
                 .is_some_and(|properties| {
                     properties
                         .keys()
-                        .any(|key| key == "ref" || key.ends_with("_ref"))
+                        .any(|key| key == "ref" || key.ends_with("_ref") || key.ends_with("_refs"))
                 });
             assert!(
                 follows_a_reference || PARTS_PY.contains(&format!("\"{name}\"")),

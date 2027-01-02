@@ -31,6 +31,11 @@ CREATES = {
     "driver.blender.file.save_new": (),
     "driver.blender.export.glb": (),
     "driver.blender.render": (),
+    "driver.blender.render.animation": (),
+    "driver.blender.render.video": (),
+    "driver.blender.model.import": (),
+    "driver.blender.armature.build": (),
+    "driver.blender.mesh.array.read": (),
 }
 
 # Curated commands name their target instead of passing a reference.
@@ -52,6 +57,9 @@ READ_ONLY_REFERENCES = {
     "driver.blender.nla.strip.add": {"action_ref"},
     "driver.blender.sequence.datablock.add": {"source_ref"},
     "driver.blender.bake.texture": {"source_refs"},
+    "driver.blender.armature.bind": {"armature_ref"},
+    "driver.blender.mesh.materials.set": {"material_refs"},
+    "driver.blender.animation.retarget": {"source_ref"},
 }
 COLLECTION_MEMBERSHIP = {
     "driver.blender.semantic.relation.link", "driver.blender.semantic.relation.unlink",
@@ -66,8 +74,10 @@ OBJECT_ONLY = {
 }
 OBJECT_ONLY_FAMILIES = (
     "driver.blender.semantic.", "driver.blender.constraint.", "driver.blender.pose_constraint.",
-    "driver.blender.nla.", "driver.blender.animation.",
+    "driver.blender.nla.", "driver.blender.animation.", "driver.blender.simulation.",
 )
+# One of a family above that also writes the movement of the data: shape keys, a lens, a light.
+WRITES_DATA_TOO = {"driver.blender.animation.write"}
 # Commands that write the Action of their target.
 ACTION_FAMILIES = ("driver.blender.animation.",)
 
@@ -239,7 +249,9 @@ class Parts:
             elif command in COLLECTION_MEMBERSHIP and "ref" in args and self._own_in_scene(args["ref"], moved):
                 # Like creating an Object: the scene gets or loses something new and nothing else changes.
                 return [], moved
-        if command not in OBJECT_ONLY and not command.startswith(OBJECT_ONLY_FAMILIES):
+        if command in WRITES_DATA_TOO or (
+            command not in OBJECT_ONLY and not command.startswith(OBJECT_ONLY_FAMILIES)
+        ):
             data = [item.data for item in owners if isinstance(item, bpy.types.Object) and _is_id(item.data)]
             if command == "driver.blender.material.assign":
                 # The Object holds the material when others share its data. Only the first slot is
