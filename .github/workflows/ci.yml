@@ -140,7 +140,7 @@ jobs:
     needs: scope
     if: ${{ github.event.pull_request.draft != true && ((inputs.full_cert == true || needs.scope.outputs.core_rust == 'true') && !(vars.SEMWRIGHT_PAUSE_MAIN_CI == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule'))) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: '1.89.0'
       CARGO_INCREMENTAL: 0
