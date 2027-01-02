@@ -99,6 +99,11 @@ mod linux {
     const SEMANTIC_PY: &str = include_str!("../semantic.py");
     const OPERATIONS_PY: &str = include_str!("../operations.py");
     const INSPECTION_PY: &str = include_str!("../inspection.py");
+    const JOBS_PY: &str = include_str!("../jobs.py");
+    const MODEL_IMPORT_PY: &str = include_str!("../model_import.py");
+    const ARRAYS_PY: &str = include_str!("../arrays.py");
+    const ANIMATION_PY: &str = include_str!("../animation.py");
+    const FILM_PY: &str = include_str!("../film.py");
     const PARTS_PY: &str = include_str!("../parts.py");
     const STILL_OPENS_PY: &str = include_str!("../still_opens.py");
     const COMMANDS_PY: &str =
@@ -268,6 +273,11 @@ mod linux {
         write_private(&package.join("semantic.py"), SEMANTIC_PY.as_bytes())?;
         write_private(&package.join("operations.py"), OPERATIONS_PY.as_bytes())?;
         write_private(&package.join("inspection.py"), INSPECTION_PY.as_bytes())?;
+        write_private(&package.join("jobs.py"), JOBS_PY.as_bytes())?;
+        write_private(&package.join("model_import.py"), MODEL_IMPORT_PY.as_bytes())?;
+        write_private(&package.join("arrays.py"), ARRAYS_PY.as_bytes())?;
+        write_private(&package.join("animation.py"), ANIMATION_PY.as_bytes())?;
+        write_private(&package.join("film.py"), FILM_PY.as_bytes())?;
         write_private(&package.join("parts.py"), PARTS_PY.as_bytes())?;
         write_private(&package.join("still_opens.py"), STILL_OPENS_PY.as_bytes())?;
         write_private(

@@ -35,8 +35,11 @@ def load(name):
 semantic = load("semantic")
 operations = load("operations")
 parts = load("parts")
+load("arrays")
+animation = load("animation")
+arrays = sys.modules["semwright_blender_runtime.arrays"]
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "adapters" / "blender"))
-from semwright_blender.commands import assign_material  # noqa: E402
+from semwright_blender.commands import Workspace, assign_material, publish_new  # noqa: E402
 
 workspace = Path(tempfile.mkdtemp(prefix="semwright-parts-")).resolve(strict=True)
 house = workspace / "house.blend"
@@ -168,6 +171,9 @@ build()
 store = semantic.SemanticStore(bpy, workspace)
 tools = operations.ProfessionalOperations(bpy, store)
 part = parts.Parts(bpy, store)
+files = arrays.Numbers(store, Workspace(workspace), publish_new)
+bulk = arrays.BulkMesh(bpy, store, files)
+moves = animation.Animation(bpy, store, files)
 
 
 def reopen():
@@ -481,6 +487,66 @@ def show():
 case(SET, prop("meshes", "Stand", "co", [9.0, 9.0, 9.0], corner), set_property, ["Study Flag"], lean)
 case(SET, prop("meshes", "Stand", "co", [9.0, 9.0, 9.0], corner), set_property, ["Study Window"], show)
 
+# Whole models and whole movements. A skeleton goes into the collection with the name given.
+BUILD, BIND = "driver.blender.armature.build", "driver.blender.armature.bind"
+WEIGHTS, KEYS = "driver.blender.vertex_group.weights.write", "driver.blender.shape_key.write"
+ATTRIBUTE, MATERIALS = "driver.blender.mesh.attribute.write", "driver.blender.mesh.materials.set"
+WRITE = "driver.blender.animation.write"
+BONES = [{"name": "Hip", "head": [0, 0, 0], "tail": [0, 0, 1]}]
+
+
+def finish(method):
+    def run(a):
+        result = method(**a)
+        for _step in result if isinstance(result, types.GeneratorType) else ():
+            pass
+    return run
+
+
+build_rig, bind_rig, play = finish(moves.armature_build), finish(moves.armature_bind), finish(moves.write)
+case(BUILD, {"name": "Rig", "bones": BONES}, build_rig, [])
+case(BUILD, {"name": "Rig", "bones": BONES, "collection": "Attic"}, build_rig, [])
+case(BUILD, {"name": "Rig", "bones": BONES, "collection": "Attic Props"}, build_rig, [])
+case(BUILD, {"name": "Rig", "bones": BONES, "collection": "Study"}, build_rig, ["Study"])
+case(BUILD, {"name": "Rig", "bones": BONES, "collection": "Attic Sign"}, build_rig, ["Study Window"])
+
+# What they write in a mesh, a lens or a light reaches whoever shares it.
+for name, others in (("Trunk", []), ("Attic Chair", ["Study Chair"]), ("Study Table", ["Study Table"])):
+    data = D.objects[name].data.name
+    case(WEIGHTS, lambda: {"object_ref": ref("objects", name), "groups": ["Back"], "values": [[0.5]] * 4, "allow_shared": True},
+         finish(bulk.weights_write), others)
+    case(KEYS, lambda: {"object_ref": ref("objects", name), "names": ["Open"], "values": [[0, 0, 1]] * 4, "allow_shared": True},
+         finish(bulk.shape_keys_write), others)
+    case(ATTRIBUTE, lambda: {"mesh_ref": ref("meshes", data), "name": "position", "values": [[0, 0, at] for at in range(4)], "allow_shared": True},
+         finish(bulk.attribute_write), others)
+    case(MATERIALS, lambda: {"mesh_ref": ref("meshes", data), "material_refs": [ref("materials", "Leather"), ref("materials", "Tin")], "allow_shared": True},
+         finish(bulk.materials_set), others)
+    case(BIND, lambda: {"armature_ref": ref("objects", "Attic Guard"), "mesh_refs": [ref("objects", name)], "allow_shared": True}, bind_rig, others)
+case(ATTRIBUTE, lambda: {"mesh_ref": ref("objects", "Attic Chair", [("p", "data")]), "name": "wear", "data_type": "FLOAT", "domain": "POINT",
+                         "values": [1, 2, 3, 4], "allow_shared": True}, finish(bulk.attribute_write), ["Study Chair"])
+
+
+def share_light():
+    D.objects["Study Lamp"].data = D.lights["Attic Lamp"]
+
+
+SHINE = {"action": "Shine", "channels": [{"data": True, "property": "energy"}], "frames": [1], "values": [[500]], "allow_shared": True}
+ALONG = {"action": "Along", "channels": [{"property": "location"}], "frames": [1], "values": [[1, 2, 3]]}
+case(WRITE, lambda: {"object_ref": ref("objects", "Attic Lamp"), **SHINE}, play, [])
+case(WRITE, lambda: {"object_ref": ref("objects", "Attic Lamp"), **SHINE}, play, ["Study Lamp"], share_light)
+case(WRITE, lambda: {"object_ref": ref("objects", "Trunk"), **ALONG}, play, [])
+case(WRITE, lambda: {"object_ref": ref("objects", "Study Table"), **ALONG}, play, ["Study Table"])
+case(WRITE, lambda: {"object_ref": ref("objects", "Hook"), **ALONG}, play, ["Study Mobile"])
+case("driver.blender.animation.bake", lambda: {"object_ref": ref("objects", "Study Table"), "action": "Kept", "frame_start": 1, "frame_end": 2},
+     finish(moves.bake), ["Study Table"])
+case("driver.blender.animation.retarget",
+     lambda: {"source_ref": ref("objects", "Study Guard"), "target_ref": ref("objects", "Attic Guard"), "bones": [{"source": "Neck", "target": "Neck"}],
+              "action": "Same", "frame_start": 1, "frame_end": 2}, finish(moves.retarget), [])
+case("driver.blender.mesh.array.read", lambda: {"object_ref": ref("objects", "Study Table"), "kind": "ATTRIBUTE", "names": ["position"], "path": "table.npy"},
+     finish(bulk.read), [])
+for command in ("model.import", "render.animation", "render.video"):
+    case(f"driver.blender.{command}", {}, lambda _: None, [])
+
 # Collections: what goes in or out counts, and so does whoever shows the collection.
 LINK, UNLINK = "driver.blender.semantic.relation.link", "driver.blender.semantic.relation.unlink"
 case(LINK, lambda: {"ref": ref("collections", "Attic"), "property": "objects", "target_ref": ref("objects", "Study Table")},
@@ -589,6 +655,7 @@ def refused(code, command, args, collections):
 
 
 refused("NotFound", MOVE, {"name": "Nobody"}, ["Attic"])
+refused("NotFound", BUILD, {"name": "Rig", "bones": BONES, "collection": "Cellar"}, ["Attic"])
 stale = ref("objects", "Trunk")
 store.changed()
 refused("StaleReference", SET, {"ref": stale, "property": "location", "value": [0, 0, 0]}, ["Attic"])

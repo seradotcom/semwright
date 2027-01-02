@@ -38,9 +38,13 @@ from semwright_blender.validation import CommandError  # noqa: E402
 
 sys.modules["semwright_blender_runtime.validation"] = validation
 authoring_native = load("authoring_native")
+arrays = load("arrays")
+animation = load("animation")
 
 workspace = Path(tempfile.mkdtemp(prefix="semwright-shared-")).resolve(strict=True)
 store = semantic.SemanticStore(bpy, workspace)
+bulk = arrays.BulkMesh(bpy, store, arrays.Numbers(store, None, None))
+moves = animation.Animation(bpy, store, bulk.files)
 CHAIRS = ("Chair.001", "Chair.002", "Chair.003")
 RED = [1.0, 0.0, 0.0, 1.0]
 
@@ -824,6 +828,114 @@ def test_linked_data_is_not_changed_through_an_object():
     print("linked data through an object: ok")
 
 
+def run(method, *args, **kwargs):
+    """A command that writes many values, to its end when it runs in steps."""
+    result = method(*args, **kwargs)
+    for _step in result if isinstance(result, types.GeneratorType) else ():
+        pass
+
+
+def build_solid_chairs():
+    """Three chairs with one Mesh that has a shape, and a skeleton."""
+    build()
+    for armature in list(bpy.data.armatures):
+        bpy.data.armatures.remove(armature)
+    bpy.data.meshes["ChairMesh"].from_pydata(
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], [],
+        [(3, 2, 1, 0), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)])
+    bpy.data.materials.new("Paint")
+    store.changed()
+    moves.armature_build("Frame", [{"name": "Leg", "head": [0, 0, 0], "tail": [0, 0, 1]}])
+
+
+def mesh_facts(name):
+    item = bpy.data.objects[name]
+    mesh, keys = item.data, item.data.shape_keys
+    return [
+        [tuple(vertex.co) for vertex in mesh.vertices], [material.name for material in mesh.materials],
+        [(entry.name, entry.data_type) for entry in mesh.attributes], [group.name for group in item.vertex_groups],
+        [[(entry.group, entry.weight) for entry in vertex.groups] for vertex in mesh.vertices],
+        [[tuple(point.co) for point in key.data] for key in keys.key_blocks] if keys else None,
+        [modifier.type for modifier in item.modifiers], item.parent and item.parent.name,
+        keys.animation_data is not None if keys else None,
+    ]
+
+
+def test_bulk_writes_spare_shared_meshes():
+    box, mesh = lambda: ref("objects", CHAIRS[0]), lambda: ref("meshes", "ChairMesh")
+    frame = lambda: ref("objects", "Frame")
+    cases = {
+        "materials": lambda **more: run(bulk.materials_set, mesh(), [ref("materials", "Paint")], **more),
+        "materials through the Object": lambda **more: run(
+            bulk.materials_set, child(box(), "data"), [ref("materials", "Paint")], **more),
+        "attribute": lambda **more: run(bulk.attribute_write, mesh(), "position", values=[[at, 0, 0] for at in range(8)], **more),
+        "weights": lambda **more: run(bulk.weights_write, box(), ["Seat"], values=[[0.5]] * 8, **more),
+        "shape keys": lambda **more: run(bulk.shape_keys_write, box(), ["Open"], values=[[0, 0, 1]] * 8, **more),
+        "automatic weights": lambda **more: run(moves.armature_bind, frame(), [box()], **more),
+        "envelope weights": lambda **more: run(moves.armature_bind, frame(), [box()], "ENVELOPE", **more),
+    }
+    for what, write in cases.items():
+        build_solid_chairs()
+        before = [mesh_facts(name) for name in CHAIRS]
+        error = expect_error("Conflict", write)
+        assert error.shared["objects"] == list(CHAIRS) and error.shared["count"] == 3, (what, error.shared)
+        assert error.shared["name"] == "ChairMesh" and error.shared["hint"] == "object_data", (what, error.shared)
+        assert [mesh_facts(name) for name in CHAIRS] == before, f"{what}: a refused write changed something"
+        expect_error("InvalidArgument", write, allow_shared="yes")
+        write(allow_shared=True)
+        after = [mesh_facts(name) for name in CHAIRS]
+        assert all(old[:6] != new[:6] for old, new in zip(before, after)), f"{what}: not every chair changed"
+        # A chair with a Mesh of its own needs no permission, and the others stay as they are.
+        build_solid_chairs()
+        others = [mesh_facts(name) for name in CHAIRS[1:]]
+        own = bpy.data.objects[CHAIRS[0]].data.copy()
+        bpy.data.objects[CHAIRS[0]].data, own.name = own, "OwnMesh"
+        store.changed()
+        mesh = lambda: ref("meshes", "OwnMesh")
+        write()
+        mesh = lambda: ref("meshes", "ChairMesh")
+        assert [mesh_facts(name) for name in CHAIRS[1:]] == others, what
+    # Following a skeleton with the weights that are there writes nothing in the mesh.
+    build_solid_chairs()
+    others = [mesh_facts(name) for name in CHAIRS[1:]]
+    run(moves.armature_bind, frame(), [box()], "KEEP_WEIGHTS")
+    assert bpy.data.objects[CHAIRS[0]].parent.name == "Frame" and [mesh_facts(name) for name in CHAIRS[1:]] == others
+    print("bulk writes and shared meshes: ok")
+
+
+def test_movement_of_shared_data():
+    build_solid_chairs()
+    for name, data in (("Shot", bpy.data.cameras.new("Lens")), ("Lamp", bpy.data.lights.new("Bulb", "POINT"))):
+        for number in (1, 2):
+            bpy.context.scene.collection.objects.link(bpy.data.objects.new(f"{name}.{number}", data))
+    store.changed()
+    run(bulk.shape_keys_write, ref("objects", CHAIRS[0]), ["Open"], values=[[0, 0, 1]] * 8, allow_shared=True)
+    for name, users, channel, data in (
+        ("Shot.1", ["Shot.1", "Shot.2"], {"data": True, "property": "lens"}, bpy.data.cameras["Lens"]),
+        ("Shot.1", ["Shot.1", "Shot.2"], {"data": True, "property": "dof.focus_distance"}, bpy.data.cameras["Lens"]),
+        ("Lamp.1", ["Lamp.1", "Lamp.2"], {"data": True, "property": "energy"}, bpy.data.lights["Bulb"]),
+        (CHAIRS[0], list(CHAIRS), {"shape_key": "Open"}, bpy.data.meshes["ChairMesh"].shape_keys),
+    ):
+        write = lambda channels, values, **more: run(moves.write, ref("objects", name), "Move", channels, [1], values=[values], **more)
+        actions = len(bpy.data.actions)
+        # One channel of the data is enough, also next to one of the Object.
+        error = expect_error("Conflict", write, [{"property": "location"}, channel], [0, 0, 0, 1])
+        assert error.shared["objects"] == users, error.shared
+        assert len(bpy.data.actions) == actions and data.animation_data is None, name
+        expect_error("InvalidArgument", write, [channel], [1], allow_shared=1)
+        write([{"property": "location"}], [0, 0, 0])
+        assert data.animation_data is None, "the place of an Object is its own"
+        bpy.data.objects[name].animation_data_clear()
+        bpy.data.actions.remove(bpy.data.actions["Move"])
+        store.changed()
+        write([channel], [1], allow_shared=True)
+        assert data.animation_data.action.name == "Move"
+        data.animation_data_clear()
+        bpy.data.actions.remove(bpy.data.actions["Move"])
+        store.changed()
+    print("movement of shared data: ok")
+
+
 test_shared_material_refused_with_names()
 test_allow_shared_changes_all()
 test_copy_and_object_slot_changes_one_object()
@@ -841,4 +953,6 @@ test_writes_through_an_object_stay_guarded()
 test_every_property_of_an_object_spares_shared_data()
 test_geometry_structure_is_not_written_number_by_number()
 test_linked_data_is_not_changed_through_an_object()
+test_bulk_writes_spare_shared_meshes()
+test_movement_of_shared_data()
 print("blender shared data oracle: ok")

@@ -17,6 +17,7 @@ use std::{
 };
 
 mod authoring_runtime;
+mod scene_work;
 
 use semwright_driver_blender::{BLENDER_STARTUP_LIMIT, effect};
 
@@ -34,10 +35,27 @@ const CERTIFIED_BLENDER_SERIES: [[u64; 2]; 2] = [[5, 3], [4, 5]];
 /// Oldest Blender the driver starts against. Newer uncertified versions start too, with operation
 /// families gated by the runtime feature probe instead of a fixed version list.
 const MINIMUM_BLENDER_VERSION: [u64; 3] = [4, 2, 0];
+/// What one call to the Blender session can hold.
+const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Operation families and the probed Blender API each one needs (see `features()` in bridge.py).
-const RUNTIME_FEATURES: [(&str, &str, &str); 7] = [
+const RUNTIME_FEATURES: [(&str, &str, &str); 10] = [
     (
         "driver.blender.action.",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.animation.write",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.animation.bake",
+        "layered_actions",
+        "layered Actions with slots",
+    ),
+    (
+        "driver.blender.animation.retarget",
         "layered_actions",
         "layered Actions with slots",
     ),
@@ -2104,6 +2122,7 @@ fn capabilities() -> Result<Vec<Capability>> {
     values.extend(semantic_capabilities());
     values.extend(inspection_capabilities());
     values.extend(operation_capabilities());
+    values.extend(scene_work::capabilities()?);
     values.extend(authoring_runtime::capabilities());
     values.extend(effect_capabilities());
     values.push(adoption_capability());
@@ -2250,6 +2269,17 @@ fn session_arguments() -> Vec<RuntimeToolArg> {
             relative: String::new(),
         },
     ]
+}
+
+fn session_request(command: &str, args: &Value) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(&json!({"command":command,"args":args}))?;
+    if payload.len() > MAX_REQUEST_BYTES {
+        return Err(Error::new(
+            ErrorCode::ResourceExhausted,
+            "The call is larger than 256 KiB. Commands that take many numbers also read them from a .npy file",
+        ));
+    }
+    Ok(payload)
 }
 
 fn decode_bridge_response(bytes: &[u8]) -> Result<Value> {
@@ -2688,13 +2718,7 @@ impl BlenderDriver {
         args: Value,
         timeout_ms: u64,
     ) -> Result<Vec<u8>> {
-        let payload = serde_json::to_vec(&json!({"command":command,"args":args}))?;
-        if payload.is_empty() || payload.len() > 256 * 1024 {
-            return Err(Error::new(
-                ErrorCode::ResourceExhausted,
-                "Blender session request exceeds its bounded contract",
-            ));
-        }
+        let payload = session_request(command, &args)?;
         context
             .runtime_tool_session_request(
                 session,
@@ -2907,6 +2931,13 @@ impl Driver for BlenderDriver {
                 session: &session,
             };
             execute_effect(&channel, command, args).await
+        } else if scene_work::is_stepped(command) {
+            let channel = EffectSession {
+                context: &context,
+                session: &session,
+            };
+            let until = started + Duration::from_millis(capability.descriptor.timeout_ms);
+            scene_work::run(&channel, command, args, until).await
         } else {
             Self::exchange(
                 &context,
@@ -3557,7 +3588,7 @@ mod tests {
                 .is_some_and(|properties| {
                     properties
                         .keys()
-                        .any(|key| key == "ref" || key.ends_with("_ref"))
+                        .any(|key| key == "ref" || key.ends_with("_ref") || key.ends_with("_refs"))
                 });
             assert!(
                 follows_a_reference || PARTS_PY.contains(&format!("\"{name}\"")),
@@ -3814,6 +3845,22 @@ mod tests {
     }
 
     #[test]
+    fn a_call_with_too_many_numbers_names_the_file_to_use() {
+        let call = |count: usize| {
+            let values = vec![0.123_456_789; count];
+            session_request(
+                "driver.blender.shape_key.write",
+                &json!({"names":["Open"],"values":values}),
+            )
+        };
+        assert!(call(20_000).is_ok());
+        // Fewer than the 50,000 of the schema, and still too long for one call.
+        let error = call(30_000).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceExhausted);
+        assert!(error.message.contains(".npy"), "{}", error.message);
+    }
+
+    #[test]
     fn content_writes_accept_allow_shared() {
         for command in [
             "driver.blender.semantic.rename",
@@ -3828,6 +3875,12 @@ mod tests {
             "driver.blender.node.remove",
             "driver.blender.node.link",
             "driver.blender.node.unlink",
+            "driver.blender.armature.bind",
+            "driver.blender.mesh.attribute.write",
+            "driver.blender.mesh.materials.set",
+            "driver.blender.vertex_group.weights.write",
+            "driver.blender.shape_key.write",
+            "driver.blender.animation.write",
         ] {
             let schema = &capability(command).unwrap().descriptor.input_schema;
             assert_eq!(

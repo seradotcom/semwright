@@ -17,6 +17,7 @@ NAMED_COLLECTIONS = 4
 
 # Commands that add new data, write a file or replace the open document. They change nothing that
 # another task made; what they name is only read, except the collection a new Object goes into.
+# `armature.build` gives that one by its name; see CREATES_IN.
 CREATES = {
     "driver.blender.object.create": (),
     "driver.blender.collection.create": (),
@@ -31,7 +32,15 @@ CREATES = {
     "driver.blender.file.save_new": (),
     "driver.blender.export.glb": (),
     "driver.blender.render": (),
+    "driver.blender.render.animation": (),
+    "driver.blender.render.video": (),
+    "driver.blender.model.import": (),
+    "driver.blender.armature.build": (),
+    "driver.blender.mesh.array.read": (),
 }
+
+# Commands that create an Object in a collection given by its name, and the argument with that name.
+CREATES_IN = {"driver.blender.armature.build": "collection"}
 
 # Curated commands name their target instead of passing a reference.
 NAMED_TARGETS = {
@@ -52,6 +61,9 @@ READ_ONLY_REFERENCES = {
     "driver.blender.nla.strip.add": {"action_ref"},
     "driver.blender.sequence.datablock.add": {"source_ref"},
     "driver.blender.bake.texture": {"source_refs"},
+    "driver.blender.armature.bind": {"armature_ref"},
+    "driver.blender.mesh.materials.set": {"material_refs"},
+    "driver.blender.animation.retarget": {"source_ref"},
 }
 COLLECTION_MEMBERSHIP = {
     "driver.blender.semantic.relation.link", "driver.blender.semantic.relation.unlink",
@@ -66,8 +78,10 @@ OBJECT_ONLY = {
 }
 OBJECT_ONLY_FAMILIES = (
     "driver.blender.semantic.", "driver.blender.constraint.", "driver.blender.pose_constraint.",
-    "driver.blender.nla.", "driver.blender.animation.",
+    "driver.blender.nla.", "driver.blender.animation.", "driver.blender.simulation.",
 )
+# One of a family above that also writes the movement of the data: shape keys, a lens, a light.
+WRITES_DATA_TOO = {"driver.blender.animation.write"}
 # Commands that write the Action of their target.
 ACTION_FAMILIES = ("driver.blender.animation.",)
 
@@ -207,6 +221,12 @@ class Parts:
         if command in CREATES:
             for key in CREATES[command]:
                 owners += [_write_owner(self.semantic, item)[0] for item in _references(args.get(key))]
+            name = args.get(CREATES_IN.get(command))
+            if name is not None:
+                holder = bpy.data.collections.get((name, None)) if isinstance(name, str) else None
+                if holder is None:
+                    raise SemanticError("NotFound", "Collection does not exist")
+                owners.append(holder)
             if command == "driver.blender.object.create" and args.get("primitive") != "empty":
                 # Blender puts a new mesh into the collection that was active when the file was saved.
                 active = bpy.context.collection
@@ -239,7 +259,9 @@ class Parts:
             elif command in COLLECTION_MEMBERSHIP and "ref" in args and self._own_in_scene(args["ref"], moved):
                 # Like creating an Object: the scene gets or loses something new and nothing else changes.
                 return [], moved
-        if command not in OBJECT_ONLY and not command.startswith(OBJECT_ONLY_FAMILIES):
+        if command in WRITES_DATA_TOO or (
+            command not in OBJECT_ONLY and not command.startswith(OBJECT_ONLY_FAMILIES)
+        ):
             data = [item.data for item in owners if isinstance(item, bpy.types.Object) and _is_id(item.data)]
             if command == "driver.blender.material.assign":
                 # The Object holds the material when others share its data. Only the first slot is

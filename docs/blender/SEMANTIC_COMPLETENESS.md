@@ -53,7 +53,11 @@ Deep relation traversal means one persistent root can reach subobjects such as m
 | Geometry Nodes | Managed | Nodes modifier + node-group datablock + node/interface semantics |
 | Compositor / shader / texture node trees | Managed | node-tree traversal and generic node graph semantics |
 | Scoped file-backed assets | Managed | allowlisted image/sound/font/movie/cache/volume loading from workspace |
-| Render settings / still render | Managed | curated render commands + nested RNA settings |
+| Render settings / stills / sequences / video | Managed | curated render commands + nested RNA settings; `render.animation`, `render.video` |
+| Whole models (GLB, FBX, OBJ, PLY, STL, BVH) | Managed | `model.import` from workspace files; collection GLB export |
+| Skeletons and movements as a whole | Managed | build, describe and bind skeletons; write, bake, retarget and measure movement |
+| Mesh data in bulk | Managed | attributes, weights, shape keys and materials of a whole mesh in one call, with `.npy` files |
+| Cloth, soft bodies and particles | Managed | modifier/RNA settings; `simulation.bake`, `simulation.clear` |
 | Professional modeling / UV / bake actions | Managed | 16 fixed typed operations (modifier apply, boolean, remesh, decimate, normals, shading, merge, triangulate, separate, join, origin, transform apply, convert, UV unwrap/pack, texture bake) |
 | Add-ons / operators | Discovery only | bounded introspection; no generic invocation |
 

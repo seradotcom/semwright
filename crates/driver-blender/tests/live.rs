@@ -3681,5 +3681,139 @@ async fn real_blender_driver_introspects_rna_renders_and_saves_inside_sandbox() 
     assert_eq!(copies.len(), 1, "{copies:?}");
     assert!(copies[0].starts_with("untitled-"), "{copies:?}");
 
+    whole_models_and_movements(provider.as_ref(), &capabilities, &workspace_path).await;
+
     Provider::shutdown(provider.as_ref()).await.unwrap();
+}
+
+/// A skeleton, its movement, a model that goes out and comes back, pictures and a video, and a long
+/// command that is cancelled, all in the sandbox.
+async fn whole_models_and_movements(
+    provider: &DriverProvider,
+    capabilities: &[semwright_backend_api::ProvidedCapability],
+    workspace: &Path,
+) {
+    let run_until = async |command: &str, args: Value, cancellation: CancellationToken| {
+        let command = format!("driver.blender.{command}");
+        let context = Context {
+            session: "figure".into(),
+            request_id: semwright_types::unique_id(),
+            cancellation,
+        };
+        let descriptor = &find(capabilities, &command).descriptor;
+        Provider::execute(provider, &context, descriptor, &args).await
+    };
+    let run = async |command: &str, args: Value| {
+        run_until(command, args, CancellationToken::new())
+            .await
+            .unwrap_or_else(|error| panic!("{command}: {error}"))
+    };
+    let object = async |name: &str| {
+        let found = run("semantic.objects", json!({"root":"objects","query":name})).await;
+        found["items"][0]["ref"].clone()
+    };
+
+    run("collection.create", json!({"name":"Figure"})).await;
+    run(
+        "object.create",
+        json!({"name":"Body","primitive":"cube","location":[0,0,1]}),
+    )
+    .await;
+    run(
+        "collection.link",
+        json!({"object":"Body","collection":"Figure"}),
+    )
+    .await;
+    let bones = json!([
+        {"name":"Hips","head":[0,0,0],"tail":[0,0,1]},
+        {"name":"Chest","head":[0,0,1],"tail":[0,0,2],"parent":"Hips","connected":true}
+    ]);
+    let rig = json!({"name":"Rig","bones":bones,"collection":"Figure"});
+    run("armature.build", rig).await;
+    let bind = json!({"armature_ref":object("Rig").await,"mesh_refs":[object("Body").await]});
+    let bound = run("armature.bind", bind).await;
+    assert_eq!(bound["meshes"][0]["without_weight"], 0);
+    // What is read to a file is what the writing command takes.
+    let read = json!({"object_ref":object("Body").await,"kind":"WEIGHTS","path":"weights.npy"});
+    let read = run("mesh.array.read", read).await;
+    assert_eq!(read["shape"], json!([8, 2]));
+    let write =
+        json!({"object_ref":object("Body").await,"groups":read["names"],"path":"weights.npy"});
+    let written = run("vertex_group.weights.write", write).await;
+    assert_eq!(written["without_weight"], 0);
+    let turn = json!({"object_ref":object("Rig").await,"action":"Turn","channels":[{"bone":"Chest","property":"rotation_euler","index":1}],"frames":[1,24],"values":[[0.0],[1.0]]});
+    assert_eq!(run("animation.write", turn).await["keys"], 2);
+
+    run(
+        "export.glb",
+        json!({"collection":"Figure","path":"figure.glb","active_only":true}),
+    )
+    .await;
+    let back = json!({"path":"figure.glb","collection":"Back"});
+    let back = run("model.import", back).await;
+    assert_eq!(back["counts"]["bones"], 2);
+    assert_eq!(back["counts"]["actions"], 1);
+    assert_eq!(back["counts"]["meshes"], 1);
+
+    run(
+        "semantic.datablock.create",
+        json!({"root":"cameras","name":"Shot"}),
+    )
+    .await;
+    let camera = json!({"root":"cameras","query":"Shot"});
+    let camera = run("semantic.objects", camera).await["items"][0]["ref"].clone();
+    run(
+        "semantic.object.create",
+        json!({"name":"Shot","data_ref":camera}),
+    )
+    .await;
+    run(
+        "object.transform",
+        json!({"name":"Shot","location":[0,-8,1],"rotation":[std::f64::consts::FRAC_PI_2,0,0]}),
+    )
+    .await;
+    let scene = json!({"root":"scenes","query":""});
+    let scene = run("semantic.objects", scene).await["items"][0]["ref"].clone();
+    run(
+        "semantic.relation.set",
+        json!({"ref":scene,"property":"camera","target_ref":object("Shot").await}),
+    )
+    .await;
+    run(
+        "render.settings",
+        json!({"engine":"CYCLES","device":"CPU","samples":1,"width":64,"height":64}),
+    )
+    .await;
+    let film = json!({"folder":"film","frame_start":1,"frame_end":3,"transparent":true});
+    let film = run("render.animation", film).await;
+    assert_eq!(film["complete"], true);
+    assert_eq!(film["pictures"], 3);
+    let video = json!({"folder":"film","path":"film.mp4","frame_start":1,"frame_end":3,"fps":24});
+    assert_eq!(run("render.video", video).await["pictures"], 3);
+    assert!(std::fs::metadata(workspace.join("film.mp4")).unwrap().len() > 100);
+
+    // A long command stops when it is cancelled, leaves nothing and keeps Blender open. It has enough
+    // bones to go on for several steps after the moment in which it is cancelled, on any machine.
+    let bones: Vec<Value> = (0..64)
+        .map(|at| json!({"name":format!("Bone {at}"),"head":[at,0,0],"tail":[at,0,1]}))
+        .collect();
+    run("armature.build", json!({"name":"Many","bones":bones})).await;
+    let long = json!({"object_ref":object("Many").await,"action":"Too long","frame_start":1,"frame_end":20000});
+    let cancellation = CancellationToken::new();
+    let (ended, ()) = tokio::join!(
+        run_until("animation.bake", long, cancellation.clone()),
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancellation.cancel();
+        }
+    );
+    assert_eq!(
+        ended.unwrap_err().code,
+        semwright_types::ErrorCode::Cancelled
+    );
+    let left = json!({"root":"actions","query":"Too long"});
+    let left = run("semantic.objects", left).await;
+    assert_eq!(left["items"], json!([]));
+    run("file.save", json!({"path":"figure.blend"})).await;
+    provider.end_user_session("figure");
 }

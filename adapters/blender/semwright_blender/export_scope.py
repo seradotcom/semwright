@@ -28,7 +28,7 @@ def inactive(block):
     require(animation is None or len(animation.drivers) == 0, "active driver dependency excluded from export")
 
 
-def inspect_export_closure(bpy, workspace, collection, animations):
+def inspect_export_closure(bpy, workspace, collection, animations, active_only=False):
     inactive(collection)
     objects = list(collection.all_objects)
     require(0 < len(objects) <= 2048, "export object budget")
@@ -76,8 +76,12 @@ def inspect_export_closure(bpy, workspace, collection, animations):
                 require(constraint.type in SAFE_CONSTRAINTS, "constraint dependencies have no export closure method")
                 target = getattr(constraint, "target", None)
                 require(target is None or target.as_pointer() in selected, "constraint target outside export closure")
-        animation = obj.animation_data
-        if animation:
+        # Shape keys keep their own movement, apart from the Object that shows them.
+        keys = getattr(obj.data, "shape_keys", None) if obj.type == "MESH" else None
+        for owner in (obj, keys):
+            animation = getattr(owner, "animation_data", None)
+            if not animation:
+                continue
             require(len(animation.nla_tracks) <= 16, "NLA export track budget")
             if animation.action:
                 inactive(animation.action)
@@ -116,7 +120,7 @@ def inspect_export_closure(bpy, workspace, collection, animations):
                     require(path.stat().st_size <= 67_108_864, "external image budget")
                 images[image.as_pointer()] = image
     require(len(images) <= 64, "export texture count budget")
-    if animations:
+    if animations and not active_only:
         # ACTIONS mode may inspect globally available actions. Until a more selective pinned
         # exporter contract is verified, do not let unrelated actions enter effective membership.
         require(len(bpy.data.actions) <= 1024, "global action preflight budget")

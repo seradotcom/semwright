@@ -4998,6 +4998,18 @@ def _require_unshared(store, reference, property_id=None, through=False):
         root, name, _path = store._parse_ref(reference)
         if store._root(root).get(name) == owner:
             return
+    _refuse_shared(store, owner, hint)
+
+
+def require_own_data(store, owner, allow_shared):
+    """The same refusal for commands that write many values of the data of an Object at once."""
+    if not isinstance(allow_shared, bool):
+        raise SemanticError("InvalidArgument", "allow_shared must be a boolean")
+    if not allow_shared:
+        _refuse_shared(store, owner, None)
+
+
+def _refuse_shared(store, owner, hint):
     objects, complete = _affected_objects(store, owner)
     if len(objects) < 2 and complete:
         return

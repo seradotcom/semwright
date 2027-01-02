@@ -47,7 +47,7 @@ class ContractTests(unittest.TestCase):
         export = REGISTRY["blender.export.glb"]
         self.assertEqual(set(export["input_schema"]["required"]), {"collection", "path"})
         self.assertFalse(export["input_schema"]["additionalProperties"])
-        self.assertEqual(set(export["input_schema"]["properties"]), {"collection", "path", "animations"})
+        self.assertEqual(set(export["input_schema"]["properties"]), {"collection", "path", "animations", "active_only"})
         output = export["output_schema"]["properties"]
         self.assertEqual(output["format"]["const"], "glb")
         self.assertEqual(output["bytes"]["maximum"], 268435456)
