@@ -3756,13 +3756,15 @@ def _derived(owner, identifier):
 
 def _value_property(owner, prop):
     """Properties that `semantic.property.set` can reproduce exactly from a snapshot value."""
-    if _property_status(prop)[0] != "managed" or bool(getattr(prop, "is_enum_flag", False)):
-        return False
-    return not _derived(owner, str(getattr(prop, "identifier", "")))
+    return prop.status == "managed" and not prop.flag and not _derived(owner, prop.identifier)
+
+
+# One encoder for all values: json.dumps makes a new one each time, a fifth of a snapshot's time.
+_CANONICAL = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False, check_circular=False)
 
 
 def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return _CANONICAL.encode(value)
 
 
 class _Hasher:
@@ -3793,6 +3795,51 @@ class _Gaps:
             self.items.append(text)
 
 
+class _Property:
+    """What one snapshot asks about a property of an RNA type, which is the same for every item."""
+
+    __slots__ = ("prop", "identifier", "ptype", "readonly", "length", "skipped", "status", "flag", "ids")
+
+    def __init__(self, owner, prop):
+        self.prop = prop
+        self.identifier = str(getattr(prop, "identifier", ""))
+        self.ptype = str(getattr(prop, "type", ""))
+        self.readonly = bool(getattr(prop, "is_readonly", False))
+        self.length = int(getattr(prop, "array_length", 0) or 0)
+        self.skipped = (self.identifier == "rna_type" or self.identifier.casefold() in RUNTIME_RELATIONS
+                        or self.identifier in VOLATILE_IDENTIFIERS or (owner, self.identifier) in SKIPPED_PROPERTIES)
+        self.status = _property_status(prop)[0]
+        self.flag = bool(getattr(prop, "is_enum_flag", False))
+        self.ids = self.ptype in {"POINTER", "COLLECTION"} and _targets_id(prop)
+
+
+class _Type:
+    def __init__(self, rna):
+        self.identifier = str(getattr(rna, "identifier", ""))
+        properties = list(rna.properties)
+        self.count = len(properties)
+        self.properties = [_Property(self.identifier, prop) for prop in properties[:STATE_MAX_PROPERTIES]]
+        self.registered = {
+            str(getattr(prop, "identifier", "")) for prop in properties if getattr(prop, "is_runtime", False)
+        }
+
+
+class _Types:
+    """The RNA types of one snapshot, each described once. A scene has few types and many items."""
+
+    def __init__(self):
+        self.known = {}
+
+    def of(self, rna):
+        pointer = getattr(rna, "as_pointer", None)
+        if not callable(pointer):
+            return _Type(rna)
+        key = pointer()
+        if key not in self.known:
+            self.known[key] = _Type(rna)
+        return self.known[key]
+
+
 class _Walk:
     """Bounded deterministic RNA traversal for content digests.
 
@@ -3800,7 +3847,8 @@ class _Walk:
     states in different files produce equal digests.
     """
 
-    def __init__(self, label="", gaps=None):
+    def __init__(self, label="", gaps=None, types=None):
+        self.types = types if types is not None else _Types()
         self.nodes = 0
         self.complete = True
         self.seen = {}
@@ -3854,21 +3902,18 @@ class _Walk:
         if depth >= STATE_MAX_DEPTH:
             self.gap("depth", path, STATE_MAX_DEPTH)
             return
-        properties = list(rna.properties)
-        if len(properties) > STATE_MAX_PROPERTIES:
-            self.gap("property_count", path, len(properties))
-        for prop in properties[:STATE_MAX_PROPERTIES]:
-            self.prop(hasher, value, prop, path, depth, top_level=False)
-        _custom_properties(hasher, value, rna, path, self)
+        kind = self.types.of(rna)
+        if kind.count > STATE_MAX_PROPERTIES:
+            self.gap("property_count", path, kind.count)
+        for prop in kind.properties:
+            self.prop(hasher, value, kind, prop, path, depth, top_level=False)
+        _custom_properties(hasher, value, kind, path, self)
 
-    def prop(self, hasher, owner, prop, path, depth, top_level):
-        identifier = str(getattr(prop, "identifier", ""))
-        if identifier == "rna_type" or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
+    def prop(self, hasher, owner, kind, prop, path, depth, top_level):
+        identifier = prop.identifier
+        if prop.skipped or _worked_out_socket(owner, kind.identifier, identifier):
             return
-        owner_rna = str(getattr(getattr(owner, "bl_rna", None), "identifier", ""))
-        if (owner_rna, identifier) in SKIPPED_PROPERTIES or _worked_out_socket(owner, owner_rna, identifier):
-            return
-        ptype = str(getattr(prop, "type", ""))
+        ptype = prop.ptype
         child = f"{path}.{identifier}" if path else identifier
         try:
             value = getattr(owner, identifier)
@@ -3877,7 +3922,7 @@ class _Walk:
             self.gap("unreadable", child)
             return
         if ptype in {"BOOLEAN", "INT", "FLOAT", "ENUM", "STRING"}:
-            if bool(getattr(prop, "is_readonly", False)):
+            if prop.readonly:
                 return
             if top_level and _value_property(owner, prop):
                 return
@@ -3953,8 +3998,7 @@ def _portable_scalar(value, ptype):
 
 def _portable(value, prop):
     """Lossless form of an RNA scalar or array, for digests only."""
-    length = int(getattr(prop, "array_length", 0) or 0)
-    ptype = str(getattr(prop, "type", ""))
+    length, ptype = prop.length, prop.ptype
     if length:
         if length > STATE_MAX_ARRAY:
             raise ValueError("array too large")
@@ -4009,7 +4053,7 @@ def _python_properties_share_custom_storage():
         return True
 
 
-def _custom_properties(hasher, owner, rna, path, walk):
+def _custom_properties(hasher, owner, kind, path, walk):
     """Hash custom (ID) properties, which RNA does not list.
 
     Keys that a registered RNA property already reads are skipped: that property is hashed with
@@ -4033,11 +4077,7 @@ def _custom_properties(hasher, owner, rna, path, walk):
     # that storage is apart, and a key of the same name (scene["cycles"]) is a separate value too.
     registered = set()
     if _python_properties_share_custom_storage():
-        registered = {
-            str(getattr(prop, "identifier", ""))
-            for prop in getattr(rna, "properties", ())
-            if getattr(prop, "is_runtime", False)
-        }
+        registered = kind.registered if kind is not None else set()
     names = [name for name in names if name not in registered]
     if not names:
         return
@@ -4174,41 +4214,39 @@ class _StateReader:
     def __init__(self, store):
         self.store = store
         self.gaps = _Gaps()
+        self.types = _Types()
 
     def entry(self, root, item, detail):
         rna = getattr(item, "bl_rna", None)
         owner = _text(getattr(rna, "identifier", ""), 256)
         values, relations, content = _Hasher(), _Hasher(), _Hasher()
-        walk = _Walk(f"{root}/{_text(getattr(item, 'name', ''), MAX_NAME)}", self.gaps)
+        walk = _Walk(f"{root}/{_text(getattr(item, 'name', ''), MAX_NAME)}", self.gaps, self.types)
         properties, pointers, collections, sections = {}, {}, {}, {}
         # Content-only roots never yield typed values or relations, so nothing typed is proposed.
         content_only = root in STATE_CONTENT_ROOTS
-        all_properties = list(rna.properties) if rna is not None else []
-        if rna is None:
+        kind = self.types.of(rna) if rna is not None else None
+        if kind is None:
             walk.gap("unreadable_struct")
-        if len(all_properties) > STATE_MAX_PROPERTIES:
-            walk.gap("property_count", "", len(all_properties))
-        for prop in all_properties[:STATE_MAX_PROPERTIES]:
-            identifier = str(getattr(prop, "identifier", ""))
-            if identifier in {"rna_type", "name"} or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
-                continue
-            if (owner, identifier) in SKIPPED_PROPERTIES:
+        elif kind.count > STATE_MAX_PROPERTIES:
+            walk.gap("property_count", "", kind.count)
+        for prop in kind.properties if kind is not None else ():
+            identifier = prop.identifier
+            if prop.skipped or identifier == "name":
                 continue
             if content_only and root == "texts" and identifier in TEXT_EDITOR_PROPERTIES:
                 continue
-            ptype = str(getattr(prop, "type", ""))
-            status = _property_status(prop)[0]
+            ptype, status = prop.ptype, prop.status
             if not content_only and _value_property(item, prop):
                 try:
                     raw = getattr(item, identifier)
-                    value = _serialize(raw, prop)
+                    value = _serialize(raw, prop.prop)
                     if ptype == "STRING" and value != str(raw or ""):
                         # A shortened string would let a change past the bound go unseen.
                         raise ValueError("string exceeds the typed value bound")
                 except Exception:
                     # Not a typed value, but still observed: its whole value goes to content.
                     section = _Hasher()
-                    walk.prop(section, item, prop, "", 0, top_level=False)
+                    walk.prop(section, item, kind, prop, "", 0, top_level=False)
                     content.add([identifier, section.hex()])
                     if detail:
                         sections[identifier] = section.hex()
@@ -4222,7 +4260,7 @@ class _StateReader:
             if root == "meshes" and identifier in MESH_GEOMETRY:
                 continue
             section = _Hasher()
-            if not content_only and ptype == "POINTER" and _targets_id(prop):
+            if not content_only and ptype == "POINTER" and prop.ids:
                 try:
                     target = getattr(item, identifier)
                 except Exception:
@@ -4232,10 +4270,10 @@ class _StateReader:
                     portable = None if target is None else _id_target(target)
                     relations.add([identifier, portable])
                     if detail:
-                        writable = status == "relation" and not bool(getattr(prop, "is_readonly", False)) and (owner, identifier) not in DOMAIN_SPECIFIC_POINTERS
+                        writable = status == "relation" and not prop.readonly and (owner, identifier) not in DOMAIN_SPECIFIC_POINTERS
                         pointers[identifier] = {"target": portable, "writable": writable}
                     continue
-            if not content_only and ptype == "COLLECTION" and _targets_id(prop):
+            if not content_only and ptype == "COLLECTION" and prop.ids:
                 try:
                     relation = getattr(item, identifier)
                     members = list(relation)
@@ -4249,13 +4287,13 @@ class _StateReader:
                         collections[identifier] = {"members": portable, "linkable": linkable}
                     continue
                 # Unreadable or oversized relations are read as content below, which names the gap.
-            walk.prop(section, item, prop, "", 0, top_level=True)
+            walk.prop(section, item, kind, prop, "", 0, top_level=True)
             digest = section.hex()
             content.add([identifier, digest])
             if detail:
                 sections[identifier] = digest
         custom = _Hasher()
-        _custom_properties(custom, item, rna, "", walk)
+        _custom_properties(custom, item, kind, "", walk)
         content.add(["custom_properties", custom.hex()])
         if detail:
             sections["custom_properties"] = custom.hex()

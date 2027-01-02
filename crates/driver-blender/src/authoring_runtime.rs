@@ -427,6 +427,19 @@ async fn survey(channel: &NativeSession<'_>) -> Result<NativeSnapshot> {
     )?)
 }
 
+/// Blender stops a survey itself after 15 seconds. With less time than that left, the request would
+/// end as a timeout of the whole session, and that closes a Blender whose change was made.
+const SURVEY_ROOM_MS: u64 = 18_000;
+
+/// The scene after a change, or nothing when it can't be read: the check then says UNKNOWN.
+async fn survey_after(channel: &NativeSession<'_>) -> Option<NativeSnapshot> {
+    let room = channel.deadline.timeout_ms(SURVEY_ROOM_MS);
+    if !room.is_ok_and(|room| room == SURVEY_ROOM_MS) {
+        return None;
+    }
+    survey(channel).await.ok()
+}
+
 fn page_member(kind: &str, value: &Value) -> Result<String> {
     let digest = composition::canonical_digest(value).map_err(common_error)?;
     Ok(format!("{kind}-{}", digest.as_str()))
@@ -1042,7 +1055,7 @@ pub(super) async fn execute(
                         .map_err(common_error)?;
                     let global_after = if matches!(plan.body.intent, AuthoringIntent::Create { .. })
                     {
-                        survey(channel).await.ok()
+                        survey_after(channel).await
                     } else {
                         None
                     };
@@ -1078,7 +1091,8 @@ pub(super) async fn execute(
                 Err(error) => {
                     // The failing operation may have changed native state before failing. Never
                     // refund, retry, claim rollback or leave it working in the background. The scene
-                    // can hold other unsaved work, so Blender first puts a copy of it aside.
+                    // can hold other unsaved work, so Blender first puts a copy of it aside. After a
+                    // cancellation the Host takes no more requests, and closing makes that copy.
                     if !channel.transport_timed_out.load(Ordering::Relaxed) {
                         let _ = channel
                             .request("driver.blender._session.keep", json!({}), 20)
@@ -1159,7 +1173,7 @@ pub(super) async fn execute(
                     record.prepared.plan.body.intent,
                     AuthoringIntent::Create { .. }
                 ) {
-                    survey(channel).await.ok()
+                    survey_after(channel).await
                 } else {
                     None
                 }
