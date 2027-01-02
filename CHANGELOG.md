@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 1.1.0 — 2026-12-28
+## 1.1.0 — 2027-01-04
 
 ### Fixes for lost work
 
