@@ -217,7 +217,7 @@ try:
     link(ink, "ShaderNodeEmission", "Emission", "ShaderNodeMixShader", 1)
     link(ink, "ShaderNodeBsdfTransparent", "BSDF", "ShaderNodeMixShader", 2)
     link(ink, "ShaderNodeMixShader", "Shader", "ShaderNodeOutputMaterial", "Surface")
-    given = call("mesh.materials.set", mesh_ref=inner(find("objects", "Body"), "data"), material_refs=[find("materials", name) for name in ("Toon", "Ink")])
+    given = call("mesh.materials.set", mesh_ref=inner(find("objects", "Body"), "data"), material_refs=[find("materials", name) for name in ("Toon", "Ink")], allow_shared=False)
     assert given["materials"] == ["Toon", "Ink"], given
     call("modifier.add", object_ref=find("objects", "Body"), name="Outline", type="SOLIDIFY")
     put(lambda: inner(find("objects", "Body"), "modifiers", "Outline"), thickness=-0.07, offset=-1.0, use_flip_normals=True, material_offset=1, use_rim=False)

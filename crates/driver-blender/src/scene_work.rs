@@ -1,6 +1,6 @@
 //! Commands on whole models and whole movements. Those that can take long run one step at a time,
 //! so that they report how far they are and stop in between; see `jobs.py`.
-use super::{MAX_COMMAND_MS, semantic_descriptor, semantic_ref_schema};
+use super::{MAX_COMMAND_MS, allow_shared_schema, semantic_descriptor, semantic_ref_schema};
 use async_trait::async_trait;
 use semwright_driver_sdk::{Capability, DriverExecutionContext, artifact_output_tag};
 use semwright_types::{Error, ErrorCode, Idempotency, JobProgress, Result, Risk};
@@ -181,7 +181,7 @@ fn array_path() -> Value {
 }
 
 fn inline_values(shape: &str) -> Value {
-    json!({"type":"array","minItems":1,"maxItems":50_000,"description":format!("The numbers themselves, when they are few: {shape}")})
+    json!({"type":"array","minItems":1,"maxItems":50_000,"description":format!("The numbers themselves, when they are few: {shape}. The whole call takes up to 256 KiB, which long numbers fill well before 50,000")})
 }
 
 /// Exactly one of `path` and `values`.
@@ -272,7 +272,7 @@ fn models() -> Vec<Row> {
         .collect();
     vec![Row {
         name: "driver.blender.model.import",
-        description: "Bring a whole model or a recorded movement from a .glb, .fbx, .obj, .ply, .stl or .bvh of the workspace into a new collection: meshes, materials, skeletons with their weights, shape keys and Actions. Says what came, its size in meters with Z up, and the references to work on it. Pictures outside the file are not read",
+        description: "Bring a whole model or a recorded movement from a .glb, .fbx, .obj, .ply, .stl or .bvh of the workspace into a new collection: meshes, materials, skeletons with their weights, shape keys and Actions. Says what came, its size in meters with Z up, and the references to work on it. Pictures and materials outside the file, such as the .mtl of an .obj, are left out",
         input: object(
             json!({
                 "path":text(4096),
@@ -290,7 +290,8 @@ fn models() -> Vec<Row> {
                 "counts":object(Value::Object(counted), &counts),
                 "bounds":{"anyOf":[{"type":"null"},object(json!({"min":vector(),"max":vector()}), &["min","max"])]},
                 "path":text(4096),"format":{"enum":["glb","fbx","obj","ply","stl","bvh"]},"bytes":count(),
-                "sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"dropped_textures":count()
+                "sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"dropped_textures":count(),
+                "dropped_material_files":{"type":"integer","minimum":0,"description":"How many .mtl files an .obj asks for. They are not read, so its materials come with their names only"}
             }),
             &[
                 "collection",
@@ -305,6 +306,7 @@ fn models() -> Vec<Row> {
                 "bytes",
                 "sha256",
                 "dropped_textures",
+                "dropped_material_files",
             ],
         ),
         risk: Risk::MutatingReversible,
@@ -387,7 +389,8 @@ fn skeletons() -> Vec<Row> {
             input: object(
                 json!({
                     "armature_ref":semantic_ref_schema(),"mesh_refs":refs(),
-                    "method":{"enum":["AUTOMATIC","ENVELOPE","KEEP_WEIGHTS"],"description":"AUTOMATIC when left out. KEEP_WEIGHTS uses the vertex groups with the names of the bones"}
+                    "method":{"enum":["AUTOMATIC","ENVELOPE","KEEP_WEIGHTS"],"description":"AUTOMATIC when left out. KEEP_WEIGHTS uses the vertex groups with the names of the bones"},
+                    "allow_shared":allow_shared_schema()
                 }),
                 &["armature_ref", "mesh_refs"],
             ),
@@ -410,7 +413,8 @@ fn arrays() -> Vec<Row> {
                     "mesh_ref":semantic_ref_schema(),"name":text(67),
                     "data_type":{"enum":["FLOAT","INT","INT8","BOOLEAN","FLOAT2","FLOAT_VECTOR","FLOAT_COLOR","BYTE_COLOR","QUATERNION","INT32_2D"],"description":"Needed for a new attribute"},
                     "domain":{"enum":["POINT","EDGE","FACE","CORNER"],"description":"Needed for a new attribute"},
-                    "path":array_path(),"values":inline_values("one row for each element")
+                    "path":array_path(),"values":inline_values("one row for each element"),
+                    "allow_shared":allow_shared_schema()
                 }),
                 &["mesh_ref", "name"],
             )),
@@ -427,7 +431,7 @@ fn arrays() -> Vec<Row> {
             name: "driver.blender.mesh.materials.set",
             description: "Give a mesh its materials, one for each slot, in order. Each face chooses a slot by its number, from 0, in the attribute material_index of domain FACE",
             input: object(
-                json!({"mesh_ref":semantic_ref_schema(),"material_refs":{"type":"array","minItems":1,"maxItems":64,"items":semantic_ref_schema()}}),
+                json!({"mesh_ref":semantic_ref_schema(),"material_refs":{"type":"array","minItems":1,"maxItems":64,"items":semantic_ref_schema()},"allow_shared":allow_shared_schema()}),
                 &["mesh_ref", "material_refs"],
             ),
             output: changed(
@@ -446,7 +450,8 @@ fn arrays() -> Vec<Row> {
                 json!({
                     "object_ref":semantic_ref_schema(),"groups":names(1024),
                     "path":array_path(),"values":inline_values("one row for each vertex with one weight for each group"),
-                    "normalize":{"type":"boolean","description":"Make the weights of each vertex add up to 1"}
+                    "normalize":{"type":"boolean","description":"Make the weights of each vertex add up to 1"},
+                    "allow_shared":allow_shared_schema()
                 }),
                 &["object_ref", "groups"],
             )),
@@ -473,7 +478,8 @@ fn arrays() -> Vec<Row> {
                 json!({
                     "object_ref":semantic_ref_schema(),"names":names(512),
                     "path":array_path(),"values":inline_values("for each shape key, one [x, y, z] for each vertex"),
-                    "mode":{"enum":["OFFSETS","POSITIONS"],"description":"How far each vertex moves from the Basis, or where it is. OFFSETS when left out"}
+                    "mode":{"enum":["OFFSETS","POSITIONS"],"description":"How far each vertex moves from the Basis, or where it is. OFFSETS when left out"},
+                    "allow_shared":allow_shared_schema()
                 }),
                 &["object_ref", "names"],
             )),
@@ -537,7 +543,8 @@ fn movements() -> Vec<Row> {
                     ],"description":"The frame of each row, or where the first is and how far apart they are"},
                     "path":array_path(),"values":inline_values("one row for each frame, with the numbers of the channels one after the other"),
                     "interpolation":{"enum":["CONSTANT","LINEAR","BEZIER"],"description":"LINEAR when left out"},
-                    "keep_outside":{"type":"boolean","description":"Keep the keys that the channels have before and after these frames"}
+                    "keep_outside":{"type":"boolean","description":"Keep the keys that the channels have before and after these frames, and what else their curves are, such as a loop. Without it only the new keys remain"},
+                    "allow_shared":allow_shared_schema()
                 }),
                 &["object_ref", "action", "channels", "frames"],
             )),

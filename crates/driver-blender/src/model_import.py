@@ -1,7 +1,9 @@
 """Bring a whole model or a recorded movement into the open document from one workspace file.
 
 The importers that come with Blender do the reading. They get a private copy of the file, alone in
-its folder, so a file cannot make Blender open another one. What is too large is refused before it is
+its folder. A GLB or an .obj cannot make Blender open another file: one is refused, the other loses the
+lines that ask for it. An .fbx can name a picture by its path; the sandbox decides what Blender can
+open, and no such picture stays in the document. What is too large is refused before it is
 read where the format says so, and right after where it does not. An import that fails leaves nothing.
 """
 import hashlib
@@ -9,6 +11,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -29,6 +32,9 @@ MAX_IMAGES = 256
 MAX_PIXEL_BYTES = 2 * 1024 * 1024 * 1024
 LISTED = 128
 FORMATS = {".glb", ".fbx", ".obj", ".ply", ".stl", ".bvh"}
+# A line of an .obj that asks for a file with materials. Blender skips spaces before it, and a backslash
+# at the end of a line joins it to the next one.
+MATERIAL_FILE = re.compile(rb"^[\x00-\x09\x0b-\x20\\]*mtllib", re.MULTILINE)
 
 
 def _too_large(what):
@@ -87,7 +93,12 @@ def check_glb(data):
                 vertices += 0 if position is None else counts[position]
         if vertices > MAX_VERTICES:
             raise _too_large("vertices")
-        if len(document.get("nodes", ())) > MAX_NODES:
+        parts = 0
+        for node in document.get("nodes", ()):
+            # Blender makes an Object of each instance.
+            instances = node.get("extensions", {}).get("EXT_mesh_gpu_instancing", {}).get("attributes", {})
+            parts += 1 + max((counts[item] for item in instances.values()), default=0)
+        if parts > MAX_NODES:
             raise _too_large("parts")
         images = document.get("images", ())
         if len(images) > MAX_IMAGES:
@@ -142,7 +153,19 @@ class ModelImport:
         if kind == ".glb":
             with open(target, "rb") as stream:
                 check_glb(stream.read())
-        return target, kind, digest.hexdigest(), copied
+        left_out = self._without_material_files(target) if kind == ".obj" else 0
+        return target, kind, digest.hexdigest(), copied, left_out
+
+    @staticmethod
+    def _without_material_files(target):
+        """Turn the lines that ask for a file with materials into comments. How many there were."""
+        with open(target, "r+b") as stream:
+            text, count = MATERIAL_FILE.subn(b"#", stream.read())
+            if count:
+                stream.seek(0)
+                stream.write(text)
+                stream.truncate()
+        return count
 
     def _read(self, path, kind, scale):
         ops = self.bpy.ops
@@ -178,12 +201,17 @@ class ModelImport:
         """Remove the pictures that are not inside the file, and check those that are."""
         dropped = 0
         for image in [item for item in new if isinstance(item, self.bpy.types.Image)]:
-            if image.packed_file is None and image.source == "FILE":
+            packed = [item.packed_file for item in image.packed_files if item.packed_file is not None]
+            # A movie, a numbered sequence and a picture in tiles have sources of their own, and one
+            # that is packed in part still reads the rest.
+            whole = len(packed) >= (len(image.tiles) if image.source == "TILED" else 1)
+            if not whole and (image.filepath_raw or image.source not in {"GENERATED", "VIEWER"}):
                 new.discard(image)
                 self.bpy.data.images.remove(image)
                 dropped += 1
-            elif image.packed_file is not None:
-                _check_picture(image.packed_file.data)
+                continue
+            for item in packed:
+                _check_picture(item.data)
         return dropped
 
     def _gather(self, new, name):
@@ -226,7 +254,7 @@ class ModelImport:
         os.mkdir(folder)
         before, done = self._held(), False
         try:
-            source, kind, digest, size = self._copy(path, folder)
+            source, kind, digest, size, left_out = self._copy(path, folder)
             if kind == ".glb" and float(scale) != 1.0:
                 raise SemanticError("InvalidArgument", "A GLB is always in meters; scale applies to the other formats")
             yield 1, 3
@@ -254,6 +282,7 @@ class ModelImport:
             result = self._describe(new, holder, objects)
             result.update({
                 "path": path, "format": kind[1:], "bytes": size, "sha256": digest, "dropped_textures": dropped,
+                "dropped_material_files": left_out,
             })
             done = True
         finally:

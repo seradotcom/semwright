@@ -58,8 +58,8 @@ film = Film(bpy, commands)
 SCENE_COMMANDS = {
     "driver.blender.armature.build": (animation.armature_build, {"name", "bones"}, {"collection"}),
     "driver.blender.armature.describe": (animation.armature_describe, {"armature_ref"}, {"offset", "limit"}),
-    "driver.blender.mesh.attribute.write": (bulk.attribute_write, {"mesh_ref", "name"}, {"data_type", "domain", "path", "values"}),
-    "driver.blender.mesh.materials.set": (bulk.materials_set, {"mesh_ref", "material_refs"}, set()),
+    "driver.blender.mesh.attribute.write": (bulk.attribute_write, {"mesh_ref", "name"}, {"data_type", "domain", "path", "values", "allow_shared"}),
+    "driver.blender.mesh.materials.set": (bulk.materials_set, {"mesh_ref", "material_refs"}, {"allow_shared"}),
     "driver.blender.mesh.array.read": (bulk.read, {"object_ref", "kind", "path"}, {"names"}),
     "driver.blender.simulation.clear": (animation.simulation_clear, {"object_refs"}, set()),
     "driver.blender.render.video": (film.video, {"folder", "path", "frame_start", "frame_end", "fps"}, {"step", "name", "quality", "audio"}),
@@ -67,10 +67,10 @@ SCENE_COMMANDS = {
 # The same for those that take long and run one step at a time; see jobs.py.
 STEPPED_COMMANDS = {
     "driver.blender.model.import": (models.import_model, {"path", "collection"}, {"scale"}),
-    "driver.blender.armature.bind": (animation.armature_bind, {"armature_ref", "mesh_refs"}, {"method"}),
-    "driver.blender.vertex_group.weights.write": (bulk.weights_write, {"object_ref", "groups"}, {"path", "values", "normalize"}),
-    "driver.blender.shape_key.write": (bulk.shape_keys_write, {"object_ref", "names"}, {"path", "values", "mode"}),
-    "driver.blender.animation.write": (animation.write, {"object_ref", "action", "channels", "frames"}, {"path", "values", "interpolation", "keep_outside"}),
+    "driver.blender.armature.bind": (animation.armature_bind, {"armature_ref", "mesh_refs"}, {"method", "allow_shared"}),
+    "driver.blender.vertex_group.weights.write": (bulk.weights_write, {"object_ref", "groups"}, {"path", "values", "normalize", "allow_shared"}),
+    "driver.blender.shape_key.write": (bulk.shape_keys_write, {"object_ref", "names"}, {"path", "values", "mode", "allow_shared"}),
+    "driver.blender.animation.write": (animation.write, {"object_ref", "action", "channels", "frames"}, {"path", "values", "interpolation", "keep_outside", "allow_shared"}),
     "driver.blender.animation.bake": (animation.bake, {"object_ref", "action", "frame_start", "frame_end"}, {"step", "bones", "constraints"}),
     "driver.blender.animation.retarget": (animation.retarget, {"source_ref", "target_ref", "bones", "action", "frame_start", "frame_end"}, {"step", "root", "scale", "match_rest"}),
     "driver.blender.animation.measure": (animation.measure, {"frame_start", "frame_end"}, {"step", "bones", "pairs", "floor"}),

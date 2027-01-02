@@ -116,6 +116,52 @@ assert plain.parent is None and not plain.modifiers and near(plain.matrix_world.
 bound = done(moves.armature_bind(ref("Rig"), [ref("Plain")], "KEEP_WEIGHTS"))
 assert bound["meshes"][0]["without_weight"] == len(plain.data.vertices) and len(bound["meshes"][0]["examples"]) == 16
 
+
+
+# What a mesh follows and its own place come back when a bind is stopped, and stay when it is not.
+def placed(item):
+    return {
+        "parent": (item.parent and item.parent.name, item.parent_type, item.parent_bone),
+        "inverse": [value for row in item.matrix_parent_inverse for value in row],
+        **{key: list(getattr(item, key)) for key in ("location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale")},
+        "mode": item.rotation_mode, "groups": [group.name for group in item.vertex_groups], "active": item.vertex_groups.active_index,
+        "modifiers": [modifier.type for modifier in item.modifiers],
+    }
+
+
+def world(item):
+    bpy.context.view_layer.update()
+    return [value for row in item.matrix_world for value in row]
+
+
+shear = Matrix(((1, 0.6, 0, 0.2), (0, 1, 0, 0), (0, 0, 2, 0.1), (0, 0, 0, 1)))
+for method in ("AUTOMATIC", "ENVELOPE", "KEEP_WEIGHTS"):
+    for hangs in ("BONE", "OBJECT", None):
+        hung = tube("Hung")
+        hung.vertex_groups.new(name="first")
+        hung.vertex_groups.new(name="second")
+        hung.vertex_groups.active_index = 1
+        if hangs:
+            hung.parent, hung.parent_type = bpy.data.objects["Rig"], hangs
+            hung.parent_bone = 'up"per' if hangs == "BONE" else ""
+            hung.matrix_parent_inverse = shear
+        # A whole turn and a scale below zero do not survive a way through the world matrix.
+        hung.location, hung.rotation_euler, hung.scale = (0.1, 0.2, 0.3), (7.0, 0, 0.5), (1, -1, 1.5)
+        was, stood = placed(hung), world(hung)
+        half = moves.armature_bind(ref("Rig"), [ref("Hung")], method)
+        next(half)
+        assert hung.modifiers and hung.parent_type == "OBJECT"
+        half.close()
+        assert placed(hung) == was, (method, hangs, was, placed(hung))
+        assert near(world(hung), stood), (method, hangs)
+        done(moves.armature_bind(ref("Rig"), [ref("Hung")], method))
+        now = placed(hung)
+        assert now["parent"] == ("Rig", "OBJECT", "") and [one.type for one in hung.modifiers] == ["ARMATURE"], now
+        assert all(now[key] == was[key] for key in ("location", "rotation_euler", "scale")), (method, hangs, now)
+        assert near(world(hung), stood, 1e-3), (method, hangs, stood, world(hung))
+        bpy.data.meshes.remove(hung.data)
+        store.changed()
+
 # --- Weights, shape keys and attributes, all at once -----------------------------------------------
 count = len(body.data.vertices)
 height = numpy.array([vertex.co.z for vertex in body.data.vertices])
@@ -198,6 +244,63 @@ half.close()
 assert curve() == earlier, "a stopped command keeps its keys"
 done(moves.write(ref("Rig"), "Bow", [{"property": "location"}], [10, 20], values=[[0, 0, 5]] * 2, keep_outside=True))
 assert len(curve()) == 9 + 2 + 41 and (10.0, 5.0) in curve() and (61.0, 0.6) in curve(), curve()
+
+
+
+# A curve is more than its keys: a loop, what comes after the last key, how each key eases.
+def curves(action):
+    fields = [prop.identifier for prop in bpy.types.Keyframe.bl_rna.properties if prop.identifier != "rna_type"]
+    plain = lambda value: round(value, 4) if isinstance(value, float) else value if isinstance(value, (str, bool, int)) else [round(v, 4) for v in value]  # noqa: E731
+    return {
+        (slot.identifier, one.data_path, one.array_index): {
+            "extrapolation": one.extrapolation, "mute": one.mute, "lock": one.lock, "group": one.group and one.group.name,
+            "color": (one.color_mode, [round(value, 4) for value in one.color]), "smoothing": one.auto_smoothing,
+            "modifiers": [(mod.type, getattr(mod, "mode_after", None), getattr(mod, "cycles_after", None), mod.mute) for mod in one.modifiers],
+            "keys": [{field: plain(getattr(key, field)) for field in fields} for key in one.keyframe_points],
+        }
+        for slot in action.slots for bag in [action.layers[0].strips[0].channelbag(slot)] if bag for one in bag.fcurves
+    }
+
+
+looped = bpy.data.objects.new("Looped", bpy.data.lights.new("Looped", "POINT"))
+scene.collection.objects.link(looped)
+done(moves.write(ref("Looped"), "Loop", [{"property": "location"}], [1, 5, 9, 13], values=[[0, 0, 0], [1, 0, 2], [2, 0, 1], [0, 0, 0]]))
+loop = looped.animation_data.action
+bag = loop.layers[0].strips[0].channelbags[0]
+across = bag.fcurves.find("location", index=0)
+cycle = across.modifiers.new("CYCLES")
+cycle.mode_after, cycle.cycles_after = "REPEAT_OFFSET", 7
+across.extrapolation, across.lock, across.color_mode, across.color = "LINEAR", True, "CUSTOM", (0.1, 0.2, 0.3)
+across.group = bag.groups.new("Steps")
+bag.fcurves.find("location", index=1).mute = True
+for key in across.keyframe_points:
+    key.interpolation, key.easing, key.type = "ELASTIC", "EASE_IN_OUT", "EXTREME"
+    key.amplitude, key.period, key.back = 0.5, 3.0, 1.2
+    key.handle_left_type = key.handle_right_type = "FREE"
+    key.handle_left, key.handle_right = (key.co.x - 0.7, key.co.y - 0.3), (key.co.x + 1.1, key.co.y + 0.4)
+across.update()
+whole, slots, groups = curves(loop), [slot.identifier for slot in loop.slots], [group.name for group in bag.groups]
+for keep in (False, True):
+    # The light would get a slot of its own in the same Action.
+    half = moves.write(ref("Looped"), "Loop", [{"property": "location"}, {"property": "scale"}, {"data": True, "property": "energy"}], [4, 6],
+                       values=[[5, 5, 5, 1, 1, 1, 9]] * 2, keep_outside=keep)
+    next(half)
+    next(half)
+    assert len(across.keyframe_points) == (5 if keep else 2)
+    half.close()
+    assert curves(loop) == whole, (keep, curves(loop), whole)
+    assert [slot.identifier for slot in loop.slots] == slots and [group.name for group in bag.groups] == groups
+    assert looped.data.animation_data is None and looped.animation_data.action == loop
+done(moves.write(ref("Looped"), "Loop", [{"property": "location"}], [4, 6], values=[[5, 5, 5]] * 2, keep_outside=True))
+now = curves(loop)
+for place, old in whole.items():
+    assert {**now[place], "keys": None} == {**old, "keys": None}, (place, now[place])
+first = (loop.slots[0].identifier, "location", 0)
+outside = [key for key in now[first]["keys"] if key["co"][0] not in (4, 6)]
+assert outside == [key for key in whole[first]["keys"] if key["co"][0] != 5], outside
+assert len(now[first]["keys"]) == 5
+done(moves.write(ref("Looped"), "Loop", [{"property": "location"}], [1, 2], values=[[0, 0, 0]] * 2))
+assert all(not one["modifiers"] and one["extrapolation"] == "CONSTANT" and not one["mute"] and len(one["keys"]) == 2 for one in curves(loop).values())
 
 # Shape keys, a lens, its focus and the strength of a constraint are channels too.
 done(moves.write(ref("Body"), "Talk", [{"shape_key": "smile"}, {"shape_key": "blink"}], {"start": 1, "step": 10}, values=[[0, 1], [1, 0]]))
@@ -482,6 +585,8 @@ bomb = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 60000, 600
 for name, document, binary, code in (
     ("outside", {"buffers": [{"byteLength": 4, "uri": "other.bin"}]}, b"", "Unsupported"),
     ("picture", {"images": [{"uri": "/etc/passwd"}]}, b"", "Unsupported"),
+    ("crowd", {"nodes": [{"mesh": 0, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": 0}}}}],
+               "accessors": [{"count": 20_000, "componentType": 5126, "type": "VEC3"}]}, b"", "ResourceExhausted"),
     ("large", {"accessors": [{"count": 10**9, "componentType": 5126, "type": "SCALAR"}]}, b"", "ResourceExhausted"),
     ("bomb", {"images": [{"bufferView": 0, "mimeType": "image/png"}], "bufferViews": [{"buffer": 0, "byteLength": len(bomb)}],
               "buffers": [{"byteLength": len(bomb)}]}, bomb, "ResourceExhausted"),
@@ -510,6 +615,53 @@ for name, vertices in (("box.obj", 4), ("box.ply", 3), ("box.stl", 3)):
     assert came["counts"]["vertices"] == vertices and len(bpy.data.images) == images, (name, came)
     size = [b - a for a, b in zip(came["bounds"]["min"], came["bounds"]["max"])]
     assert abs(max(size) - 2) < 1e-3, (name, came["bounds"])
+# The library an .obj names is not read, wherever it is, and the answer counts it.
+(private / "outside.mtl").write_text("newmtl Red\nKd 1 0 0\nmap_Kd outside.png\n")
+square = "o Box\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nusemtl Red\nf 1 2 3 4\n"
+for at, (line, files_asked) in enumerate((
+    ("mtllib ../outside.mtl\n", 1), (" \t mtllib ../outside.mtl\r\n", 1), ("\\\n mtllib \\\n ../outside.mtl\n", 1),
+    (f"mtllib {(private / 'outside.mtl').as_posix()}\nmtllib box.mtl\n", 2), ("# mtllib ../outside.mtl\n", 0),
+)):
+    (workspace / f"asks{at}.obj").write_text(line + square, newline="")
+    came = done(models.import_model(f"asks{at}.obj", f"Asks {at}"))
+    assert came["dropped_material_files"] == files_asked and came["counts"]["vertices"] == 4, (line, came)
+    shown = bpy.data.objects[came["objects"][0]["name"]].data.materials
+    assert all(tuple(round(v, 2) for v in material.diffuse_color[:3]) != (1, 0, 0) for material in shown if material), line
+    assert came["counts"]["images"] == 0, came
+(private / "outside.mtl").unlink()
+assert done(models.import_model("box.stl", "No library"))["dropped_material_files"] == 0
+
+# No picture keeps a path to a file outside, whatever kind it is. One made or packed inside stays.
+(workspace / "tiles").mkdir()
+for tile in (1001, 1002):
+    png(workspace / "tiles" / f"skin.{tile}.png", (9, 9, 9), 4)
+pictures = []
+for source, file in (("FILE", "skin.png"), ("MOVIE", "clip.mp4"), ("SEQUENCE", "shot_0001.png"), ("TILED", "tiles/skin.<UDIM>.png")):
+    image = bpy.data.images.new(f"Outside {source}", 4, 4)
+    image.source, image.filepath_raw = source, str(workspace / file)
+    pictures.append(image)
+packed = bpy.data.images.load(str(workspace / "skin.png"))
+packed.pack()
+drawn = bpy.data.images.new("Drawn", 4, 4)
+new = {*pictures, packed, drawn}
+assert models._drop_outside_pictures(new) == 4 and new == {packed, drawn}, new
+assert not [image.name for image in bpy.data.images if image.name.startswith("Outside")]
+# The same through a file: an .fbx that names its picture in tiles by its path.
+bpy.data.images.remove(drawn)
+tiled = bpy.data.images.load(str(workspace / "tiles" / "skin.1001.png"))
+tiled.source, tiled.filepath = "TILED", str(workspace / "tiles" / "skin.<UDIM>.png")
+painted = bpy.data.materials["Skin"].node_tree.nodes
+kept_image = next(node for node in painted if node.type == "TEX_IMAGE").image
+next(node for node in painted if node.type == "TEX_IMAGE").image = tiled
+bpy.ops.object.select_all(action="DESELECT")
+bpy.data.objects["Body"].select_set(True)
+bpy.ops.export_scene.fbx(filepath=str(workspace / "tiled.fbx"), use_selection=True, path_mode="ABSOLUTE")
+next(node for node in painted if node.type == "TEX_IMAGE").image = kept_image
+bpy.data.images.remove(tiled)
+known = set(bpy.data.images)
+came = done(models.import_model("tiled.fbx", "Tiled"))
+assert came["dropped_textures"] == 1 and set(bpy.data.images) == known, (came, set(bpy.data.images) - known)
+
 walked = done(models.import_model("walk.bvh", "Walk", 0.1))
 assert walked["counts"]["bones"] == 2 and walked["actions"][0]["frame_end"] == 3, walked
 bpy.ops.object.select_all(action="DESELECT")

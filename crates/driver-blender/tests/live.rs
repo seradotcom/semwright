@@ -3792,13 +3792,18 @@ async fn whole_models_and_movements(
     assert_eq!(run("render.video", video).await["pictures"], 3);
     assert!(std::fs::metadata(workspace.join("film.mp4")).unwrap().len() > 100);
 
-    // A long command stops when it is cancelled, leaves nothing and keeps Blender open.
-    let long = json!({"object_ref":object("Rig").await,"action":"Too long","frame_start":1,"frame_end":20000});
+    // A long command stops when it is cancelled, leaves nothing and keeps Blender open. It has enough
+    // bones to go on for several steps after the moment in which it is cancelled, on any machine.
+    let bones: Vec<Value> = (0..64)
+        .map(|at| json!({"name":format!("Bone {at}"),"head":[at,0,0],"tail":[at,0,1]}))
+        .collect();
+    run("armature.build", json!({"name":"Many","bones":bones})).await;
+    let long = json!({"object_ref":object("Many").await,"action":"Too long","frame_start":1,"frame_end":20000});
     let cancellation = CancellationToken::new();
     let (ended, ()) = tokio::join!(
         run_until("animation.bake", long, cancellation.clone()),
         async {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             cancellation.cancel();
         }
     );

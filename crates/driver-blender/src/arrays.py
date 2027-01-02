@@ -10,7 +10,7 @@ import stat
 import numpy
 
 from .semantic import (
-    CURVE_ATTRIBUTE_LIMITS, GEOMETRY_STRUCTURE_ATTRIBUTES, MAX_NAME, SemanticError, _finite, _require_local, _text,
+    CURVE_ATTRIBUTE_LIMITS, GEOMETRY_STRUCTURE_ATTRIBUTES, MAX_NAME, SemanticError, _finite, _require_local, _text, require_own_data,
 )
 
 MAX_NUMBERS = 64_000_000
@@ -167,20 +167,22 @@ class BulkMesh:
         self.semantic = semantic
         self.files = files
 
-    def _mesh_object(self, reference, write=True):
+    def _mesh_object(self, reference, write=True, allow_shared=False):
         root, name, path, item = self.semantic._require_object(reference)
         if path or item.type != "MESH":
             raise SemanticError("InvalidArgument", "This needs a mesh Object")
         if write:
             _require_local(self.semantic, reference, object_data=True)
+            require_own_data(self.semantic, item.data, allow_shared)
             if item.mode != "OBJECT":
                 raise SemanticError("Conflict", "The Object is being edited")
         return root, name, item
 
-    def attribute_write(self, mesh_ref, name, data_type=None, domain=None, path=None, values=None):
+    def attribute_write(self, mesh_ref, name, data_type=None, domain=None, path=None, values=None, allow_shared=False):
         semantic = self.semantic
         root, mesh_name, inner, mesh = semantic._require_mesh(mesh_ref)
         _require_local(semantic, mesh_ref)
+        require_own_data(semantic, mesh, allow_shared)
         require_name(name, "Attribute", 67)
         if name.startswith(".") or name in GEOMETRY_STRUCTURE_ATTRIBUTES or name in CURVE_ATTRIBUTE_LIMITS:
             raise SemanticError("PolicyDenied", "This attribute holds the mesh together and is not written directly")
@@ -225,11 +227,12 @@ class BulkMesh:
             "changed": True, "generation": semantic.generation,
         }
 
-    def materials_set(self, mesh_ref, material_refs):
+    def materials_set(self, mesh_ref, material_refs, allow_shared=False):
         """Which material each slot has. Faces choose their slot in the attribute `material_index`."""
         bpy, semantic = self.bpy, self.semantic
         root, name, inner, mesh = semantic._require_mesh(mesh_ref)
         _require_local(semantic, mesh_ref)
+        require_own_data(semantic, mesh, allow_shared)
         if not isinstance(material_refs, list) or not 1 <= len(material_refs) <= 64:
             raise SemanticError("InvalidArgument", "Name between 1 and 64 materials")
         materials = []
@@ -254,10 +257,10 @@ class BulkMesh:
             "changed": True, "generation": semantic.generation,
         }
 
-    def weights_write(self, object_ref, groups, path=None, values=None, normalize=False):
+    def weights_write(self, object_ref, groups, path=None, values=None, normalize=False, allow_shared=False):
         """Generator; see jobs.py. One step for each group."""
         semantic = self.semantic
-        root, name, item = self._mesh_object(object_ref)
+        root, name, item = self._mesh_object(object_ref, allow_shared=allow_shared)
         groups = require_names(groups, "Vertex-group", MAX_GROUPS)
         count = len(item.data.vertices)
         array = shaped(self.files.load(path, values), (count, len(groups)), "Weights")
@@ -312,10 +315,10 @@ class BulkMesh:
         for start, end in zip(starts, [*starts[1:], len(order)]):
             group.add(order[start:end].tolist(), float(sorted_weights[start]), "REPLACE")
 
-    def shape_keys_write(self, object_ref, names, path=None, values=None, mode="OFFSETS"):
+    def shape_keys_write(self, object_ref, names, path=None, values=None, mode="OFFSETS", allow_shared=False):
         """Generator; see jobs.py. One step for each shape key."""
         semantic = self.semantic
-        root, name, item = self._mesh_object(object_ref)
+        root, name, item = self._mesh_object(object_ref, allow_shared=allow_shared)
         names = require_names(names, "Shape-key", MAX_KEYS)
         if mode not in {"OFFSETS", "POSITIONS"}:
             raise SemanticError("InvalidArgument", "mode must be OFFSETS or POSITIONS")

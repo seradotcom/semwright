@@ -17,6 +17,7 @@ NAMED_COLLECTIONS = 4
 
 # Commands that add new data, write a file or replace the open document. They change nothing that
 # another task made; what they name is only read, except the collection a new Object goes into.
+# `armature.build` gives that one by its name; see CREATES_IN.
 CREATES = {
     "driver.blender.object.create": (),
     "driver.blender.collection.create": (),
@@ -37,6 +38,9 @@ CREATES = {
     "driver.blender.armature.build": (),
     "driver.blender.mesh.array.read": (),
 }
+
+# Commands that create an Object in a collection given by its name, and the argument with that name.
+CREATES_IN = {"driver.blender.armature.build": "collection"}
 
 # Curated commands name their target instead of passing a reference.
 NAMED_TARGETS = {
@@ -217,6 +221,12 @@ class Parts:
         if command in CREATES:
             for key in CREATES[command]:
                 owners += [_write_owner(self.semantic, item)[0] for item in _references(args.get(key))]
+            name = args.get(CREATES_IN.get(command))
+            if name is not None:
+                holder = bpy.data.collections.get((name, None)) if isinstance(name, str) else None
+                if holder is None:
+                    raise SemanticError("NotFound", "Collection does not exist")
+                owners.append(holder)
             if command == "driver.blender.object.create" and args.get("primitive") != "empty":
                 # Blender puts a new mesh into the collection that was active when the file was saved.
                 active = bpy.context.collection

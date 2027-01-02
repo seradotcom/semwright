@@ -4,13 +4,14 @@ Every command that plays the scene puts the frame back where it was. Commands th
 it in an Action of its own, so what an Object did before stays in the document.
 """
 import math
+from functools import partial
 
 import numpy
 from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 
 from .arrays import numbers, require_name, shaped, weights_of
-from .semantic import MAX_ARRAY, MAX_NAME, SemanticError, _finite, _property_status, _require_local, _text
+from .semantic import MAX_ARRAY, MAX_NAME, SemanticError, _finite, _property_status, _require_local, _text, require_own_data
 
 MAX_BONES = 1024
 MAX_FRAMES = 20_000
@@ -21,6 +22,16 @@ MAX_MEASURED = 64
 MAX_SERIES = 9_000
 MAX_MEASURED_VERTICES = 250_000
 ROTATIONS = {"rotation_quaternion", "rotation_euler", "rotation_axis_angle"}
+# Everything a key holds, in the order in which Blender takes it: the kind of a handle before its place.
+KEY_FIELDS = (
+    ("handle_left_type", 1, numpy.int32), ("handle_right_type", 1, numpy.int32), ("interpolation", 1, numpy.int32),
+    ("easing", 1, numpy.int32), ("type", 1, numpy.int32), ("amplitude", 1, numpy.float32), ("back", 1, numpy.float32),
+    ("period", 1, numpy.float32), ("select_control_point", 1, numpy.bool_), ("select_left_handle", 1, numpy.bool_),
+    ("select_right_handle", 1, numpy.bool_), ("co", 2, numpy.float32), ("handle_left", 2, numpy.float32),
+    ("handle_right", 2, numpy.float32),
+)
+# What places an Object, apart from what it follows.
+PLACE = ("location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale")
 
 
 def frame_range(start, end, step=1, maximum=MAX_FRAMES):
@@ -154,7 +165,7 @@ class Animation:
             } for bone in page],
         }
 
-    def armature_bind(self, armature_ref, mesh_refs, method="AUTOMATIC"):
+    def armature_bind(self, armature_ref, mesh_refs, method="AUTOMATIC", allow_shared=False):
         """Generator; see jobs.py. One step for each mesh."""
         bpy, semantic = self.bpy, self.semantic
         _root, _name, rig = self._armature(armature_ref)
@@ -177,6 +188,8 @@ class Animation:
                 raise SemanticError("Conflict", "A mesh already follows another Object")
             if method != "KEEP_WEIGHTS" and any(item.vertex_groups.get(bone) for bone in deforming):
                 raise SemanticError("Conflict", "A mesh already has weights for these bones; remove them or use KEEP_WEIGHTS")
+            # The weights are in the mesh. Without new ones only the Object changes.
+            require_own_data(semantic, item.data, allow_shared or method == "KEEP_WEIGHTS")
             items.append(item)
         context = bpy.context
         if context.mode != "OBJECT" or rig.name not in context.view_layer.objects:
@@ -189,9 +202,11 @@ class Animation:
             rig.data.pose_position = "REST"
             context.view_layer.update()
             for count, item in enumerate(items):
-                bound.append((item, {group.name for group in item.vertex_groups}, item.parent, item.matrix_world.copy()))
+                place = self._place(item)
+                bound.append((item, {group.name for group in item.vertex_groups}, item.vertex_groups.active_index, place))
+                inverse = self._inverse(item, rig)
                 if method == "KEEP_WEIGHTS":
-                    self._follow(item, rig)
+                    item.modifiers.new("Armature", "ARMATURE").object = rig
                 else:
                     for other in list(context.selected_objects):
                         other.select_set(False)
@@ -204,19 +219,20 @@ class Animation:
                     for modifier in item.modifiers:
                         if modifier.type == "ARMATURE":
                             modifier.use_vertex_groups, modifier.use_bone_envelopes = method == "AUTOMATIC", method == "ENVELOPE"
+                self._put_place(item, {**place, "parent": rig, "parent_type": "OBJECT", "parent_bone": "", "matrix_parent_inverse": inverse})
                 rows.append(self._bound(item, deforming, method))
                 yield count + 1, len(items)
             finished = True
         finally:
             rig.data.pose_position = pose
             if not finished:
-                for item, groups, parent, matrix in bound:
+                for item, groups, active_group, place in bound:
                     for modifier in [one for one in item.modifiers if one.type == "ARMATURE"]:
                         item.modifiers.remove(modifier)
                     for group in [one for one in item.vertex_groups if one.name not in groups]:
                         item.vertex_groups.remove(group)
-                    item.parent = parent
-                    item.matrix_world = matrix
+                    item.vertex_groups.active_index = active_group
+                    self._put_place(item, place)
             for item in list(context.selected_objects):
                 item.select_set(False)
             for item in selected:
@@ -229,12 +245,27 @@ class Animation:
         return {"meshes": rows, "changed": True, "generation": semantic.generation}
 
     @staticmethod
-    def _follow(item, rig):
-        matrix = item.matrix_world.copy()
-        item.modifiers.new("Armature", "ARMATURE").object = rig
-        item.parent = rig
-        item.matrix_parent_inverse = rig.matrix_world.inverted_safe()
-        item.matrix_world = matrix
+    def _inverse(item, rig):
+        """The parent inverse that keeps the Object where it is once it follows `rig` as a whole."""
+        if item.parent is None:
+            return rig.matrix_world.inverted_safe()
+        if item.parent_type != "BONE":
+            return item.matrix_parent_inverse.copy()
+        return rig.matrix_world.inverted_safe() @ item.matrix_world @ item.matrix_basis.inverted_safe()
+
+    @staticmethod
+    def _place(item):
+        """What an Object follows and its own place, as they are kept. Its world matrix is only their
+        result: from that one Blender works out another place, without the shear."""
+        return {
+            "parent": item.parent, "parent_type": item.parent_type, "parent_bone": item.parent_bone,
+            "matrix_parent_inverse": item.matrix_parent_inverse.copy(), **{key: tuple(getattr(item, key)) for key in PLACE},
+        }
+
+    @staticmethod
+    def _put_place(item, place):
+        for key, value in place.items():
+            setattr(item, key, value)
 
     @staticmethod
     def _bound(item, deforming, method):
@@ -297,7 +328,7 @@ class Animation:
             raise SemanticError("InvalidArgument", "The property has no such index")
         return owner, struct, path, prop_name, list(range(width)) if width and index is None else [index or 0]
 
-    def write(self, object_ref, action, channels, frames, path=None, values=None, interpolation="LINEAR", keep_outside=False):
+    def write(self, object_ref, action, channels, frames, path=None, values=None, interpolation="LINEAR", keep_outside=False, allow_shared=False):
         """Generator; see jobs.py. One step for each channel."""
         root, name, inner, item = self.semantic._require_object(object_ref)
         if inner:
@@ -305,6 +336,8 @@ class Animation:
         if not isinstance(channels, list) or not 1 <= len(channels) <= MAX_CHANNELS:
             raise SemanticError("InvalidArgument", "Name between 1 and 4096 channels")
         targets = [self._channel(item, channel) for channel in channels]
+        # A lens, a light or the shape keys of a mesh.
+        require_own_data(self.semantic, item.data, allow_shared or all(target[0] == item for target in targets))
         width = sum(len(target[4]) for target in targets)
         if isinstance(frames, dict):
             array = self.files.load(path, values)
@@ -354,17 +387,17 @@ class Animation:
                 if key in paths:
                     raise SemanticError("InvalidArgument", "Two channels write the same value")
                 paths[key] = at
-        previous = [(
-            owner, owner.animation_data is not None,
-            getattr(owner.animation_data, "action", None), getattr(owner.animation_data, "action_slot", None),
-        ) for owner in owners]
-        rotation_modes, undone, finished = [], [], False
+        previous = [getattr(owner.animation_data, "action", None) for owner in owners]
+        # `undo` is what puts everything back, from the last to the first; `replaced` are curves that
+        # lose the rest of what they were once every key is written.
+        undo, replaced, finished = [], [], False
         try:
             if fresh:
                 action = bpy.data.actions.new(action_name)
+                undo.append(lambda: bpy.data.actions.remove(action))
                 if action.name != action_name:
                     raise SemanticError("Conflict", "Blender did not keep the Action name")
-            bags = {owner: self._bag(owner, action) for owner in owners}
+            bags = {owner: self._bag(owner, action, undo) for owner in owners}
             column = written = 0
             for done, (owner, struct, path, prop, indices) in enumerate(targets):
                 block = array[:, column:column + len(indices)]
@@ -374,7 +407,7 @@ class Animation:
                     if wanted is None:
                         wanted = struct.rotation_mode if struct.rotation_mode not in {"QUATERNION", "AXIS_ANGLE"} else "XYZ"
                     if struct.rotation_mode != wanted:
-                        rotation_modes.append((struct, struct.rotation_mode))
+                        undo.append(partial(setattr, struct, "rotation_mode", struct.rotation_mode))
                         struct.rotation_mode = wanted
                 if prop == "rotation_quaternion" and len(indices) == 4:
                     block = self._steady(block)
@@ -382,28 +415,20 @@ class Animation:
                 group = struct.name if isinstance(struct, bpy.types.PoseBone) else ""
                 for offset, index in enumerate(indices):
                     written += self._curve(
-                        bags[owner], full, index, group, times, block[:, offset], modes[interpolation].value, keep_outside, undone,
+                        bags[owner], full, index, group, times, block[:, offset], modes[interpolation].value, keep_outside, undo, replaced,
                     )
                 yield done + 1, len(targets)
             finished = True
         finally:
             if not finished:
-                for struct, mode in rotation_modes:
-                    struct.rotation_mode = mode
-                for bag, curve, points in undone:
-                    bag.fcurves.remove(curve)
-                    if points is not None:
-                        self._restore(bag, points)
-                for owner, had, old, slot in previous:
-                    if not had:
-                        owner.animation_data_clear()
-                    else:
-                        owner.animation_data.action = old
-                        if old is not None and slot is not None:
-                            owner.animation_data.action_slot = slot
-                if fresh and action is not None:
-                    bpy.data.actions.remove(action)
-        for _owner, _had, old, _slot in previous:
+                for step in reversed(undo):
+                    step()
+        for curve in replaced:
+            for modifier in list(curve.modifiers):
+                curve.modifiers.remove(modifier)
+            curve.extrapolation, curve.mute = "CONSTANT", False
+            curve.update()
+        for old in previous:
             if old is not None and old != action and old.library is None:
                 # What the Object did before stays in the file although nothing plays it.
                 old.use_fake_user = True
@@ -427,14 +452,19 @@ class Animation:
         block[1:] *= signs[:, None]
         return block
 
-    def _bag(self, owner, action):
+    def _bag(self, owner, action, undo):
         """Where the curves of one datablock go in the Action, which it plays from now on."""
-        data = owner.animation_data or owner.animation_data_create()
+        data = owner.animation_data
+        if data is None:
+            data = owner.animation_data_create()
+            undo.append(owner.animation_data_clear)
         slot = data.action_slot if data.action == action else None
         if slot is None:
             slot = next((one for one in action.slots if one.target_id_type == owner.id_type and one.name_display == owner.name), None)
         if slot is None:
             slot = action.slots.new(id_type=owner.id_type, name=owner.name)
+            undo.append(partial(action.slots.remove, slot))
+        undo.append(partial(self._play, data, data.action, data.action_slot))
         data.action = action
         data.action_slot = slot
         layer = action.layers[0] if len(action.layers) else action.layers.new("Layer")
@@ -442,55 +472,65 @@ class Animation:
         return strip.channelbag(slot, ensure=True)
 
     @staticmethod
-    def _points(curve):
-        points = curve.keyframe_points
-        rows = {}
-        for field, width, kind in (
-            ("co", 2, numpy.float32), ("handle_left", 2, numpy.float32), ("handle_right", 2, numpy.float32),
-            ("interpolation", 1, numpy.int32), ("handle_left_type", 1, numpy.int32), ("handle_right_type", 1, numpy.int32),
-        ):
-            rows[field] = numpy.empty(len(points) * width, dtype=kind)
-            points.foreach_get(field, rows[field])
-        return rows
-
-    def _curve(self, bag, path, index, group, times, column, mode, keep_outside, undone):
-        old = bag.fcurves.find(path, index=index)
-        points = None
-        if old is not None:
-            points = (path, index, old.group.name if old.group else "", self._points(old))
-            bag.fcurves.remove(old)
-        curve = bag.fcurves.new(path, index=index)
-        if group:
-            curve.group = bag.groups.get(group) or bag.groups.new(group)
-        undone.append((bag, curve, points))
-        new = numpy.column_stack((times, column)).astype(numpy.float32)
-        modes = numpy.full(len(new), mode, dtype=numpy.int32)
-        if keep_outside and points is not None:
-            kept = points[3]["co"].reshape(-1, 2)
-            outside = (kept[:, 0] < times[0] - 1e-3) | (kept[:, 0] > times[-1] + 1e-3)
-            new = numpy.concatenate((new, kept[outside]))
-            modes = numpy.concatenate((modes, points[3]["interpolation"][outside]))
-            order = numpy.argsort(new[:, 0], kind="stable")
-            new, modes = new[order], modes[order]
-        curve.keyframe_points.add(len(new))
-        curve.keyframe_points.foreach_set("co", new.ravel())
-        curve.keyframe_points.foreach_set("interpolation", modes)
-        smooth = self.bpy.types.Keyframe.bl_rna.properties["handle_left_type"].enum_items["AUTO_CLAMPED"].value
-        for side in ("handle_left_type", "handle_right_type"):
-            curve.keyframe_points.foreach_set(side, numpy.full(len(new), smooth, dtype=numpy.int32))
-        curve.update()
-        return len(column)
+    def _play(data, action, slot):
+        data.action = action
+        if action is not None and slot is not None:
+            data.action_slot = slot
 
     @staticmethod
-    def _restore(bag, points):
-        path, index, group, rows = points
-        curve = bag.fcurves.new(path, index=index)
-        if group:
-            curve.group = bag.groups.get(group) or bag.groups.new(group)
-        curve.keyframe_points.add(len(rows["interpolation"]))
-        for field in ("handle_left_type", "handle_right_type", "interpolation", "co", "handle_left", "handle_right"):
-            curve.keyframe_points.foreach_set(field, rows[field])
+    def _keys(curve):
+        rows = {}
+        for field, width, kind in KEY_FIELDS:
+            rows[field] = numpy.empty(len(curve.keyframe_points) * width, dtype=kind)
+            curve.keyframe_points.foreach_get(field, rows[field])
+            rows[field] = rows[field].reshape(-1, width)
+        return rows
+
+    @staticmethod
+    def _put_keys(curve, rows):
+        curve.keyframe_points.clear()
+        curve.keyframe_points.add(len(rows["co"]))
+        for field, _width, _kind in KEY_FIELDS:
+            curve.keyframe_points.foreach_set(field, rows[field].ravel())
         curve.update()
+
+    def _curve(self, bag, path, index, group, times, column, mode, keep_outside, undo, replaced):
+        """Write the keys of one curve. A curve that exists keeps the rest of what it is, such as the
+        modifier that makes it a loop, so that only its keys have to be put back."""
+        curve = bag.fcurves.find(path, index=index)
+        kept = None
+        if curve is None:
+            curve = bag.fcurves.new(path, index=index)
+            undo.append(partial(bag.fcurves.remove, curve))
+        elif len(curve.sampled_points):
+            raise SemanticError("Unsupported", "A channel holds samples, not keys")
+        else:
+            kept = self._keys(curve)
+            undo.append(partial(self._put_keys, curve, kept))
+            if not keep_outside:
+                replaced.append(curve)
+        if group and curve.group is None:
+            held = bag.groups.get(group)
+            if held is None:
+                held = bag.groups.new(group)
+                undo.append(partial(bag.groups.remove, held))
+            undo.append(partial(setattr, curve, "group", None))
+            curve.group = held
+        curve.keyframe_points.clear()
+        curve.keyframe_points.add(len(times))
+        rows = self._keys(curve)
+        rows["co"] = numpy.column_stack((times, column)).astype(numpy.float32)
+        rows["interpolation"][:] = mode
+        smooth = self.bpy.types.Keyframe.bl_rna.properties["handle_left_type"].enum_items["AUTO_CLAMPED"].value
+        rows["handle_left_type"][:] = rows["handle_right_type"][:] = smooth
+        if keep_outside and kept is not None:
+            at = kept["co"][:, 0]
+            outside = (at < times[0] - 1e-3) | (at > times[-1] + 1e-3)
+            rows = {field: numpy.concatenate((rows[field], kept[field][outside])) for field in rows}
+            order = numpy.argsort(rows["co"][:, 0], kind="stable")
+            rows = {field: values[order] for field, values in rows.items()}
+        self._put_keys(curve, rows)
+        return len(column)
 
     def _transform_targets(self, item, bones):
         quoted = self.bpy.utils.escape_identifier

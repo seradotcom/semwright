@@ -228,7 +228,13 @@ skeleton and a face, move it, check the movement, and render it.
 
 **Many numbers.** The commands that write arrays take up to 50,000 numbers in the call as `values`, or
 a NumPy `.npy` file of the workspace as `path`. A file holds plain numbers only, up to 64 million; one
-with Python objects is refused.
+with Python objects is refused. The whole call takes up to 256 KiB, which numbers with many digits fill
+well before 50,000 of them.
+
+**Data that Objects share.** `mesh.materials.set`, `mesh.attribute.write`, `vertex_group.weights.write`,
+`shape_key.write`, `armature.bind` with new weights, and `animation.write` on shape keys or with
+`data: true` change a mesh, a lens or a light. When two or more Objects use it they are refused and name
+those Objects, like the semantic writes, unless `allow_shared: true` is passed.
 
 **Time.** Ten of them can take long: the import, `armature.bind`, the two that write weights and shape
 keys, `animation.*`, `simulation.bake` and `render.animation`. They run in steps of about a second,
@@ -242,11 +248,15 @@ from. `render.video` is one step.
 The Action that the Object played before stays in the file, and it can be put back with
 `semantic.relation.set` on the Object's `animation_data`, or layered with `nla.track.add` and
 `nla.strip.add`. `animation.write` only replaces keys when it is given the Action that the Object plays.
+With `keep_outside` the curve also keeps its modifiers, such as a loop, what it does after its last key,
+and the handles of the keys that stay. Without it only the new keys remain.
 
-**Files from others.** `model.import` copies the file, alone, to a private folder before it is read, so
-it cannot make Blender open another file. Pictures that are not inside it are left out and counted in
-`dropped_textures`. It takes files up to 512 MiB (`.glb`) or 256 MiB, 4 million vertices, 16,384 nodes
-and 256 pictures. An import that is refused leaves nothing.
+**Files from others.** `model.import` copies the file, alone, to a private folder before it is read.
+Pictures that are not inside it, movies and tiled ones included, are left out and counted in
+`dropped_textures`. An `.obj` keeps its materials in an `.mtl` beside it, which is not read: the answer
+counts those files in `dropped_material_files`, and the materials come with their names only. Use a
+`.glb` or an `.fbx` to bring materials. It takes files up to 512 MiB (`.glb`) or 256 MiB, 4 million vertices, 16,384 nodes
+with their instances, and 256 pictures. An import that is refused leaves nothing.
 
 `crates/driver-blender/tests/scene_work_oracle.py` checks each command against results that are known,
 and `scene_work_calls.py` makes a small figure with nothing but commands, both in real Blender.
