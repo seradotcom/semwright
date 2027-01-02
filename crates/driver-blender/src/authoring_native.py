@@ -8,11 +8,13 @@ import json
 import math
 import os
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
 from mathutils import Vector, geometry
 
+from .semantic import _settle_mesh, _StateReader
 from .validation import CommandError, ensure_nodes, uses_nodes
 
 ISLAND = "sw_authoring_island"
@@ -23,6 +25,8 @@ MARKER = "sw_authoring_observed_v1"
 # One message to the driver holds 256 KiB. Escaping a piece of JSON text at most doubles it.
 PIECE = 100_000
 MAX_ANSWER = 25_165_824
+MAX_SURVEYED = 4096
+SURVEY_SECONDS = 15
 
 
 def check(ok, message, code="InvalidArgument"):
@@ -185,6 +189,7 @@ class AuthoringRuntime:
         self.semantic = semantic
         self.session = uuid.uuid4().hex
         self.answer = ""
+        self.surveyed = (None, None)
 
     def island(self, identity):
         local_id(identity)
@@ -220,9 +225,9 @@ class AuthoringRuntime:
         check(root.get(name) is None, "native name collision; no implicit adoption or suffix", "Conflict")
         return name
 
-    def _objects(self, island):
+    def _objects(self, island, most=512):
         objects = self.bpy.data.objects if island is None else self.island(island).all_objects
-        check(len(objects) <= 512, "complete object enumeration exceeds budget", "Unsupported")
+        check(len(objects) <= most, "complete object enumeration exceeds budget", "Unsupported")
         values = list(objects)
         check(sum(len(o.data.vertices) for o in values if o.type == "MESH") <= 262_144, "source mesh readback budget", "Unsupported")
         return sorted(values, key=lambda o: (str(o.get(ENTITY, "")), o.name))
@@ -505,17 +510,65 @@ class AuthoringRuntime:
 
     def snapshot(self, island=None):
         rows = [self._row(obj) for obj in self._objects(island)]
-        scene = self.bpy.context.scene
-        fingerprint = digest(source_projection_value({
-                              "schema": "blender-source-projection-v4", "items": rows,
-                              "scene_units": scene.unit_settings.scale_length,
-                              "fps": scene.render.fps, "fps_base": scene.render.fps_base,
-                              "frame": scene.frame_current
-                          }))
+        fingerprint = self._fingerprint("blender-source-projection-v4", rows)
         marker = self.island(island).get(MARKER) if island else None
         return {"native_session": self.session, "island": island, "fingerprint": fingerprint,
                 "drift": bool(island and marker != fingerprint), "total": len(rows), "items": rows,
                 "source_only": True, "exhaustive": True}
+
+    def _fingerprint(self, schema, rows):
+        scene = self.bpy.context.scene
+        return digest(source_projection_value({
+            "schema": schema, "items": rows,
+            "scene_units": scene.unit_settings.scale_length,
+            "fps": scene.render.fps, "fps_base": scene.render.fps_base,
+            "frame": scene.frame_current
+        }))
+
+    def survey(self):
+        """The whole scene as one row for each managed collection and one for everything else.
+
+        What a new collection needs to know then does not grow with the scene, and an Object of
+        somebody else can be of any kind: what cannot be read whole makes its row incomplete."""
+        objects = self.bpy.data.objects
+        check(len(objects) <= MAX_SURVEYED, "complete object enumeration exceeds budget", "Unsupported")
+        reader, read, groups = _StateReader(self.semantic), {}, {}
+        until = time.monotonic() + SURVEY_SECONDS
+
+        def entry(root, item):
+            if item.session_uid not in read:
+                # A survey cut short by the driver would close Blender. This refusal does not.
+                check(time.monotonic() < until, "scene takes too long to survey", "Unsupported")
+                if root == "meshes":
+                    _settle_mesh(self.semantic, reader, item)
+                read[item.session_uid] = reader.entry(root, item, False)
+            return read[item.session_uid]
+
+        for obj in sorted(objects, key=lambda item: item.name_full):
+            entries = [entry("objects", obj)]
+            if obj.data is not None:
+                entries.append(entry("meshes" if obj.type == "MESH" else "data", obj.data))
+            entries += [entry("materials", slot.material) for slot in obj.material_slots if slot.material]
+            if obj.animation_data and obj.animation_data.action:
+                entries.append(entry("actions", obj.animation_data.action))
+            island = obj.get(ISLAND)
+            row = groups.setdefault(island if isinstance(island, str) else None, {"complete": True, "found": []})
+            row["complete"] = row["complete"] and all(one["complete"] for one in entries)
+            row["found"].append([obj.name_full, sorted(c.name_full for c in obj.users_collection), entries])
+        rows = [{"native_island": island, "objects": len(row["found"]), "complete": row["complete"],
+                 "digest": digest(row["found"])} for island, row in groups.items()]
+        result = {"native_session": self.session, "island": None,
+                  "fingerprint": self._fingerprint("blender-scene-survey-v1", rows),
+                  "drift": False, "total": len(rows), "items": rows, "source_only": True, "exhaustive": True}
+        self.surveyed = (self.semantic.generation, result)
+        return result
+
+    def _base(self, island):
+        """What a plan is compared with. The driver has just asked for the survey when it begins one."""
+        if island:
+            return self.snapshot(island)
+        generation, result = self.surveyed
+        return result if generation == self.semantic.generation else self.survey()
 
     def _closed(self, island):
         collection = self.island(island)
@@ -597,7 +650,7 @@ class AuthoringRuntime:
     def begin(self, expected, island, allow_drift=False):
         check(isinstance(allow_drift, bool), "allow_drift must be boolean")
         check(abs(self.bpy.context.scene.unit_settings.scale_length - 1.0) <= 1e-9, "explicit meter-coordinate profile requires scene unit scale 1", "Unsupported")
-        observed = self.snapshot(island)
+        observed = self._base(island)
         check(observed["fingerprint"] == expected, "plan base changed", "StaleReference")
         if island:
             check(allow_drift or not observed["drift"], "manual edit drift", "StaleReference")
@@ -1272,6 +1325,7 @@ class AuthoringRuntime:
     def dispatch(self, command, args):
         operations = {
             "snapshot": lambda: self.snapshot(args.get("island")),
+            "survey": self.survey,
             "begin": lambda: self.begin(
                 args["fingerprint"], args.get("island"), args.get("allow_drift", False)
             ),

@@ -413,6 +413,19 @@ async fn snapshot(channel: &NativeSession<'_>, island: Option<&str>) -> Result<N
         native(channel, "snapshot", json!({"island":island})).await?,
     )?)
 }
+/// What a plan starts from: its collection, or for a new one the whole scene, where every managed
+/// collection and everything else is one row with a digest.
+async fn base(channel: &NativeSession<'_>, intent: &AuthoringIntent) -> Result<NativeSnapshot> {
+    match intent_island(intent) {
+        Some(island) => snapshot(channel, Some(island)).await,
+        None => survey(channel).await,
+    }
+}
+async fn survey(channel: &NativeSession<'_>) -> Result<NativeSnapshot> {
+    Ok(serde_json::from_value(
+        native(channel, "survey", json!({})).await?,
+    )?)
+}
 
 fn page_member(kind: &str, value: &Value) -> Result<String> {
     let digest = composition::canonical_digest(value).map_err(common_error)?;
@@ -765,7 +778,7 @@ pub(super) async fn execute(
                 ));
             }
             let input: PlanInput = serde_json::from_value(args)?;
-            let before = snapshot(channel, intent_island(&input.intent)).await?;
+            let before = base(channel, &input.intent).await?;
             let prepared = prepare(
                 owner.clone(),
                 input.intent,
@@ -923,7 +936,7 @@ pub(super) async fn execute(
                 .vault
                 .matches(&owner, plan_ref, &plan)
                 .map_err(common_error)?;
-            let before = snapshot(channel, intent_island(&plan.body.intent)).await?;
+            let before = base(channel, &plan.body.intent).await?;
             plan.body
                 .base
                 .check_fresh(&before.base(&owner).map_err(common_error)?, false)
@@ -997,7 +1010,7 @@ pub(super) async fn execute(
                         .map_err(common_error)?;
                     let global_after = if matches!(plan.body.intent, AuthoringIntent::Create { .. })
                     {
-                        snapshot(channel, None).await.ok()
+                        survey(channel).await.ok()
                     } else {
                         None
                     };
@@ -1114,7 +1127,7 @@ pub(super) async fn execute(
                     record.prepared.plan.body.intent,
                     AuthoringIntent::Create { .. }
                 ) {
-                    snapshot(channel, None).await.ok()
+                    survey(channel).await.ok()
                 } else {
                     None
                 }

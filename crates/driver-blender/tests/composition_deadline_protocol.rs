@@ -234,6 +234,7 @@ impl ProtocolFixture {
                                 Self::snapshot()
                             }
                         }
+                        "driver.blender._authoring.survey" => Self::snapshot(),
                         "driver.blender._authoring.more" => {
                             let text = Self::snapshot().to_string();
                             let offset = packet["args"]["offset"].as_u64().unwrap() as usize;

@@ -3,3 +3,6 @@
   answer now lists the operations or the pieces by name, and `composition.inspect.page` gives the
   rest. When a composition does stop halfway, Blender first keeps a copy of the open scene in
   `semwright-recovery`.
+- Blender: a managed composition can be added to a scene with up to 4,096 objects, also when the scene
+  holds materials, curves, constraints or animation that the composition itself could not make. It
+  used to stop at 512 objects, or earlier when their description passed 256 KiB.
