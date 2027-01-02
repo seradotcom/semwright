@@ -273,6 +273,128 @@ class SeenFiles:
         self.registered.clear()
 
 
+# Names listed in one save report; the count is always complete.
+MAX_REPORTED = 64
+# Room for one list, in an answer that holds two and may take 256 KiB. The answer comes after the
+# file was written, so one that is too long would tell of a failure that did not happen.
+MAX_REPORTED_BYTES = 64 * 1024
+# Kinds of data that are no content of a document: Blender writes them by rules of its own.
+NOT_CONTENT = {"brushes", "libraries", "palettes", "screens", "window_managers", "workspaces"}
+# Outside files are read up to this much in all, to tell a new picture from one written again as it
+# was. Beyond it, the size and the write time decide.
+READ_OUTSIDE = 64 << 20
+# Kinds of data that can read a file outside the .blend.
+WITH_FILES = ("cache_files", "fonts", "images", "libraries", "movieclips", "sounds", "volumes")
+
+
+def outside_digest(path, size):
+    """Digest of an outside file that had `size` bytes, or None. A document can name anything: a
+    device that never ends, a pipe nobody writes to, a file that grows. So only a regular file is
+    read, without waiting, and never past the size that was checked."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    with contextlib.suppress(OSError):
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        with open(os.open(path, flags), "rb", buffering=0) as handle:
+            meta = os.fstat(handle.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size != size:
+                return None
+            digest, left = hashlib.sha256(), size
+            while left:
+                block = handle.read(min(left, 1 << 20))
+                if not block:
+                    return None
+                digest.update(block)
+                left -= len(block)
+            return digest.hexdigest()
+    return None
+
+
+def listed(items):
+    """The first items, as text that can be sent: a path can hold bytes that are not text."""
+    shown, room = [], MAX_REPORTED_BYTES
+    for item in items[:MAX_REPORTED]:
+        item = {key: value.encode("utf-8", "replace").decode() for key, value in item.items()}
+        room -= len(json.dumps(item))
+        if room < 0:
+            break
+        shown.append(item)
+    return {"count": len(items), "items": shown}
+
+
+def left_out(bpy, path):
+    """What is open and is not in the file that was just written. Blender leaves out data that
+    nothing uses, such as a new material no object has yet, and says nothing about it."""
+    missing = []
+    with bpy.data.libraries.load(path, link=False) as (written, _wanted):
+        for kind in dir(written):
+            names = getattr(written, kind, None)
+            if kind.startswith("_") or kind in NOT_CONTENT or not isinstance(names, list):
+                continue
+            kept = {str(name) for name in names}
+            for item in getattr(bpy.data, kind, None) or ():
+                # Linked data stays in its own file. Render results and viewers exist only while
+                # Blender runs.
+                if (item.library is None and item.name not in kept
+                        and not getattr(item, "is_runtime_data", False)
+                        and getattr(item, "source", None) != "VIEWER"):
+                    missing.append({"type": kind, "name": item.name})
+    return missing
+
+
+class ExternalFiles:
+    """The state of each file that the open document reads from outside, from the first time this
+    session saw it. Someone can replace a picture while the work goes on: the document shows
+    another one from then on, although nothing in it changed."""
+
+    def __init__(self, bpy):
+        self.bpy = bpy
+        self.states = {}
+        self.unread = READ_OUTSIDE
+
+    def look(self, path):
+        """Size and write time of the file, and its digest while there is room to read it."""
+        state = file_state(path)
+        digest = None
+        if state and state[1] <= self.unread:
+            self.unread -= state[1]
+            digest = outside_digest(path, state[1])
+        return state, digest
+
+    def used(self):
+        for kind in WITH_FILES:
+            for item in getattr(self.bpy.data, kind, None) or ():
+                path = getattr(item, "filepath", "")
+                if (path and path != "<builtin>" and getattr(item, "packed_file", None) is None
+                        and not len(getattr(item, "packed_files", ()))):
+                    yield kind, item, self.bpy.path.abspath(path, library=getattr(item, "library", None))
+
+    def note(self):
+        """Remember the files that the document has started to use."""
+        for _kind, _item, path in self.used():
+            if path not in self.states:
+                self.states[path] = self.look(path)
+
+    def changed(self, settle=False):
+        """Files that are not what this session saw first. `settle` takes them as they are now."""
+        found = []
+        for kind, item, path in self.used():
+            if path not in self.states:
+                self.states[path] = self.look(path)
+            before, digest = self.states[path]
+            now = file_state(path)
+            if now == before:
+                continue
+            if now and before and digest and now[1] == before[1] and outside_digest(path, now[1]) == digest:
+                self.states[path] = now, digest
+            else:
+                found.append({"type": kind, "name": item.name, "file": item.filepath[:512],
+                              "change": "missing" if now is None else "replaced" if before else "appeared"})
+            if settle:
+                self.states[path] = self.look(path)
+        return found
+
+
 OPENED_WITH_PROBLEMS = (
     "The file is open, but Blender reported problems reading it. Something in it, or in a file it "
     "links to, may be missing or damaged. Look at what is there before saving over it, and tell the user"
@@ -326,8 +448,11 @@ def publish_new(temporary, target):
             except BaseException:
                 os.unlink(target)
                 raise
-        shutil.copystat(temporary, target)
-    os.unlink(temporary)
+        with contextlib.suppress(OSError):
+            shutil.copystat(temporary, target)
+    # The file is in place, whatever happens to its other name.
+    with contextlib.suppress(OSError):
+        os.unlink(temporary)
 
 
 def _cycles_devices(preferences):
@@ -424,6 +549,7 @@ class Commands:
         self.bpy = bpy
         self.workspace = Workspace(workspace)
         self.seen = SeenFiles(bpy)
+        self.external = ExternalFiles(bpy)
         self.rendered = {}  # The state of each picture this session rendered.
 
     def __call__(self, command, args):
@@ -592,6 +718,7 @@ class Commands:
             if not opened:
                 raise CommandError("BackendFailed", "Open did not finish")
             self.seen.opened(target, state)
+            self.report_external(answer, settle=True)
             return answer
         raise CommandError("Unsupported", "Unimplemented host command")
 
@@ -635,10 +762,29 @@ class Commands:
             yield temporary
         finally:
             for leftover in (temporary, temporary + "1"):
-                try:
+                # What stays behind is a spare copy. It must not turn a finished save into a failure.
+                with contextlib.suppress(OSError):
                     os.unlink(leftover)
-                except FileNotFoundError:
-                    pass
+
+    def report_external(self, answer, settle=False):
+        """Add the outside files that changed during this session. Looking must not fail a command
+        that did its work."""
+        with contextlib.suppress(Exception):
+            changed = self.external.changed(settle)
+            if changed:
+                answer["external_changed"] = listed(changed)
+
+    def report_save(self, temporary):
+        """What the person should know about the file in `temporary`, which is about to be theirs."""
+        report = {}
+        try:
+            dropped = left_out(self.bpy, temporary)
+            if dropped:
+                report["dropped"] = listed(dropped)
+        except Exception:
+            report["dropped_unknown"] = True
+        self.report_external(report)
+        return report
 
     def check_replace(self, target, replace):
         """Refuse a save over work that this session has not read, unless it may replace it."""
@@ -658,6 +804,7 @@ class Commands:
             # session wrote itself is not worth a place among them.
             backups = 0 if self.seen.wrote(target) else max(1, backups)
         with self.written_copy(target) as temporary:
+            report = self.report_save(temporary)
             # Writing a large scene takes a while; look again right before replacing the file.
             self.check_replace(target, replace)
             # Moving the file keeps this state. Reading it again afterwards could take a save that
@@ -666,7 +813,7 @@ class Commands:
             replace_with_backup(temporary, target, backups)
         self.seen.note(target, state)
         self.seen.written[self.seen.key(target)] = state
-        return {"changed": True, "path": args["path"], "copy": True}
+        return {"changed": True, "path": args["path"], "copy": True, **report}
 
     def save_current(self, args):
         """Like `save`, but only over a file the scene came from, so nobody else's work is at stake."""
@@ -682,6 +829,7 @@ class Commands:
         if os.path.lexists(target):
             raise FileRefusal("exists")
         with self.written_copy(target) as temporary:
+            report = self.report_save(temporary)
             state = file_state(temporary)
             digest, size = file_digest(temporary)
             try:
@@ -690,7 +838,8 @@ class Commands:
                 raise FileRefusal("exists") from error
         self.seen.note(target, state)
         self.seen.written[self.seen.key(target)] = state
-        return {"changed": True, "path": args["path"], "copy": True, "bytes": size, "sha256": digest}
+        return {"changed": True, "path": args["path"], "copy": True, "bytes": size, "sha256": digest,
+                **report}
 
     def render(self, args):
         """One PNG of the scene. A picture this session rendered can be rendered again; any other

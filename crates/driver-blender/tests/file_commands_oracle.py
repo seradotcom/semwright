@@ -10,6 +10,8 @@ nothing but an editor uses. When Blender reports a problem with a file, the answ
 the open scene is still there, or the file is open. A save must not work the scene out: one that is too
 heavy would close Blender before anything is written.
 """
+import json
+import os
 import shutil
 import sys
 import tempfile
@@ -119,6 +121,76 @@ def saved_as_it_is(folder):
     assert [scene.name for scene in D.scenes] == ["Scene"]
 
 
+def reported(folder):
+    """A save says what Blender left out, and which outside picture is no longer the one that was there."""
+    bpy.ops.wm.read_factory_settings()
+    picture = folder / "menu.png"
+    image = D.images.new("Menu", 8, 8)
+    image.filepath_raw, image.file_format = str(picture), "PNG"
+    image.save()
+    image.source = "FILE"
+    image.filepath = "//menu.png"
+    image.use_fake_user = True
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "menu.blend"))
+    run = Commands(bpy, str(folder))
+    first = run("blender.file.open", {"path": "menu.blend"})
+    saved = run("blender.file.save_current", {"path": "menu.blend"})
+    for answer in (first, saved):
+        assert not {"dropped", "dropped_unknown", "external_changed"} & set(answer), answer
+    D.materials.new("Night Wood")
+    picture.write_bytes(picture.read_bytes() + b"another")
+    saved = run("blender.file.save_current", {"path": "menu.blend"})
+    assert saved["dropped"] == {"count": 1, "items": [{"type": "materials", "name": "Night Wood"}]}, saved
+    changed = saved["external_changed"]
+    assert changed["count"] == 1 and changed["items"][0]["change"] == "replaced", saved
+    assert changed["items"][0]["name"] == "Menu", saved
+    run.seen.close()
+
+
+def told_after_writing(folder):
+    """The answer of a save comes when the file is already there, so nothing in it may be too long to
+    send or no text at all: that would tell of a failure that did not happen."""
+    bpy.ops.wm.read_factory_settings()
+    for number in range(70):
+        image = D.images.new(f"{number:02}" + "\x01" * 60, 8, 8)
+        image.source, image.use_fake_user = "FILE", True
+        image.filepath = "//" + "\x01" * 900 + str(number)
+        D.materials.new(f"{number:02}" + "\x01" * 60)
+    odd = D.images["00" + "\x01" * 60]
+    odd.filepath = os.fsdecode(b"//caf\xe9.png") if sys.platform != "win32" else "//cafe.png"
+    run = Commands(bpy, str(folder))
+    for state in ("first", "second"):
+        run.external.states = {path: ((1, 1), None) for _kind, _item, path in run.external.used()}
+        saved = run("blender.file.save", {"path": "told.blend"})
+        assert len(json.dumps(saved, ensure_ascii=False).encode()) < 200_000, state
+        assert saved["dropped"]["count"] >= 70 and saved["external_changed"]["count"] == 70, state
+        assert 0 < len(saved["external_changed"]["items"]) < 64, state
+    run.seen.close()
+
+
+def never_ending(folder):
+    """A document can name a device or a pipe. Every command looks at the files it names, so reading
+    one of those would hang the session with whatever is unsaved in it."""
+    if sys.platform == "win32":
+        names = ["NUL"]
+    else:
+        os.mkfifo(folder / "pipe.png")
+        names = ["/dev/zero", str(folder / "pipe.png")]
+    bpy.ops.wm.read_factory_settings()
+    for number, name in enumerate(names):
+        image = D.images.new(f"Endless {number}", 8, 8)
+        image.source = "FILE"
+        image.filepath = name
+        image.use_fake_user = True
+    run = Commands(bpy, str(folder))
+    run.external.note()
+    assert all(run.external.states[name][1] is None for name in names), run.external.states
+    saved = run("blender.file.save", {"path": "endless.blend"})
+    run.external.changed()
+    assert "external_changed" not in saved, saved
+    run.seen.close()
+
+
 folder = Path(tempfile.mkdtemp(prefix="semwright-files-")).resolve(strict=True)
 try:
     path = folder / "kitchen.blend"
@@ -137,6 +209,9 @@ try:
         assert after == before, (before, after)
     problems(folder)
     saved_as_it_is(folder)
+    reported(folder)
+    told_after_writing(folder)
+    never_ending(folder)
 finally:
     shutil.rmtree(folder)
 print("file commands oracle passed on Blender", bpy.app.version_string)

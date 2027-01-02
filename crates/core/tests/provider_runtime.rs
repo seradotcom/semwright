@@ -1726,7 +1726,9 @@ async fn an_effect_apply_question_lists_the_changes_by_datablock() {
             "file": "scene.blend",
             "changes": 2,
             "objects/Cube": {"set": {"location": [1.0, 0.0, 0.0]}},
-            "meshes/Old": {"remove": true}
+            "meshes/Old": {"remove": true},
+            // No plan of this session is being applied, so nobody knows them.
+            "consequences": "not worked out"
         })
     );
     broker.shutdown().await;

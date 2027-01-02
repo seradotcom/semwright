@@ -2,7 +2,7 @@
 
 Generated from `schemas/commands.json`; do not edit by hand.
 
-188 built-in descriptors. A descriptor is not proof of live backend support.
+189 built-in descriptors. A descriptor is not proof of live backend support.
 Run `semwright doctor` and consult `compatibility.md` and `../VERIFY.md`.
 
 Every command accepts only its documented properties. Use `commands describe NAME`
@@ -22,6 +22,7 @@ for many backends at this stage; strengthening them is a release gate.
 | `recipe.validate` | `desktop.observe` | read_only | 10000 ms | core |
 | `recipe.run` | `desktop.observe` | mutating | 300000 ms | core |
 | `governed.propose` | `governed` | mutating | 300000 ms | core |
+| `governed.select` | `governed` | mutating | 300000 ms | core |
 | `governed.apply` | `governed` | mutating | 300000 ms | core |
 | `governed.adopt` | `governed` | destructive | 300000 ms | core |
 | `governed.discard` | `governed` | mutating | 10000 ms | core |
@@ -403,7 +404,7 @@ Idempotency: `non_idempotent`. Dry run: `true`.
 
 ## `governed.propose`
 
-Run a governed profile's MCP code tool on a shadow copy of a workspace document, then express its effect as typed changes plus declared opaque residue through the profile's effect adapter, or as one whole-document change when the profile has none. The real file is not modified.
+Run a governed profile's MCP code tool on a shadow copy of a workspace document, then express its effect as typed changes plus declared opaque residue through the profile's effect adapter, or as one whole-document change when the profile has none. The real file is not modified. `consequences` names what the typed changes do to datablocks that none of them names.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 
@@ -437,9 +438,48 @@ Idempotency: `non_idempotent`. Dry run: `false`.
 }
 ```
 
+## `governed.select`
+
+Make a new plan with some of the typed changes of a proposed one, named by their position in `typed`. The adapter replays only those on the frozen copy, so the new plan has its own result and its own consequences. Opaque changes cannot be chosen. The first plan stays open and the real file is not modified.
+
+Idempotency: `non_idempotent`. Dry run: `false`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "keep": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1024,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1023
+      }
+    }
+  },
+  "required": [
+    "plan_id",
+    "plan_digest",
+    "keep"
+  ],
+  "additionalProperties": false
+}
+```
+
 ## `governed.apply`
 
-Replay a proposed plan's typed changes on the real document through the profile's effect adapter; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.
+Replay a proposed plan's typed changes on the real document through the profile's effect adapter; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly. A plan from governed.select applies just the changes chosen there.
 
 Idempotency: `non_idempotent`. Dry run: `false`.
 

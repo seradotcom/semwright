@@ -2511,6 +2511,11 @@ impl Broker {
                         .propose(&executor, session, &request.args, cancellation)
                         .await?
                 }
+                "governed.select" => {
+                    governed
+                        .select(&executor, session, &request.args, cancellation)
+                        .await?
+                }
                 "governed.apply" => {
                     governed
                         .apply(&executor, session, &request.args, cancellation)
@@ -2537,7 +2542,14 @@ impl Broker {
                         audit.decision("require_confirmation");
                     }
                     if needs_confirmation || part_question.is_some() {
-                        let summary = governed.adoption_summary(session, &request.args)?;
+                        let opening = part_question
+                            .as_ref()
+                            .map_or(0, |question| displayed_summary_len(question) + 1);
+                        let summary = governed.adoption_summary(
+                            session,
+                            &request.args,
+                            MAX_APPROVAL_SUMMARY_CHARS.saturating_sub(opening),
+                        )?;
                         let summary = match &part_question {
                             Some(question) => format!("{question} {summary}"),
                             None => summary,
@@ -2612,7 +2624,17 @@ impl Broker {
                     ));
                 }
             };
-            capability.validate_output(&output)?;
+            capability.validate_output(&output).map_err(|error| {
+                // These two already wrote the real file.
+                if matches!(
+                    request.command.as_str(),
+                    "governed.apply" | "governed.adopt"
+                ) {
+                    error.uncertain()
+                } else {
+                    error
+                }
+            })?;
             return Ok(output);
         }
         // Job control must remain outside the execution gate: cancelling/observing a long
@@ -3000,7 +3022,10 @@ impl Broker {
                             confirmation_summary(&request.command, &request.args)
                         })
                     } else {
-                        confirmation_summary(&request.command, &request.args)
+                        effect_summary::plan_summary(&request.command, &request.args)
+                            .unwrap_or_else(|| {
+                                confirmation_summary(&request.command, &request.args)
+                            })
                     };
                     match existing.as_ref().filter(|file| !file.own) {
                         // Replacing a file the session did not make is said first, whatever the
@@ -3019,6 +3044,19 @@ impl Broker {
                 let summary = match &part_question {
                     Some(question) => format!("{question} {summary}"),
                     None => summary,
+                };
+                // Last, so that it takes only the room that the changes leave.
+                let summary = if request.command == effect_summary::EFFECT_APPLY {
+                    let found = self
+                        .governed()
+                        .and_then(|governed| governed.planned_consequences(session, &request.args));
+                    effect_summary::with_consequences(
+                        &summary,
+                        found.as_ref(),
+                        MAX_APPROVAL_SUMMARY_CHARS,
+                    )
+                } else {
+                    summary
                 };
                 if displayed_summary_len(&summary) > MAX_APPROVAL_SUMMARY_CHARS {
                     audit.decision("deny");
@@ -3471,13 +3509,21 @@ impl Broker {
                     })?;
                 }
             }
-            if serde_json::to_vec(&output)?.len() > MAX_FRAME - 8192 {
-                return Err(Error::new(
+            // An answer that cannot be passed on does not undo what the command did.
+            let undelivered = |error: Error| {
+                if descriptor.risk.mutates() {
+                    error.uncertain()
+                } else {
+                    error
+                }
+            };
+            if serde_json::to_vec(&output)?.len() > governed::MAX_ANSWER_BYTES {
+                return Err(undelivered(Error::new(
                     ErrorCode::ResourceExhausted,
                     "Command output exceeds the broker frame budget; request a smaller snapshot",
-                ));
+                )));
             }
-            capability.validate_output(&output)?;
+            capability.validate_output(&output).map_err(undelivered)?;
             Ok(output)
         };
         let _own_input = hold

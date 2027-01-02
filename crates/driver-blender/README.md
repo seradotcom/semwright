@@ -63,6 +63,12 @@ that nothing else changed. Vertex group weights and the bytes of packed files ar
 content. It
 replaces the session's open document and never writes a file (`mutating`).
 
+With `typed`, `plan` replays only those changes of an earlier plan and reports the result they have by
+themselves. `consequences` names what the changes do to datablocks that none of them names: an object
+that hangs from one that moves, a camera whose constraint loses its target, an instance whose part
+moves, an object that ends up hidden. `not_checked` says what was not looked at, such as a simulation. When something is opaque, `target_consequences` does the same for the whole target. See
+"Consequences of a plan" in `docs/mcp-federation.md` for the fields and limits.
+
 `apply` opens a workspace file, checks that it reads as the plan's `base_state`, performs the
 typed changes, and compares the result with the plan's `replay_state` before saving. A different
 base or a change that no longer applies is a `Conflict` and nothing is saved; a file the snapshot
@@ -70,7 +76,8 @@ cannot read completely is refused with `ResourceExhausted`, naming the first gap
 would cover only part of it; a digest mismatch returns `verified: false` without saving. After saving, the file is
 reopened and `persisted` reports whether the saved state still matches (`destructive`). When it
 does not, `changed_on_save` names the datablocks that read differently: Blender itself can change
-a file as it saves and loads it, for example by filling in settings an older file lacked.
+a file as it saves and loads it, for example by filling in settings an older file lacked. `dropped`
+and `external_changed` are those of any save; see "What a save reports" in `docs/blender.md`.
 
 RNA and operator metadata are data for discovery. **There is no generic operator invoke, Python
 `exec`/`eval`, shell command, or user-site import surface.**

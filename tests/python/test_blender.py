@@ -1,4 +1,5 @@
 """Actual Python add-on transport/dispatcher tests; not a live Blender certification."""
+import contextlib
 import hashlib
 import json
 import os
@@ -1065,6 +1066,50 @@ class DispatcherTests(unittest.TestCase):
                 before_finish()
             return {"FINISHED"}
         self.bpy.ops.wm = types.SimpleNamespace(save_as_mainfile=save, open_mainfile=lambda **_: {"FINISHED"})
+        self.written = types.SimpleNamespace()
+        class Libraries(list):
+            pass
+        self.bpy.data.libraries = Libraries()
+        self.bpy.data.libraries.load = lambda path, link: contextlib.nullcontext((self.written, None))
+
+    def test_a_save_names_what_blender_left_out(self):
+        self.writer()
+        def material(name, **more):
+            return types.SimpleNamespace(name=name, library=None, **more)
+        self.bpy.data.materials = [material("Oak"), material("Night"), types.SimpleNamespace(name="Linked", library="x")]
+        self.bpy.data.images = [material("Render Result", source="VIEWER", filepath="")]
+        self.bpy.data.brushes = [material("Draw")]
+        self.written = types.SimpleNamespace(materials=["Oak"], images=[], brushes=[])
+        for command in ("blender.file.save", "blender.file.save_new"):
+            saved = self.commands(command, {"path": command[-3:] + ".blend"})
+            self.assertEqual(saved["dropped"], {"count": 1, "items": [{"type": "materials", "name": "Night"}]})
+        self.written.materials.append("Night")
+        self.assertNotIn("dropped", self.commands("blender.file.save", {"path": "ave.blend"}))
+        # A file that cannot be compared is still saved.
+        self.bpy.data.libraries.load = lambda path, link: (_ for _ in ()).throw(OSError())
+        self.assertIs(self.commands("blender.file.save", {"path": "ave.blend"})["dropped_unknown"], True)
+
+    def test_a_save_names_outside_files_that_changed(self):
+        self.writer()
+        picture = self.root / "menu.png"
+        picture.write_bytes(b"menu")
+        image = types.SimpleNamespace(name="menu.png", library=None, filepath="//menu.png", packed_file=None)
+        self.bpy.data.images = [image]
+        self.written.images = ["menu.png"]
+        self.bpy.path = types.SimpleNamespace(abspath=lambda path, library: str(self.root / path[2:]))
+        save = lambda: self.commands("blender.file.save", {"path": "scene.blend"})
+        self.assertNotIn("external_changed", save())
+        os.utime(picture, (1, 1))
+        self.assertNotIn("external_changed", save(), "the same picture, written again")
+        picture.write_bytes(b"another menu")
+        changed = {"count": 1, "items": [{"type": "images", "name": "menu.png", "file": "//menu.png", "change": "replaced"}]}
+        self.assertEqual(save()["external_changed"], changed)
+        self.assertEqual(self.commands("blender.file.open", {"path": "scene.blend"})["external_changed"], changed)
+        self.assertNotIn("external_changed", save(), "opening the document again takes the picture as it is")
+        picture.unlink()
+        self.assertEqual(save()["external_changed"]["items"][0]["change"], "missing")
+        image.packed_file = object()
+        self.assertNotIn("external_changed", save())
 
     def other_person_saves(self, name="scene.blend"):
         """Blender writes a new file and renames it over the old one."""

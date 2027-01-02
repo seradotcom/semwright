@@ -10,6 +10,10 @@
 //! from the target is the opaque residual. A typed plan is therefore only claimed after the replay
 //! has been observed to converge, not because a rule said it should. [`apply`] reproduces the
 //! replay on the real file, verifies the result before saving and confirms it after reopening.
+use crate::consequences::{
+    self, Comparison, Consequences, KEY_FRAMES_COMMAND, KeyFrames, MAX_FOCUS, OBSERVE_COMMAND,
+    Observation, REFERENCES_COMMAND, References, Touched,
+};
 use schemars::JsonSchema;
 use semwright_types::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
@@ -320,6 +324,9 @@ pub enum TypedChange {
     CreateObject {
         name: String,
         data: Option<DatablockId>,
+        /// The collection it goes into. Without one it goes into the scene's own collection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collection: Option<DatablockId>,
     },
     SetProperty {
         id: DatablockId,
@@ -356,6 +363,23 @@ pub struct DriverCall {
 }
 
 impl TypedChange {
+    /// The change in a few words, for an error about it.
+    pub fn label(&self) -> String {
+        let at = |id: &DatablockId| format!("{}/{}", id.root, id.name);
+        match self {
+            Self::CreateDatablock { id, .. } => format!("Creating {}", at(id)),
+            Self::CreateObject { name, .. } => format!("Creating objects/{name}"),
+            Self::SetProperty { id, property, .. } | Self::SetPointer { id, property, .. } => {
+                format!("Setting {property} of {}", at(id))
+            }
+            Self::Link { id, member, .. } => format!("Putting {} into {}", at(member), at(id)),
+            Self::Unlink { id, member, .. } => {
+                format!("Taking {} out of {}", at(member), at(id))
+            }
+            Self::RemoveDatablock { id } => format!("Removing {}", at(id)),
+        }
+    }
+
     pub fn destructive(&self) -> bool {
         matches!(self, Self::RemoveDatablock { .. })
     }
@@ -364,7 +388,9 @@ impl TypedChange {
     pub fn dependencies(&self) -> Vec<DatablockId> {
         match self {
             Self::CreateDatablock { .. } => vec![],
-            Self::CreateObject { data, .. } => data.iter().cloned().collect(),
+            Self::CreateObject {
+                data, collection, ..
+            } => data.iter().chain(collection).cloned().collect(),
             Self::SetProperty { id, .. } | Self::RemoveDatablock { id } => vec![id.clone()],
             Self::SetPointer { id, target, .. } => std::iter::once(id.clone())
                 .chain(target.iter().cloned())
@@ -388,11 +414,21 @@ impl TypedChange {
                     refs: vec![],
                 }
             }
-            Self::CreateObject { name, data } => DriverCall {
-                command: "driver.blender.semantic.object.create",
-                args: json!({"name":name}),
-                refs: vec![("data_ref", data.clone())],
-            },
+            Self::CreateObject {
+                name,
+                data,
+                collection,
+            } => {
+                let mut refs = vec![("data_ref", data.clone())];
+                if collection.is_some() {
+                    refs.push(("collection_ref", collection.clone()));
+                }
+                DriverCall {
+                    command: "driver.blender.semantic.object.create",
+                    args: json!({"name":name}),
+                    refs,
+                }
+            }
             Self::SetProperty {
                 id,
                 property,
@@ -472,7 +508,23 @@ pub fn translate_round(
     let current = details_by_id(current);
     let target = details_by_id(target);
     let mut changes = Vec::new();
-    for id in &delta.added {
+    // The first collection that holds each Object in the target, and the position there. Objects are
+    // created in that order, since a collection keeps the order in which they came.
+    let mut holders: BTreeMap<&DatablockId, (&DatablockId, usize)> = BTreeMap::new();
+    for (holder, detail) in &target {
+        if holder.root != "collections" {
+            continue;
+        }
+        let members = detail.collections.get("objects").map(|held| &held.members);
+        for (position, member) in members.into_iter().flatten().enumerate() {
+            if let RelationTarget::Datablock(member) = member {
+                holders.entry(member).or_insert((holder, position));
+            }
+        }
+    }
+    let mut added: Vec<&DatablockId> = delta.added.iter().collect();
+    added.sort_by_key(|id| holders.get(id).copied());
+    for id in added {
         if delta.removed.contains(id) {
             // Type changed under the same name: creation would collide with the old datablock and
             // removal alone would lose data. The replay cannot converge, so it stays opaque.
@@ -487,9 +539,13 @@ pub fn translate_round(
                 Some(None) | None => None,
                 Some(Some(RelationTarget::Marker(_))) => continue,
             };
+            // Blender puts a new Object into some collection at once. Creating it where the target
+            // has it keeps it from also staying in the scene's own collection.
+            let collection = holders.get(id).map(|(holder, _)| (*holder).clone());
             changes.push(TypedChange::CreateObject {
                 name: id.name.clone(),
                 data,
+                collection,
             });
         } else if SIMPLE_CREATE_ROOTS.contains(&id.root.as_str()) {
             changes.push(TypedChange::CreateDatablock {
@@ -570,6 +626,13 @@ pub fn translate_round(
                 });
             }
             for member in now.difference(&was) {
+                let created_here = changes.iter().any(|created| {
+                    matches!(created, TypedChange::CreateObject { name, collection: Some(holder), .. }
+                        if property == "objects" && *holder == change.id && member.root == "objects" && *name == member.name)
+                });
+                if created_here {
+                    continue;
+                }
                 changes.push(TypedChange::Link {
                     id: change.id.clone(),
                     property: property.clone(),
@@ -686,6 +749,47 @@ fn differing_keys<V: PartialEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>
 #[async_trait::async_trait]
 pub trait EffectBridge: Send + Sync {
     async fn call(&self, command: &str, args: Value) -> Result<Value>;
+    /// The session did not answer and must not be used again. The plan that was already worked out
+    /// does not depend on it.
+    fn abandon(&self) {}
+}
+
+/// Answers of this many parts at most are put together.
+const MAX_PARTS: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    part: String,
+    parts: usize,
+}
+
+/// Put together an answer that the bridge gives in parts, because the host takes at most 256 KiB at
+/// once. `next` asks for one part: `None` runs the command and brings the first.
+pub async fn whole<F>(mut next: impl FnMut(Option<usize>) -> F) -> Result<Value>
+where
+    F: Future<Output = Result<Value>>,
+{
+    let malformed = || {
+        Error::new(
+            ErrorCode::PluginProtocolError,
+            "Blender answered a plan in an unexpected shape",
+        )
+    };
+    let first: Part = serde_json::from_value(next(None).await?).map_err(|_| malformed())?;
+    if first.parts == 0 || first.parts > MAX_PARTS {
+        return Err(malformed());
+    }
+    let mut text = first.part;
+    for index in 1..first.parts {
+        let more: Part =
+            serde_json::from_value(next(Some(index)).await?).map_err(|_| malformed())?;
+        if more.parts != first.parts {
+            return Err(malformed());
+        }
+        text += &more.part;
+    }
+    serde_json::from_str(&text).map_err(|_| malformed())
 }
 
 /// Private bridge command that resolves a portable identity to the current generation-bound ref.
@@ -706,6 +810,13 @@ pub struct EffectPlanReport {
     pub target_state: String,
     /// True only when the replay converged on the target with complete snapshots.
     pub fully_typed: bool,
+    /// What the typed changes do to datablocks that none of them names, such as an Object that
+    /// hangs from one that moves or a constraint that loses its target.
+    pub consequences: Consequences,
+    /// The same for the whole target, typed and opaque changes together. Only when something is
+    /// opaque; otherwise it is `consequences`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_consequences: Option<Consequences>,
     /// Data no snapshot reads, by design: a change there is invisible to every plan, complete or
     /// not, so a fully typed plan is never proof that nothing else changed.
     pub not_observed: Vec<String>,
@@ -717,7 +828,7 @@ pub const NOT_OBSERVED: &[&str] = &[
     "image pixel buffers (Image.pixels) and preview thumbnails",
     "runtime-only images (render results, compositor viewers)",
     "data linked from other files",
-    "values derived from other state (object and pose bone matrices, object dimensions)",
+    "stored copies of values derived from other state (object and pose bone matrices, object dimensions); `consequences` says which objects end up elsewhere",
     "runtime flags and storage layout that are not authored (tag, is_runtime_data, storage_type)",
     "user interface layout (screens, workspaces, windows)",
     "read-only values, which no operation can set (packed file bytes are the exception: they are read)",
@@ -735,7 +846,50 @@ pub struct EffectApplyReport {
     /// saves or loads a file (filling in settings an older file lacked), and this names where.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_on_save: Vec<String>,
+    #[serde(flatten)]
+    pub save: SaveReport,
 }
+
+/// What the person should know about a save that worked.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SaveReport {
+    /// Data that was open and is not in the saved file, because nothing uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<Listed<DroppedData>>,
+    /// The saved file could not be compared with what was open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped_unknown: bool,
+    /// Files outside the .blend, such as pictures, that someone changed since this session first
+    /// saw them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_changed: Option<Listed<ExternalChange>>,
+}
+
+/// The first entries of a list, and how many it has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Listed<T> {
+    pub count: usize,
+    pub items: Vec<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DroppedData {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalChange {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+    pub file: String,
+    /// `replaced`, `missing` or `appeared`.
+    pub change: String,
+}
+
+const UNREAD_AFTER_SAVE: &str = "unknown: the file was saved and could not be read back";
 
 /// Datablocks named in `changed_on_save`; the count of the rest is given in one more line.
 const MAX_CHANGED_ON_SAVE: usize = 16;
@@ -791,6 +945,10 @@ pub struct EffectPlanInput {
     pub base: String,
     /// Workspace-relative `.blend` holding the state to reproduce.
     pub target: String,
+    /// Replay only these changes, in this order, instead of deriving them: some of the `typed`
+    /// list of an earlier plan for the same two files. The rest is then left in `opaque`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<Vec<TypedChange>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -827,11 +985,11 @@ async fn discard_changes(bridge: &dyn EffectBridge, path: &str) {
     let _ = open(bridge, path).await;
 }
 
-async fn open(bridge: &dyn EffectBridge, path: &str) -> Result<()> {
-    bridge
+async fn open(bridge: &dyn EffectBridge, path: &str) -> Result<SaveReport> {
+    let opened = bridge
         .call("driver.blender.file.open", json!({"path":path}))
-        .await
-        .map(|_| ())
+        .await?;
+    Ok(serde_json::from_value(opened).unwrap_or_default())
 }
 
 async fn read_state(bridge: &dyn EffectBridge, detail: &[DatablockId]) -> Result<StateSnapshot> {
@@ -902,16 +1060,94 @@ fn uncertain(error: &Error) -> bool {
 }
 
 /// Derive the typed plan that turns `base` into `target`, by replaying candidate changes on an
-/// in-memory copy of `base`. Nothing is saved. The driver's open document is replaced by `base`.
-pub async fn plan(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result<EffectPlanReport> {
-    let report = replay(bridge, base, target).await;
-    if !report.as_ref().is_err_and(uncertain) {
-        discard_changes(bridge, base).await;
+/// in-memory copy of `base`. With `chosen`, replay exactly those changes instead. Nothing is saved.
+/// The driver's open document is replaced by `base`.
+pub async fn plan(
+    bridge: &dyn EffectBridge,
+    base: &str,
+    target: &str,
+    chosen: Option<&[TypedChange]>,
+) -> Result<EffectPlanReport> {
+    let mut replayed = match replay(bridge, base, target, chosen).await {
+        Ok(replayed) => replayed,
+        Err(error) => {
+            if !uncertain(&error) {
+                discard_changes(bridge, base).await;
+            }
+            return Err(error);
+        }
+    };
+    match observe_plan(bridge, &mut replayed, chosen.is_some()).await {
+        Ok(()) => discard_changes(bridge, base).await,
+        // The plan itself is complete. It says that its consequences are not known.
+        Err(error) => {
+            replayed.report.consequences = Consequences::unknown(&error.message);
+            replayed.report.target_consequences = None;
+            if uncertain(&error) {
+                bridge.abandon();
+            } else {
+                discard_changes(bridge, base).await;
+            }
+        }
     }
-    report
+    fit(&mut replayed.report)?;
+    Ok(replayed.report)
 }
 
-async fn replay(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result<EffectPlanReport> {
+/// A longer answer than the driver can give would be lost whole, so consequences give way: their
+/// count stays. The changes are never shortened.
+const MAX_REPORT_BYTES: usize = 230 * 1024;
+/// The broker refuses an answer of more than 16,384 JSON values.
+const MAX_REPORT_VALUES: usize = 16_000;
+
+fn values(value: &Value) -> usize {
+    1 + match value {
+        Value::Object(map) => map.values().map(values).sum(),
+        Value::Array(items) => items.iter().map(values).sum(),
+        _ => 0,
+    }
+}
+
+fn too_long(report: &EffectPlanReport) -> Result<bool> {
+    let report = serde_json::to_value(report)?;
+    Ok(
+        values(&report) > MAX_REPORT_VALUES
+            || serde_json::to_vec(&report)?.len() > MAX_REPORT_BYTES,
+    )
+}
+
+fn fit(report: &mut EffectPlanReport) -> Result<()> {
+    while too_long(report)? {
+        let target = report.target_consequences.as_mut();
+        let more = target.is_some_and(Consequences::halve);
+        if !(report.consequences.halve() || more) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// A plan with the readings it was made from.
+struct Replayed {
+    report: EffectPlanReport,
+    /// The base, with details of every datablock that the target changes.
+    initial: StateSnapshot,
+    /// The target, with details of everything it changes or adds.
+    goal: StateSnapshot,
+    /// The base with the typed changes, as it is open in the bridge.
+    current: StateSnapshot,
+    /// Who uses what in the base: afterwards, what was removed is no longer there to follow.
+    references: References,
+    /// In the base and in the target.
+    key_frames: [KeyFrames; 2],
+}
+
+async fn replay(
+    bridge: &dyn EffectBridge,
+    base: &str,
+    target: &str,
+    chosen: Option<&[TypedChange]>,
+) -> Result<Replayed> {
     open(bridge, base).await?;
     let initial = read_state(bridge, &[]).await?;
     open(bridge, target).await?;
@@ -919,20 +1155,53 @@ async fn replay(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result<E
     let wanted = compare(&initial, &probe)?.detail_requests();
     let goal = read_state(bridge, &existing(&probe, &wanted)).await?;
     let target_state = state_digest(&goal)?;
+    let target_frames = key_frames(bridge).await?;
 
     open(bridge, base).await?;
     let mut current = read_state(bridge, &[]).await?;
     let base_state = state_digest(&current)?;
+    let initial = read_state(bridge, &existing(&current, &wanted)).await?;
+    // Without them the plan is as good; only the causes of its consequences are not known.
+    let references = match bridge.call(REFERENCES_COMMAND, json!({})).await {
+        Ok(found) => References::parse(found)?,
+        Err(error) if uncertain(&error) => return Err(error),
+        Err(_) => References::default(),
+    };
+    let key_frames = [key_frames(bridge).await?, target_frames];
     let mut typed = Vec::new();
     let mut rejected = Vec::new();
     let mut rounds = 0;
-    while rounds < MAX_REPLAY_ROUNDS {
+    if let Some(chosen) = chosen {
+        rounds = 1;
+        for change in chosen {
+            perform(bridge, change).await.map_err(|error| {
+                if uncertain(&error) {
+                    return error;
+                }
+                Error::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "{} does not work without the changes that were left out: {}",
+                        change.label(),
+                        error.message
+                    ),
+                )
+            })?;
+            typed.push(change.clone());
+        }
+        current = read_state(bridge, &[]).await?;
+    }
+    while chosen.is_none() && rounds < MAX_REPLAY_ROUNDS {
         let delta = compare(&current, &goal)?;
         if delta.is_empty() {
             break;
         }
-        let details = read_state(bridge, &existing(&current, &delta.detail_requests())).await?;
-        let candidates = translate_round(&delta, &details.details, &goal.details);
+        let candidates = if rounds == 0 {
+            translate_round(&delta, &initial.details, &goal.details)
+        } else {
+            let details = read_state(bridge, &existing(&current, &delta.detail_requests())).await?;
+            translate_round(&delta, &details.details, &goal.details)
+        };
         if candidates.is_empty() {
             break;
         }
@@ -962,18 +1231,168 @@ async fn replay(bridge: &dyn EffectBridge, base: &str, target: &str) -> Result<E
     let delta = compare(&current, &goal)?;
     let details = read_state(bridge, &existing(&current, &delta.detail_requests())).await?;
     let opaque = residual(&delta, &details.details, &goal.details);
-    Ok(EffectPlanReport {
-        base: base.into(),
-        target: target.into(),
-        rounds,
-        base_state,
-        replay_state: state_digest(&current)?,
-        target_state,
-        fully_typed: opaque.is_empty(),
-        typed,
-        opaque,
-        not_observed: NOT_OBSERVED.iter().map(|item| (*item).to_owned()).collect(),
+    current.details = details.details;
+    Ok(Replayed {
+        report: EffectPlanReport {
+            base: base.into(),
+            target: target.into(),
+            rounds,
+            base_state,
+            replay_state: state_digest(&current)?,
+            target_state,
+            fully_typed: opaque.is_empty(),
+            typed,
+            opaque,
+            consequences: Consequences::default(),
+            target_consequences: None,
+            not_observed: NOT_OBSERVED.iter().map(|item| (*item).to_owned()).collect(),
+        },
+        initial,
+        goal,
+        current,
+        references,
+        key_frames,
     })
+}
+
+/// Details of `wanted` in the open document, whose reading is `state`. Those that read there as in
+/// `known` are taken from it, since each batch reads the whole document again.
+async fn details_of(
+    bridge: &dyn EffectBridge,
+    state: &StateSnapshot,
+    wanted: &[DatablockId],
+    known: &StateSnapshot,
+) -> Result<Vec<StateDetail>> {
+    let (here, there) = (state.index(), known.index());
+    let mut found: Vec<StateDetail> = state.details.clone();
+    let mut have: BTreeSet<DatablockId> = found.iter().map(StateDetail::id).collect();
+    for detail in &known.details {
+        let id = detail.id();
+        if here.contains_key(&id) && here.get(&id) == there.get(&id) && have.insert(id) {
+            found.push(detail.clone());
+        }
+    }
+    let missing: Vec<DatablockId> = wanted
+        .iter()
+        .filter(|id| here.contains_key(*id) && !have.contains(*id))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        found.extend(read_state(bridge, &missing).await?.details);
+    }
+    Ok(found)
+}
+
+/// Fill in the consequences of a replayed plan. The replay is the open document when this starts;
+/// afterwards the open document is not to be used, since observing alters it.
+async fn observe_plan(
+    bridge: &dyn EffectBridge,
+    replayed: &mut Replayed,
+    chosen: bool,
+) -> Result<()> {
+    let Replayed {
+        report,
+        initial,
+        goal,
+        current,
+        references,
+        key_frames: [base_frames, target_frames],
+    } = replayed;
+    let typed = Touched::by(&report.typed, &[]);
+    let whole = Touched::by(&report.typed, &report.opaque);
+    // Opaque entries that name no datablock say that a part of the document was not compared.
+    let unread: Vec<String> = report
+        .opaque
+        .iter()
+        .filter(|change| change.id.is_none())
+        .flat_map(|change| &change.sections)
+        .map(|section| format!("what the plan itself could not compare: {section}"))
+        .take(4)
+        .collect();
+    if whole.is_empty() {
+        report.consequences.not_checked = unread;
+        return Ok(());
+    }
+    let mut focus: Vec<String> = whole.reach(references).into_iter().collect();
+    let beyond = focus.len().saturating_sub(MAX_FOCUS);
+    focus.truncate(MAX_FOCUS);
+    let (frames, other_frames) = base_frames.to_look_at(target_frames, &whole);
+    let changed_ids = |delta: &StateDelta| -> Vec<DatablockId> {
+        let changed = delta.changed.iter();
+        changed.map(|change| change.id.clone()).collect()
+    };
+    let delta = compare(initial, current)?;
+    let target_delta = compare(initial, goal)?;
+    let changed = changed_ids(&delta);
+    let after_details = details_of(bridge, current, &changed, goal).await?;
+    let after = observe(bridge, &focus, &frames).await?;
+    // The opaque part can only be brought by the whole target, so that is looked at as well.
+    let target = if report.opaque.is_empty() || chosen {
+        None
+    } else {
+        open(bridge, &report.target).await?;
+        Some(observe(bridge, &focus, &frames).await?)
+    };
+    open(bridge, &report.base).await?;
+    let before_details = details_of(bridge, initial, &changed, initial).await?;
+    let before = observe(bridge, &focus, &frames).await?;
+    let compared = |touched, delta, before_details, after_details, after| {
+        let mut out = consequences::consequences(&Comparison {
+            touched,
+            references,
+            delta,
+            before_details,
+            after_details,
+            before: &before,
+            after,
+        });
+        out.not_checked.extend(unread.iter().cloned());
+        if other_frames > 0 {
+            out.not_checked
+                .push(format!("{other_frames} more frames that have keys"));
+        }
+        if !(base_frames.complete() && target_frames.complete()) {
+            out.not_checked.push("every frame that has keys".to_owned());
+        }
+        if beyond > 0 {
+            out.not_checked.push(format!(
+                "the shape of {beyond} more Objects, and where they end up when they are hidden"
+            ));
+        }
+        out
+    };
+    if let Some(target) = &target {
+        report.target_consequences = Some(compared(
+            &whole,
+            &target_delta,
+            &before_details,
+            &goal.details,
+            target,
+        ));
+    }
+    report.consequences = compared(&typed, &delta, &before_details, &after_details, &after);
+    Ok(())
+}
+
+/// Not knowing them only leaves out moments to look at, which the plan then says.
+async fn key_frames(bridge: &dyn EffectBridge) -> Result<KeyFrames> {
+    match bridge.call(KEY_FRAMES_COMMAND, json!({})).await {
+        Ok(found) => KeyFrames::parse(found),
+        Err(error) if uncertain(&error) => Err(error),
+        Err(_) => Ok(KeyFrames::default()),
+    }
+}
+
+async fn observe(
+    bridge: &dyn EffectBridge,
+    focus: &[String],
+    frames: &[i64],
+) -> Result<Observation> {
+    Observation::parse(
+        bridge
+            .call(OBSERVE_COMMAND, json!({ "focus": focus, "frames": frames }))
+            .await?,
+    )
 }
 
 /// Apply a typed plan to `path`, verify the in-memory result against the replay digest, and only
@@ -988,7 +1407,7 @@ pub async fn apply(
     expected_base: &str,
     expected_state: &str,
 ) -> Result<EffectApplyReport> {
-    open(bridge, path).await?;
+    let opened = open(bridge, path).await?;
     let base = read_state(bridge, &[]).await?;
     if !fully_read(&base) {
         let gap = base
@@ -1035,14 +1454,41 @@ pub async fn apply(
             persisted: false,
             observed_state: observed,
             changed_on_save: vec![],
+            save: opened,
         });
     }
-    bridge
+    let saved = bridge
         .call("driver.blender.file.save", json!({"path":path}))
         .await?;
-    open(bridge, path).await?;
-    let saved = read_state(bridge, &[]).await?;
-    let reopened = state_digest(&saved)?;
+    // The file is in place: a report that cannot be read is said to be unknown, not a failure.
+    let mut save: SaveReport = serde_json::from_value(saved).unwrap_or(SaveReport {
+        dropped_unknown: true,
+        ..SaveReport::default()
+    });
+    save.external_changed = save.external_changed.or(opened.external_changed);
+    let reading = async {
+        open(bridge, path).await?;
+        let saved = read_state(bridge, &[]).await?;
+        let digest = state_digest(&saved)?;
+        Ok((saved, digest))
+    };
+    let (saved, reopened) = match reading.await {
+        Ok(read) => read,
+        // The session ends with such an error, so it has to go on.
+        Err(error) if uncertain(&error) => return Err(error.uncertain()),
+        // The file is saved, and calling that a failure would be wrong.
+        Err(_) => {
+            return Ok(EffectApplyReport {
+                path: path.into(),
+                applied: typed.len(),
+                verified: true,
+                persisted: false,
+                observed_state: observed,
+                changed_on_save: vec![UNREAD_AFTER_SAVE.into()],
+                save,
+            });
+        }
+    };
     let persisted = fully_read(&saved) && reopened == expected_state;
     Ok(EffectApplyReport {
         path: path.into(),
@@ -1055,6 +1501,7 @@ pub async fn apply(
         } else {
             changed_on_save(&result, &saved)
         },
+        save,
     })
 }
 
@@ -1323,6 +1770,7 @@ mod tests {
                     kind: None,
                 },
                 TypedChange::CreateObject {
+                    collection: None,
                     name: "Fresh".into(),
                     data: Some(id("meshes", "FreshMesh")),
                 },
@@ -1446,6 +1894,7 @@ mod replay_tests {
     //! In-memory stand-in for the Blender bridge. It models documents as typed maps, not Blender
     //! behaviour; real-Blender coverage lives in the native CI oracle.
     use super::*;
+    use crate::consequences::Effect;
     use sha2::Digest as _;
     use std::sync::Mutex;
 
@@ -1464,9 +1913,13 @@ mod replay_tests {
         files: Mutex<BTreeMap<String, Doc>>,
         open: Mutex<Doc>,
         fail_on: Mutex<Option<(String, Error)>>,
+        /// What opening answers once a file was saved.
+        fail_after_save: Mutex<Option<Error>>,
         calls: Mutex<Vec<String>>,
         /// Report snapshots as truncated by a traversal budget.
         truncated: Mutex<bool>,
+        /// The plan said that this session must not be used again.
+        abandoned: Mutex<bool>,
     }
 
     fn id(root: &str, name: &str) -> DatablockId {
@@ -1595,6 +2048,9 @@ mod replay_tests {
 
     #[async_trait::async_trait]
     impl EffectBridge for FakeBridge {
+        fn abandon(&self) {
+            *self.abandoned.lock().unwrap() = true;
+        }
         async fn call(&self, command: &str, args: Value) -> Result<Value> {
             self.calls.lock().unwrap().push(command.into());
             if let Some((failing, error)) = self.fail_on.lock().unwrap().clone()
@@ -1624,6 +2080,12 @@ mod replay_tests {
                 "driver.blender.file.save" => {
                     let path = args["path"].as_str().unwrap();
                     self.files.lock().unwrap().insert(path.into(), open.clone());
+                    *self.fail_on.lock().unwrap() = self
+                        .fail_after_save
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(|error| ("driver.blender.file.open".into(), error));
                     Ok(json!({"changed":true}))
                 }
                 "driver.blender.semantic.state" => {
@@ -1703,6 +2165,11 @@ mod replay_tests {
                 }
                 "driver.blender.semantic.object.create" => {
                     let key = id("objects", args["name"].as_str().unwrap());
+                    if let Some(holder) = target("collection_ref")? {
+                        let holder = open.get_mut(&holder).unwrap();
+                        let objects = holder.collections.get_mut("objects").unwrap();
+                        objects.members.push(RelationTarget::Datablock(key.clone()));
+                    }
                     open.insert(key, object([0.0, 0.0, 0.0]));
                     Ok(json!({"changed":true}))
                 }
@@ -1711,9 +2178,59 @@ mod replay_tests {
                     open.remove(&key);
                     Ok(json!({"changed":true}))
                 }
+                REFERENCES_COMMAND => {
+                    let ids: Vec<_> = open.keys().cloned().collect();
+                    let place = |id: &DatablockId| ids.iter().position(|other| other == id);
+                    let mut uses = Vec::new();
+                    for (key, item) in open.iter() {
+                        let pointers = item.pointers.values().filter_map(|p| p.target.as_ref());
+                        let members = item.collections.values().flat_map(|c| &c.members);
+                        for target in pointers.chain(members) {
+                            if let RelationTarget::Datablock(used) = target
+                                && let Some(used) = place(used)
+                            {
+                                uses.push([place(key).unwrap(), used]);
+                            }
+                        }
+                    }
+                    Ok(json!({"ids":ids,"uses":uses,"complete":true}))
+                }
+                KEY_FRAMES_COMMAND => Ok(json!({"actions":{},"complete":true})),
+                OBSERVE_COMMAND => {
+                    let places: Vec<_> = open
+                        .iter()
+                        .filter(|(key, _)| key.root == "objects")
+                        .map(|(key, _)| {
+                            json!({
+                                "scene":"Scene","name":key.name,"matrix":matrix(&open, key),
+                                "shape":null,"drawn":null,"shown":true,"rendered":true,"later":{}
+                            })
+                        })
+                        .collect();
+                    // Observing alters the open document, so nobody may go on using it.
+                    open.clear();
+                    Ok(json!({"places":places,"gaps":[]}))
+                }
                 other => panic!("unexpected bridge command {other}"),
             }
         }
+    }
+
+    /// The final matrix of an Object that goes where its parent goes.
+    fn matrix(doc: &Doc, key: &DatablockId) -> Value {
+        let mut at = [0.0; 3];
+        let mut next = Some(key.clone());
+        while let Some(item) = next.as_ref().and_then(|id| doc.get(id)) {
+            for (axis, sum) in at.iter_mut().enumerate() {
+                *sum += item.props["location"][axis].as_f64().unwrap();
+            }
+            next = match item.pointers.get("parent").and_then(|p| p.target.clone()) {
+                Some(RelationTarget::Datablock(id)) => Some(id),
+                _ => None,
+            };
+        }
+        let [x, y, z] = at;
+        json!([1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z])
     }
 
     fn base_doc() -> Doc {
@@ -1747,7 +2264,7 @@ mod replay_tests {
             .with_file("scene.blend", base_doc())
             .with_file("shadow/base.blend", base_doc())
             .with_file("shadow/target.blend", scripted_doc());
-        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
             .await
             .unwrap();
         assert!(report.fully_typed, "{:?}", report.opaque);
@@ -1787,6 +2304,244 @@ mod replay_tests {
         assert_eq!(bridge.file("scene.blend"), scripted_doc());
     }
 
+    /// A lamp that hangs from a table, and a camera that looks at a vase.
+    fn room() -> Doc {
+        let pointing = |at: &str| {
+            let mut item = object([0.0, 0.0, 1.0]);
+            item.pointers.get_mut("parent").unwrap().target =
+                Some(RelationTarget::Datablock(id("objects", at)));
+            item
+        };
+        BTreeMap::from([
+            (id("objects", "Table"), object([1.0, 0.0, 0.0])),
+            (id("objects", "Lamp"), pointing("Table")),
+            (id("objects", "Vase"), object([0.0, 3.0, 0.0])),
+            (id("objects", "Camera"), pointing("Vase")),
+            (id("objects", "Chair"), object([5.0, 0.0, 0.0])),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_plan_names_what_its_changes_do_to_others() {
+        let mut target = room();
+        let table = target.get_mut(&id("objects", "Table")).unwrap();
+        table
+            .props
+            .insert("location".into(), json!([3.0, 0.0, 0.0]));
+        // Removing the vase makes the camera lose its target, in the script and in the replay.
+        target.remove(&id("objects", "Vase"));
+        let camera = target.get_mut(&id("objects", "Camera")).unwrap();
+        camera.pointers.get_mut("parent").unwrap().target = None;
+        let bridge = FakeBridge::default()
+            .with_file("base.blend", room())
+            .with_file("target.blend", target);
+        let report = plan(&bridge, "base.blend", "target.blend", None)
+            .await
+            .unwrap();
+        assert!(report.fully_typed, "{:?}", report.opaque);
+        assert_eq!(report.target_consequences, None);
+        let found = &report.consequences;
+        assert_eq!((found.more, found.not_checked.len()), (0, 0));
+        let lamp = found.items.iter().find(|item| item.id.name == "Lamp");
+        let lamp = lamp.expect("the lamp goes with the table");
+        assert_eq!(lamp.effects, BTreeSet::from([Effect::Moved]));
+        assert_eq!(
+            (lamp.from, lamp.to),
+            (Some([1.0, 0.0, 1.0]), Some([3.0, 0.0, 1.0]))
+        );
+        assert_eq!(lamp.because, vec![id("objects", "Table")]);
+        assert!(
+            found.items.iter().all(|item| item.id.name != "Chair"),
+            "{found:?}"
+        );
+        assert_eq!(*bridge.open.lock().unwrap(), room());
+    }
+
+    #[tokio::test]
+    async fn a_plan_can_replay_only_the_chosen_changes() {
+        let bridge = FakeBridge::default()
+            .with_file("scene.blend", base_doc())
+            .with_file("base.blend", base_doc())
+            .with_file("target.blend", scripted_doc());
+        let whole = plan(&bridge, "base.blend", "target.blend", None)
+            .await
+            .unwrap();
+        let about = |name: &str| -> Vec<TypedChange> {
+            let wanted = whole.typed.iter();
+            wanted
+                .filter(|change| change.label().contains(name))
+                .cloned()
+                .collect()
+        };
+        let chosen = about("materials/New");
+        assert_eq!(chosen.len(), 2);
+        let part = plan(&bridge, "base.blend", "target.blend", Some(&chosen))
+            .await
+            .unwrap();
+        assert_eq!(part.typed, chosen);
+        assert!(!part.fully_typed, "the rest is still missing");
+        let applied = apply(
+            &bridge,
+            "scene.blend",
+            &part.typed,
+            &part.base_state,
+            &part.replay_state,
+        )
+        .await
+        .unwrap();
+        assert!(applied.verified && applied.persisted);
+        let mut expected = base_doc();
+        expected.insert(id("materials", "New"), material(0.2));
+        assert_eq!(bridge.file("scene.blend"), expected);
+
+        // A change that needs one left out is named, and nothing is planned.
+        let error = plan(&bridge, "base.blend", "target.blend", Some(&chosen[1..]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(
+            error
+                .message
+                .starts_with("Setting roughness of materials/New does not work without"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_comes_in_parts() {
+        let answer = json!({"ids": ["Lámpara", "\"quoted\""], "n": 1});
+        let text = answer.to_string();
+        let cut = text.find('p').unwrap();
+        let parts = [&text[..cut], &text[cut..]];
+        let ask = |part: Option<usize>| {
+            let value = json!({"part": parts[part.unwrap_or(0)], "parts": 2});
+            async move { Ok(value) }
+        };
+        assert_eq!(whole(ask).await.unwrap(), answer);
+        // A part of another answer, or more of them than anyone asks for.
+        let other = |part: Option<usize>| async move {
+            Ok(json!({"part": "1", "parts": 2 + part.unwrap_or(0)}))
+        };
+        assert!(whole(other).await.is_err());
+        let many = |_| async { Ok(json!({"part": "1", "parts": 65})) };
+        assert!(whole(many).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_plan_goes_on_without_references() {
+        let bridge = FakeBridge::default()
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        *bridge.fail_on.lock().unwrap() = Some((
+            REFERENCES_COMMAND.into(),
+            Error::new(ErrorCode::ResourceExhausted, "too long"),
+        ));
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
+            .await
+            .unwrap();
+        assert!(!report.typed.is_empty());
+        let unchecked = &report.consequences.not_checked;
+        assert!(
+            unchecked
+                .iter()
+                .any(|text| text.contains("which datablock uses which")),
+            "{unchecked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_report_keeps_its_changes_and_counts_its_consequences() {
+        let bridge = FakeBridge::default()
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        let mut report = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
+            .await
+            .unwrap();
+        let typed = report.typed.clone();
+        let item = consequences::Consequence {
+            id: id("objects", &"n".repeat(1500)),
+            effects: [consequences::Effect::Moved].into(),
+            settings: vec![],
+            from: None,
+            to: None,
+            because: vec![],
+        };
+        report.consequences.items = vec![item; 200];
+        report.consequences.more = 3;
+        report.target_consequences = Some(report.consequences.clone());
+        fit(&mut report).unwrap();
+        assert!(serde_json::to_vec(&report).unwrap().len() <= MAX_REPORT_BYTES);
+        assert_eq!(report.typed, typed);
+        let kept = &report.consequences;
+        assert!(!kept.items.is_empty());
+        assert_eq!(kept.items.len() + kept.more, 203);
+    }
+
+    #[tokio::test]
+    async fn a_report_of_many_values_keeps_its_changes_and_counts_its_consequences() {
+        let bridge = FakeBridge::default()
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        let base = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
+            .await
+            .unwrap();
+        for (changes, causes) in [(1000, 1), (50, 8)] {
+            let mut report = base.clone();
+            report.typed = vec![
+                TypedChange::SetProperty {
+                    id: id("objects", "Cube"),
+                    property: "location".into(),
+                    value: json!([1.0, 2.0, 3.0]),
+                };
+                changes
+            ];
+            let item = consequences::Consequence {
+                id: id("objects", "Lamp"),
+                effects: [consequences::Effect::Moved].into(),
+                settings: vec![],
+                from: Some([0.0; 3]),
+                to: Some([1.0; 3]),
+                because: vec![id("objects", "Cube"); causes],
+            };
+            report.consequences.items = vec![item; 256];
+            report.target_consequences = Some(report.consequences.clone());
+            let accepted = |report: &EffectPlanReport| {
+                semwright_registry::bounds::value_budget(&json!(report)).is_ok()
+            };
+            assert!(!accepted(&report), "{changes} changes");
+            fit(&mut report).unwrap();
+            assert!(accepted(&report), "{changes} changes");
+            assert_eq!(report.typed.len(), changes);
+            for kept in [
+                &report.consequences,
+                report.target_consequences.as_ref().unwrap(),
+            ] {
+                assert!(!kept.items.is_empty());
+                assert_eq!(kept.items.len() + kept.more, 256);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_survives_a_document_that_cannot_be_observed() {
+        for (error, lost) in [
+            (Error::new(ErrorCode::BackendFailed, "no scene"), false),
+            (Error::new(ErrorCode::Timeout, "too slow").uncertain(), true),
+        ] {
+            let bridge = FakeBridge::default()
+                .with_file("base.blend", base_doc())
+                .with_file("target.blend", scripted_doc());
+            *bridge.fail_on.lock().unwrap() = Some((OBSERVE_COMMAND.into(), error));
+            let report = plan(&bridge, "base.blend", "target.blend", None)
+                .await
+                .unwrap();
+            assert!(report.fully_typed && report.consequences.items.is_empty());
+            assert_eq!(report.consequences.not_checked.len(), 1, "it says so");
+            assert_eq!(*bridge.abandoned.lock().unwrap(), lost);
+        }
+    }
+
     #[tokio::test]
     async fn untyped_content_stays_opaque_and_typed_only_apply_matches_the_replay() {
         let mut target = scripted_doc();
@@ -1818,7 +2573,7 @@ mod replay_tests {
             .with_file("scene.blend", base.clone())
             .with_file("shadow/base.blend", base.clone())
             .with_file("shadow/target.blend", target.clone());
-        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
             .await
             .unwrap();
         assert!(!report.fully_typed);
@@ -1855,11 +2610,45 @@ mod replay_tests {
     }
 
     #[tokio::test]
+    async fn a_saved_file_that_cannot_be_read_back_is_not_a_failure() {
+        let bridge = FakeBridge::default()
+            .with_file("base.blend", base_doc())
+            .with_file("target.blend", scripted_doc())
+            .with_file("scene.blend", base_doc());
+        let report = plan(&bridge, "base.blend", "target.blend", None)
+            .await
+            .unwrap();
+        for (error, lost) in [
+            (Error::new(ErrorCode::BackendFailed, "no file"), false),
+            (Error::new(ErrorCode::Timeout, "too slow"), true),
+        ] {
+            let bridge = FakeBridge::default().with_file("scene.blend", base_doc());
+            *bridge.fail_after_save.lock().unwrap() = Some(error);
+            let done = apply(
+                &bridge,
+                "scene.blend",
+                &report.typed,
+                &report.base_state,
+                &report.replay_state,
+            )
+            .await;
+            assert_ne!(bridge.file("scene.blend"), base_doc(), "it was saved");
+            if lost {
+                assert!(!done.unwrap_err().outcome_known);
+                continue;
+            }
+            let done = done.unwrap();
+            assert!(done.verified && !done.persisted);
+            assert_eq!(done.changed_on_save, [UNREAD_AFTER_SAVE]);
+        }
+    }
+
+    #[tokio::test]
     async fn drifted_file_is_a_conflict_and_nothing_is_saved() {
         let bridge = FakeBridge::default()
             .with_file("shadow/base.blend", base_doc())
             .with_file("shadow/target.blend", scripted_doc());
-        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
             .await
             .unwrap();
         let mut drifted = base_doc();
@@ -1891,7 +2680,7 @@ mod replay_tests {
             .with_file("scene.blend", base_doc())
             .with_file("shadow/base.blend", base_doc())
             .with_file("shadow/target.blend", scripted_doc());
-        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
             .await
             .unwrap();
         *bridge.truncated.lock().unwrap() = true;
@@ -1936,7 +2725,7 @@ mod replay_tests {
         let bridge = FakeBridge::default()
             .with_file("shadow/base.blend", base_doc())
             .with_file("shadow/target.blend", scripted_doc());
-        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+        let report = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
             .await
             .unwrap();
         let mut extra = base_doc();
@@ -1976,7 +2765,7 @@ mod replay_tests {
             "driver.blender.semantic.relation.set".into(),
             Error::new(ErrorCode::Timeout, "bridge timed out").uncertain(),
         ));
-        let error = plan(&bridge, "shadow/base.blend", "shadow/target.blend")
+        let error = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Timeout);

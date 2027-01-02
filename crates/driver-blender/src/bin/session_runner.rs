@@ -100,6 +100,7 @@ mod linux {
     const OPERATIONS_PY: &str = include_str!("../operations.py");
     const INSPECTION_PY: &str = include_str!("../inspection.py");
     const PARTS_PY: &str = include_str!("../parts.py");
+    const CONSEQUENCES_PY: &str = include_str!("../consequences.py");
     const STILL_OPENS_PY: &str = include_str!("../still_opens.py");
     const COMMANDS_PY: &str =
         include_str!("../../../../adapters/blender/semwright_blender/commands.py");
@@ -269,6 +270,7 @@ mod linux {
         write_private(&package.join("operations.py"), OPERATIONS_PY.as_bytes())?;
         write_private(&package.join("inspection.py"), INSPECTION_PY.as_bytes())?;
         write_private(&package.join("parts.py"), PARTS_PY.as_bytes())?;
+        write_private(&package.join("consequences.py"), CONSEQUENCES_PY.as_bytes())?;
         write_private(&package.join("still_opens.py"), STILL_OPENS_PY.as_bytes())?;
         write_private(
             &package.join("authoring_native.py"),

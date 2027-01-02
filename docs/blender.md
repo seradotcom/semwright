@@ -216,6 +216,21 @@ Because it can run many times without a question, it always keeps the version fr
 also when Blender's **Save Versions** preference is 0: `.blend1` has what was there when the session
 first saved, and the session's own versions do not push it out.
 
+#### What a save reports
+
+Two things can differ from what the agent thinks it saved, and Blender says nothing about either. Every
+save answers with them, when there are any:
+
+- `dropped`: data that is open and is not in the saved file. Blender leaves out what nothing uses, such
+  as a new material that no object has yet.
+- `external_changed`: files outside the `.blend`, such as pictures, that are not what this session first
+  saw (`replaced`, `missing` or `appeared`). The document shows what they hold now. `blender.file.open`
+  reports them too, and takes them as they are from then on. Of an image sequence or a tiled image, only
+  the file that the document names is looked at.
+
+Each has the full `count` and up to 64 `items`. `dropped_unknown` says that the two could not be compared;
+the file is saved all the same.
+
 The preset does not relax confirmations. Opening a `.blend` over the current scene, saving over an
 existing file and deleting objects stay destructive, and Semwright asks you to approve
 them in its own window, or on the broker's terminal with `--approval-console`.

@@ -18,7 +18,7 @@ use std::{
 
 mod authoring_runtime;
 
-use semwright_driver_blender::{BLENDER_STARTUP_LIMIT, effect};
+use semwright_driver_blender::{BLENDER_STARTUP_LIMIT, consequences, effect};
 
 const DRIVER_ID: &str = "blender";
 const DRIVER_SCOPE: &str = "driver:blender";
@@ -1597,6 +1597,7 @@ fn effect_capabilities() -> Vec<Capability> {
     let mut plan_input = schema(schemars::schema_for!(effect::EffectPlanInput));
     plan_input["properties"]["base"] = effect_path_schema();
     plan_input["properties"]["target"] = effect_path_schema();
+    plan_input["properties"]["typed"]["maxItems"] = json!(effect::MAX_TYPED_CHANGES);
     let mut apply_input = schema(schemars::schema_for!(effect::EffectApplyInput));
     apply_input["properties"]["path"] = effect_path_schema();
     apply_input["properties"]["typed"]["maxItems"] = json!(effect::MAX_TYPED_CHANGES);
@@ -2455,26 +2456,39 @@ impl NativeSession<'_> {
 struct EffectSession<'a> {
     context: &'a DriverExecutionContext,
     session: &'a RuntimeToolSession,
+    abandoned: AtomicBool,
 }
 
 #[async_trait]
 impl effect::EffectBridge for EffectSession<'_> {
     async fn call(&self, command: &str, args: Value) -> Result<Value> {
         self.context.check_cancelled()?;
-        let seconds: u64 = if command == "driver.blender.semantic.state" {
+        let seconds: u64 = if matches!(
+            command,
+            "driver.blender.semantic.state" | consequences::OBSERVE_COMMAND
+        ) {
             120
         } else {
             62
         };
         // Its changes are part of the replay, so no session that ends keeps a copy of them.
-        BlenderDriver::exchange(
-            self.context,
-            self.session,
-            "driver.blender._effect.call",
-            json!({"command":command,"args":args}),
-            seconds.saturating_mul(1000),
-        )
+        effect::whole(|part| {
+            BlenderDriver::exchange(
+                self.context,
+                self.session,
+                "driver.blender._effect.call",
+                match part {
+                    None => json!({"command":command,"args":args}),
+                    Some(index) => json!({ "part": index }),
+                },
+                seconds.saturating_mul(1000),
+            )
+        })
         .await
+    }
+
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Relaxed);
     }
 }
 
@@ -2482,8 +2496,18 @@ async fn execute_effect(channel: &EffectSession<'_>, command: &str, args: Value)
     match command {
         "driver.blender.effect.plan" => {
             let input: effect::EffectPlanInput = serde_json::from_value(args)?;
+            if input
+                .typed
+                .as_ref()
+                .is_some_and(|typed| typed.len() > effect::MAX_TYPED_CHANGES)
+            {
+                return Err(Error::new(
+                    ErrorCode::ResourceExhausted,
+                    "Chosen changes exceed the bounded plan budget",
+                ));
+            }
             Ok(serde_json::to_value(
-                effect::plan(channel, &input.base, &input.target).await?,
+                effect::plan(channel, &input.base, &input.target, input.typed.as_deref()).await?,
             )?)
         }
         "driver.blender.effect.apply" => {
@@ -2914,8 +2938,16 @@ impl Driver for BlenderDriver {
             let channel = EffectSession {
                 context: &context,
                 session: &session,
+                abandoned: AtomicBool::new(false),
             };
-            execute_effect(&channel, command, args).await
+            let result = execute_effect(&channel, command, args).await;
+            if channel.abandoned.load(Ordering::Relaxed) {
+                // The answer is complete without this Blender, and the next command starts another.
+                self.sessions.remove(context.session());
+                self.runtimes.remove(context.session());
+                let _ = context.close_runtime_tool_session(&session).await;
+            }
+            result
         } else {
             Self::exchange(
                 &context,
