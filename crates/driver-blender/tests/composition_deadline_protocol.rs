@@ -18,6 +18,9 @@ enum ReplyMode {
     HostTimeoutDuringInspect,
     NativeTimeoutDuringInspect,
     HostTimeoutAfterFirstApply,
+    RefusalAfterFirstApply,
+    CancelAfterFirstApply,
+    LongSnapshot,
 }
 
 struct ProtocolFixture {
@@ -33,6 +36,7 @@ struct ProtocolFixture {
     apply_calls: usize,
     confirmed_synthetic_operations: usize,
     finish_calls: usize,
+    keep_calls: usize,
 }
 
 impl ProtocolFixture {
@@ -58,6 +62,7 @@ impl ProtocolFixture {
             apply_calls: 0,
             confirmed_synthetic_operations: 0,
             finish_calls: 0,
+            keep_calls: 0,
         };
         let hello: Request = serde_json::from_value(json!({
             "type": "hello",
@@ -223,7 +228,23 @@ impl ProtocolFixture {
                                 .await;
                                 continue;
                             }
-                            Self::snapshot()
+                            if self.mode == ReplyMode::LongSnapshot {
+                                let text = Self::snapshot().to_string();
+                                json!({"piece":text[..50],"size":text.len()})
+                            } else {
+                                Self::snapshot()
+                            }
+                        }
+                        "driver.blender._authoring.survey" => Self::snapshot(),
+                        "driver.blender._authoring.more" => {
+                            let text = Self::snapshot().to_string();
+                            let offset = packet["args"]["offset"].as_u64().unwrap() as usize;
+                            let end = text.len().min(offset + 50);
+                            json!({"piece":text[offset..end],"size":text.len()})
+                        }
+                        "driver.blender._session.keep" => {
+                            self.keep_calls += 1;
+                            json!({"kept":"semwright-recovery/scene.blend"})
                         }
                         "driver.blender._authoring.begin" => json!({}),
                         "driver.blender._authoring.apply" => {
@@ -237,6 +258,24 @@ impl ProtocolFixture {
                                     error: Error::new(ErrorCode::Timeout, "synthetic Host timeout"),
                                 })
                                 .await;
+                                continue;
+                            }
+                            if self.mode == ReplyMode::CancelAfterFirstApply
+                                && self.apply_calls == 2
+                            {
+                                self.send(Request::Cancel {
+                                    id: "cancel".into(),
+                                    target: request_id.clone(),
+                                })
+                                .await;
+                                continue;
+                            }
+                            if self.mode == ReplyMode::RefusalAfterFirstApply
+                                && self.apply_calls == 2
+                            {
+                                let refusal =
+                                    json!({"ok": false, "error": {"code": "StaleReference"}});
+                                self.frame(id, session, refusal).await;
                                 continue;
                             }
                             self.confirmed_synthetic_operations += 1;
@@ -275,6 +314,9 @@ impl ProtocolFixture {
                     }
                 }
                 Response::Progress { id, .. } => assert_eq!(id, request_id),
+                Response::Cancelled {
+                    target, accepted, ..
+                } => assert!(accepted && target == request_id),
                 Response::Result { id, value } => {
                     assert_eq!(id, request_id);
                     return Ok(value);
@@ -344,6 +386,31 @@ async fn host_timeout_discards_handle_and_a_new_read_gets_a_new_session() {
 }
 
 #[tokio::test]
+async fn a_cancelled_apply_closes_once_and_leaves_the_copy_to_the_host() {
+    let mut fixture = ProtocolFixture::start(ReplyMode::CancelAfterFirstApply).await;
+    let spec: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/blender-authoring/hard_surface.json"
+    ))
+    .unwrap();
+    let plan = fixture
+        .execute("plan", json!({"intent": {"kind": "create", "spec": spec}}))
+        .await
+        .unwrap();
+    let error = fixture
+        .execute("apply", json!({"plan_ref": plan["plan_ref"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.confirmed_synthetic_operations, 1);
+    assert_eq!(fixture.closes, 1);
+    // The Host takes no request of a stopped command. Closing for one lets Blender keep its work:
+    // `an_application_left_after_a_cancellation_keeps_its_work` in the Driver Host.
+    assert_eq!(fixture.keep_calls, 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn typed_native_timeout_preserves_the_live_transport_handle() {
     let mut fixture = ProtocolFixture::start(ReplyMode::NativeTimeoutDuringInspect).await;
     let error = fixture.execute("inspect", json!({})).await.unwrap_err();
@@ -386,6 +453,8 @@ async fn failure_after_one_applied_operation_returns_unknown_and_blocks_redispat
     assert_eq!(fixture.finish_calls, 0);
     assert_eq!(fixture.starts, 1);
     assert_eq!(fixture.closes, 1);
+    // A Blender that does not answer cannot be asked for a copy either.
+    assert_eq!(fixture.keep_calls, 0);
     assert_eq!(fixture.session_count().await, 0);
 
     // Negative fixture probe only: the poisoned Driver must reject before it can
@@ -395,5 +464,38 @@ async fn failure_after_one_applied_operation_returns_unknown_and_blocks_redispat
     assert_eq!(fixture.starts, 1);
     assert_eq!(fixture.closes, 1);
     assert_eq!(fixture.apply_calls, 2);
+    fixture.shutdown().await;
+}
+
+/// The plan stopped halfway, so Blender is closed, and the scene can hold unsaved work that has
+/// nothing to do with it.
+#[tokio::test]
+async fn a_refusal_halfway_keeps_a_copy_before_blender_is_closed() {
+    let mut fixture = ProtocolFixture::start(ReplyMode::RefusalAfterFirstApply).await;
+    let spec: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/blender-authoring/hard_surface.json"
+    ))
+    .unwrap();
+    let plan = fixture
+        .execute("plan", json!({"intent": {"kind": "create", "spec": spec}}))
+        .await
+        .unwrap();
+    let error = fixture
+        .execute("apply", json!({"plan_ref": plan["plan_ref"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::StaleReference);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.keep_calls, 1);
+    assert_eq!(fixture.closes, 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_answer_in_pieces_is_put_together() {
+    let mut fixture = ProtocolFixture::start(ReplyMode::LongSnapshot).await;
+    let answer = fixture.execute("inspect", json!({})).await.unwrap();
+    assert_eq!(answer, ProtocolFixture::snapshot());
+    assert_eq!(fixture.session_count().await, 1);
     fixture.shutdown().await;
 }

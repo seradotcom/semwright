@@ -120,6 +120,11 @@ fn unmanaged_digest(snapshot: &NativeSnapshot, target: &str) -> Result<Digest> {
         .filter(|row| row.get("native_island").and_then(Value::as_str) != Some(target))
         .cloned()
         .collect::<Vec<_>>();
+    if rows.iter().any(|row| row["complete"] == false) {
+        return Err(ContractError::Unknown(
+            "part of the unmanaged scene could not be read whole".into(),
+        ));
+    }
     canonical_digest(&rows)
 }
 

@@ -436,6 +436,19 @@ impl Sessions {
         }
     }
 
+    /// The driver closes an application because its command was stopped. What the application had
+    /// open can hold other work, so it gets to keep that: the request under way has
+    /// [`STOP_FINISH`], as when the person stops all work.
+    pub fn leave(&self, id: &str) -> bool {
+        let mut entries = lock(&self.entries);
+        let Some(session) = entries.remove(id) else {
+            return false;
+        };
+        session.stop();
+        self.retire(session);
+        true
+    }
+
     pub async fn close_all(&self) {
         let sessions: Vec<_> = {
             let mut entries = lock(&self.entries);
@@ -583,22 +596,77 @@ mod tests {
         }
     }
 
+    fn app() -> (Channel, SandboxStdout, SandboxStdin) {
+        let (stdin, requests) = tokio::io::duplex(1024);
+        let (answers, stdout) = tokio::io::duplex(1024);
+        let process = SandboxProcess::from_parts(
+            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::empty()),
+            Box::new(NoProcess),
+        );
+        let (stdin, stdout) = (Box::new(stdin), Box::new(stdout));
+        let channel = Channel {
+            process,
+            stdin,
+            stdout,
+        };
+        (channel, Box::new(requests), Box::new(answers))
+    }
+
+    /// A command is cancelled while the application works on it, and the driver closes it.
+    #[tokio::test]
+    async fn an_application_left_after_a_cancellation_keeps_its_work() {
+        let sessions = Sessions::new(Arc::new(Mutex::new(Box::new(tokio::io::sink()))));
+        let (channel, mut requests, mut answers) = app();
+        let hour = Duration::from_secs(3_600);
+        sessions
+            .insert("open", "app".into(), channel, None, hour)
+            .await
+            .unwrap();
+        let cancelled = CancellationToken::new();
+        let (kept, copy) = tokio::sync::oneshot::channel();
+        let stop = cancelled.clone();
+        let app = tokio::spawn(async move {
+            let request = read_host_tool_session_frame(&mut requests).await.unwrap();
+            stop.cancel();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            write_host_tool_session_frame(&mut answers, &request)
+                .await
+                .unwrap();
+            // Its input is over: this is when an application keeps what was not saved.
+            assert!(read_host_tool_session_frame(&mut requests).await.is_err());
+            kept.send(()).unwrap();
+        });
+        let driver = CancellationToken::new();
+        let exchange = sessions.exchange(
+            "app",
+            Parent {
+                request: "apply",
+                user: None,
+                caller: &driver,
+            },
+            b"apply".to_vec(),
+            Duration::from_secs(5),
+            &cancelled,
+            async |result| {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+                assert!(sessions.leave("app"));
+            },
+        );
+        exchange.await;
+        assert!(!sessions.leave("app"), "the driver can open another one");
+        tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("the application was ended before it could keep its work")
+            .unwrap();
+        app.await.unwrap();
+    }
+
     /// The person stops after the driver got a command and before it asks the application.
     #[tokio::test]
     async fn a_stopped_command_never_reaches_the_application() {
         let sessions = Sessions::new(Arc::new(Mutex::new(Box::new(tokio::io::sink()))));
-        let (stdin, mut requests) = tokio::io::duplex(1024);
-        let (mut answers, stdout) = tokio::io::duplex(1024);
-        let no_pipe = || Box::new(tokio::io::empty());
-        let channel = Channel {
-            process: SandboxProcess::from_parts(
-                Box::new(tokio::io::sink()),
-                no_pipe(),
-                Box::new(NoProcess),
-            ),
-            stdin: Box::new(stdin),
-            stdout: Box::new(stdout),
-        };
+        let (channel, mut requests, mut answers) = app();
         let user = Some("chat".to_owned());
         let hour = Duration::from_secs(3_600);
         sessions

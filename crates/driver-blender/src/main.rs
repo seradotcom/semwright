@@ -2901,6 +2901,15 @@ impl Driver for BlenderDriver {
             Self::validate_output(&capability, &value)?;
             return Ok(value);
         }
+        let args = if command == "driver.blender.semantic.outside" {
+            authoring_runtime::placed(
+                self.authoring.get(context.session()),
+                context.session(),
+                args,
+            )?
+        } else {
+            args
+        };
         let result = if command.starts_with("driver.blender.effect.") {
             let channel = EffectSession {
                 context: &context,

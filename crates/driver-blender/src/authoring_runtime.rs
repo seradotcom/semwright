@@ -7,7 +7,7 @@ use semwright_driver_sdk::DriverExecutionContext;
 use semwright_semantic_composition as composition;
 use semwright_types::{Error, ErrorCode, Idempotency, JobProgress, Result, Risk, unique_id};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 type Plan = composition::PreparedPlan<AuthoringIntent, NativeOperation>;
 
@@ -318,15 +318,126 @@ fn profile_bindings() -> Result<Vec<composition::CapabilityBinding>> {
     }
     Ok(bindings)
 }
+/// The longest answer Blender gives about a collection, in as many pieces as it needs.
+const MAX_NATIVE_ANSWER: usize = 24 * 1024 * 1024;
+
 async fn native(channel: &NativeSession<'_>, suffix: &str, args: Value) -> Result<Value> {
-    channel
+    let answer = channel
         .request(&format!("driver.blender._authoring.{suffix}"), args, 62)
-        .await
+        .await?;
+    if answer.get("piece").is_none() {
+        return Ok(answer);
+    }
+    let wrong = || {
+        Error::new(
+            ErrorCode::ProtocolMismatch,
+            "Blender sent a long answer whose pieces do not fit together",
+        )
+    };
+    let size = answer["size"]
+        .as_u64()
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|size| *size <= MAX_NATIVE_ANSWER)
+        .ok_or_else(wrong)?;
+    let mut text = String::new();
+    let mut next = answer;
+    loop {
+        let piece = next["piece"]
+            .as_str()
+            .filter(|piece| !piece.is_empty())
+            .ok_or_else(wrong)?;
+        text.push_str(piece);
+        if text.len() >= size {
+            break;
+        }
+        next = channel
+            .request(
+                "driver.blender._authoring.more",
+                json!({"offset":text.len()}),
+                62,
+            )
+            .await?;
+    }
+    if text.len() != size {
+        return Err(wrong());
+    }
+    serde_json::from_str(&text).map_err(|_| wrong())
+}
+
+/// The most that a caller is told in one answer about a plan or a collection. The broker refuses
+/// an answer that is much larger, and the caller would then not know that the change was made.
+const MAX_DETAIL_BYTES: usize = 48 * 1024;
+
+fn short(value: &impl Serialize) -> Result<bool> {
+    Ok(serde_json::to_vec(value)?.len() <= MAX_DETAIL_BYTES)
+}
+
+/// A collection with too much to tell is listed by name. `inspect.page` gives the rest.
+fn listed(mut snapshot: NativeSnapshot) -> Result<NativeSnapshot> {
+    if !short(&snapshot)? {
+        for row in &mut snapshot.items {
+            *row = json!({"entity":row["entity"],"name":row["name"],"type":row["type"]});
+        }
+    }
+    Ok(snapshot)
+}
+
+/// A plan with too much to tell is answered with the names of its operations. What `apply` runs
+/// is the plan the driver keeps, never this answer.
+fn plan_answer(plan_ref: String, plan: Plan) -> Result<Value> {
+    if short(&plan)? {
+        return Ok(serde_json::to_value(PlanOutput { plan_ref, plan })?);
+    }
+    let operations: Vec<_> = plan
+        .body
+        .changes
+        .operations
+        .iter()
+        .map(|operation| &operation.id)
+        .collect();
+    Ok(json!({"plan_ref":plan_ref,"plan":{"digest":plan.digest,"body":{"operations":operations}}}))
+}
+
+/// Refuse a read whose answer the broker could not pass on.
+fn bounded(value: Value) -> Result<Value> {
+    if serde_json::to_vec(&value)?.len() > 256 * 1024 {
+        return Err(Error::new(
+            ErrorCode::ResourceExhausted,
+            "The answer is larger than 256 KiB; nothing was changed. Use driver.blender.composition.inspect.page",
+        ));
+    }
+    Ok(value)
 }
 async fn snapshot(channel: &NativeSession<'_>, island: Option<&str>) -> Result<NativeSnapshot> {
     Ok(serde_json::from_value(
         native(channel, "snapshot", json!({"island":island})).await?,
     )?)
+}
+/// What a plan starts from: its collection, or for a new one the whole scene, where every managed
+/// collection and everything else is one row with a digest.
+async fn base(channel: &NativeSession<'_>, intent: &AuthoringIntent) -> Result<NativeSnapshot> {
+    match intent_island(intent) {
+        Some(island) => snapshot(channel, Some(island)).await,
+        None => survey(channel).await,
+    }
+}
+async fn survey(channel: &NativeSession<'_>) -> Result<NativeSnapshot> {
+    Ok(serde_json::from_value(
+        native(channel, "survey", json!({})).await?,
+    )?)
+}
+
+/// Blender stops a survey itself after 15 seconds. With less time than that left, the request would
+/// end as a timeout of the whole session, and that closes a Blender whose change was made.
+const SURVEY_ROOM_MS: u64 = 18_000;
+
+/// The scene after a change, or nothing when it can't be read: the check then says UNKNOWN.
+async fn survey_after(channel: &NativeSession<'_>) -> Option<NativeSnapshot> {
+    let room = channel.deadline.timeout_ms(SURVEY_ROOM_MS);
+    if !room.is_ok_and(|room| room == SURVEY_ROOM_MS) {
+        return None;
+    }
+    survey(channel).await.ok()
 }
 
 fn page_member(kind: &str, value: &Value) -> Result<String> {
@@ -611,6 +722,38 @@ fn intent_island(intent: &AuthoringIntent) -> Option<&str> {
         | AuthoringIntent::MaterialSlots { island, .. } => Some(island),
     }
 }
+/// A question about what applying a plan would reach, with what the plan does in the place of its
+/// reference. Blender does not know the plans, and a reference to one is not a reference to
+/// anything in the document. Other questions stay as they are.
+pub(super) fn placed(state: Option<&State>, session: &str, mut question: Value) -> Result<Value> {
+    let asked = question["command"].as_str().unwrap_or_default();
+    let repair = match asked {
+        "driver.blender.composition.apply" => false,
+        "driver.blender.composition.repair.apply" => true,
+        _ => return Ok(question),
+    };
+    let owner = composition::Owner {
+        session: session.into(),
+        principal: composition::PrincipalBinding::HostSession,
+    };
+    let plan = question["args"]["plan_ref"]
+        .as_str()
+        .zip(state)
+        .and_then(|(plan, state)| state.records.get(&(owner, plan.to_owned())))
+        .filter(|record| record.repair == repair)
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "plan was not issued to this session"))?;
+    question["args"] = match &plan.prepared.plan.body.intent {
+        // It makes a collection of its own, and everything in it is new.
+        AuthoringIntent::Create { .. } => json!({"creates":true}),
+        AuthoringIntent::Transform { island, entity, .. } => {
+            json!({"island":island,"entity":entity,"data":false})
+        }
+        AuthoringIntent::MaterialSlots { island, entity, .. } => {
+            json!({"island":island,"entity":entity,"data":true})
+        }
+    };
+    Ok(question)
+}
 fn plan_island(plan: &Plan) -> Result<&str> {
     plan.body
         .changes
@@ -665,7 +808,7 @@ pub(super) async fn execute(
         .strip_prefix("driver.blender.composition.")
         .ok_or_else(|| Error::invalid("authoring namespace"))?;
     match suffix {
-        "inspect" => Ok(serde_json::to_value(
+        "inspect" => bounded(serde_json::to_value(
             snapshot(channel, args["island"].as_str()).await?,
         )?),
         "inspect.page" => {
@@ -680,7 +823,7 @@ pub(super) async fn execute(
                 ));
             }
             let input: PlanInput = serde_json::from_value(args)?;
-            let before = snapshot(channel, intent_island(&input.intent)).await?;
+            let before = base(channel, &input.intent).await?;
             let prepared = prepare(
                 owner.clone(),
                 input.intent,
@@ -714,7 +857,7 @@ pub(super) async fn execute(
                     repair: false,
                 },
             );
-            Ok(serde_json::to_value(PlanOutput { plan_ref, plan })?)
+            plan_answer(plan_ref, plan)
         }
         "repair.plan" => {
             if state.records.len() >= 32 {
@@ -811,7 +954,7 @@ pub(super) async fn execute(
                     repair: true,
                 },
             );
-            Ok(serde_json::to_value(PlanOutput { plan_ref, plan })?)
+            plan_answer(plan_ref, plan)
         }
         "apply" | "repair.apply" => {
             let plan_ref = args["plan_ref"]
@@ -838,7 +981,7 @@ pub(super) async fn execute(
                 .vault
                 .matches(&owner, plan_ref, &plan)
                 .map_err(common_error)?;
-            let before = snapshot(channel, intent_island(&plan.body.intent)).await?;
+            let before = base(channel, &plan.body.intent).await?;
             plan.body
                 .base
                 .check_fresh(&before.base(&owner).map_err(common_error)?, false)
@@ -912,7 +1055,7 @@ pub(super) async fn execute(
                         .map_err(common_error)?;
                     let global_after = if matches!(plan.body.intent, AuthoringIntent::Create { .. })
                     {
-                        snapshot(channel, None).await.ok()
+                        survey_after(channel).await
                     } else {
                         None
                     };
@@ -941,13 +1084,20 @@ pub(super) async fn execute(
                     Ok(json!({
                         "plan_ref":plan_ref,
                         "island":plan_island(&plan)?,
-                        "snapshot":after,
+                        "snapshot":listed(after)?,
                         "report":report
                     }))
                 }
                 Err(error) => {
                     // The failing operation may have changed native state before failing. Never
-                    // refund, retry, claim rollback or leave it working in the background.
+                    // refund, retry, claim rollback or leave it working in the background. The scene
+                    // can hold other unsaved work, so Blender first puts a copy of it aside. After a
+                    // cancellation the Host takes no more requests, and closing makes that copy.
+                    if !channel.transport_timed_out.load(Ordering::Relaxed) {
+                        let _ = channel
+                            .request("driver.blender._session.keep", json!({}), 20)
+                            .await;
+                    }
                     let _ = channel.close().await;
                     state.poisoned = true;
                     state
@@ -997,10 +1147,13 @@ pub(super) async fn execute(
                         }),
                     );
             }
-            Ok(output)
+            bounded(output)
         }
         "persist" => native(channel, "persist", args).await,
-        "reopen" => native(channel, "reopen", args).await,
+        "reopen" => {
+            let opened = serde_json::from_value(native(channel, "reopen", args).await?)?;
+            Ok(serde_json::to_value(listed(opened)?)?)
+        }
         "validate" | "verify" => {
             let plan_ref = args["plan_ref"]
                 .as_str()
@@ -1020,7 +1173,7 @@ pub(super) async fn execute(
                     record.prepared.plan.body.intent,
                     AuthoringIntent::Create { .. }
                 ) {
-                    snapshot(channel, None).await.ok()
+                    survey_after(channel).await
                 } else {
                     None
                 }

@@ -19,6 +19,10 @@ SCHEMAS = json.loads(Path(__file__).with_name("commands.json").read_text())
 # What Python must not release while Blender runs.
 KEPT = []
 
+# A list stops before the limits of one answer, 256 KiB and 16,384 JSON values.
+MAX_LISTED_BYTES = 200_000
+MAX_LISTED_VALUES = 16_000
+
 # New files stop here, so that a disk one task keeps filling still has room for everybody's saves.
 KEPT_FREE_BYTES = 2 << 30
 
@@ -118,6 +122,19 @@ def object_info(obj):
             "collections": [collection.name for collection in obj.users_collection],
             "materials": [slot.material.name for slot in list(getattr(obj, "material_slots", ()))[:256]
                           if slot.material is not None]}
+
+
+def listed_objects(objects):
+    """As many Objects as fit in one answer: Semwright refuses a longer one, and then none arrives."""
+    listed, size, values = [], 0, 0
+    for obj in list(objects)[:2000]:
+        info = object_info(obj)
+        size += len(json.dumps(info)) + 1
+        values += 17 + len(info["collections"]) + len(info["materials"])
+        if size > MAX_LISTED_BYTES or values > MAX_LISTED_VALUES:
+            break
+        listed.append(info)
+    return listed
 
 
 def assign_material(obj, material):
@@ -427,7 +444,8 @@ class Commands:
                     "camera": scene.camera.name if scene.camera else None, "engine": scene.render.engine,
                     "resolution": [scene.render.resolution_x, scene.render.resolution_y]}
         if command == "blender.object.list":
-            return {"objects": [object_info(obj) for obj in list(data.objects)[:2000]], "truncated": len(data.objects) > 2000}
+            listed = listed_objects(data.objects)
+            return {"objects": listed, "truncated": len(data.objects) > len(listed)}
         if command == "blender.object.get":
             return {"object": object_info(require_named(data.objects, args["name"]))}
         if command == "blender.object.create":
