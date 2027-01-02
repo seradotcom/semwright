@@ -112,6 +112,18 @@ def others(survey, island=None):
     return sorted(json.dumps(row, sort_keys=True) for row in survey["items"] if island is None or row["native_island"] != island)
 
 
+# In the scene Blender starts with, an image of the new collection makes Blender work out which
+# sockets of the other materials are in use. That is no change; an option that decides it is one.
+bpy.ops.wm.read_factory_settings()
+store.changed()
+principled = next(node for node in D.materials["Material"].node_tree.nodes if node.type == "BSDF_PRINCIPLED")
+base = others(ask("survey"))
+image = D.images.load(str(SOURCE.parents[2] / "fixtures/blender-authoring/surface.png"))
+image.colorspace_settings.name = "Non-Color"
+assert others(ask("survey")) == base
+principled.subsurface_method = "RANDOM_WALK_SKIN"
+assert others(ask("survey")) != base
+
 build()
 started = time.monotonic()
 for index in range(5):

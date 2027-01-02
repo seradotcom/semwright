@@ -3705,6 +3705,14 @@ MESH_GEOMETRY = {"vertices", "edges", "loops", "polygons", "loop_triangles", "lo
 MESH_GEOMETRY |= {"uv_layer_clone", "uv_layer_stencil"}
 
 
+def _worked_out_socket(owner, owner_rna, identifier):
+    """Whether a socket of one of Blender's own nodes is in use follows from the options of the node,
+    which are read. Blender works it out again late, for every material at once, such as when an
+    image changes, and when it opens a file. A node of an add-on decides it, so there it is read."""
+    return (identifier == "enabled" and owner_rna.startswith("NodeSocket")
+            and getattr(getattr(owner, "node", None), "type", "CUSTOM") != "CUSTOM")
+
+
 def _is_id(value):
     return value is not None and isinstance(getattr(value, "id_type", None), str) and hasattr(value, "is_embedded_data")
 
@@ -3858,7 +3866,7 @@ class _Walk:
         if identifier == "rna_type" or identifier.casefold() in RUNTIME_RELATIONS or identifier in VOLATILE_IDENTIFIERS:
             return
         owner_rna = str(getattr(getattr(owner, "bl_rna", None), "identifier", ""))
-        if (owner_rna, identifier) in SKIPPED_PROPERTIES:
+        if (owner_rna, identifier) in SKIPPED_PROPERTIES or _worked_out_socket(owner, owner_rna, identifier):
             return
         ptype = str(getattr(prop, "type", ""))
         child = f"{path}.{identifier}" if path else identifier
