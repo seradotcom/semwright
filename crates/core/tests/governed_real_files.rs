@@ -66,8 +66,9 @@ impl Provider for Fixed {
     }
 }
 
-/// Proposes once through a profile whose two folders the owner made, and nothing else.
-async fn propose(document: &str, profile: Value, adapter: bool) {
+/// Proposes once through a profile whose two folders the owner made, and nothing else. With
+/// `adapter`, the driver reports that plan. Returns the broker's journal.
+async fn propose(document: &str, profile: Value, adapter: Option<Value>) -> Arc<Audit> {
     let dir = tempfile::tempdir().unwrap();
     // Roots are pinned by their real path: the temporary folder may sit behind a link.
     let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -85,11 +86,15 @@ async fn propose(document: &str, profile: Value, adapter: bool) {
         read: true,
         write: true,
     }];
+    let audit = Audit::open(&dir.path().join("audit"), 65536, 2).unwrap();
     let tool = Fixed::new(SourceKind::ExternalMcp, "studio", RUN, json!({}));
-    let plan = json!({
-        "typed":[],"opaque":[],"base_state":"b","replay_state":"r","fully_typed":true,"rounds":0
-    });
-    let driver = Fixed::new(SourceKind::Driver, "blender", PLAN, plan);
+    let with_adapter = adapter.is_some();
+    let driver = Fixed::new(
+        SourceKind::Driver,
+        "blender",
+        PLAN,
+        adapter.unwrap_or_default(),
+    );
     let broker = Broker::new(
         Policy::new(PolicyConfig {
             allow: [
@@ -105,7 +110,7 @@ async fn propose(document: &str, profile: Value, adapter: bool) {
         })
         .unwrap(),
         vec![Arc::new(ArtifactHandoff::new(&filesystem).unwrap())],
-        Audit::open(&dir.path().join("audit"), 65536, 2).unwrap(),
+        audit.clone(),
         Arc::new(Agrees),
         None,
         json!({}),
@@ -113,7 +118,7 @@ async fn propose(document: &str, profile: Value, adapter: bool) {
     )
     .unwrap();
     broker.mount_provider(tool).await.unwrap();
-    if adapter {
+    if with_adapter {
         broker.mount_provider(driver).await.unwrap();
     }
     broker
@@ -145,6 +150,13 @@ async fn propose(document: &str, profile: Value, adapter: bool) {
             assert!(entry.file_type().unwrap().is_file(), "{folder}");
         }
     }
+    audit
+}
+
+fn typed_plan(opaque: Value) -> Value {
+    json!({
+        "typed":[],"opaque":opaque,"base_state":"b","replay_state":"r","fully_typed":true,"rounds":0
+    })
 }
 
 #[tokio::test]
@@ -155,9 +167,47 @@ async fn a_plan_can_be_proposed_on_real_files_with_an_adapter() {
             "name":"studio","tool":RUN,"code_argument":"code","path_argument":"path","root":"work",
             "upstream_shadow_directory":"/shadow","document_suffix":".blend","adapter":"driver.blender"
         }),
-        true,
+        Some(typed_plan(json!([]))),
     )
     .await;
+}
+
+/// The journal names the kinds of node a plan could not type, never their names or values.
+#[tokio::test]
+async fn a_proposal_records_what_its_plan_could_not_type() {
+    let opaque = json!([
+        {"id":{"root":"objects","name":"Secret Cube"},"kind":"values","sections":["modifiers"]},
+        {"id":{"root":"objects","name":"Other"},"kind":"values","sections":["modifiers"]},
+        {"id":{"root":"meshes","name":"Body"},"kind":"content","sections":["custom key with spaces"]},
+    ]);
+    let audit = propose(
+        "house.blend",
+        json!({
+            "name":"studio","tool":RUN,"code_argument":"code","path_argument":"path","root":"work",
+            "upstream_shadow_directory":"/shadow","document_suffix":".blend","adapter":"driver.blender"
+        }),
+        Some(typed_plan(opaque)),
+    )
+    .await;
+    let record = audit
+        .tail(64)
+        .unwrap()
+        .into_iter()
+        .rfind(|record| record.command == "governed.propose" && record.phase == "finish")
+        .unwrap();
+    let journal = serde_json::to_string(&record).unwrap();
+    assert!(
+        !journal.contains("Secret") && !journal.contains("custom key"),
+        "{journal}"
+    );
+    let traces = serde_json::to_value(record.opaque.unwrap()).unwrap();
+    assert_eq!(
+        traces,
+        json!([
+            {"node_type":"objects","aspects":["modifiers","values"],"count":2},
+            {"node_type":"meshes","aspects":["content"],"count":1},
+        ])
+    );
 }
 
 #[tokio::test]
@@ -168,7 +218,7 @@ async fn a_plan_can_be_proposed_on_real_files_without_an_adapter() {
             "name":"studio","tool":RUN,"code_argument":"code","path_argument":"path","root":"work",
             "upstream_shadow_directory":"/shadow","document_suffix":".txt"
         }),
-        false,
+        None,
     )
     .await;
 }

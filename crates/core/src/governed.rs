@@ -985,6 +985,91 @@ fn unchanged(plan: &GovernedPlan) -> Result<()> {
     Ok(())
 }
 
+/// Bound on distinct opaque traces one proposal records.
+const MAX_OPAQUE_TRACES: usize = 32;
+/// Bound on aspects named in one trace.
+const MAX_TRACE_ASPECTS: usize = 16;
+
+/// A name from an adapter's object model, kept only when it is a short identifier: the journal
+/// must not carry document content, and free text could.
+fn model_name(value: &Value) -> Option<String> {
+    let name = value.as_str()?;
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    valid.then(|| name.to_owned())
+}
+
+/// The audit traces of a proposal's opaque entries, grouped by kind of node and aspects.
+///
+/// Entries from the shared engine carry the operation (`op.node_type`, `op.sensitive`) and
+/// evidence fields named `change.<aspect>`. Other adapters, and plans without one, name the
+/// root and kind of the change, and sometimes the sections that differ. Whatever cannot be
+/// read as a model name is counted under `unknown`.
+pub fn opaque_traces(opaque: &Value) -> Vec<crate::audit::OpaqueTrace> {
+    let mut groups: BTreeMap<(String, Vec<String>, bool), u32> = BTreeMap::new();
+    for entry in opaque.as_array().map_or(&[][..], Vec::as_slice) {
+        let op = &entry["op"];
+        let (node_type, mut aspects, sensitive) = if op.is_object() {
+            let node_type = model_name(&op["node_type"])
+                .or_else(|| (op["op"] == "adopt_document").then(|| "document".to_owned()));
+            let mut aspects: Vec<String> = entry["evidence"]["items"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .filter_map(|item| {
+                    model_name(&Value::from(
+                        item["field"].as_str()?.strip_prefix("change.")?,
+                    ))
+                })
+                .collect();
+            if op["op"] == "write_bulk" {
+                aspects.extend(model_name(&op["channel"]).map(|channel| format!("bulk:{channel}")));
+            }
+            (
+                node_type,
+                aspects,
+                op["sensitive"].as_bool().unwrap_or(false),
+            )
+        } else {
+            let node_type = model_name(&entry["id"]["root"])
+                .or_else(|| (entry["kind"] == "document").then(|| "document".to_owned()));
+            let mut aspects: Vec<String> = model_name(&entry["kind"]).into_iter().collect();
+            aspects.extend(
+                entry["sections"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter_map(model_name),
+            );
+            (node_type, aspects, false)
+        };
+        aspects.sort();
+        aspects.dedup();
+        aspects.truncate(MAX_TRACE_ASPECTS);
+        let node_type = node_type.unwrap_or_else(|| "unknown".to_owned());
+        let count = groups.entry((node_type, aspects, sensitive)).or_default();
+        *count = count.saturating_add(1);
+    }
+    let mut traces: Vec<_> = groups
+        .into_iter()
+        .map(
+            |((node_type, aspects, sensitive), count)| crate::audit::OpaqueTrace {
+                node_type,
+                aspects,
+                sensitive,
+                count,
+            },
+        )
+        .collect();
+    // The most frequent kinds are the ones worth typing first, so they are the ones kept.
+    traces.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.cmp(b)));
+    traces.truncate(MAX_OPAQUE_TRACES);
+    traces
+}
+
 /// Plan of a profile without an effect adapter: nothing is typed, and a changed document is one
 /// opaque whole-document adoption described by digest and size. The file digests stand in for
 /// semantic states, which nothing reads.
@@ -1292,6 +1377,43 @@ mod tests {
                 other => Err(Error::new(ErrorCode::Unsupported, other.to_owned())),
             }
         }
+    }
+
+    #[test]
+    fn opaque_traces_group_engine_and_file_entries_without_names() {
+        let node = json!({"root":"items","key":"Private name"});
+        let opaque = json!([
+            {"id":node,"kind":"adopt_subtree","op":{
+                "op":"adopt_subtree","node":node,"node_type":"Item","sha256":"0".repeat(64),
+                "sensitive":true
+            },"evidence":{"node":node,"truncated":false,"items":[
+                {"field":"change.values"},{"field":"change.relations"},{"field":"blob_bytes"}
+            ]}},
+            {"id":node,"kind":"write_bulk","op":{
+                "op":"write_bulk","node":node,"node_type":"Item","channel":"points",
+                "dtype":"float32","shape":[3,2],"sha256":"0".repeat(64)
+            }},
+            {"id":{"whole_document":true},"kind":"adopt_document","op":{
+                "op":"adopt_document","sha256":"0".repeat(64)
+            },"evidence":{"truncated":false,"items":[]}},
+            {"id":{"document":"notes/todo.txt"},"kind":"document","before":{"bytes":1}},
+            {"kind":"values","id":{"root":"objects with spaces"}},
+        ]);
+        let traces = serde_json::to_value(opaque_traces(&opaque)).unwrap();
+        assert!(!traces.to_string().contains("Private"), "{traces}");
+        assert!(!traces.to_string().contains("todo"), "{traces}");
+        assert_eq!(
+            traces,
+            json!([
+                {"node_type":"Item","aspects":["bulk:points"],"count":1},
+                {"node_type":"Item","aspects":["relations","values"],"sensitive":true,"count":1},
+                {"node_type":"document","count":1},
+                {"node_type":"document","aspects":["document"],"count":1},
+                {"node_type":"unknown","aspects":["values"],"count":1},
+            ])
+        );
+        assert!(opaque_traces(&json!([])).is_empty());
+        assert!(opaque_traces(&Value::Null).is_empty());
     }
 
     #[tokio::test]
