@@ -19,6 +19,7 @@ enum ReplyMode {
     NativeTimeoutDuringInspect,
     HostTimeoutAfterFirstApply,
     RefusalAfterFirstApply,
+    CancelAfterFirstApply,
     LongSnapshot,
 }
 
@@ -259,6 +260,16 @@ impl ProtocolFixture {
                                 .await;
                                 continue;
                             }
+                            if self.mode == ReplyMode::CancelAfterFirstApply
+                                && self.apply_calls == 2
+                            {
+                                self.send(Request::Cancel {
+                                    id: "cancel".into(),
+                                    target: request_id.clone(),
+                                })
+                                .await;
+                                continue;
+                            }
                             if self.mode == ReplyMode::RefusalAfterFirstApply
                                 && self.apply_calls == 2
                             {
@@ -303,6 +314,9 @@ impl ProtocolFixture {
                     }
                 }
                 Response::Progress { id, .. } => assert_eq!(id, request_id),
+                Response::Cancelled {
+                    target, accepted, ..
+                } => assert!(accepted && target == request_id),
                 Response::Result { id, value } => {
                     assert_eq!(id, request_id);
                     return Ok(value);
@@ -368,6 +382,31 @@ async fn host_timeout_discards_handle_and_a_new_read_gets_a_new_session() {
     assert_eq!(fixture.closes, 1);
     assert_eq!(fixture.apply_calls, 0);
     assert_eq!(fixture.session_count().await, 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_apply_closes_once_and_leaves_the_copy_to_the_host() {
+    let mut fixture = ProtocolFixture::start(ReplyMode::CancelAfterFirstApply).await;
+    let spec: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/blender-authoring/hard_surface.json"
+    ))
+    .unwrap();
+    let plan = fixture
+        .execute("plan", json!({"intent": {"kind": "create", "spec": spec}}))
+        .await
+        .unwrap();
+    let error = fixture
+        .execute("apply", json!({"plan_ref": plan["plan_ref"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(!error.outcome_known);
+    assert_eq!(fixture.confirmed_synthetic_operations, 1);
+    assert_eq!(fixture.closes, 1);
+    // The Host takes no request of a stopped command. Closing for one lets Blender keep its work:
+    // `an_application_left_after_a_cancellation_keeps_its_work` in the Driver Host.
+    assert_eq!(fixture.keep_calls, 0);
     fixture.shutdown().await;
 }
 

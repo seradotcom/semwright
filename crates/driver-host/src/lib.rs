@@ -3602,6 +3602,7 @@ fn spawn_v2_reader(
                     let parent_state = {
                         let pending = pending.lock().await;
                         ordinary_host_tool_parent(&pending, &id, &parent)
+                            .zip(pending.get(&parent).map(|entry| entry.caller.clone()))
                     };
                     let valid = protocol >= 8
                         && interfaces.host_tools
@@ -3618,8 +3619,14 @@ fn spawn_v2_reader(
                     let host_tool_sessions = host_tool_sessions.clone();
                     let terminate_call = terminate.clone();
                     let closed_call = closed.clone();
+                    let stopped = parent_state.is_some_and(|(_, caller)| caller.is_cancelled());
                     tokio::spawn(async move {
-                        let request = if host_tool_sessions.close(&session.id).await {
+                        let found = if stopped {
+                            host_tool_sessions.leave(&session.id)
+                        } else {
+                            host_tool_sessions.close(&session.id).await
+                        };
+                        let request = if found {
                             Request::ToolSessionClosed { id, session }
                         } else {
                             Request::ToolSessionFailure {
