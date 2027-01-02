@@ -177,6 +177,46 @@ def between_frames():
     assert sorted(later) == ["125", "24", "250"] and later["24"] != later["250"], later
 
 
+def draws_nothing():
+    """Deleting the only part of a collection leaves its instance with nothing to draw, and the
+    first part of an empty one is the first thing that its instance draws."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    block = D.meshes.new("Block")
+    block.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    kit, spare = D.collections.new("Kit"), D.collections.new("Spare")
+    part = add("Part", block, collection=kit)
+    for name, collection in (("Sign", kit), ("Empty sign", spare)):
+        sign = add(name)
+        sign.instance_type, sign.instance_collection = "COLLECTION", collection
+    look = Consequences(bpy)
+    focus = ["Sign", "Empty sign"]
+    before, gaps = places(look, focus)
+    assert gaps == [] and before["Sign"]["drawn"] and before["Empty sign"]["drawn"], (before, gaps)
+    D.objects.remove(part)
+    add("First", block, collection=spare)
+    after, gaps = places(look, focus)
+    assert gaps == [], gaps
+    for name in focus:
+        assert after[name]["drawn"] and after[name]["drawn"] != before[name]["drawn"], name
+
+
+def odd_keys():
+    """A script can write a key at a frame that no whole number in the plan can hold."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    cup = add("Cup")
+    for frame in (1, 24, 48):
+        cup.keyframe_insert("location", frame=frame)
+    action = cup.animation_data.action
+    curves = action.layers[0].strips[0].channelbags[0].fcurves if hasattr(action, "layers") else action.fcurves
+    for curve in curves:
+        for frame in (1e30, -1e30, float("inf"), 9000):
+            curve.keyframe_points.insert(frame, 1)
+    found = Consequences(bpy).key_frames()
+    assert found["complete"] and list(found["actions"].values()) == [[1, 24, 48]], found
+
+
 what_is_drawn()
 between_frames()
+draws_nothing()
+odd_keys()
 print("consequences oracle passed on Blender", bpy.app.version_string)

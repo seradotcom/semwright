@@ -801,6 +801,7 @@ impl GovernedController {
             output["not_observed"] = not_observed.clone();
         }
         add_consequences(&mut output, &report);
+        fit(&mut output);
         self.plans()?.insert(
             plan_id,
             GovernedPlan {
@@ -916,6 +917,7 @@ impl GovernedController {
         if !report_typed.consequences.is_null() {
             output["consequences"] = report_typed.consequences.clone();
         }
+        fit(&mut output);
         self.plans()?.insert(
             plan_id,
             GovernedPlan {
@@ -1243,6 +1245,39 @@ fn add_consequences(output: &mut Value, report: &Value) {
     for field in ["consequences", "target_consequences"] {
         if let Some(found) = report.get(field).filter(|found| found.is_object()) {
             output[field] = found.clone();
+        }
+    }
+}
+
+/// An answer with too many JSON values is refused whole, and what is added to the adapter's report
+/// can bring it there. Consequences give way, and stay counted: the plan and its question keep them
+/// all. Then the output of the tool, which has its size next to it.
+fn fit(output: &mut Value) {
+    while semwright_registry::bounds::value_budget(output).is_err() {
+        let mut shorter = false;
+        for field in ["consequences", "target_consequences"] {
+            let Some(found) = output.get_mut(field) else {
+                continue;
+            };
+            let more = found["more"].as_u64().unwrap_or(0);
+            if let Some(items) = found["items"]
+                .as_array_mut()
+                .filter(|items| !items.is_empty())
+            {
+                let left = items.len() - items.len() / 2;
+                items.truncate(items.len() / 2);
+                found["more"] = json!(more.saturating_add(left as u64));
+                shorter = true;
+            }
+        }
+        if !shorter {
+            if output
+                .get("upstream_result")
+                .is_none_or(|result| result.is_null())
+            {
+                return;
+            }
+            output["upstream_result"] = Value::Null;
         }
     }
 }
@@ -1786,6 +1821,30 @@ mod tests {
             .propose(fake, "s1", &blend_args(), CancellationToken::new())
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn an_answer_of_many_values_keeps_its_changes_and_counts_its_consequences() {
+        let item = json!({"id": {"root": "objects", "name": "Lamp"}, "effects": ["moved"],
+            "because": vec![json!({"root": "objects", "name": "Table"}); 8]});
+        let found = json!({"items": vec![item; 256], "more": 2, "not_checked": []});
+        let fits = |output: &Value| semwright_registry::bounds::value_budget(output).is_ok();
+        let mut output = json!({"typed": vec![json!({"op": "x"}); 1000], "upstream_result": vec![0; 8000],
+            "consequences": found, "target_consequences": found});
+        assert!(!fits(&output));
+        fit(&mut output);
+        assert!(fits(&output));
+        assert_eq!(output["typed"].as_array().unwrap().len(), 1000);
+        assert_eq!(output["upstream_result"].as_array().unwrap().len(), 8000);
+        for field in ["consequences", "target_consequences"] {
+            let listed = output[field]["items"].as_array().unwrap().len() as u64;
+            assert!(listed > 0);
+            assert_eq!(listed + output[field]["more"].as_u64().unwrap(), 258);
+        }
+        // Without consequences to shorten, the output of the tool goes.
+        let mut output = json!({"typed": vec![0; 10_000], "upstream_result": vec![0; 8000]});
+        fit(&mut output);
+        assert!(fits(&output) && output["upstream_result"].is_null());
     }
 
     #[test]

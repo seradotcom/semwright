@@ -78,8 +78,11 @@ class Consequences:
         return {"ids": [names[item] for item in ids], "uses": uses[:MAX_USES], "complete": complete}
 
     def key_frames(self):
-        """Each action with the whole frames where it has keys."""
+        """Each action with the whole frames where it has keys. A key outside every scene is never
+        shown, and a script can write one at a frame that no whole number here can hold."""
         found, left = {}, MAX_KEYS
+        first = min(scene.frame_start for scene in self.bpy.data.scenes)
+        last = max(scene.frame_end for scene in self.bpy.data.scenes)
         for action in self.bpy.data.actions:
             if action.library is not None:
                 continue
@@ -93,7 +96,7 @@ class Consequences:
                 left -= len(curve.keyframe_points)
                 if left < 0:
                     return {"actions": found, "complete": False}
-                frames.update(round(key.co.x) for key in curve.keyframe_points)
+                frames.update(round(key.co.x) for key in curve.keyframe_points if first <= key.co.x <= last)
             found[_text(action.name, MAX_NAME)] = sorted(frames)
         return {"actions": found, "complete": True}
 
@@ -186,10 +189,11 @@ class Consequences:
         """For each Object in focus that instances others or has bones, a digest of them.
 
         A collection instance, duplicates on faces, particles and instances made by nodes draw
-        other Objects in places that no Object has."""
+        other Objects in places that no Object has. One that draws nothing has a digest too: having
+        none means that it was not read."""
         bones = {item for item in focus if item.type == "ARMATURE"}
         makers = {item for item in focus if item.instance_type != "NONE" or item.particle_systems or self._with_nodes(item)}
-        found, shapes = {}, {}
+        found, shapes, empty = {}, {}, {}
         for layer in scene.view_layers:
             layer.update()
             graph = layer.depsgraph
@@ -199,6 +203,7 @@ class Consequences:
                     found[item] = [(bone.name, _rounded(bone.matrix)) for bone in final.pose.bones]
             if not makers:
                 continue
+            empty.update({item: [] for item in makers if item.evaluated_get(graph).is_evaluated})
             drawn = {}
             for one in graph.object_instances:
                 if not one.is_instance:
@@ -219,7 +224,7 @@ class Consequences:
                 drawn.setdefault(maker, []).append(repr((
                     source.name, source.type, shape, source.original.hide_render, _rounded(one.matrix_world))))
             found.update({item: sorted(rows) for item, rows in drawn.items()})
-        return {item: _short(hashlib.sha256(repr(rows).encode())) for item, rows in found.items()}
+        return {item: _short(hashlib.sha256(repr(rows).encode())) for item, rows in {**empty, **found}.items()}
 
     @staticmethod
     def _points(mesh, budget, gaps):

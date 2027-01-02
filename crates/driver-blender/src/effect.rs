@@ -1095,9 +1095,27 @@ pub async fn plan(
 /// A longer answer than the driver can give would be lost whole, so consequences give way: their
 /// count stays. The changes are never shortened.
 const MAX_REPORT_BYTES: usize = 230 * 1024;
+/// The broker refuses an answer of more than 16,384 JSON values.
+const MAX_REPORT_VALUES: usize = 16_000;
+
+fn values(value: &Value) -> usize {
+    1 + match value {
+        Value::Object(map) => map.values().map(values).sum(),
+        Value::Array(items) => items.iter().map(values).sum(),
+        _ => 0,
+    }
+}
+
+fn too_long(report: &EffectPlanReport) -> Result<bool> {
+    let report = serde_json::to_value(report)?;
+    Ok(
+        values(&report) > MAX_REPORT_VALUES
+            || serde_json::to_vec(&report)?.len() > MAX_REPORT_BYTES,
+    )
+}
 
 fn fit(report: &mut EffectPlanReport) -> Result<()> {
-    while serde_json::to_vec(report)?.len() > MAX_REPORT_BYTES {
+    while too_long(report)? {
         let target = report.target_consequences.as_mut();
         let more = target.is_some_and(Consequences::halve);
         if !(report.consequences.halve() || more) {
@@ -2428,6 +2446,51 @@ mod replay_tests {
         let kept = &report.consequences;
         assert!(!kept.items.is_empty());
         assert_eq!(kept.items.len() + kept.more, 203);
+    }
+
+    #[tokio::test]
+    async fn a_report_of_many_values_keeps_its_changes_and_counts_its_consequences() {
+        let bridge = FakeBridge::default()
+            .with_file("shadow/base.blend", base_doc())
+            .with_file("shadow/target.blend", scripted_doc());
+        let base = plan(&bridge, "shadow/base.blend", "shadow/target.blend", None)
+            .await
+            .unwrap();
+        for (changes, causes) in [(1000, 1), (50, 8)] {
+            let mut report = base.clone();
+            report.typed = vec![
+                TypedChange::SetProperty {
+                    id: id("objects", "Cube"),
+                    property: "location".into(),
+                    value: json!([1.0, 2.0, 3.0]),
+                };
+                changes
+            ];
+            let item = consequences::Consequence {
+                id: id("objects", "Lamp"),
+                effects: [consequences::Effect::Moved].into(),
+                settings: vec![],
+                from: Some([0.0; 3]),
+                to: Some([1.0; 3]),
+                because: vec![id("objects", "Cube"); causes],
+            };
+            report.consequences.items = vec![item; 256];
+            report.target_consequences = Some(report.consequences.clone());
+            let accepted = |report: &EffectPlanReport| {
+                semwright_registry::bounds::value_budget(&json!(report)).is_ok()
+            };
+            assert!(!accepted(&report), "{changes} changes");
+            fit(&mut report).unwrap();
+            assert!(accepted(&report), "{changes} changes");
+            assert_eq!(report.typed.len(), changes);
+            for kept in [
+                &report.consequences,
+                report.target_consequences.as_ref().unwrap(),
+            ] {
+                assert!(!kept.items.is_empty());
+                assert_eq!(kept.items.len() + kept.more, 256);
+            }
+        }
     }
 
     #[tokio::test]
