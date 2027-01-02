@@ -113,11 +113,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test "$(sysctl -n kernel.unprivileged_userns_clone)" = 1
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: native-sdk-real-host-1.98.1
           cache-on-failure: true
@@ -377,7 +377,7 @@ jobs:
           mkdir -p verification/native-sdk
           cargo test --locked -p semwright-core --lib native_reads::resource_selector_tests 2>&1 | tee verification/native-sdk/core-resource-selector-tests.log
           cargo clippy --locked -p semwright-core --all-targets -- -D warnings 2>&1 | tee verification/native-sdk/core-clippy.log
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         with:
           node-version: '24.21.0'
@@ -408,7 +408,7 @@ jobs:
       - name: Real CLI and protocol MCP acceptance without mock Provider
         if: ${{ inputs.verification_scope != 'runtime-stderr' }}
         run: python3 scripts/native-sdk/run-suite.py native-host
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: ${{ inputs.verification_scope == 'runtime-stderr' && 'runtime-stderr' || 'native-sdk-real-host' }}-${{ github.sha }}
