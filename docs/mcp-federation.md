@@ -406,8 +406,12 @@ What the list does not tell:
   as `uses`; one that only receives its light is not.
 - Up to 1,024 objects that the changes can reach are looked at closely. Positions of up to 2,400
   objects are compared.
-- A document with more than 1,024 datablocks is not compared in full. Its plan says so as an opaque
-  change, and so does `not_checked`.
+- A document with more than 1,024 datablocks, before or after the script, is not compared in full. Its
+  plan can miss changes, such as a render setting, and can list as created something that was already
+  there. It says that the comparison is incomplete as an opaque change, and so does `not_checked`.
+  `governed.apply` does not save such a document; `governed.adopt` can, missed changes included.
+- A plan holds at most 1,024 typed changes. A script that creates a few hundred separate objects can
+  need more. Its proposal then fails, and the real file is not changed.
 
 Frames in between, light and shadows are never compared, and a plan does not repeat it. The rest is in
 `not_checked` when it applies, so an empty list of consequences says little without looking there.
