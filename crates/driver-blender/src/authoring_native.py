@@ -20,6 +20,9 @@ ENTITY = "sw_authoring_entity"
 MATERIAL = "sw_authoring_material"
 TEXTURE = "sw_authoring_texture"
 MARKER = "sw_authoring_observed_v1"
+# One message to the driver holds 256 KiB. Escaping a piece of JSON text at most doubles it.
+PIECE = 100_000
+MAX_ANSWER = 25_165_824
 
 
 def check(ok, message, code="InvalidArgument"):
@@ -181,6 +184,7 @@ class AuthoringRuntime:
         self.commands = commands
         self.semantic = semantic
         self.session = uuid.uuid4().hex
+        self.answer = ""
 
     def island(self, identity):
         local_id(identity)
@@ -598,7 +602,7 @@ class AuthoringRuntime:
         if island:
             check(allow_drift or not observed["drift"], "manual edit drift", "StaleReference")
             self._closed(island)
-        return observed
+        return {"fingerprint": observed["fingerprint"]}
 
     def _transform(self, obj, value, units):
         check(math.isfinite(units) and 0.0001 <= units <= 100, "unit scale")
@@ -1282,5 +1286,21 @@ class AuthoringRuntime:
             "persist": lambda: self.persist(args["island"], args["path"]),
             "reopen": lambda: self.reopen(args["path"], args["sha256"], args["island"]),
         }
+        if command == "more":
+            return self._piece(args["offset"])
         check(command in operations, "private native authoring command is not registered", "Unsupported")
-        return operations[command]()
+        self.answer = ""
+        result = operations[command]()
+        text = json.dumps(result, separators=(",", ":"), allow_nan=False)
+        if len(text) <= PIECE:
+            return result
+        # Too long for one message. The change is already made, so this must not fail: the driver
+        # asks for the rest piece by piece.
+        check(len(text) <= MAX_ANSWER, "authoring answer budget", "Unsupported")
+        self.answer = text
+        return self._piece(0)
+
+    def _piece(self, offset):
+        check(isinstance(offset, int) and not isinstance(offset, bool) and 0 <= offset < len(self.answer),
+              "no such piece of an answer")
+        return {"piece": self.answer[offset:offset + PIECE], "size": len(self.answer)}
