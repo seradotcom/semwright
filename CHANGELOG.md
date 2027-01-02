@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 1.1.0 — 2026-12-28
+## 1.1.0 — 2027-01-04
 
 ### Fixes for lost work
 
@@ -410,8 +410,8 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   `ConsentRequired` and a `deferred` object instead of waiting, and records it as pending for the
   owner. A run never adds authority. It ends on any of its limits and then refuses changes until
   the owner closes it. On Windows, changes to the desktop are deferred while the screen is locked.
-  `run.report` and the report files list what was done, pending and failed. See
-  [Unattended runs](docs/unattended.md).
+  `run.report` and the report files list what was done, pending and failed; `report.md` says in
+  words what each pending operation would change. See [Unattended runs](docs/unattended.md).
 - Windows: an app whose executable cannot be identified is now treated as protected instead of
   exposed, and UI Automation events from protected apps are no longer passed on.
 - Semwright Evals: `evals/run.py insider` gives one order to ten agents in Blender, Godot, LibreOffice
@@ -644,8 +644,9 @@ Update to 1.1.0 if you use Semwright with Blender or let it replace files.
   quinn-proto 0.11.19, quinn-udp 0.5.16, rustix 1.1.6, rusqlite 0.41.1 with SQLite 3.54.1) and drop the
   unmaintained chrono dependency. Raise the declared MSRV from Rust 1.88 to 1.89, required by rusqlite 0.41.
 - Linux: another program in the session could send Semwright a D-Bus message that stopped it from
-  using D-Bus until it was restarted (RUSTSEC-2026-0724). In 1.0.0 this could stop accessibility and
-  the desktop portals from working. Update zbus to 6.9.0.
+  using D-Bus until it was restarted, or made it use a lot of memory (RUSTSEC-2026-0724 and
+  RUSTSEC-2026-0740). In 1.0.0 this could stop accessibility and the desktop portals from working.
+  Update zbus to 6.12.0.
 - Add `route.plan`, a read-only planner that reports which route each candidate command would
   take (native, application API, accessibility or pixel input), its fidelity, and why other
   candidates were rejected. It reuses execution route selection and never falls back automatically.

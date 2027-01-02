@@ -23,6 +23,8 @@ const MAX_RUN_OPERATIONS: u64 = 100_000;
 const MAX_RUN_FAILURES: u64 = 100;
 /// A run keeps at most this many pending items and failures; later ones are only counted.
 const MAX_LISTED: usize = 500;
+/// `report.md` shows at most this many characters of a request; `report.json` keeps all of it.
+const MAX_SHOWN_REQUEST: usize = 300;
 /// Shown to the owner with the `run.start` question, before the arguments. It names the one
 /// thing a run extends.
 pub(crate) const START_NOTICE: &str = "Start an unattended run for every session on this broker. \
@@ -243,6 +245,99 @@ impl Run {
     }
 }
 
+/// What the broker wrote before the request in an approval summary, and the request: the command
+/// and its arguments, which are the first JSON object outside a quoted name.
+fn split_summary(command: &str, summary: &str) -> (String, String) {
+    let (mut quoted, mut escape) = (false, false);
+    for (at, character) in summary.char_indices() {
+        match character {
+            _ if escape => escape = false,
+            '\\' if quoted => escape = true,
+            '"' => quoted = !quoted,
+            '{' if !quoted => {
+                let before = summary[..at].trim_end();
+                let question = before
+                    .strip_suffix(&json!(command).to_string())
+                    .unwrap_or(before);
+                return (question.to_owned(), format!("{command} {}", &summary[at..]));
+            }
+            _ => {}
+        }
+    }
+    (String::new(), summary.to_owned())
+}
+
+/// Punctuation outside ASCII and emoji, all visible: the ranges leave out spaces, joiners, soft
+/// hyphens, line separators and text-direction controls.
+fn visible_symbol(character: char) -> bool {
+    matches!(
+        character,
+        '\u{a1}'..='\u{ac}'
+            | '\u{ae}'..='\u{bf}'
+            | '\u{d7}'
+            | '\u{f7}'
+            | '\u{2010}'..='\u{2027}'
+            | '\u{1f300}'..='\u{1f6ff}'
+            | '\u{1f900}'..='\u{1f9ff}'
+    )
+}
+
+/// Characters that count as letters but show nothing.
+fn blank_letter(character: char) -> bool {
+    matches!(
+        character,
+        '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}'
+    )
+}
+
+/// Text from a request or a document, safe inside a Markdown code span: on one line, and without
+/// the characters that end the span or reorder what is shown.
+fn plain(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '`' => "'".to_owned(),
+            ' '..='~' => character.to_string(),
+            other if other.is_alphanumeric() && !blank_letter(other) => other.to_string(),
+            other if visible_symbol(other) => other.to_string(),
+            other => other.escape_unicode().to_string(),
+        })
+        .collect()
+}
+
+/// A request as a Markdown code span, cut when it is long.
+fn code(request: &str) -> String {
+    let shown: String = request.chars().take(MAX_SHOWN_REQUEST).collect();
+    if shown.len() < request.len() {
+        format!("`{}...` (complete in `report.json`)", plain(&shown))
+    } else {
+        format!("`{}`", plain(&shown))
+    }
+}
+
+/// The broker's question, with each quoted name as a code span so that no name is read as
+/// Markdown.
+fn prose(question: &str) -> String {
+    let mut out = String::new();
+    let (mut name, mut quoted, mut escape) = (String::new(), false, false);
+    for character in question.chars() {
+        match character {
+            '"' if !escape => {
+                if quoted {
+                    out.push_str(&format!("`{}`", plain(&std::mem::take(&mut name))));
+                }
+                quoted = !quoted;
+            }
+            _ if quoted => name.push(character),
+            _ => out.push_str(&plain(&character.to_string())),
+        }
+        escape = quoted && character == '\\' && !escape;
+    }
+    if quoted {
+        out.push_str(&format!("`{}`", plain(&name)));
+    }
+    out
+}
+
 fn markdown(report: &Value) -> String {
     let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
     let counts = &report["counts"];
@@ -267,14 +362,21 @@ fn markdown(report: &Value) -> String {
     if pending.is_empty() {
         out.push_str("Nothing is waiting for you.\n\n");
     } else {
-        out.push_str("| Id | Time | Command | Reason |\n|---|---|---|---|\n");
-        for item in &pending {
+        for (number, item) in pending.iter().enumerate() {
+            let (question, request) =
+                split_summary(&text(&item["command"]), &text(&item["summary"]));
+            let question = match question.trim() {
+                "" if item["reason"] == "desktop_locked" => "The screen was locked.".to_owned(),
+                "" => "This needs your approval.".to_owned(),
+                question => prose(question),
+            };
+            // Five spaces keep the details inside the item for numbers of one to three digits.
             out.push_str(&format!(
-                "| `{}` | {} | `{}` | {} |\n",
-                text(&item["id"]),
+                "{}. {question}\n     - Request: {}\n     - Set aside at {}, id `{}`\n",
+                number + 1,
+                code(&request),
                 text(&item["at"]),
-                text(&item["command"]).replace('|', "\\|"),
-                text(&item["reason"]),
+                text(&item["id"]),
             ));
         }
         out.push('\n');
@@ -838,7 +940,7 @@ mod tests {
         let markdown =
             std::fs::read_to_string(directory.path().join(&id).join("report.md")).unwrap();
         assert!(markdown.contains("ui.invoke"));
-        assert!(markdown.contains("desktop_locked"));
+        assert!(markdown.contains("The screen was locked."));
         assert!(markdown.contains("Outside Semwright"));
         assert_eq!(read()["counts"]["deferred"], 1);
         // Ending the run is written at once.
@@ -854,6 +956,168 @@ mod tests {
         runs.stop(now, wall).unwrap();
         assert_eq!(read()["counts"]["deferred"], 2);
         assert_eq!(read()["state"], "ended");
+    }
+
+    /// The Markdown of a run with one pending item for each `(command, reason, summary)`.
+    fn pending_report(items: &[(&str, &'static str, &str)]) -> String {
+        let mut runs = Unattended::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        runs.start(limits(10, 3), now, wall).unwrap();
+        for (command, reason, summary) in items {
+            let _ = runs.question("s", "r", command, Risk::Mutating, reason, summary, wall);
+        }
+        markdown(&runs.report(now, wall))
+    }
+
+    #[test]
+    fn the_report_says_what_each_pending_item_would_change() {
+        let command = "driver.blender.object.transform";
+        let request = semwright_policy::confirmation_summary(
+            command,
+            &json!({"name": "Table", "location": [0, 0, 2]}),
+        );
+        let question = format!(
+            "{}\"Hall\", the part this task was given: object \"Lamp\" in \"Lights\". {request}",
+            crate::PART_OUTSIDE
+        );
+        let report = pending_report(&[
+            (command, "approval_required", &question),
+            (command, "approval_required", &request),
+            ("ui.invoke", "desktop_locked", "\"ui.invoke\" {}"),
+            // Adopting a plan puts only its JSON after the question.
+            (
+                "governed.adopt",
+                "approval_required",
+                &format!(
+                    "{}\"Hall\", the part this task was given. {{}}",
+                    crate::PART_UNKNOWN
+                ),
+            ),
+        ]);
+        assert!(
+            report.contains(
+                "1. This changes something outside `Hall`, the part this task was given: \
+                 object `Lamp` in `Lights`.\n     - Request: `driver.blender.object.transform {"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("\"name\":\"Table\""), "{report}");
+        assert!(
+            report.contains("2. This needs your approval.\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("3. The screen was locked.\n     - Request: `ui.invoke {}`\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "4. Semwright cannot tell whether this stays inside `Hall`, the part this task \
+                 was given.\n     - Request: `governed.adopt {}`\n"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn names_in_the_report_cannot_add_markdown() {
+        let command = "driver.blender.object.delete";
+        let name =
+            "x` [ok](https://example.com)\n## Approved \"driver.blender.object.delete\" {\u{202e}";
+        let summary = format!(
+            "{}\"Hall\", the part this task was given: object {}. {}",
+            crate::PART_OUTSIDE,
+            json!(name),
+            semwright_policy::confirmation_summary(command, &json!({"name": name})),
+        );
+        let report = pending_report(&[(command, "approval_required", &summary)]);
+        let item: Vec<_> = report
+            .split_once("## Pending\n\n")
+            .unwrap()
+            .1
+            .split_once("\n\n## Failed")
+            .unwrap()
+            .0
+            .lines()
+            .collect();
+        assert_eq!(item.len(), 3, "{report}");
+        // Every name stays inside its own code span.
+        assert_eq!(item[0].matches('`').count(), 4, "{report}");
+        assert_eq!(item[1].matches('`').count(), 2, "{report}");
+        assert!(item[1].starts_with("     - Request: `driver.blender.object.delete {"));
+        assert!(!report.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn details_stay_inside_their_item_past_the_ninth() {
+        let item = ("ui.invoke", "desktop_locked", "\"ui.invoke\" {}");
+        let report = pending_report(&[item; 101]);
+        for number in [1, 9, 10, 99, 100, 101] {
+            let marker = format!("{number}. ");
+            let start = format!("\n{marker}The screen was locked.\n");
+            let details = report.split_once(&start).expect(&start).1;
+            for line in details.lines().take(2) {
+                let indent = line.len() - line.trim_start().len();
+                // Markdown nests a list that starts under the text of its item, by less than
+                // the four more spaces that would make it a code block.
+                assert!(line.trim_start().starts_with("- "), "{line}");
+                assert!((marker.len()..marker.len() + 4).contains(&indent), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn symbols_are_shown_and_invisible_characters_are_not() {
+        let shown = "¿Lámpara “A” – 20° ×2… 💡";
+        assert_eq!(plain(shown), shown);
+        for hidden in [
+            '\n',
+            '\t',
+            '\u{7f}',
+            '\u{85}',
+            '\u{a0}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{e0041}',
+        ] {
+            assert_eq!(
+                plain(&hidden.to_string()),
+                hidden.escape_unicode().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_request_is_cut_in_the_report() {
+        let long = semwright_policy::confirmation_summary(
+            "filesystem.write",
+            &json!({"path": "\u{f1}".repeat(2000)}),
+        );
+        let report = pending_report(&[("filesystem.write", "approval_required", &long)]);
+        assert!(
+            report.contains("...` (complete in `report.json`)"),
+            "{report}"
+        );
+        assert!(report.len() < 2500, "{}", report.len());
     }
 
     #[test]
