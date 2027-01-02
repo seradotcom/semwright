@@ -355,7 +355,9 @@ size before and after, which only `governed.adopt` can apply.
   `<adapter>.effect.apply`, which saves only when the result matches the planned state. A plan
   with opaque changes is refused unless `typed_only` drops them explicitly, and a plan with no
   typed changes is refused. When the saved file reads differently after reopening, `persisted`
-  is false and `changed_on_save` names what changed. `dropped` and `external_changed` are
+  is false and `changed_on_save` names what changed. When the saved file cannot be
+  read back at all, `changed_on_save` says so. An answer that would be too long lists fewer
+  consequences and then fewer changes that were left out, and counts the rest. `dropped` and `external_changed` are
   described in [blender.md](blender.md#what-a-save-reports). With the Blender adapter, the approval
   question for `driver.blender.effect.apply` names the file and lists the changes by datablock
   (`objects/Cube`), with each property and the value it gets, each pointer and its new target,

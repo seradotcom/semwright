@@ -275,6 +275,9 @@ class SeenFiles:
 
 # Names listed in one save report; the count is always complete.
 MAX_REPORTED = 64
+# Room for one list, in an answer that holds two and may take 256 KiB. The answer comes after the
+# file was written, so one that is too long would tell of a failure that did not happen.
+MAX_REPORTED_BYTES = 64 * 1024
 # Kinds of data that are no content of a document: Blender writes them by rules of its own.
 NOT_CONTENT = {"brushes", "libraries", "palettes", "screens", "window_managers", "workspaces"}
 # Outside files are read up to this much in all, to tell a new picture from one written again as it
@@ -308,7 +311,15 @@ def outside_digest(path, size):
 
 
 def listed(items):
-    return {"count": len(items), "items": items[:MAX_REPORTED]}
+    """The first items, as text that can be sent: a path can hold bytes that are not text."""
+    shown, room = [], MAX_REPORTED_BYTES
+    for item in items[:MAX_REPORTED]:
+        item = {key: value.encode("utf-8", "replace").decode() for key, value in item.items()}
+        room -= len(json.dumps(item))
+        if room < 0:
+            break
+        shown.append(item)
+    return {"count": len(items), "items": shown}
 
 
 def left_out(bpy, path):
@@ -437,8 +448,11 @@ def publish_new(temporary, target):
             except BaseException:
                 os.unlink(target)
                 raise
-        shutil.copystat(temporary, target)
-    os.unlink(temporary)
+        with contextlib.suppress(OSError):
+            shutil.copystat(temporary, target)
+    # The file is in place, whatever happens to its other name.
+    with contextlib.suppress(OSError):
+        os.unlink(temporary)
 
 
 def _cycles_devices(preferences):
@@ -748,10 +762,9 @@ class Commands:
             yield temporary
         finally:
             for leftover in (temporary, temporary + "1"):
-                try:
+                # What stays behind is a spare copy. It must not turn a finished save into a failure.
+                with contextlib.suppress(OSError):
                     os.unlink(leftover)
-                except FileNotFoundError:
-                    pass
 
     def report_external(self, answer, settle=False):
         """Add the outside files that changed during this session. Looking must not fail a command

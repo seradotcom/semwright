@@ -2624,7 +2624,17 @@ impl Broker {
                     ));
                 }
             };
-            capability.validate_output(&output)?;
+            capability.validate_output(&output).map_err(|error| {
+                // These two already wrote the real file.
+                if matches!(
+                    request.command.as_str(),
+                    "governed.apply" | "governed.adopt"
+                ) {
+                    error.uncertain()
+                } else {
+                    error
+                }
+            })?;
             return Ok(output);
         }
         // Job control must remain outside the execution gate: cancelling/observing a long
@@ -3499,13 +3509,21 @@ impl Broker {
                     })?;
                 }
             }
-            if serde_json::to_vec(&output)?.len() > MAX_FRAME - 8192 {
-                return Err(Error::new(
+            // An answer that cannot be passed on does not undo what the command did.
+            let undelivered = |error: Error| {
+                if descriptor.risk.mutates() {
+                    error.uncertain()
+                } else {
+                    error
+                }
+            };
+            if serde_json::to_vec(&output)?.len() > governed::MAX_ANSWER_BYTES {
+                return Err(undelivered(Error::new(
                     ErrorCode::ResourceExhausted,
                     "Command output exceeds the broker frame budget; request a smaller snapshot",
-                ));
+                )));
             }
-            capability.validate_output(&output)?;
+            capability.validate_output(&output).map_err(undelivered)?;
             Ok(output)
         };
         let _own_input = hold

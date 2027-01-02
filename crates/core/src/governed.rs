@@ -31,6 +31,8 @@ const MAX_PLANS_PER_SESSION: usize = 16;
 const MAX_SUMMARY_OPAQUE: usize = 32;
 /// Characters of the adoption prompt kept for what the change does to other datablocks.
 const CONSEQUENCES_ROOM: usize = 2048;
+/// The longest answer that the broker passes on.
+pub(crate) const MAX_ANSWER_BYTES: usize = semwright_types::MAX_FRAME - 8192;
 /// Upstream output is untrusted text for the agent; larger results are summarized by size.
 const MAX_UPSTREAM_OUTPUT: usize = 16 * 1024;
 const MAX_CODE_BYTES: usize = 262_144;
@@ -801,7 +803,7 @@ impl GovernedController {
             output["not_observed"] = not_observed.clone();
         }
         add_consequences(&mut output, &report);
-        fit(&mut output);
+        fit(&mut output, &[]);
         self.plans()?.insert(
             plan_id,
             GovernedPlan {
@@ -917,7 +919,7 @@ impl GovernedController {
         if !report_typed.consequences.is_null() {
             output["consequences"] = report_typed.consequences.clone();
         }
-        fit(&mut output);
+        fit(&mut output, &[]);
         self.plans()?.insert(
             plan_id,
             GovernedPlan {
@@ -1093,6 +1095,8 @@ impl GovernedController {
         {
             output["changed_on_save"] = changed.clone();
         }
+        // The file is written: an answer that cannot be passed on would tell of a failure.
+        fit(&mut output, &["left_out", "dropped_opaque"]);
         Ok(output)
     }
 
@@ -1249,35 +1253,57 @@ fn add_consequences(output: &mut Value, report: &Value) {
     }
 }
 
-/// An answer with too many JSON values is refused whole, and what is added to the adapter's report
-/// can bring it there. Consequences give way, and stay counted: the plan and its question keep them
-/// all. Then the output of the tool, which has its size next to it.
-fn fit(output: &mut Value) {
-    while semwright_registry::bounds::value_budget(output).is_err() {
+/// Whether the broker would refuse to pass on this answer.
+fn too_long(output: &Value) -> bool {
+    semwright_registry::bounds::value_budget(output).is_err()
+        || serde_json::to_vec(output).map_or(true, |bytes| bytes.len() > MAX_ANSWER_BYTES)
+}
+
+/// Halves a list and returns how many entries went, or `None` when there was nothing to take.
+fn halve(items: &mut Value) -> Option<u64> {
+    let items = items.as_array_mut().filter(|items| !items.is_empty())?;
+    let left = items.len() - items.len() / 2;
+    items.truncate(items.len() / 2);
+    u64::try_from(left).ok()
+}
+
+/// An answer with too many JSON values or bytes is refused whole, and what is added to the
+/// adapter's report can bring it there. Consequences give way, and stay counted: the plan and its
+/// question keep them all. Then the output of the tool, which has its size next to it. Last, the
+/// lists named in `lists`, with the count of what is missing in `<list>_more`.
+fn fit(output: &mut Value, lists: &[&str]) {
+    while too_long(output) {
         let mut shorter = false;
         for field in ["consequences", "target_consequences"] {
             let Some(found) = output.get_mut(field) else {
                 continue;
             };
-            let more = found["more"].as_u64().unwrap_or(0);
-            if let Some(items) = found["items"]
-                .as_array_mut()
-                .filter(|items| !items.is_empty())
-            {
-                let left = items.len() - items.len() / 2;
-                items.truncate(items.len() / 2);
-                found["more"] = json!(more.saturating_add(left as u64));
+            if let Some(left) = found.get_mut("items").and_then(halve) {
+                let more = found["more"].as_u64().unwrap_or(0);
+                found["more"] = json!(more.saturating_add(left));
                 shorter = true;
             }
         }
-        if !shorter {
-            if output
+        if !shorter
+            && output
                 .get("upstream_result")
-                .is_none_or(|result| result.is_null())
-            {
-                return;
-            }
+                .is_some_and(|result| !result.is_null())
+        {
             output["upstream_result"] = Value::Null;
+            shorter = true;
+        }
+        if !shorter {
+            for list in lists {
+                if let Some(left) = output.get_mut(*list).and_then(halve) {
+                    let count = format!("{list}_more");
+                    let more = output[&count].as_u64().unwrap_or(0);
+                    output[&count] = json!(more.saturating_add(left));
+                    shorter = true;
+                }
+            }
+        }
+        if !shorter {
+            return;
         }
     }
 }
@@ -1387,6 +1413,7 @@ mod tests {
         upstream_siblings: Vec<(String, Vec<u8>)>,
         /// Files rewritten while the driver reads the plan inputs, by workspace path suffix.
         during_plan: Vec<(String, Vec<u8>)>,
+        chosen_consequences: Value,
     }
 
     impl Fake {
@@ -1403,6 +1430,7 @@ mod tests {
                 changed_on_save: vec![],
                 upstream_siblings: vec![],
                 during_plan: vec![],
+                chosen_consequences: json!({"items": [], "more": 0, "not_checked": []}),
             }
         }
         fn commands(&self) -> Vec<String> {
@@ -1489,7 +1517,7 @@ mod tests {
                     if let Some(chosen) = args.get("typed") {
                         plan["typed"] = chosen.clone();
                         plan["replay_state"] = json!("c".repeat(64));
-                        plan["consequences"] = json!({"items": [], "more": 0, "not_checked": []});
+                        plan["consequences"] = self.chosen_consequences.clone();
                     }
                     Ok(plan)
                 }
@@ -1832,7 +1860,7 @@ mod tests {
         let mut output = json!({"typed": vec![json!({"op": "x"}); 1000], "upstream_result": vec![0; 8000],
             "consequences": found, "target_consequences": found});
         assert!(!fits(&output));
-        fit(&mut output);
+        fit(&mut output, &[]);
         assert!(fits(&output));
         assert_eq!(output["typed"].as_array().unwrap().len(), 1000);
         assert_eq!(output["upstream_result"].as_array().unwrap().len(), 8000);
@@ -1843,8 +1871,76 @@ mod tests {
         }
         // Without consequences to shorten, the output of the tool goes.
         let mut output = json!({"typed": vec![0; 10_000], "upstream_result": vec![0; 8000]});
-        fit(&mut output);
+        fit(&mut output, &[]);
         assert!(fits(&output) && output["upstream_result"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_large_chosen_plan_gets_its_answer_after_the_file_is_written() {
+        let registry = semwright_registry::Registry::builtin().unwrap();
+        let change = |name: String, value: Value| json!({"op": "set_property", "id": {"root": "objects", "name": name}, "property": "location", "value": value});
+        let causes = vec![json!({"root": "objects", "name": "Table"}); 8];
+        let lamp = json!({"id": {"root": "objects", "name": "Lamp"}, "effects": ["moved"], "because": causes});
+        // Many values, and many bytes in few values.
+        for (count, keep, value, lamps) in [
+            (1000, 50, json!([1.0, 2.0, 3.0]), 256),
+            (124, 1, json!("\n".repeat(4000)), 256),
+        ] {
+            let governed = controller();
+            let mut plan = opaque_plan();
+            plan["typed"] = (0..count)
+                .map(|index| change(format!("Piece {index}"), value.clone()))
+                .collect();
+            plan["consequences"] =
+                json!({"items": vec![lamp.clone(); lamps], "more": 0, "not_checked": []});
+            let consequences = plan["consequences"].clone();
+            let mut fake = Fake::new(plan);
+            fake.chosen_consequences = consequences;
+            let proposal = propose(&governed, &fake).await;
+            let kept: Vec<usize> = (0..keep).collect();
+            let chosen = governed
+                .select(
+                    &fake,
+                    "s1",
+                    &json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"], "keep": kept}),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let args = json!({"plan_id": chosen["plan_id"], "plan_digest": chosen["plan_digest"]});
+            let applied = governed
+                .apply(&fake, "s1", &args, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(fake.file("scene.blend").unwrap(), b"applied");
+            registry
+                .validate_output("governed.apply", &applied)
+                .unwrap();
+            assert!(serde_json::to_vec(&applied).unwrap().len() <= MAX_ANSWER_BYTES);
+            assert_eq!(applied["left_out"].as_array().unwrap().len(), count - keep);
+            let found = &applied["consequences"];
+            let listed = found["items"].as_array().unwrap().len() as u64;
+            assert_eq!(listed + found["more"].as_u64().unwrap(), lamps as u64);
+        }
+    }
+
+    #[test]
+    fn what_was_left_out_gives_way_last_and_is_counted() {
+        // Few values and many bytes, which only the written size shows.
+        let row = json!({"text": "\n".repeat(7000)});
+        let mut output =
+            json!({"left_out": vec![row.clone(); 60], "dropped_opaque": vec![row; 21]});
+        fit(&mut output, &[]);
+        assert!(too_long(&output));
+        fit(&mut output, &["left_out", "dropped_opaque"]);
+        assert!(!too_long(&output));
+        for (list, all) in [("left_out", 60), ("dropped_opaque", 21)] {
+            let kept = output[list].as_array().unwrap().len() as u64;
+            assert!(kept > 0);
+            assert_eq!(kept + output[format!("{list}_more")].as_u64().unwrap(), all);
+        }
+        let long = json!({"text": "\n".repeat(600_000)});
+        assert!(semwright_registry::bounds::value_budget(&long).is_ok() && too_long(&long));
     }
 
     #[test]

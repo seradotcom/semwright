@@ -889,6 +889,8 @@ pub struct ExternalChange {
     pub change: String,
 }
 
+const UNREAD_AFTER_SAVE: &str = "unknown: the file was saved and could not be read back";
+
 /// Datablocks named in `changed_on_save`; the count of the rest is given in one more line.
 const MAX_CHANGED_ON_SAVE: usize = 16;
 
@@ -1464,9 +1466,29 @@ pub async fn apply(
         ..SaveReport::default()
     });
     save.external_changed = save.external_changed.or(opened.external_changed);
-    open(bridge, path).await?;
-    let saved = read_state(bridge, &[]).await?;
-    let reopened = state_digest(&saved)?;
+    let reading = async {
+        open(bridge, path).await?;
+        let saved = read_state(bridge, &[]).await?;
+        let digest = state_digest(&saved)?;
+        Ok((saved, digest))
+    };
+    let (saved, reopened) = match reading.await {
+        Ok(read) => read,
+        // The session ends with such an error, so it has to go on.
+        Err(error) if uncertain(&error) => return Err(error.uncertain()),
+        // The file is saved, and calling that a failure would be wrong.
+        Err(_) => {
+            return Ok(EffectApplyReport {
+                path: path.into(),
+                applied: typed.len(),
+                verified: true,
+                persisted: false,
+                observed_state: observed,
+                changed_on_save: vec![UNREAD_AFTER_SAVE.into()],
+                save,
+            });
+        }
+    };
     let persisted = fully_read(&saved) && reopened == expected_state;
     Ok(EffectApplyReport {
         path: path.into(),
@@ -1891,6 +1913,8 @@ mod replay_tests {
         files: Mutex<BTreeMap<String, Doc>>,
         open: Mutex<Doc>,
         fail_on: Mutex<Option<(String, Error)>>,
+        /// What opening answers once a file was saved.
+        fail_after_save: Mutex<Option<Error>>,
         calls: Mutex<Vec<String>>,
         /// Report snapshots as truncated by a traversal budget.
         truncated: Mutex<bool>,
@@ -2056,6 +2080,12 @@ mod replay_tests {
                 "driver.blender.file.save" => {
                     let path = args["path"].as_str().unwrap();
                     self.files.lock().unwrap().insert(path.into(), open.clone());
+                    *self.fail_on.lock().unwrap() = self
+                        .fail_after_save
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(|error| ("driver.blender.file.open".into(), error));
                     Ok(json!({"changed":true}))
                 }
                 "driver.blender.semantic.state" => {
@@ -2577,6 +2607,40 @@ mod replay_tests {
         let saved = bridge.file("scene.blend");
         assert_ne!(saved, target, "opaque effects are not reproduced");
         assert_eq!(saved[&id("objects", "Cube")].content, BTreeMap::new());
+    }
+
+    #[tokio::test]
+    async fn a_saved_file_that_cannot_be_read_back_is_not_a_failure() {
+        let bridge = FakeBridge::default()
+            .with_file("base.blend", base_doc())
+            .with_file("target.blend", scripted_doc())
+            .with_file("scene.blend", base_doc());
+        let report = plan(&bridge, "base.blend", "target.blend", None)
+            .await
+            .unwrap();
+        for (error, lost) in [
+            (Error::new(ErrorCode::BackendFailed, "no file"), false),
+            (Error::new(ErrorCode::Timeout, "too slow"), true),
+        ] {
+            let bridge = FakeBridge::default().with_file("scene.blend", base_doc());
+            *bridge.fail_after_save.lock().unwrap() = Some(error);
+            let done = apply(
+                &bridge,
+                "scene.blend",
+                &report.typed,
+                &report.base_state,
+                &report.replay_state,
+            )
+            .await;
+            assert_ne!(bridge.file("scene.blend"), base_doc(), "it was saved");
+            if lost {
+                assert!(!done.unwrap_err().outcome_known);
+                continue;
+            }
+            let done = done.unwrap();
+            assert!(done.verified && !done.persisted);
+            assert_eq!(done.changed_on_save, [UNREAD_AFTER_SAVE]);
+        }
     }
 
     #[tokio::test]

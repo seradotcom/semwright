@@ -1407,6 +1407,16 @@
           "additionalProperties": true,
           "maxProperties": 16
         },
+        "left_out_more": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Entries of `left_out` that did not fit in the answer. `governed.select` listed them."
+        },
+        "dropped_opaque_more": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Entries of `dropped_opaque` that did not fit in the answer. `governed.propose` listed them."
+        },
         "left_out": {
           "type": "array",
           "maxItems": 1024,
