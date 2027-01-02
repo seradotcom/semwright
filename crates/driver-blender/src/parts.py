@@ -31,7 +31,16 @@ CREATES = {
     "driver.blender.file.save_new": (),
     "driver.blender.export.glb": (),
     "driver.blender.render": (),
+    # A managed collection that is written to a new file, added from one, or measured.
+    "driver.blender.composition.persist": (),
+    "driver.blender.composition.reopen": (),
+    "driver.blender.composition.measure": (),
 }
+
+# What a plan does is kept by the driver, which puts it in the place of the plan's reference: either
+# {"creates": True}, or the one Object of a managed collection that it changes.
+PLANNED = {"driver.blender.composition.apply", "driver.blender.composition.repair.apply"}
+ISLAND, ENTITY = "sw_authoring_island", "sw_authoring_entity"
 
 # Curated commands name their target instead of passing a reference.
 NAMED_TARGETS = {
@@ -204,6 +213,15 @@ class Parts:
         if command in SCENE_SETTINGS:
             return [bpy.context.scene], []
         owners, moved = [], []
+        if command in PLANNED:
+            if args == {"creates": True}:
+                return [], []
+            if set(args) != {"island", "entity", "data"}:
+                return None
+            owners = [item for item in bpy.data.objects if (item.get(ISLAND), item.get(ENTITY)) == (args["island"], args["entity"])]
+            if not owners:
+                raise SemanticError("NotFound", "The object of this plan is not in the open document")
+            return owners + [item.data for item in owners if args["data"] and _is_id(item.data)], []
         if command in CREATES:
             for key in CREATES[command]:
                 owners += [_write_owner(self.semantic, item)[0] for item in _references(args.get(key))]

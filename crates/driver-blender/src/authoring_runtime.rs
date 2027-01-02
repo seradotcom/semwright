@@ -709,6 +709,38 @@ fn intent_island(intent: &AuthoringIntent) -> Option<&str> {
         | AuthoringIntent::MaterialSlots { island, .. } => Some(island),
     }
 }
+/// A question about what applying a plan would reach, with what the plan does in the place of its
+/// reference. Blender does not know the plans, and a reference to one is not a reference to
+/// anything in the document. Other questions stay as they are.
+pub(super) fn placed(state: Option<&State>, session: &str, mut question: Value) -> Result<Value> {
+    let asked = question["command"].as_str().unwrap_or_default();
+    let repair = match asked {
+        "driver.blender.composition.apply" => false,
+        "driver.blender.composition.repair.apply" => true,
+        _ => return Ok(question),
+    };
+    let owner = composition::Owner {
+        session: session.into(),
+        principal: composition::PrincipalBinding::HostSession,
+    };
+    let plan = question["args"]["plan_ref"]
+        .as_str()
+        .zip(state)
+        .and_then(|(plan, state)| state.records.get(&(owner, plan.to_owned())))
+        .filter(|record| record.repair == repair)
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "plan was not issued to this session"))?;
+    question["args"] = match &plan.prepared.plan.body.intent {
+        // It makes a collection of its own, and everything in it is new.
+        AuthoringIntent::Create { .. } => json!({"creates":true}),
+        AuthoringIntent::Transform { island, entity, .. } => {
+            json!({"island":island,"entity":entity,"data":false})
+        }
+        AuthoringIntent::MaterialSlots { island, entity, .. } => {
+            json!({"island":island,"entity":entity,"data":true})
+        }
+    };
+    Ok(question)
+}
 fn plan_island(plan: &Plan) -> Result<&str> {
     plan.body
         .changes

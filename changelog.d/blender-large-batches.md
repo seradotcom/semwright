@@ -6,3 +6,6 @@
 - Blender: a managed composition can be added to a scene with up to 4,096 objects, also when the scene
   holds materials, curves, constraints or animation that the composition itself could not make. It
   used to stop at 512 objects, or earlier when their description passed 256 KiB.
+- Blender: a managed composition works in a task that was given part of the file (`--part`). Applying
+  one failed as an invalid request. Everything a new collection holds belongs to the task, and a change
+  to a managed object outside the part asks the owner first, like any other change.

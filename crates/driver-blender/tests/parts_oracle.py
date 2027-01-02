@@ -562,6 +562,39 @@ part.document_opened()
 assert part.outside(MOVE, {"name": "Ladder"}, ["Attic"])["count"] == 1
 
 
+# What applying a plan would reach. The driver says what the plan does in the place of its reference.
+PLAN = "driver.blender.composition.apply"
+
+
+def managed(name):
+    """Make an object of the house one that a plan can name."""
+    def mark():
+        D.objects[name]["sw_authoring_island"], D.objects[name]["sw_authoring_entity"] = "house", "piece"
+    return mark
+
+
+def add_batch(_):
+    made = D.collections.new("Batch")
+    bpy.context.scene.collection.children.link(made)
+    for index in range(3):
+        new_object(f"Piece {index}", mesh(f"Piece {index}", D.materials.new(f"Piece {index}")), made)
+    store.changed()
+
+
+def paint(name):
+    return lambda _: D.objects[name].data.materials.clear()
+
+
+PIECE = {"island": "house", "entity": "piece", "data": False}
+case(PLAN, {"creates": True}, add_batch, [])
+case(PLAN, PIECE, move("Trunk"), [], managed("Trunk"))
+case(PLAN, PIECE, move("Study Table"), ["Study Table"], managed("Study Table"))
+case(PLAN, PIECE, move("Hook"), ["Study Mobile"], managed("Hook"))
+case(PLAN, PIECE, move("Attic Chair"), [], managed("Attic Chair"))
+case(PLAN, PIECE | {"data": True}, paint("Attic Chair"), ["Study Chair"], managed("Attic Chair"))
+case("driver.blender.composition.repair.apply", PIECE, move("Beam"), ["Beam"], managed("Beam"))
+case("driver.blender.composition.measure", {"island": "house", "evaluated": True}, lambda _: None, [], scenes=[])
+
 # A collection below the given one that someone else also holds is shared.
 def share_props():
     D.collections["Study"].children.link(D.collections["Attic Props"])
@@ -589,6 +622,7 @@ def refused(code, command, args, collections):
 
 
 refused("NotFound", MOVE, {"name": "Nobody"}, ["Attic"])
+refused("NotFound", PLAN, PIECE, ["Attic"])
 stale = ref("objects", "Trunk")
 store.changed()
 refused("StaleReference", SET, {"ref": stale, "property": "location", "value": [0, 0, 0]}, ["Attic"])
