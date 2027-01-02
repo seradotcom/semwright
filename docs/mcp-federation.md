@@ -317,11 +317,10 @@ The upstream must mount `<root>/<shadow_directory>` writable at `upstream_shadow
 have no other view of the workspace; in particular it must not see `<root>/<frozen_directory>`.
 The shadow directory holds only each plan's working copy. The pristine base, the frozen result,
 digest checks and read-backs live in the frozen directory, so a script cannot rewrite what its
-effect is compared with. Both directories must exist before the first proposal, and a proposal names the one that is
-missing: a plan's files are
-named after its plan id (`<plan_id>-base<suffix>`, `<plan_id>-work<suffix>`) inside them, because a
-file handoff creates no folder. Profiles must not share a tool or govern a tool another profile denies.
-No two shadow or frozen directories may be the same folder or lie one inside the other: names are
+effect is compared with. Both directories must exist before the first proposal, and a proposal
+names the one that is missing: a plan's files are named after its plan id (`<plan_id>-base<suffix>`,
+`<plan_id>-work<suffix>`) inside them, because a file handoff creates no folder. Profiles must
+not share a tool or govern a tool another profile denies. No two shadow or frozen directories may be the same folder or lie one inside the other: names are
 compared without letter case, and the broker compares the real paths of the filesystem roots, so
 two grants that name one folder count as one. A document inside any shadow or frozen directory
 of its root is refused. The policy must grant `governed`, the imported tool, `artifact.handoff` on
@@ -330,8 +329,10 @@ of its root is refused. The policy must grant `governed`, the imported tool, `ar
 A profile with an `adapter` names a driver namespace (it must start with `driver.`) that
 implements `<adapter>.effect.plan` and `<adapter>.effect.apply`. The adapter reports the effect the
 owner reviews and receives the path of the real document, so an imported MCP server cannot be
-one; its plans carry typed changes and the opaque residue the replay could not reproduce. A profile without one still keeps the upstream off the real file: its plan has no
-typed changes and lists a changed document as one opaque `document` entry with the SHA-256 and
+one; its plans carry typed changes and the opaque residue the replay could not reproduce.
+[Writing an effect adapter](effect-adapters.md) shows how to build one on the shared plan
+engine. A profile without one still keeps the upstream off the real file: its plan has no typed
+changes and lists a changed document as one opaque `document` entry with the SHA-256 and
 size before and after, which only `governed.adopt` can apply.
 
 - `governed.propose {profile, document, code}` copies the document into the frozen and shadow

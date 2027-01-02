@@ -262,7 +262,7 @@ Observations describe the available evidence; they do not automatically prove th
 | What you want to connect | Start here |
 | --- | --- |
 | An application that owns its model, storage and transactions | [Native application SDK](docs/native-sdk/README.md) |
-| An application API or persistent session | [Application Driver SDK](docs/drivers.md) |
+| An application API or persistent session | [Application Driver SDK](docs/drivers.md) · [Effect adapters](docs/effect-adapters.md) |
 | A narrow external command | [Plugin SDK](docs/plugins.md) |
 | An agent or existing MCP server | [CLI](docs/commands.md) · [MCP](docs/mcp.md) · [Governed MCP federation](docs/mcp-federation.md) |
 

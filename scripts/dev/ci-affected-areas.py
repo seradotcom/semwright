@@ -72,6 +72,8 @@ CORE = (
     "crates/workflow/**",
     "crates/recipes/**",
     "crates/skills/**",
+    "crates/effect-governance/**",
+    "crates/effect-conformance/**",
     "schemas/**",
 )
 

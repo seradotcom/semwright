@@ -18,5 +18,6 @@ Build a semantic provider, not an escape hatch.
 7. Add fixtures, negative/security tests, property tests where useful, and conformance coverage.
 8. Run `semwright driver validate` and sandboxed `semwright driver conformance` against a digest-pinned manifest.
 9. Package/distribute only after conformance. Installation must not edit policy grants automatically.
+10. When agents change the application's documents with code, back a governed profile with an effect adapter on the shared plan engine instead of approving scripts. See [effect adapter](references/effect-adapter.md).
 
-Read [contract](references/contract.md), [security](references/security.md), and [testing](references/testing.md) as needed.
+Read [contract](references/contract.md), [security](references/security.md), [testing](references/testing.md), and [effect adapter](references/effect-adapter.md) as needed.
