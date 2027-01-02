@@ -4,6 +4,7 @@ This file is compiled into the Rust driver. It accepts only the driver's curated
 and bounded introspection. There is no eval/exec, arbitrary Python, generic operator invocation, TCP
 listener, or user-site import.
 """
+import contextlib
 import json
 import math
 import os
@@ -32,6 +33,7 @@ from semwright_blender_runtime.authoring_native import AuthoringRuntime  # noqa:
 from semwright_blender_runtime.operations import ProfessionalOperations  # noqa: E402
 from semwright_blender_runtime.inspection import GeometryInspection  # noqa: E402
 from semwright_blender_runtime.parts import Parts  # noqa: E402
+from semwright_blender_runtime.consequences import Consequences  # noqa: E402
 from semwright_blender_runtime.still_opens import StillOpens  # noqa: E402
 
 commands = Commands(bpy, workspace)
@@ -40,6 +42,7 @@ authoring = AuthoringRuntime(bpy, commands, semantic)
 operations = ProfessionalOperations(bpy, semantic)
 inspection = GeometryInspection(bpy, semantic)
 parts = Parts(bpy, semantic)
+consequences = Consequences(bpy)
 still_opens = StillOpens(bpy, commands, parts, runtime)
 
 
@@ -539,6 +542,19 @@ def dispatch(command, args):
         if not isinstance(name, str) or semantic._root(root).get(name) is None:
             raise CommandError("NotFound", "Datablock does not exist in the open document")
         return {"ref": semantic._ref(root, name)}
+    if command == "driver.blender._effect.references":
+        if args:
+            raise CommandError("InvalidArgument", "Reference listing accepts no arguments")
+        return consequences.references()
+    if command == "driver.blender._effect.key_frames":
+        if args:
+            raise CommandError("InvalidArgument", "Key frame listing accepts no arguments")
+        return consequences.key_frames()
+    if command == "driver.blender._effect.observe":
+        # Alters the open document: the effect replay opens its file again right after it.
+        if set(args) != {"focus", "frames"}:
+            raise CommandError("InvalidArgument", "Observation takes only focus and frames")
+        return consequences.observe(**args)
     if command == "driver.blender.adoption.scan":
         if not set(args).issubset({"max_entries", "offset"}):
             raise CommandError("InvalidArgument", "Adoption scan accepts only max_entries and offset")
@@ -1173,6 +1189,21 @@ else:
     listener.listen(4)
 
 
+# The host takes at most 256 KiB in one answer. A longer one that a plan needs goes in parts of its
+# own JSON text, which is ASCII and at most doubles when it is written inside another.
+PART = 110_000
+MAX_PARTS = 64
+parted = []
+
+
+def in_parts(data):
+    body = json.dumps(data, separators=(",", ":"), allow_nan=False)
+    if len(body) > PART * MAX_PARTS:
+        raise CommandError("ResourceExhausted", "Answer exceeds the plan budget")
+    parted[:] = [body[start:start + PART] for start in range(0, len(body), PART)]
+    return {"part": parted[0], "parts": len(parted)}
+
+
 def run(request):
     if (
         not isinstance(request, dict)
@@ -1182,14 +1213,23 @@ def run(request):
     if request["command"] == "driver.blender._effect.call":
         # Driver-internal: what a plan replays is nobody's unsaved work, also when it is cut short.
         # What was unsaved before it, and is still open because the plan's file did not open, is.
+        if isinstance(request["args"], dict) and set(request["args"]) == {"part"}:
+            index = request["args"]["part"]
+            if type(index) is not int or not 0 < index < len(parted):
+                raise CommandError("InvalidArgument", "Unknown part of an answer")
+            return {"part": parted[index], "parts": len(parted)}
         settled = unsaved.settled == semantic.generation
         try:
-            return run(request["args"])
+            return in_parts(run(request["args"]))
         finally:
             if settled:
                 unsaved.settled = semantic.generation
     with parts.running(request["command"], request["args"]):
-        return dispatch(request["command"], request["args"])
+        data = dispatch(request["command"], request["args"])
+    # A picture that came into the document just now is watched from here on.
+    with contextlib.suppress(Exception):
+        commands.external.note()
+    return data
 
 
 while True:

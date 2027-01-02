@@ -1133,6 +1133,19 @@
     ],
     "untrusted_metadata": false
   },
+  "governed.select": {
+    "aliases": [],
+    "app": null,
+    "object_types": [],
+    "provider": "semwright-core",
+    "source": "builtin",
+    "source_version": "1.1.0",
+    "tags": [
+      "governed",
+      "select"
+    ],
+    "untrusted_metadata": false
+  },
   "recipe.list": {
     "aliases": [],
     "app": null,

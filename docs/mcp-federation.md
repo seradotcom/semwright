@@ -340,12 +340,23 @@ size before and after, which only `governed.adopt` can apply.
   their pinned digests afterwards; the proposal fails with `Conflict` if either changed. It
   returns the typed changes, the opaque residue, and a single-use plan id and digest, and passes
   on the adapter's `not_observed` list of what it never reads. The real file is not written.
+  `consequences` names what the typed changes do to datablocks that none of them names, and
+  `target_consequences` does the same for the whole result when part of it is opaque. See
+  "Consequences of a plan" below.
+- `governed.select {plan_id, plan_digest, keep}` makes a new plan with some of the typed changes of
+  another one, named by their position in `typed`. The adapter replays only those, so the new plan
+  has its own result, its own `consequences` and a `left_out` list. A change that needs one that was
+  left out fails with `Conflict` and is named. The chosen changes have to fit in one approval question,
+  which holds about a hundred. The first plan stays open. Opaque changes cannot be
+  chosen one by one: they stay out. A plan of chosen changes needs no `typed_only` and cannot be
+  adopted, because its frozen result still has every change.
 - `governed.apply {plan_id, plan_digest, typed_only?}` checks that the real file still has the
   bytes the plan started from (`Conflict` otherwise) and replays the typed changes with
   `<adapter>.effect.apply`, which saves only when the result matches the planned state. A plan
   with opaque changes is refused unless `typed_only` drops them explicitly, and a plan with no
   typed changes is refused. When the saved file reads differently after reopening, `persisted`
-  is false and `changed_on_save` names what changed. With the Blender adapter, the approval
+  is false and `changed_on_save` names what changed. `dropped` and `external_changed` are
+  described in [blender.md](blender.md#what-a-save-reports). With the Blender adapter, the approval
   question for `driver.blender.effect.apply` names the file and lists the changes by datablock
   (`objects/Cube`), with each property and the value it gets, each pointer and its new target,
   the members linked or unlinked, and what is created or removed. An operation the list cannot
@@ -356,11 +367,54 @@ size before and after, which only `governed.adopt` can apply.
   destructive and asks the operator with a summary of the plan that lists the typed changes by
   datablock in the same form when they fit the question (`typed_listed`), and the opaque entries
   (up to 32, with the size before and after where the entry has one). Both totals are always
-  shown. A plan whose result is identical to its base is refused with `Conflict` before anyone is
+  shown. It also names the consequences of the whole result. A plan whose result is identical to its base is refused with `Conflict` before anyone is
   asked.
 - `governed.discard {plan_id}` forgets a plan. Shadow and frozen files are kept, about three
   copies of the document per proposal plus one per check; the broker has no delete primitive, so
   the owner removes old plan files by hand when no plan is open.
+
+### Consequences of a plan
+
+A script that moves a table also moves the lamp parented to it, and one that deletes a vase leaves
+the camera that looked at it without a target. No typed change says so. The Blender adapter compares
+the document before and after the changes, by stored values and by where Blender puts and shows each
+object, and lists what no change names:
+
+```json
+{"id": {"root": "objects", "name": "Table Lamp"}, "effects": ["moved"],
+ "from": [-2.05, 0.62, 0.82], "to": [-2.55, 0.62, 0.82],
+ "because": [{"root": "objects", "name": "Table"}]}
+```
+
+`effects` can be `created`, `removed`, `settings` (with the properties that end up different),
+`moved`, `turned`, `resized`, `reshaped` (its final geometry, the pose of its bones, or what it
+instances), `hidden`, `shown`, `later_frames` (it stays as it is at the current frame and changes at
+another one) and `uses` (it uses something that changes, such as a material, or the object that a
+camera focuses on). `because` names the nearest changed datablocks, and is empty when no reference
+explains the effect. At most 256 are listed, and fewer when the whole answer would be too long; `more`
+counts the rest.
+
+What the list does not tell:
+
+- Not every frame is compared. Blender looks at the start, the middle and the end of each scene, and
+  at up to 24 frames that have keys, those of changed actions first.
+- Simulations are not run, and the content of volumes is not read. An object that has one of these
+  and that a change can reach is named in `not_checked`.
+- Light, shadows and the rendered picture are not compared. An object whose material changes is named
+  as `uses`; one that only receives its light is not.
+- Up to 1,024 objects that the changes can reach are looked at closely. Positions of up to 2,400
+  objects are compared.
+- A document with more than 1,024 datablocks is not compared in full. Its plan says so as an opaque
+  change, and so does `not_checked`.
+
+Frames in between, light and shadows are never compared, and a plan does not repeat it. The rest is in
+`not_checked` when it applies, so an empty list of consequences says little without looking there.
+
+The question for `<adapter>.effect.apply` has one `also …` line for each consequence, and groups
+what only uses changed data by that data. The broker takes them from its own plan, never from the
+request. The changes always come first: when not every consequence fits, `consequences` still gives the
+total and `consequences_listed` how many are shown, and what could not be checked is listed for as long as
+it fits, with a count of the rest. A call made without a plan says `not worked out`.
 
 `governed.apply` reports `route_fidelity: typed_after_shadow` and `governed.adopt` reports
 `opaque_adopt`. Plans live in broker memory, belong to the session that proposed them and are

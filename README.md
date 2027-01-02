@@ -199,9 +199,11 @@ code, not its effect. Semwright can put that same tool behind a governed path:
 
 1. **Propose.** The script runs on a shadow copy of your `.blend`, never on the real file.
 2. **See the consequences.** The Blender driver turns the result into typed changes and lists the
-   opaque residue it could not explain.
-3. **Apply.** Only the typed changes you approve are replayed, and only if the real file still matches
-   the version the plan started from.
+   opaque residue it could not explain. It also names what those changes do to other objects, such as a
+   lamp that moves with its table or a camera that loses its target, and says
+   [what it could not check](docs/mcp-federation.md#consequences-of-a-plan).
+3. **Apply.** Only the typed changes you approve are replayed, all of them or the ones you choose, and
+   only if the real file still matches the version the plan started from.
 4. **Verify.** The file is saved only when the result matches the planned state, and is read back.
 
 If you want the result exactly as the script left it, unexplained parts included, adopting the whole file is
@@ -239,8 +241,8 @@ its own word, so Semwright is built around three ideas:
 - **Know the consequences.** Every operation has a risk class, a dry run and an approval check before
   it runs; agent, CLI and application requests share the same permissions, and an agent cannot approve
   its own sensitive request. Where a driver can plan a change (today the governed Blender route),
-  Semwright reports which objects and properties it will touch and what it cannot explain, before
-  anything is applied.
+  Semwright reports the changes it would make and what it could not reproduce, with their effects on
+  other objects and what it could not check, before anything is applied.
 - **Independent verification.** Operations that declare a readback compare the application's state with
   what was requested, using evidence from the application rather than the agent's report. Where there is
   no readback, the result is reported as unknown, never as success.

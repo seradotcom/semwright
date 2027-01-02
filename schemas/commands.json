@@ -970,7 +970,7 @@
   {
     "name": "governed.propose",
     "version": "1.0",
-    "description": "Run a governed profile's MCP code tool on a shadow copy of a workspace document, then express its effect as typed changes plus declared opaque residue through the profile's effect adapter, or as one whole-document change when the profile has none. The real file is not modified.",
+    "description": "Run a governed profile's MCP code tool on a shadow copy of a workspace document, then express its effect as typed changes plus declared opaque residue through the profile's effect adapter, or as one whole-document change when the profile has none. The real file is not modified. `consequences` names what the typed changes do to datablocks that none of them names.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1067,6 +1067,68 @@
         "untrusted_content": {
           "type": "string",
           "maxLength": 256
+        },
+        "consequences": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "maxProperties": 16
+              }
+            },
+            "more": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "not_checked": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "additionalProperties": true,
+          "maxProperties": 16
+        },
+        "target_consequences": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "maxProperties": 16
+              }
+            },
+            "more": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "not_checked": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "additionalProperties": true,
+          "maxProperties": 16
         }
       },
       "required": [
@@ -1099,9 +1161,149 @@
     ]
   },
   {
+    "name": "governed.select",
+    "version": "1.0",
+    "description": "Make a new plan with some of the typed changes of a proposed one, named by their position in `typed`. The adapter replays only those on the frozen copy, so the new plan has its own result and its own consequences. Opaque changes cannot be chosen. The first plan stays open and the real file is not modified.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "keep": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1023
+          }
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest",
+        "keep"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "from_plan_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "profile": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "document": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "typed": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "left_out": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "opaque": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "consequences": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "maxProperties": 16
+              }
+            },
+            "more": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "not_checked": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "additionalProperties": true,
+          "maxProperties": 16
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest",
+        "from_plan_id",
+        "profile",
+        "document",
+        "typed",
+        "left_out",
+        "opaque"
+      ],
+      "additionalProperties": false
+    },
+    "requires": [
+      "governed"
+    ],
+    "risk": "mutating",
+    "idempotency": "non_idempotent",
+    "timeout_ms": 300000,
+    "dry_run": false,
+    "interactive_consent": false,
+    "backends": [
+      "core"
+    ]
+  },
+  {
     "name": "governed.apply",
     "version": "1.0",
-    "description": "Replay a proposed plan's typed changes on the real document through the profile's effect adapter; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly.",
+    "description": "Replay a proposed plan's typed changes on the real document through the profile's effect adapter; saves only when the result matches the planned state. Opaque changes are applied only by adopt; typed_only drops them explicitly. A plan from governed.select applies just the changes chosen there.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1173,6 +1375,139 @@
             "bulk_after_shadow",
             "opaque_adopt"
           ]
+        },
+        "consequences": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "maxProperties": 16
+              }
+            },
+            "more": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "not_checked": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "additionalProperties": true,
+          "maxProperties": 16
+        },
+        "left_out": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "maxProperties": 16
+          }
+        },
+        "dropped": {
+          "type": "object",
+          "description": "Data that is open and is not in the saved file, because nothing uses it. Tell the user, or use it and save again.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        "dropped_unknown": {
+          "type": "boolean",
+          "const": true,
+          "description": "Semwright could not compare the saved file with what is open."
+        },
+        "external_changed": {
+          "type": "object",
+          "description": "Files outside the .blend, such as pictures, that someone changed since this session first saw them. The document shows what they hold now. Tell the user.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "file": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "change": {
+                    "type": "string",
+                    "enum": [
+                      "replaced",
+                      "missing",
+                      "appeared"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "name",
+                  "file",
+                  "change"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -10072,6 +10407,99 @@
         "copy": {
           "type": "boolean",
           "const": true
+        },
+        "dropped": {
+          "type": "object",
+          "description": "Data that is open and is not in the saved file, because nothing uses it. Tell the user, or use it and save again.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        "dropped_unknown": {
+          "type": "boolean",
+          "const": true,
+          "description": "Semwright could not compare the saved file with what is open."
+        },
+        "external_changed": {
+          "type": "object",
+          "description": "Files outside the .blend, such as pictures, that someone changed since this session first saw them. The document shows what they hold now. Tell the user.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "file": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "change": {
+                    "type": "string",
+                    "enum": [
+                      "replaced",
+                      "missing",
+                      "appeared"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "name",
+                  "file",
+                  "change"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -10128,6 +10556,57 @@
         "warning": {
           "type": "string",
           "maxLength": 512
+        },
+        "external_changed": {
+          "type": "object",
+          "description": "Files outside the .blend, such as pictures, that someone changed since this session first saw them. The document shows what they hold now. Tell the user.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "file": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "change": {
+                    "type": "string",
+                    "enum": [
+                      "replaced",
+                      "missing",
+                      "appeared"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "name",
+                  "file",
+                  "change"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -10188,6 +10667,99 @@
         "sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "dropped": {
+          "type": "object",
+          "description": "Data that is open and is not in the saved file, because nothing uses it. Tell the user, or use it and save again.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        "dropped_unknown": {
+          "type": "boolean",
+          "const": true,
+          "description": "Semwright could not compare the saved file with what is open."
+        },
+        "external_changed": {
+          "type": "object",
+          "description": "Files outside the .blend, such as pictures, that someone changed since this session first saw them. The document shows what they hold now. Tell the user.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "file": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "change": {
+                    "type": "string",
+                    "enum": [
+                      "replaced",
+                      "missing",
+                      "appeared"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "name",
+                  "file",
+                  "change"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -10242,6 +10814,99 @@
         "copy": {
           "type": "boolean",
           "const": true
+        },
+        "dropped": {
+          "type": "object",
+          "description": "Data that is open and is not in the saved file, because nothing uses it. Tell the user, or use it and save again.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        "dropped_unknown": {
+          "type": "boolean",
+          "const": true,
+          "description": "Semwright could not compare the saved file with what is open."
+        },
+        "external_changed": {
+          "type": "object",
+          "description": "Files outside the .blend, such as pictures, that someone changed since this session first saw them. The document shows what they hold now. Tell the user.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "file": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "change": {
+                    "type": "string",
+                    "enum": [
+                      "replaced",
+                      "missing",
+                      "appeared"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "name",
+                  "file",
+                  "change"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "count",
+            "items"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

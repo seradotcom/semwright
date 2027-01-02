@@ -490,6 +490,7 @@ mod tests {
             "clipboard.write",
             "filesystem.write",
             "governed.discard",
+            "governed.select",
             "notifications.send",
             "permissions.revoke",
             "plugin.install",

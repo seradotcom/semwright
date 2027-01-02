@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -29,6 +29,8 @@ const MAX_PLANS: usize = 64;
 const MAX_PLANS_PER_SESSION: usize = 16;
 /// Opaque entries listed in the adoption prompt; the count is always shown.
 const MAX_SUMMARY_OPAQUE: usize = 32;
+/// Characters of the adoption prompt kept for what the change does to other datablocks.
+const CONSEQUENCES_ROOM: usize = 2048;
 /// Upstream output is untrusted text for the agent; larger results are summarized by size.
 const MAX_UPSTREAM_OUTPUT: usize = 16 * 1024;
 const MAX_CODE_BYTES: usize = 262_144;
@@ -182,6 +184,74 @@ struct GovernedPlan {
     opaque: Value,
     base_state: String,
     replay_state: String,
+    /// What the typed changes do to datablocks they do not name, as the adapter reports it. Null
+    /// when it reports nothing.
+    consequences: Value,
+    /// The same for the whole result, which is what adoption puts in place.
+    target_consequences: Value,
+    /// For a plan made by choosing from another one, the changes that were not chosen.
+    left_out: Option<Vec<Value>>,
+}
+
+/// What a driver report says about a pair of documents.
+struct Reported {
+    typed: Value,
+    opaque: Value,
+    base_state: String,
+    replay_state: String,
+    consequences: Value,
+    target_consequences: Value,
+}
+
+impl Reported {
+    fn read(report: &Value) -> Result<Self> {
+        let list = |name: &str, missing: &str| {
+            report
+                .get(name)
+                .filter(|value| value.is_array())
+                .cloned()
+                .ok_or_else(|| Error::new(ErrorCode::ProtocolMismatch, missing))
+        };
+        let found = |name: &str| {
+            report
+                .get(name)
+                .filter(|value| value["items"].is_array())
+                .cloned()
+        };
+        let consequences = found("consequences").unwrap_or(Value::Null);
+        let typed = list("typed", "Effect plan has no typed list")?;
+        let opaque = list("opaque", "Effect plan has no opaque list")?;
+        let all_typed = opaque.as_array().is_some_and(Vec::is_empty);
+        Ok(Self {
+            typed,
+            opaque,
+            base_state: text(report, "base_state")?.to_owned(),
+            replay_state: text(report, "replay_state")?.to_owned(),
+            // With opaque changes the typed ones do not tell what the whole result does.
+            target_consequences: match found("target_consequences") {
+                Some(found) => found,
+                None if all_typed => consequences.clone(),
+                None => Value::Null,
+            },
+            consequences,
+        })
+    }
+}
+
+/// Keeps the consequences of a plan known to the broker while its changes are applied.
+struct PlannedApply<'a> {
+    controller: &'a GovernedController,
+    entry: (String, Value, Value),
+}
+
+impl Drop for PlannedApply<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut applying) = self.controller.applying.lock()
+            && let Some(index) = applying.iter().position(|entry| *entry == self.entry)
+        {
+            applying.remove(index);
+        }
+    }
 }
 
 impl GovernedPlan {
@@ -195,6 +265,8 @@ impl GovernedPlan {
 pub struct GovernedController {
     profiles: BTreeMap<String, GovernedProfileConfig>,
     plans: Mutex<BTreeMap<String, GovernedPlan>>,
+    /// Plans being applied, as session, arguments of the adapter's command and consequences.
+    applying: Mutex<Vec<(String, Value, Value)>>,
 }
 
 /// A copy made by `artifact.handoff`: what it copied, by digest and size.
@@ -316,6 +388,7 @@ impl GovernedController {
         Ok(Self {
             profiles: by_name,
             plans: Mutex::new(BTreeMap::new()),
+            applying: Mutex::new(Vec::new()),
         })
     }
 
@@ -496,6 +569,57 @@ impl GovernedController {
         copied(&output)
     }
 
+    fn check_room(&self, session: &str) -> Result<()> {
+        let plans = self.plans()?;
+        let own = plans
+            .values()
+            .filter(|plan| plan.session == session)
+            .count();
+        if plans.len() >= MAX_PLANS || own >= MAX_PLANS_PER_SESSION {
+            return Err(Error::new(
+                ErrorCode::ResourceExhausted,
+                "Too many open governed plans; apply, adopt or discard one first",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fails with `Conflict` when the driver did not read the exact bytes that were pinned.
+    async fn check_inputs(
+        &self,
+        executor: &dyn Executor,
+        profile: &GovernedProfileConfig,
+        prefix: &str,
+        pinned: [(&str, &str); 2],
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let suffix = &profile.document_suffix;
+        for (path, expected) in pinned {
+            let check = format!("{prefix}-check-{}{suffix}", unique_id());
+            self.handoff(
+                executor,
+                profile,
+                path,
+                &check,
+                false,
+                Some(expected),
+                cancellation,
+            )
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Conflict {
+                    Error::new(
+                        ErrorCode::Conflict,
+                        "A plan input changed while it was read; the proposal is void",
+                    )
+                } else {
+                    error
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Fails with `Conflict` when the real file no longer has the bytes the plan started from.
     async fn check_base(
         &self,
@@ -542,19 +666,7 @@ impl GovernedController {
         if code.is_empty() || code.len() > MAX_CODE_BYTES {
             return Err(Error::invalid("code must be 1..=262144 bytes"));
         }
-        {
-            let plans = self.plans()?;
-            let own = plans
-                .values()
-                .filter(|plan| plan.session == session)
-                .count();
-            if plans.len() >= MAX_PLANS || own >= MAX_PLANS_PER_SESSION {
-                return Err(Error::new(
-                    ErrorCode::ResourceExhausted,
-                    "Too many open governed plans; apply, adopt or discard one first",
-                ));
-            }
-        }
+        self.check_room(session)?;
         let plan_id = unique_id();
         let prefix = format!("{}/{plan_id}", profile.frozen_directory);
         let base = format!("{prefix}-base{suffix}");
@@ -628,53 +740,26 @@ impl GovernedController {
                     .await?;
                 // The plan is only meaningful for the exact bytes that were pinned; anything that
                 // wrote the frozen inputs while the driver read them voids the proposal.
-                for (path, expected) in [(&base, &base_copy.sha256), (&target, &target_copy.sha256)]
-                {
-                    let check = format!("{prefix}-check-{}{suffix}", unique_id());
-                    self.handoff(
-                        executor,
-                        profile,
-                        path,
-                        &check,
-                        false,
-                        Some(expected),
-                        &cancellation,
-                    )
-                    .await
-                    .map_err(|error| {
-                        if error.code == ErrorCode::Conflict {
-                            Error::new(
-                                ErrorCode::Conflict,
-                                "A plan input changed while it was read; the proposal is void",
-                            )
-                        } else {
-                            error
-                        }
-                    })?;
-                }
+                self.check_inputs(
+                    executor,
+                    profile,
+                    &prefix,
+                    [(&base, &base_copy.sha256), (&target, &target_copy.sha256)],
+                    &cancellation,
+                )
+                .await?;
                 report
             }
             None => file_plan(&document, &base_copy, &target_copy),
         };
-        let typed = report
-            .get("typed")
-            .filter(|value| value.is_array())
-            .cloned()
-            .ok_or_else(|| {
-                Error::new(ErrorCode::ProtocolMismatch, "Effect plan has no typed list")
-            })?;
-        let opaque = report
-            .get("opaque")
-            .filter(|value| value.is_array())
-            .cloned()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProtocolMismatch,
-                    "Effect plan has no opaque list",
-                )
-            })?;
-        let base_state = text(&report, "base_state")?.to_owned();
-        let replay_state = text(&report, "replay_state")?.to_owned();
+        let Reported {
+            typed,
+            opaque,
+            base_state,
+            replay_state,
+            consequences,
+            target_consequences,
+        } = Reported::read(&report)?;
         let fully_typed = report["fully_typed"].as_bool().unwrap_or(false);
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(&json!([
             plan_id,
@@ -686,6 +771,8 @@ impl GovernedController {
             opaque,
             base_state,
             replay_state,
+            consequences,
+            target_consequences,
         ]))?));
         let upstream_text = serde_json::to_string(&upstream)?;
         let upstream_result = if upstream_text.len() <= MAX_UPSTREAM_OUTPUT {
@@ -713,6 +800,7 @@ impl GovernedController {
         if let Some(not_observed) = report.get("not_observed").filter(|items| items.is_array()) {
             output["not_observed"] = not_observed.clone();
         }
+        add_consequences(&mut output, &report);
         self.plans()?.insert(
             plan_id,
             GovernedPlan {
@@ -727,9 +815,163 @@ impl GovernedController {
                 opaque,
                 base_state,
                 replay_state,
+                consequences,
+                target_consequences,
+                left_out: None,
             },
         );
         Ok(output)
+    }
+
+    /// Makes a new plan with the chosen typed changes of another one. The adapter replays only
+    /// those, so the new plan has its own final state and its own consequences. The first plan
+    /// stays open. Opaque changes cannot be chosen: nothing can apply them one by one.
+    pub async fn select(
+        &self,
+        executor: &dyn Executor,
+        session: &str,
+        args: &Value,
+        cancellation: CancellationToken,
+    ) -> Result<Value> {
+        let parent = self.look(session, args)?;
+        let profile = self.plan_profile(&parent)?;
+        let typed = parent.typed.as_array().map_or(&[][..], Vec::as_slice);
+        let keep: BTreeSet<usize> = args["keep"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter_map(|index| usize::try_from(index).ok())
+            .collect();
+        if keep.is_empty() || keep.last().is_some_and(|last| *last >= typed.len()) {
+            return Err(Error::invalid(format!(
+                "keep must name positions in the plan's typed list, which has {} changes",
+                typed.len()
+            )));
+        }
+        let adapter = profile
+            .adapter
+            .as_deref()
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "Typed plan without an adapter"))?;
+        self.check_room(session)?;
+        let mut left_out = parent.left_out.clone().unwrap_or_default();
+        let mut chosen = Vec::new();
+        for (index, change) in typed.iter().enumerate() {
+            if keep.contains(&index) {
+                chosen.push(change.clone());
+            } else {
+                left_out.push(change.clone());
+            }
+        }
+        let base = format!("{}-base{}", parent.prefix, profile.document_suffix);
+        let target = parent.target(profile);
+        let report = executor
+            .execute(
+                ExecuteRequest {
+                    command: format!("{adapter}.effect.plan"),
+                    args: json!({"base": base, "target": target, "typed": chosen}),
+                    dry_run: false,
+                    backend: None,
+                },
+                cancellation.clone(),
+            )
+            .await?;
+        self.check_inputs(
+            executor,
+            profile,
+            &parent.prefix,
+            [
+                (&base, &parent.base_sha256),
+                (&target, &parent.target_sha256),
+            ],
+            &cancellation,
+        )
+        .await?;
+        let report_typed = Reported::read(&report)?;
+        if report_typed.typed != json!(chosen) || report_typed.base_state != parent.base_state {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "The adapter did not replay exactly the chosen changes",
+            ));
+        }
+        let plan_id = unique_id();
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&json!([
+            plan_id,
+            parent.digest,
+            chosen,
+            left_out,
+            report_typed.replay_state,
+            report_typed.consequences,
+        ]))?));
+        let mut output = json!({
+            "plan_id": plan_id,
+            "plan_digest": digest,
+            "from_plan_id": text(args, "plan_id")?,
+            "profile": parent.profile,
+            "document": parent.document,
+            "typed": chosen,
+            "left_out": left_out,
+            "opaque": parent.opaque,
+        });
+        if !report_typed.consequences.is_null() {
+            output["consequences"] = report_typed.consequences.clone();
+        }
+        self.plans()?.insert(
+            plan_id,
+            GovernedPlan {
+                digest,
+                typed: json!(chosen),
+                replay_state: report_typed.replay_state,
+                consequences: report_typed.consequences,
+                target_consequences: Value::Null,
+                left_out: Some(left_out),
+                ..parent
+            },
+        );
+        Ok(output)
+    }
+
+    /// What the changes of this exact request do to datablocks they do not name, when a plan of
+    /// this session is being applied with it. Nothing the caller says is used.
+    pub fn planned_consequences(&self, session: &str, args: &Value) -> Option<Value> {
+        let applying = self.applying.lock().ok()?;
+        let (_, _, consequences) = applying
+            .iter()
+            .find(|(owner, planned, _)| owner == session && planned == args)?;
+        (!consequences.is_null()).then(|| consequences.clone())
+    }
+
+    fn start_applying(
+        &self,
+        session: &str,
+        args: &Value,
+        consequences: &Value,
+    ) -> Result<PlannedApply<'_>> {
+        let entry = (session.to_owned(), args.clone(), consequences.clone());
+        self.applying
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Governed plan lock poisoned"))?
+            .push(entry.clone());
+        Ok(PlannedApply {
+            controller: self,
+            entry,
+        })
+    }
+
+    /// The plan these arguments name by id and digest.
+    fn look(&self, session: &str, args: &Value) -> Result<GovernedPlan> {
+        let plans = self.plans()?;
+        let plan = plans
+            .get(text(args, "plan_id")?)
+            .filter(|plan| plan.session == session)
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown governed plan"))?;
+        if plan.digest != text(args, "plan_digest")? {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Plan digest does not match the proposed plan",
+            ));
+        }
+        Ok(plan.clone())
     }
 
     /// Plans are single-use: once taken for apply or adopt they are gone, whatever the outcome,
@@ -778,10 +1020,11 @@ impl GovernedController {
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Unknown governed plan"))?;
             let typed_count = plan.typed.as_array().map_or(0, Vec::len);
             let opaque_count = plan.opaque.as_array().map_or(0, Vec::len);
-            if opaque_count > 0 && !typed_only {
+            // Choosing changes already said that the rest stays out.
+            if opaque_count > 0 && !typed_only && plan.left_out.is_none() {
                 return Err(Error::new(
                     ErrorCode::Conflict,
-                    "Plan has opaque changes: apply with typed_only, adopt the shadow file, or discard",
+                    "Plan has opaque changes: apply with typed_only, choose changes with governed.select, adopt the shadow file, or discard",
                 ));
             }
             if typed_count == 0 {
@@ -799,16 +1042,18 @@ impl GovernedController {
         let profile = self.plan_profile(&plan)?;
         self.check_base(executor, profile, &plan, &cancellation)
             .await?;
+        let apply_args = json!({
+            "path": plan.document,
+            "typed": plan.typed,
+            "expected_base": plan.base_state,
+            "expected_state": plan.replay_state,
+        });
+        let _applying = self.start_applying(session, &apply_args, &plan.consequences)?;
         let applied = executor
             .execute(
                 ExecuteRequest {
                     command: format!("{adapter}.effect.apply"),
-                    args: json!({
-                        "path": plan.document,
-                        "typed": plan.typed,
-                        "expected_base": plan.base_state,
-                        "expected_state": plan.replay_state,
-                    }),
+                    args: apply_args,
                     dry_run: false,
                     backend: None,
                 },
@@ -826,6 +1071,18 @@ impl GovernedController {
             // Only typed operations reached the real file; dropped opaque content did not.
             "route_fidelity": RouteFidelity::governed(0, 0),
         });
+        // What Blender did not write, and outside files that changed during the work.
+        for field in ["dropped", "dropped_unknown", "external_changed"] {
+            if let Some(found) = applied.get(field) {
+                output[field] = found.clone();
+            }
+        }
+        if let Some(left_out) = &plan.left_out {
+            output["left_out"] = json!(left_out);
+        }
+        if !plan.consequences.is_null() {
+            output["consequences"] = plan.consequences.clone();
+        }
         // When the saved file reads differently, the owner learns what changed, not only that
         // it did not persist as planned.
         if let Some(changed) = applied
@@ -854,8 +1111,9 @@ impl GovernedController {
         ))
     }
 
-    /// Summary shown to the operator before adoption replaces the real file.
-    pub fn adoption_summary(&self, session: &str, args: &Value) -> Result<String> {
+    /// Summary shown to the operator before adoption replaces the real file, of at most `budget`
+    /// displayed characters when that is enough for the counts.
+    pub fn adoption_summary(&self, session: &str, args: &Value, budget: usize) -> Result<String> {
         let plans = self.plans()?;
         let plan = plans
             .get(text(args, "plan_id")?)
@@ -893,13 +1151,19 @@ impl GovernedController {
             let mut listed = summary.clone();
             listed["typed"] = Value::Object(typed);
             listed["typed_listed"] = json!(true);
+            // The consequences always keep some room, since nothing else in the question says them.
             if semwright_policy::displayed_summary_len(&listed.to_string())
-                <= semwright_policy::MAX_APPROVAL_SUMMARY_CHARS
+                <= budget.saturating_sub(CONSEQUENCES_ROOM)
             {
                 summary = listed;
             }
         }
-        Ok(summary.to_string())
+        let found = Some(&plan.target_consequences).filter(|found| !found.is_null());
+        Ok(crate::effect_summary::with_consequences(
+            &summary.to_string(),
+            found,
+            budget,
+        ))
     }
 
     pub async fn adopt(
@@ -974,8 +1238,24 @@ impl GovernedController {
     }
 }
 
-/// Adopting a result identical to the base would ask the owner to replace a file with itself.
+/// Passes on what the adapter found out about datablocks that no change names.
+fn add_consequences(output: &mut Value, report: &Value) {
+    for field in ["consequences", "target_consequences"] {
+        if let Some(found) = report.get(field).filter(|found| found.is_object()) {
+            output[field] = found.clone();
+        }
+    }
+}
+
+/// Adopting a result identical to the base would ask the owner to replace a file with itself, and
+/// adopting a plan of chosen changes would bring in the ones left out.
 fn unchanged(plan: &GovernedPlan) -> Result<()> {
+    if plan.left_out.is_some() {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "A plan of chosen changes can only be applied; adopt the plan it was chosen from",
+        ));
+    }
     if plan.target_sha256 == plan.base_sha256 {
         return Err(Error::new(
             ErrorCode::Conflict,
@@ -1169,7 +1449,14 @@ mod tests {
                             }
                         }
                     }
-                    Ok(self.plan.clone())
+                    let mut plan = self.plan.clone();
+                    // A plan of chosen changes reports those, and the rest as what is missing.
+                    if let Some(chosen) = args.get("typed") {
+                        plan["typed"] = chosen.clone();
+                        plan["replay_state"] = json!("c".repeat(64));
+                        plan["consequences"] = json!({"items": [], "more": 0, "not_checked": []});
+                    }
+                    Ok(plan)
                 }
                 EFFECT_APPLY => match self.apply_error {
                     Some(code) => Err(Error::new(code, "apply refused")),
@@ -1388,6 +1675,98 @@ mod tests {
             "fully_typed": true,
             "not_observed": ["user interface layout"],
         })
+    }
+
+    /// Two typed changes, an opaque one, and a lamp that goes where the cube goes.
+    fn chained_plan() -> Value {
+        let mut plan = opaque_plan();
+        let hide = json!({"op": "set_property", "id": {"root": "objects", "name": "Ball"}, "property": "hide_render", "value": true});
+        plan["typed"].as_array_mut().unwrap().push(hide);
+        let lamp = json!({"id": {"root": "objects", "name": "Lamp"}, "effects": ["moved"], "because": [{"root": "objects", "name": "Cube"}]});
+        plan["consequences"] = json!({"items": [lamp], "more": 0, "not_checked": []});
+        let wool = json!({"id": {"root": "objects", "name": "Rug"}, "effects": ["reshaped"]});
+        plan["target_consequences"] = json!({"items": [lamp, wool], "more": 0, "not_checked": []});
+        plan
+    }
+
+    #[tokio::test]
+    async fn chosen_changes_make_a_plan_of_their_own() {
+        let governed = controller();
+        let fake = Fake::new(chained_plan());
+        let proposal = propose(&governed, &fake).await;
+        assert_eq!(proposal["consequences"]["items"][0]["id"]["name"], "Lamp");
+        let first = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
+        let select = |keep: Value| {
+            let mut args = first.clone();
+            args["keep"] = keep;
+            args
+        };
+        for keep in [json!([]), json!([2]), json!([0, 7])] {
+            let error = governed
+                .select(&fake, "s1", &select(keep), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+        }
+        let other = governed
+            .select(&fake, "s2", &select(json!([1])), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(other.code, ErrorCode::NotFound);
+        let chosen = governed
+            .select(&fake, "s1", &select(json!([1])), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(chosen["typed"], json!([proposal["typed"][1]]));
+        assert_eq!(chosen["left_out"], json!([proposal["typed"][0]]));
+        assert_eq!(chosen["opaque"], proposal["opaque"]);
+        assert_eq!(chosen["consequences"]["items"], json!([]));
+        assert_ne!(chosen["plan_id"], proposal["plan_id"]);
+        let args = json!({"plan_id": chosen["plan_id"], "plan_digest": chosen["plan_digest"]});
+        // The frozen result has every change, so adopting it would bring in what was left out.
+        let refused = governed
+            .adopt(&fake, "s1", &args, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        let chosen = governed
+            .select(&fake, "s1", &select(json!([1])), CancellationToken::new())
+            .await
+            .unwrap();
+        let args = json!({"plan_id": chosen["plan_id"], "plan_digest": chosen["plan_digest"]});
+        let applied = governed
+            .apply(&fake, "s1", &args, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(applied["left_out"], chosen["left_out"]);
+        let calls = fake.calls.lock().unwrap().clone();
+        let (_, sent) = calls.iter().rfind(|(c, _)| c == EFFECT_APPLY).unwrap();
+        assert_eq!(sent["typed"], chosen["typed"]);
+        assert_eq!(sent["expected_state"], "c".repeat(64));
+        // The first plan is still open, and now it starts from a file that is no longer there.
+        let mut whole = first.clone();
+        whole["typed_only"] = json!(true);
+        let stale = governed
+            .apply(&fake, "s1", &whole, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::Conflict);
+    }
+
+    #[tokio::test]
+    async fn adoption_says_what_the_whole_result_does() {
+        let governed = controller();
+        let fake = Fake::new(chained_plan());
+        let proposal = propose(&governed, &fake).await;
+        let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
+        let summary: Value =
+            serde_json::from_str(&governed.adoption_summary("s1", &args, 8192).unwrap()).unwrap();
+        assert_eq!(summary["consequences"], 2);
+        assert_eq!(
+            summary["also objects/Lamp"],
+            "moves, because of objects/Cube"
+        );
+        assert_eq!(summary["also objects/Rug"], "changes shape");
     }
 
     fn opaque_plan() -> Value {
@@ -1827,7 +2206,7 @@ mod tests {
         );
         let args = json!({"plan_id": id, "plan_digest": proposal["plan_digest"]});
         let summary: Value =
-            serde_json::from_str(&governed.adoption_summary("s1", &args).unwrap()).unwrap();
+            serde_json::from_str(&governed.adoption_summary("s1", &args, 8192).unwrap()).unwrap();
         assert_eq!(summary["replace"], "scene.blend");
         assert_eq!(summary["profile"], "blender");
         assert_eq!(summary["opaque_changes"], 1);
@@ -1933,7 +2312,7 @@ mod tests {
         );
 
         let summary: Value =
-            serde_json::from_str(&governed.adoption_summary("s1", &args).unwrap()).unwrap();
+            serde_json::from_str(&governed.adoption_summary("s1", &args, 8192).unwrap()).unwrap();
         assert_eq!(summary["profile"], "notes");
         assert_eq!(summary["replace"], "notes/todo.txt");
         assert_eq!(summary["opaque"][0]["before_bytes"], 11);
@@ -1973,7 +2352,7 @@ mod tests {
         assert_eq!(proposal["fully_typed"], true);
         // Nothing changed, so the owner is never asked to replace the file with itself.
         let args = json!({"plan_id": proposal["plan_id"], "plan_digest": proposal["plan_digest"]});
-        let summary = governed.adoption_summary("s1", &args).unwrap_err();
+        let summary = governed.adoption_summary("s1", &args, 8192).unwrap_err();
         assert_eq!(summary.code, ErrorCode::Conflict);
         let adopted = governed
             .adopt(&fake, "s1", &args, CancellationToken::new())

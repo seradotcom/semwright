@@ -251,3 +251,176 @@ async fn a_missing_governed_folder_is_named() {
         0
     );
 }
+
+/// Agrees with everything and keeps the questions.
+struct Remembers(std::sync::Mutex<Vec<(String, String)>>);
+#[async_trait]
+impl Approver for Remembers {
+    async fn approve(&self, approval: Approval, _: CancellationToken) -> Result<ApprovalAnswer> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((approval.command, approval.summary));
+        Ok(ApprovalAnswer::Once)
+    }
+}
+
+/// The owner reads what the changes do to datablocks they do not name, as the broker knows it from
+/// the plan. The same request made directly says that nobody worked it out.
+#[tokio::test]
+async fn the_question_names_the_consequences_of_the_plan() {
+    const APPLY: &str = "driver.blender.effect.apply";
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    #[cfg(windows)]
+    let base = std::path::PathBuf::from(base.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let work = base.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("house.blend"), "contents").unwrap();
+    for folder in ["semwright-shadow", "semwright-frozen"] {
+        std::fs::create_dir(work.join(folder)).unwrap();
+    }
+    let filesystem = vec![FilesystemGrant {
+        name: "work".into(),
+        path: work.clone(),
+        read: true,
+        write: true,
+    }];
+    let tool = Fixed::new(SourceKind::ExternalMcp, "studio", RUN, json!({}));
+    let table = json!({"root": "objects", "name": "Table"});
+    let typed =
+        json!([{"op":"set_property","id":table,"property":"location","value":[1.0,0.0,0.0]}]);
+    let plan = json!({
+        "typed":typed,"opaque":[],"base_state":"b","replay_state":"r","fully_typed":true,"rounds":1,
+        "consequences":{"items":[
+            {"id":{"root":"objects","name":"Lamp"},"effects":["moved"],"because":[table]}
+        ],"more":0,"not_checked":[]}
+    });
+    struct Blender(Arc<Fixed>, Arc<Fixed>);
+    #[async_trait]
+    impl Provider for Blender {
+        fn identity(&self) -> &ProviderIdentity {
+            &self.0.0
+        }
+        fn supports(&self, name: &str) -> bool {
+            self.0.supports(name) || self.1.supports(name)
+        }
+        async fn capabilities(&self) -> Result<Vec<ProvidedCapability>> {
+            Ok(vec![self.0.1.clone().into(), self.1.1.clone().into()])
+        }
+        async fn probe(&self) -> Vec<Feature> {
+            let mut features = self.0.probe().await;
+            features.extend(self.1.probe().await);
+            features
+        }
+        fn interfaces(&self) -> ProviderInterfaces {
+            ProviderInterfaces::default()
+        }
+        async fn execute(&self, c: &Context, d: &CommandDescriptor, a: &Value) -> Result<Value> {
+            let part = if d.name == PLAN { &self.0 } else { &self.1 };
+            part.execute(c, d, a).await
+        }
+    }
+    let driver = Arc::new(Blender(
+        Fixed::new(SourceKind::Driver, "blender", PLAN, plan),
+        Fixed::new(
+            SourceKind::Driver,
+            "blender",
+            APPLY,
+            json!({"applied":1,"verified":true,"persisted":true}),
+        ),
+    ));
+    let owner = Arc::new(Remembers(Default::default()));
+    let broker = Broker::new(
+        Policy::new(PolicyConfig {
+            allow: [
+                tool.0.id.clone(),
+                driver.identity().id.clone(),
+                "governed".into(),
+                "filesystem.read:work".into(),
+                "filesystem.write:work".into(),
+            ]
+            .into(),
+            confirm_mutations: true,
+            filesystem: filesystem.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![Arc::new(ArtifactHandoff::new(&filesystem).unwrap())],
+        Audit::open(&dir.path().join("audit"), 65536, 2).unwrap(),
+        owner.clone(),
+        None,
+        json!({}),
+        false,
+    )
+    .unwrap();
+    broker.mount_provider(tool).await.unwrap();
+    broker.mount_provider(driver).await.unwrap();
+    broker
+        .configure_governed(vec![
+            serde_json::from_value(json!({
+                "name":"studio","tool":RUN,"code_argument":"code","path_argument":"path",
+                "root":"work","upstream_shadow_directory":"/shadow","document_suffix":".blend",
+                "adapter":"driver.blender"
+            }))
+            .unwrap(),
+        ])
+        .unwrap();
+    let call = async |command: &str, args: Value| {
+        let response = broker
+            .clone()
+            .execute(
+                "session".into(),
+                unique_id(),
+                ExecuteRequest {
+                    command: command.into(),
+                    args,
+                    dry_run: false,
+                    backend: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(response.ok, "{command}: {:?}", response.error);
+        serde_json::to_value(response).unwrap()["data"].clone()
+    };
+    let proposed = call(
+        "governed.propose",
+        json!({"profile":"studio","document":"house.blend","code":"pass"}),
+    )
+    .await;
+    let chosen = call(
+        "governed.select",
+        json!({"plan_id":proposed["plan_id"],"plan_digest":proposed["plan_digest"],"keep":[0]}),
+    )
+    .await;
+    call(
+        "governed.apply",
+        json!({"plan_id":chosen["plan_id"],"plan_digest":chosen["plan_digest"]}),
+    )
+    .await;
+    call(
+        APPLY,
+        json!({"path":"house.blend","typed":typed,"expected_base":"b","expected_state":"r"}),
+    )
+    .await;
+    let asked: Vec<String> = owner
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(command, _)| command == APPLY)
+        .map(|(_, summary)| summary.clone())
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].contains(r#""also objects/Lamp":"moves, because of objects/Table""#),
+        "{}",
+        asked[0]
+    );
+    assert!(
+        asked[1].contains(r#""consequences":"not worked out""#),
+        "{}",
+        asked[1]
+    );
+}
