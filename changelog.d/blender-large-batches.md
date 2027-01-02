@@ -9,3 +9,5 @@
 - Blender: a managed composition works in a task that was given part of the file (`--part`). Applying
   one failed as an invalid request. Everything a new collection holds belongs to the task, and a change
   to a managed object outside the part asks the owner first, like any other change.
+- Blender: `object.list` gives the first objects of a big scene, with `truncated`, where it used to refuse
+  the whole list from about 800 objects on. `driver.blender.semantic.objects` pages through all of them.

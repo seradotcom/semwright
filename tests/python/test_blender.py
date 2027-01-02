@@ -724,6 +724,20 @@ class DispatcherTests(unittest.TestCase):
         self.commands("blender.object.create", {"name": "a", "primitive": "empty"})
         self.assertEqual(self.commands("blender.object.list", {})["objects"][0]["name"], "a")
 
+    def test_a_long_list_stops_before_the_limit_of_an_answer(self):
+        for index in range(1200):
+            self.bpy.data.objects.new(f"piece {index}")
+        answer = self.commands("blender.object.list", {})
+        self.assertTrue(answer["truncated"])
+        self.assertGreater(len(answer["objects"]), 500)
+        self.assertLess(len(json.dumps(answer)), 256 * 1024)
+
+        def values(item):
+            children = item.values() if isinstance(item, dict) else item if isinstance(item, list) else ()
+            return 1 + sum(map(values, children))
+
+        self.assertLessEqual(values(answer), 16384)
+
     def test_collision_has_no_implicit_suffix(self):
         self.commands("blender.object.create", {"name": "a", "primitive": "empty"})
         with self.assertRaises(CommandError):
